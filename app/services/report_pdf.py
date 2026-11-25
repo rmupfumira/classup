@@ -19,8 +19,11 @@ Section renderers cover every ReportTemplateSection type in the schema
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from fpdf import FPDF
@@ -87,6 +90,62 @@ def _get_jinja_env() -> Environment:
     return env
 
 
+async def term_labels(db: AsyncSession, reports: list[dict]) -> dict:
+    """{report_id: "Term 2 2026"} for report cards / progress reports,
+    resolved from the jurisdiction school calendar (P-ACAD-02). A report
+    dated outside every term (or in a year with no calendar) gets its
+    month ("August 2026") instead; daily reports get no label."""
+    out: dict = {}
+    try:
+        from app.models import Tenant
+        from app.services import calendar_service
+        from app.utils.tenant_context import get_tenant_id
+        tenant = await db.get(Tenant, get_tenant_id())
+        country = str(((tenant.settings if tenant else None) or {}).get("country") or "ZA").upper()
+        cals: dict[int, object] = {}
+        for r in reports:
+            d = r.get("report_date")
+            if not d or r.get("report_type") not in ("REPORT_CARD", "PROGRESS_REPORT"):
+                continue
+            if d.year not in cals:
+                cals[d.year] = await calendar_service.get_calendar(db, country, d.year)
+            cal = cals[d.year]
+            term = cal.term_for(d) if cal is not None else None
+            # Only label a term when the date really falls inside that
+            # term on the tenant's calendar; otherwise (holidays, years
+            # without a calendar) say the month — never guess a term.
+            out[r["id"]] = f"{term.name} {d.year}" if term is not None else d.strftime("%B %Y")
+    except Exception:
+        pass
+    return out
+
+
+async def report_pdf_filename(db: AsyncSession, report) -> str:
+    """``Rudo-Masuku-Report-Card-Term-2-2026.pdf``.
+
+    Report cards / progress reports use the same term label the reports
+    list shows ("Term 2 2026", or the month when the date is outside a
+    term); daily reports use the report date.
+    """
+    from app.services.pdf_share import safe_pdf_filename
+
+    student = report.student
+    template = report.template
+    kind = template.name if template and template.name else "Report"
+    report_type = template.report_type if template else None
+    when = report.report_date.isoformat() if report.report_date else None
+    if report.report_date and report_type in ("REPORT_CARD", "PROGRESS_REPORT"):
+        labels = await term_labels(db, [{
+            "id": report.id, "report_date": report.report_date, "report_type": report_type,
+        }])
+        when = labels.get(report.id) or when
+    return safe_pdf_filename(
+        student.first_name if student else None,
+        student.last_name if student else None,
+        kind, when, default="report",
+    )
+
+
 async def render_report_pdf(
     db: AsyncSession, report: DailyReport,
 ) -> bytes:
@@ -114,6 +173,37 @@ async def render_report_pdf(
     # which is how the report rendered before this change.
     term_label, academic_year = await _resolve_term_header(db, tenant, report)
 
+    # Plain copies only: the thread must never touch the ORM.
+    return await asyncio.to_thread(
+        _render, _snapshot(report), tenant_name, enriched_sections,
+        term_label, academic_year,
+    )
+
+
+def _snapshot(report) -> SimpleNamespace:
+    student, school_class = report.student, report.school_class
+    template, creator = report.template, getattr(report, "created_by_user", None)
+    return SimpleNamespace(
+        id=report.id,
+        report_date=report.report_date,
+        finalized_at=getattr(report, "finalized_at", None),
+        status=getattr(report, "status", ""),
+        report_data=copy.deepcopy(report.report_data),
+        student=SimpleNamespace(
+            first_name=student.first_name, last_name=student.last_name,
+        ) if student else None,
+        school_class=SimpleNamespace(name=school_class.name) if school_class else None,
+        template=SimpleNamespace(
+            name=template.name, report_type=template.report_type,
+            sections=copy.deepcopy(template.sections),
+        ) if template else None,
+        created_by_user=SimpleNamespace(
+            first_name=creator.first_name, last_name=creator.last_name,
+        ) if creator else None,
+    )
+
+
+def _render(report, tenant_name, enriched_sections, term_label, academic_year) -> bytes:
     weasy = _try_import_weasyprint()
     if weasy is not None:
         try:

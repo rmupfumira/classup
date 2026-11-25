@@ -246,6 +246,30 @@ def _normalise_currency(value: Any) -> str | None:
     return None
 
 
+async def billing_currency_code(db: AsyncSession, tenant: Tenant | None) -> str:
+    """The ISO currency school fees are in: the one answer for fees
+    screens, PDFs, emails and WhatsApp.
+
+    The school's own ``billing_currency`` wins, then its country's
+    currency, then the platform default.
+    """
+    settings_ = (tenant.settings if tenant else None) or {}
+    code = _normalise_currency(settings_.get("billing_currency"))
+    if code:
+        return code
+    country = COUNTRY_REGISTRY.get(str(settings_.get("country") or "").upper().strip())
+    if country:
+        return country.currency
+    from app.services import platform_service
+    defaults = await platform_service.get_defaults(db)
+    return _normalise_currency(defaults.to_dict().get("default_currency")) or "USD"
+
+
+async def billing_currency_symbol(db: AsyncSession, tenant: Tenant | None) -> str:
+    code = await billing_currency_code(db, tenant)
+    return CURRENCY_SYMBOLS.get(code, code)
+
+
 def _fallback_country() -> CountryProfile:
     """Hardcoded last-resort country when neither tenant nor platform
     have provided one. ZA reflects ClassUp's primary market."""

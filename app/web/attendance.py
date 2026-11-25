@@ -1,5 +1,6 @@
 """Attendance web routes for HTML pages."""
 
+import asyncio
 import uuid
 from datetime import date
 
@@ -79,6 +80,47 @@ async def _period_range(db: AsyncSession, period: str, today: date) -> tuple[dat
         pass
     q_start = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
     return q_start, today, "This term"
+
+
+async def _resolve_period(
+    request: Request,
+    db: AsyncSession,
+    date_from: date | None,
+    date_to: date | None,
+    is_parent: bool,
+) -> tuple[str | None, date | None, date | None, str | None]:
+    """(period, date_from, date_to, label) for the student history page
+    and its PDF — one place so the PDF always matches the page.
+
+    Period presets (P-ATT-02). Parents default to "This term"; staff
+    keep the previous default (last 30 days) unless they pick one.
+    """
+    period = request.query_params.get("period")
+    if period not in ("week", "term", "year", "30d", "custom"):
+        period = None
+    if date_from or date_to:
+        period = "custom"
+    elif period is None and is_parent:
+        period = "term"
+    period_label = None
+    if period and period != "custom":
+        date_from, date_to, period_label = await _period_range(db, period, date.today())
+    elif period == "custom":
+        period_label = "Custom dates"
+    return period, date_from, date_to, period_label
+
+
+async def _load_student_for_attendance(db: AsyncSession, user: User, student_id: uuid.UUID):
+    """The student, through the viewer-scoped ``get_student`` (teachers:
+    own classes; parents: own children) plus the page's explicit checks."""
+    student = await get_student_service().get_student(db, student_id)
+    if user.role == Role.PARENT.value:
+        parent_ids = [ps.parent_id for ps in student.parent_students]
+        if user.id not in parent_ids:
+            raise ForbiddenException("You can only view your own children's attendance")
+    elif not PermissionChecker(user.role).can_view_attendance():
+        raise ForbiddenException("You don't have permission to view attendance")
+    return student
 
 
 @router.get("/my-child")
@@ -327,35 +369,14 @@ async def student_attendance_history(
 
     permissions = PermissionChecker(user.role)
 
-    student_service = get_student_service()
     attendance_service = get_attendance_service()
 
-    # Get the student
-    student = await student_service.get_student(db, student_id)
+    student = await _load_student_for_attendance(db, user, student_id)
 
-    # Parents can only view their own children
-    if user.role == Role.PARENT.value:
-        parent_ids = [ps.parent_id for ps in student.parent_students]
-        if user.id not in parent_ids:
-            raise ForbiddenException("You can only view your own children's attendance")
-    elif not permissions.can_view_attendance():
-        raise ForbiddenException("You don't have permission to view attendance")
-
-    # Period presets (P-ATT-02). Parents default to "This term"; staff
-    # keep the previous default (last 30 days) unless they pick one.
     is_parent = user.role == Role.PARENT.value
-    period = request.query_params.get("period")
-    if period not in ("week", "term", "year", "30d", "custom"):
-        period = None
-    if date_from or date_to:
-        period = "custom"
-    elif period is None and is_parent:
-        period = "term"
-    period_label = None
-    if period and period != "custom":
-        date_from, date_to, period_label = await _period_range(db, period, date.today())
-    elif period == "custom":
-        period_label = "Custom dates"
+    period, date_from, date_to, period_label = await _resolve_period(
+        request, db, date_from, date_to, is_parent,
+    )
 
     # Parents get every day in the period on one page so the
     # "Needs a look" list (exceptions first) is complete.
@@ -398,3 +419,97 @@ async def student_attendance_history(
         remember_child(response, child_ctx)
         return response
     return templates.TemplateResponse("attendance/student_history.html", context)
+
+
+@router.get("/student/{student_id}/pdf")
+async def student_attendance_pdf(
+    request: Request,
+    student_id: uuid.UUID,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """A child's attendance summary for a period, as a PDF.
+
+    Same access as /attendance/student/{id}: the student loads through
+    the viewer-scoped ``get_student`` (teacher outside the class → not
+    found), parents must be linked to the child, and the summary + days
+    come from ``get_student_attendance_history`` for the same period the
+    page shows (``?period=`` or ``?date_from=&date_to=``).
+    """
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+
+    user = await _get_current_user(db)
+    if not user:
+        return RedirectResponse(url="/login", status_code=302)
+
+    student = await _load_student_for_attendance(db, user, student_id)
+    is_parent = user.role == Role.PARENT.value
+    period, date_from, date_to, period_label = await _resolve_period(
+        request, db, date_from, date_to, is_parent,
+    )
+    records, _total, summary = await get_attendance_service().get_student_attendance_history(
+        db, student_id=student_id, date_from=date_from, date_to=date_to,
+        page=1, page_size=5000,
+    )
+    # The service defaults an open range to the last 30 days — mirror
+    # that in the label/date line so the PDF says what it contains.
+    from datetime import timedelta
+    shown_to = date_to or date.today()
+    shown_from = date_from or (date.today() - timedelta(days=30))
+    label = period_label or "Last 30 days"
+
+    from app.models import Tenant
+    from app.services.document_pdf import (
+        AttendanceDay,
+        AttendanceTotals,
+        generate_attendance_pdf,
+        school_info,
+    )
+    from app.services.pdf_share import audit_pdf, pdf_response, safe_pdf_filename
+    from app.utils.tenant_context import get_tenant_id
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    days = [
+        AttendanceDay(
+            date=r.date.strftime("%d %b %Y"),
+            weekday=r.date.strftime("%A"),
+            status=r.status,
+            arrived=r.check_in_time.strftime("%H:%M") if r.check_in_time else "",
+            note=r.notes or "",
+        )
+        for r in records
+    ]
+    pdf_bytes = await asyncio.to_thread(
+        generate_attendance_pdf,
+        school=school_info(tenant),
+        student_name=f"{student.first_name} {student.last_name}".strip(),
+        class_name=student.school_class.name if student.school_class else None,
+        period_label=label,
+        date_range=f"{shown_from.strftime('%d %b %Y')} - {shown_to.strftime('%d %b %Y')}",
+        totals=AttendanceTotals(
+            total_days=summary.total_days,
+            present_days=summary.present_days,
+            late_days=summary.late_days,
+            absent_days=summary.absent_days,
+            excused_days=summary.excused_days,
+            attendance_rate=summary.attendance_rate,
+        ),
+        days=days,
+    )
+    # "Term 3 (this term)" → "Term-3-2026"; every other range uses dates.
+    if period == "term" and period_label and period_label != "This term":
+        when = f"{period_label.replace('(this term)', '').strip()} {shown_to.year}"
+    else:
+        when = f"{shown_from.isoformat()} to {shown_to.isoformat()}"
+    filename = safe_pdf_filename(
+        student.first_name, student.last_name, "Attendance", when, default="attendance",
+    )
+    await audit_pdf(
+        db, request, document_type="attendance_summary", document_id=student.id,
+        filename=filename, student_id=student.id,
+        extra={"date_from": shown_from.isoformat(), "date_to": shown_to.isoformat()},
+    )
+    return pdf_response(pdf_bytes, filename)

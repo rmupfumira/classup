@@ -2,6 +2,7 @@
 
 {% block title %}{% if user.role == 'PARENT' and selected_child is defined and selected_child %}{{ selected_child.first_name }}'s reports{% else %}Reports{% endif %} - {{ app_name }}{% endblock %}
 
+{% from "components/_pdf_actions.html" import pdf_actions %}
 {% block content %}
 <div class="space-y-5 md:space-y-6">
     {% if user.role == 'PARENT' %}
@@ -39,10 +40,10 @@
                     </span>
                     <svg class="cu-tap-row-chevron w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
                 </a>
-                <a href="/reports/{{ report.id }}/pdf" class="flex-shrink-0 w-14 flex items-center justify-center border-l border-navy-100/60 text-navy-500 hover:text-navy-800 hover:bg-navy-50/40"
-                   aria-label="Download {{ report.template_name or 'report' }} ({{ report.report_date.strftime('%d %b %Y') }}) as PDF" title="Download PDF">
-                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/></svg>
-                </a>
+                {{ pdf_actions('/reports/' ~ report.id ~ '/pdf', variant='icon',
+                               title=(_c.full_name ~ ' - ' if _c else '') ~ (report.template_name or 'Report') ~ (' ' ~ _term if _term else ''),
+                               text=((_c.first_name ~ "'s ") if _c else '') ~ (report.template_name or 'report'),
+                               label=(report.template_name or 'report') ~ ' (' ~ report.report_date.strftime('%d %b %Y') ~ ')') }}
             </li>
             {% endfor %}
         </ul>

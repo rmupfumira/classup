@@ -35,7 +35,7 @@ from app.models import (
     Tenant,
 )
 from app.models.attendance import AttendanceStatus
-from app.services.jurisdiction_service import CURRENCY_SYMBOLS
+from app.services.jurisdiction_service import CURRENCY_SYMBOLS, billing_currency_code
 
 logger = logging.getLogger(__name__)
 
@@ -722,7 +722,7 @@ async def build_parent_dashboard(
     try:
         tenant = await db.get(Tenant, tenant_id)
         if tenant:
-            currency_code = tenant.get_setting("billing_currency", "USD") or "USD"
+            currency_code = await billing_currency_code(db, tenant)
             currency_symbol = CURRENCY_SYMBOLS.get(currency_code, currency_code)
     except Exception:
         logger.exception("tenant lookup failed for parent dashboard (parent %s)", parent_id)

@@ -75,6 +75,8 @@ class StudentService:
 
         if is_active is not None:
             query = query.where(Student.is_active == is_active)
+        # Postgres text can't hold NUL; strip it rather than fail the query.
+        search = search.replace("\x00", "") if search else search
         if search:
             search_term = f"%{search}%"
             query = query.where(

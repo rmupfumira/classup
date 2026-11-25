@@ -567,6 +567,7 @@ class EmailService:
         tenant_name: str,
         template_sections: list | None = None,
         report_sections: dict | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """Send a report with full content to parents."""
         return await self.send(
@@ -585,6 +586,7 @@ class EmailService:
                 "report_sections": report_sections or {},
             },
             from_name=tenant_name,
+            attachments=attachments,
         )
 
     async def send_attendance_alert(
@@ -770,6 +772,7 @@ class EmailService:
         payment_method: str,
         view_url: str,
         tenant_name: str,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """Send a payment confirmation to a parent."""
         return await self.send(
@@ -788,6 +791,7 @@ class EmailService:
                 "app_name": settings.app_name,
             },
             from_name=tenant_name,
+            attachments=attachments,
         )
 
     async def send_overdue_reminder(
@@ -802,6 +806,7 @@ class EmailService:
         tenant_name: str,
         banking_details: str | None = None,
         payment_instructions: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> str | None:
         """Send an overdue invoice reminder to a parent.
 
@@ -827,6 +832,7 @@ class EmailService:
                 "payment_instructions": payment_instructions,
             },
             from_name=tenant_name,
+            attachments=attachments,
         )
 
     async def send_event_invitation(

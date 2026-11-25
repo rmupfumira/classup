@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session_factory
 from app.models import (
+    AuditLog,
     ClassSubject,
     SchoolClass,
     Student,
@@ -76,9 +77,11 @@ async def test_tenant(db: AsyncSession) -> AsyncGenerator[Tenant, None]:
         yield tenant
     finally:
         _tenant_id.reset(tenant_token)
+        # Audit rows outlive their tenant, so remove them explicitly.
+        await db.execute(delete(AuditLog).where(AuditLog.tenant_id == tenant_id))
         # Delete tenant — CASCADE cleans up users, classes, subjects,
         # timetables, entries, etc.
-        await db.execute(delete(Tenant).where(Tenant.id == tenant.id))
+        await db.execute(delete(Tenant).where(Tenant.id == tenant_id))
         await db.commit()
 
 

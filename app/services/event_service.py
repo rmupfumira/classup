@@ -31,6 +31,8 @@ from app.models import (
 )
 from app.utils.access_scope import parent_still_has_child
 
+from app.models.parent_access import link_is_live
+
 logger = logging.getLogger(__name__)
 
 
@@ -86,6 +88,7 @@ async def resolve_audience(
             .join(ParentStudent, ParentStudent.parent_id == User.id)
             .where(
                 ParentStudent.student_id == event.student_id,
+                link_is_live(),
                 User.tenant_id == event.tenant_id,
                 User.is_active.is_(True),
                 User.deleted_at.is_(None),

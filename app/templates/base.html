@@ -289,7 +289,7 @@
         button:active, a:active { transform: scale(0.98); transition: transform 0.05s; }
     </style>
 
-    <link rel="stylesheet" href="{{ url_for('static', path='css/app.css') }}?v=12">
+    <link rel="stylesheet" href="{{ url_for('static', path='css/app.css') }}?v=13">
 
     {# Load app.js in <head> as a blocking script so window.ClassUp is
        always defined BEFORE any inline <script> inside {% block content %}
@@ -298,7 +298,7 @@
        any page that calls ClassUp.fetch() during parse-time (e.g. the
        accounting pages auto-loading on mount). app.js is ~5KB so the
        parse-blocking cost is negligible. #}
-    <script src="{{ url_for('static', path='js/app.js') }}?v=5"></script>
+    <script src="{{ url_for('static', path='js/app.js') }}?v=6"></script>
 
     {% block head %}{% endblock %}
 </head>
@@ -338,6 +338,11 @@
            Lives in base.html so it's available from any authenticated page
            (dashboard soft-prompt card, mobile More menu, sidebar). #}
         {% include 'components/_notifications_sheet.html' %}
+
+        {# PDF share fallback — opened by ClassUp.sharePdf (static/js/share.js)
+           when this browser can't hand a file to the share sheet. Never
+           offers a link: the person downloads the PDF and attaches it. #}
+        {% include 'components/_pdf_share_dialog.html' %}
     {% else %}
         <!-- Unauthenticated Layout -->
         <main class="min-h-screen bg-neutral-50">
@@ -363,6 +368,8 @@
        loaded app.js has already defined. Safe to defer-load. #}
     {% if user %}
     <script src="{{ url_for('static', path='js/search.js') }}?v=2" defer></script>
+    {# PDF download + direct file sharing (ClassUp.sharePdf / downloadPdf). #}
+    <script src="{{ url_for('static', path='js/share.js') }}?v=2" defer></script>
     {% endif %}
     <script>
     // Last-resort fallback if app.js failed to load (e.g. network failure

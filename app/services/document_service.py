@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.document_share import DocumentShare, DocumentShareFile, DocumentShareScope, DocumentShareTag
 from app.models.file_entity import FileEntity
 from app.models.school_class import SchoolClass, TeacherClass
+from app.models.parent_access import link_is_live
 from app.models.student import ParentStudent, Student
 from app.models.user import User
 from app.utils.access_scope import child_was_in_class, parent_still_has_child
@@ -411,6 +412,7 @@ class DocumentService:
                     User.role == "PARENT",
                     User.id != doc_share.shared_by,
                     ParentStudent.student_id.in_(tagged_student_ids),
+                    link_is_live(),
                 )
                 .distinct()
             )

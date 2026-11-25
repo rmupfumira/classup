@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.message import Message, MessageRecipient, MessageType
 from app.models.school_class import SchoolClass, TeacherClass
+from app.models.parent_access import link_is_live
 from app.models.student import ParentStudent, Student
 from app.models.user import User
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
@@ -752,6 +753,7 @@ class MessageService:
                 select(ParentStudent).where(
                     ParentStudent.parent_id == recipient_id,
                     ParentStudent.student_id == student_id,
+                    link_is_live(),
                 )
             )
             if not ps_result.scalar_one_or_none():

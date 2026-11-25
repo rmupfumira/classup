@@ -11,6 +11,7 @@ from sqlalchemy import Date, and_, cast, false, or_, select
 
 from app.models.academic import ClassSubjectTeacher
 from app.models.enrollment import StudentEnrollment
+from app.models.parent_access import link_is_live
 from app.models.school_class import SchoolClass, TeacherClass
 from app.models.student import ParentStudent, Student
 from app.models.tenant import Tenant
@@ -73,6 +74,7 @@ def child_was_in_class(parent_id: uuid.UUID, class_col, created_col):
         .join(Student, Student.id == StudentEnrollment.student_id)
         .where(
             ParentStudent.parent_id == parent_id,
+            link_is_live(),
             Student.deleted_at.is_(None),
             StudentEnrollment.class_id == class_col,
             StudentEnrollment.start_date <= day,

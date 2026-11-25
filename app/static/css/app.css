@@ -1464,3 +1464,68 @@ a.cu-tap-row:hover .cu-tap-row-chevron { color: #1B3A6B; transform: translateX(2
     .cu-marks-rows { display: block; }
     .cu-marks-table-wrap { display: none; }
 }
+
+/* =====================================================================
+   PDF sharing (components/_pdf_actions.html + static/js/share.js)
+   Download + Share pairs for authorised PDFs. Append-only section.
+   ===================================================================== */
+
+.cu-pdf-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    max-width: 100%;
+}
+/* Every PDF control is a real touch target, on every breakpoint. */
+.cu-pdf-btn { min-height: 2.75rem; white-space: nowrap; }
+.cu-pdf-btn--busy { opacity: 0.7; cursor: progress; pointer-events: none; }
+
+/* Quiet text buttons (fees lists, payment rows). */
+.cu-pdf-actions--link { gap: 0.25rem; }
+.cu-pdf-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    min-height: 2.75rem;
+    padding: 0 0.5rem;
+    border: 0;
+    background: transparent;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #2c4f86;
+    cursor: pointer;
+    border-radius: 0.75rem;
+    white-space: nowrap;
+}
+.cu-pdf-link:hover { color: #0e1b34; background: #f4f7fb; }
+
+/* Icon-only pair for dense rows (reports list). */
+.cu-pdf-actions--icon { gap: 0; flex-wrap: nowrap; align-self: stretch; }
+.cu-pdf-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 3rem;
+    min-height: 2.75rem;
+    height: 100%;
+    border: 0;
+    border-left: 1px solid rgba(227, 235, 245, 0.6);
+    background: transparent;
+    color: #3a5f96;
+    cursor: pointer;
+}
+.cu-pdf-icon:hover { color: #1B3A6B; background: rgba(244, 247, 251, 0.6); }
+
+/* Show the share glyph people know on their platform. */
+.cu-share-icon--apple { display: none; }
+html[data-share-icon="apple"] .cu-share-icon--apple { display: inline-block; }
+html[data-share-icon="apple"] .cu-share-icon--generic { display: none; }
+
+/* [hidden] must win over the button classes' display: inline-flex. */
+.cu-pdf-dialog [hidden] { display: none !important; }
+
+@media (max-width: 379px) {
+    .cu-pdf-actions--soft .cu-pdf-btn,
+    .cu-pdf-actions--primary .cu-pdf-btn { padding-left: 0.875rem; padding-right: 0.875rem; }
+}

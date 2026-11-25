@@ -11,6 +11,7 @@ from app.database import get_db
 from app.models.user import Role, User
 from app.services.auth_service import get_auth_service
 from app.services.class_service import get_class_service
+from app.services.report_pdf import term_labels as _term_labels
 from app.services.report_service import get_report_service
 from app.services.student_service import get_student_service
 from app.templates_config import templates
@@ -69,36 +70,6 @@ async def _resolve_grading_system(
 def _require_auth(request: Request):
     """Check authentication; redirect to login keeping ``?next=``."""
     return require_login(request)
-
-
-async def _term_labels(db: AsyncSession, reports: list[dict]) -> dict:
-    """{report_id: "Term 2 2026"} for report cards / progress reports,
-    resolved from the jurisdiction school calendar (P-ACAD-02). A report
-    dated outside every term (or in a year with no calendar) gets its
-    month ("August 2026") instead; daily reports get no label."""
-    out: dict = {}
-    try:
-        from app.models import Tenant
-        from app.services import calendar_service
-        from app.utils.tenant_context import get_tenant_id
-        tenant = await db.get(Tenant, get_tenant_id())
-        country = str(((tenant.settings if tenant else None) or {}).get("country") or "ZA").upper()
-        cals: dict[int, object] = {}
-        for r in reports:
-            d = r.get("report_date")
-            if not d or r.get("report_type") not in ("REPORT_CARD", "PROGRESS_REPORT"):
-                continue
-            if d.year not in cals:
-                cals[d.year] = await calendar_service.get_calendar(db, country, d.year)
-            cal = cals[d.year]
-            term = cal.term_for(d) if cal is not None else None
-            # Only label a term when the date really falls inside that
-            # term on the tenant's calendar; otherwise (holidays, years
-            # without a calendar) say the month — never guess a term.
-            out[r["id"]] = f"{term.name} {d.year}" if term is not None else d.strftime("%B %Y")
-    except Exception:
-        pass
-    return out
 
 
 @router.get("", response_class=HTMLResponse)
@@ -436,24 +407,17 @@ async def report_pdf(
     if not report:
         return RedirectResponse(url="/reports", status_code=302)
 
-    import re
-    from fastapi.responses import Response
-    from app.services.report_pdf import render_report_pdf
+    from app.services.pdf_share import audit_pdf, pdf_response
+    from app.services.report_pdf import render_report_pdf, report_pdf_filename
 
     pdf_bytes = await render_report_pdf(db, report)
-    student = report.student
-    name = f"{student.first_name}_{student.last_name}" if student else "report"
-    kind = (report.template.name if report.template else "Report")
-    raw = f"{name}_{kind}_{report.report_date.isoformat() if report.report_date else ''}"
-    filename = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_")[:120] or "report"
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}.pdf"',
-            "Cache-Control": "private, no-store",
-        },
+    filename = await report_pdf_filename(db, report)
+    await audit_pdf(
+        db, request, document_type="report", document_id=report.id,
+        filename=filename, student_id=report.student_id,
+        extra={"report_type": report.template.report_type if report.template else None},
     )
+    return pdf_response(pdf_bytes, filename)
 
 
 @router.get("/{report_id}/edit", response_class=HTMLResponse)

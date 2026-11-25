@@ -2,6 +2,7 @@
 
 {% block title %}{{ report.student.first_name }}'s Report - {{ app_name }}{% endblock %}
 
+{% from "components/_pdf_actions.html" import pdf_actions %}
 {% block content %}
 <div class="max-w-3xl mx-auto space-y-6">
     {# ------ Hero banner ------ #}
@@ -20,7 +21,10 @@
                     <span class="cu-status cu-status-finalized">
                         <span class="cu-status-dot"></span> Published{% if report.finalized_at %} {{ report.finalized_at.strftime('%d %b %Y') }}{% endif %}
                     </span>
-                    <a href="/reports/{{ report.id }}/pdf" class="cu-btn-ghost-dark !py-1.5 !px-3 !text-xs">Download PDF</a>
+                    {{ pdf_actions('/reports/' ~ report.id ~ '/pdf', variant='hero',
+                                   title=report.student.first_name ~ "'s report " ~ report.report_date.strftime('%d %b %Y'),
+                                   text=report.student.first_name ~ "'s report for " ~ report.report_date.strftime('%d %b %Y'),
+                                   label=report.student.first_name ~ "'s report for " ~ report.report_date.strftime('%d %b %Y')) }}
                     {% else %}
                     <span class="cu-status cu-status-draft">
                         <span class="cu-status-dot"></span> Draft

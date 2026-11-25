@@ -14,12 +14,12 @@
 {% if inv.billing_period_start and inv.billing_period_end %}{{ inv.billing_period_start.strftime('%b') }}{% if inv.billing_period_start.strftime('%b %Y') != inv.billing_period_end.strftime('%b %Y') %}&ndash;{{ inv.billing_period_end.strftime('%b') }}{% endif %} {{ inv.billing_period_end.strftime('%Y') }} fees{% else %}Fees due {{ inv.due_date.strftime('%b %Y') }}{% endif %}
 {%- endmacro %}
 
+{% from "components/_pdf_actions.html" import pdf_actions %}
 {% macro pdf_link(inv) -%}
-<a href="/billing/invoices/{{ inv.id }}/pdf" class="inline-flex items-center gap-1 px-2 min-h-[44px] text-xs font-semibold text-navy-600 hover:text-navy-900"
-   aria-label="Download invoice {{ inv.invoice_number }} as PDF">
-    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/></svg>
-    Download PDF
-</a>
+{{ pdf_actions('/billing/invoices/' ~ inv.id ~ '/pdf', variant='link',
+               title='Invoice ' ~ inv.invoice_number,
+               text=((inv.student.first_name ~ "'s ") if inv.student else '') ~ 'invoice ' ~ inv.invoice_number,
+               label='invoice ' ~ inv.invoice_number) }}
 {%- endmacro %}
 
 {% macro status_chip(mod, text) -%}
@@ -151,7 +151,16 @@
                     <p class="text-sm font-medium text-navy-900">{{ p.date.strftime('%d %b %Y') if p.date else '' }}</p>
                     <p class="text-xs text-navy-500 truncate">{{ payment_method_labels.get(_m, _m|replace('_', ' ')|capitalize) }}{% if p.reference %} &middot; {{ p.reference }}{% endif %}</p>
                 </div>
-                <p class="text-sm font-bold text-emerald-700 whitespace-nowrap">{{ p.credit|money(currency) }}</p>
+                <div class="text-right">
+                    <p class="text-sm font-bold text-emerald-700 whitespace-nowrap">{{ p.credit|money(currency) }}</p>
+                    {% if p.entity_id %}
+                    {{ pdf_actions('/billing/payments/' ~ p.entity_id ~ '/receipt/pdf', variant='link',
+                                   title='Payment receipt ' ~ (p.date.strftime('%d %b %Y') if p.date else ''),
+                                   text=sf.child.first_name ~ "'s payment receipt",
+                                   label='receipt for the ' ~ (p.date.strftime('%d %b %Y') if p.date else '') ~ ' payment',
+                                   download_text='Receipt', share_text='Share') }}
+                    {% endif %}
+                </div>
             </li>
             {% endfor %}
         </ul>
@@ -194,6 +203,18 @@
         </ul>
     </section>
     {% endif %}
+
+    {# ------ Fees statement PDF (download / share the file) ------ #}
+    <section class="cu-card p-4 flex flex-wrap items-center justify-between gap-3" aria-labelledby="statement-pdf-h">
+        <div class="min-w-0">
+            <h2 id="statement-pdf-h" class="text-sm font-bold text-navy-900">Fees statement &middot; {{ sf.child.first_name }}</h2>
+            <p class="text-xs text-navy-500">Everything charged and paid, as a PDF you can save or send.</p>
+        </div>
+        {{ pdf_actions('/billing/students/' ~ sf.child.id ~ '/statement/pdf',
+                       title=sf.child.full_name ~ ' fees statement',
+                       text=sf.child.first_name ~ "'s fees statement",
+                       label=sf.child.first_name ~ "'s fees statement") }}
+    </section>
 
     {# ------ Full statement (ledger) behind a disclosure ------ #}
     {% set entries = sf.statement.entries if sf.statement else [] %}

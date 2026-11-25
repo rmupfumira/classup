@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.exceptions import ForbiddenException
+from app.models.parent_access import link_is_live
 from app.utils.access_scope import child_was_in_class
 from app.models import (
     Announcement,
@@ -320,6 +321,7 @@ async def _verify_parent_owns_child(
             ParentStudent.student_id == child_id,
             Student.tenant_id == tenant_id,
             Student.deleted_at.is_(None),
+            link_is_live(),
         )
         .limit(1)
     )
@@ -362,6 +364,7 @@ async def get_my_children(
         .where(
             ParentStudent.parent_id == parent_id,
             Student.tenant_id == tenant_id,
+            link_is_live(),
             Student.deleted_at.is_(None),
         )
         .options(
@@ -428,12 +431,9 @@ async def get_child_balance(
 
     # Currency lives on tenant.settings — the invoice row itself has no
     # currency column (single-currency per tenant is the current design).
-    # jurisdiction_service resolves through platform defaults + country
-    # registry so a KE or ZW tenant shows KES / USD, not ZAR.
-    from app.services import jurisdiction_service
+    from app.services.jurisdiction_service import billing_currency_code
     tenant = await db.get(Tenant, tenant_id)
-    jurisdiction = await jurisdiction_service.get_jurisdiction_for_tenant(db, tenant)
-    currency = jurisdiction.currency_code
+    currency = await billing_currency_code(db, tenant)
 
     child = await db.get(Student, child_id)
     child_name = (
@@ -611,6 +611,7 @@ async def get_recent_announcements(
         .where(
             ParentStudent.parent_id == parent_id,
             Student.tenant_id == tenant_id,
+            link_is_live(),
             Student.class_id.is_not(None),
             Student.deleted_at.is_(None),
         )
@@ -684,12 +685,12 @@ async def get_child_invoice_pdf(
     the invoice" without specifying — that's the one they most need
     to pay). Returns None if the child has no matching invoice.
 
-    Reuses the existing ``generate_invoice_pdf`` (the same generator
-    that produces the email attachment) so parents get the same PDF
+    Reuses ``invoice_document`` (the same builder as the email
+    attachment) so parents get the same PDF
     they'd get by email — no rendering divergence.
     """
     from app.models import BillingInvoice, Tenant
-    from app.services.invoice_pdf import generate_invoice_pdf
+    from app.services.document_pdf import invoice_document
     from sqlalchemy.orm import selectinload as _sel
 
     tenant_id = await _resolve_tenant_id(db, parent_id)
@@ -724,43 +725,11 @@ async def get_child_invoice_pdf(
         if child is not None else "your child"
     )
 
-    # Build the same line_items shape billing_service uses when calling
-    # generate_invoice_pdf via email — keeps the two rendering paths
-    # identical.
-    line_items = [
-        {
-            "description": (li.description or ""),
-            "quantity": str(li.quantity or 0),
-            "unit_amount": f"{li.unit_amount:.2f}",
-            "total_amount": f"{li.total_amount:.2f}",
-        }
-        for li in (invoice.items or [])
-    ]
-
-    from app.services import jurisdiction_service
-    jurisdiction = await jurisdiction_service.get_jurisdiction_for_tenant(db, tenant)
-    currency = jurisdiction.currency_symbol
-    banking_details = (tenant.settings or {}).get("billing_banking_details") or None
-    payment_instructions = (tenant.settings or {}).get("billing_payment_instructions") or None
+    from app.services.jurisdiction_service import billing_currency_symbol
+    currency = await billing_currency_symbol(db, tenant)
 
     try:
-        pdf_bytes = generate_invoice_pdf(
-            invoice_number=invoice.invoice_number,
-            student_name=child_name,
-            due_date=invoice.due_date.strftime("%d %b %Y") if invoice.due_date else "no due date",
-            total_amount=f"{invoice.total_amount:.2f}",
-            currency=currency,
-            line_items=line_items,
-            tenant_name=tenant.name if tenant else "ClassUp",
-            tenant_address=tenant.address if tenant else None,
-            tenant_phone=tenant.phone if tenant else None,
-            tenant_email=tenant.email if tenant else None,
-            banking_details=banking_details,
-            payment_instructions=payment_instructions,
-            # Show what's actually owed, not the original total.
-            amount_paid=invoice.amount_paid,
-            balance_due=invoice.balance,
-        )
+        _filename, pdf_bytes = await invoice_document(db, invoice, tenant)
     except Exception:
         logger.exception(
             "Failed to render PDF for invoice %s", invoice.invoice_number,
@@ -865,6 +834,7 @@ async def get_recent_photos(
         .where(
             ParentStudent.parent_id == parent_id,
             Student.tenant_id == tenant_id,
+            link_is_live(),
             Student.deleted_at.is_(None),
         )
     )

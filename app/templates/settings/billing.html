@@ -42,7 +42,7 @@
             <div>
                 <label for="billing_currency" class="block text-sm font-medium text-navy-700 mb-1">Invoice Currency</label>
                 <select name="billing_currency" id="billing_currency" class="cu-select sm:max-w-xs">
-                    {% set current_currency = (tenant.settings or {}).get('billing_currency', 'USD') %}
+                    {% set current_currency = billing_currency %}
                     {% for cur in currencies %}
                     <option value="{{ cur.code }}" {% if current_currency == cur.code %}selected{% endif %}>
                         {{ cur.code }} ({{ cur.symbol }})

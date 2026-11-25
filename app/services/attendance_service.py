@@ -13,6 +13,7 @@ from app.exceptions import ConflictException, ForbiddenException, NotFoundExcept
 from app.models import AttendanceRecord, SchoolClass, Student, TeacherClass, Tenant, User
 from app.models.attendance import AttendanceStatus
 from app.models.user import Role
+from app.models.parent_access import live_parent_ids
 from app.models.student import ParentStudent
 from app.schemas.attendance import (
     AttendanceRecordCreate,
@@ -770,10 +771,11 @@ class AttendanceService:
         email_service = get_email_service()
         notification_service = get_notification_service()
 
+        live = await live_parent_ids(db, student.id)
         parent_ids = []
         for ps in student.parent_students:
             parent = ps.parent
-            if not parent or not parent.is_active:
+            if not parent or not parent.is_active or parent.id not in live:
                 continue
             parent_ids.append(parent.id)
 
@@ -841,10 +843,11 @@ class AttendanceService:
         email_service = get_email_service()
         notification_service = get_notification_service()
 
+        live = await live_parent_ids(db, student.id)
         parent_ids = []
         for ps in student.parent_students:
             parent = ps.parent
-            if not parent or not parent.is_active:
+            if not parent or not parent.is_active or parent.id not in live:
                 continue
             parent_ids.append(parent.id)
             try:

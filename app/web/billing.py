@@ -1,5 +1,6 @@
 """Billing web routes for HTML pages."""
 
+import asyncio
 import csv
 import io
 import uuid
@@ -15,6 +16,17 @@ from app.models.user import Role, User
 from app.services.auth_service import get_auth_service
 from app.services.billing_service import get_billing_service
 from app.services.class_service import get_class_service
+from app.services.document_pdf import (
+    PAYMENT_METHOD_LABELS,
+    StatementRow,
+    generate_statement_pdf,
+    invoice_document,
+    payment_method_label,
+    receipt_document,
+    school_info,
+)
+from app.services.jurisdiction_service import billing_currency_code
+from app.services.pdf_share import audit_pdf, pdf_response, safe_pdf_filename
 from app.services.student_service import get_student_service
 from app.templates_config import templates
 from app.utils.permissions import PermissionChecker
@@ -28,6 +40,7 @@ from app.web._parent_context import (
     SELECTED_CHILD_COOKIE,
     get_parent_child_context,
     is_own_child,
+    money,
     remember_child,
     requested_child_id,
 )
@@ -93,10 +106,7 @@ def _how_to_pay(tenant) -> dict:
     }
 
 
-_PAYMENT_METHOD_LABELS = {
-    "CASH": "Cash", "BANK_TRANSFER": "Bank transfer", "EFT": "EFT",
-    "CARD": "Card", "CHEQUE": "Cheque", "OTHER": "Other",
-}
+_PAYMENT_METHOD_LABELS = PAYMENT_METHOD_LABELS
 
 
 def _plain_invoice_status(invoice, today: date) -> tuple[str, str]:
@@ -163,7 +173,7 @@ async def billing_dashboard(
 
     # Get tenant for currency
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     context = {
         "request": request,
@@ -202,7 +212,7 @@ async def fee_items_page(
     classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
     # Hide DAY_SCHOLARS / BOARDERS fee-item options on tenants that
     # aren't MIXED — they'd never match any student otherwise and the
     # confusing "Set the school type in Settings → School Operations"
@@ -248,7 +258,7 @@ async def arrears_report(
     classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     # Totals
     from decimal import Decimal
@@ -298,7 +308,7 @@ async def arrears_export_csv(
     arrears_data = await billing_service.get_arrears_report(db, class_id=class_id)
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -377,7 +387,7 @@ async def invoices_list(
     total_pages = (total + 19) // 20
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     context = {
         "request": request,
@@ -420,7 +430,7 @@ async def generate_invoices_page(
     classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     context = {
         "request": request,
@@ -463,7 +473,7 @@ async def invoice_detail(
     invoice = await billing_service.get_invoice(db, invoice_id)
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     context = {
         "request": request,
@@ -522,52 +532,129 @@ async def invoice_pdf(
             raise ForbiddenException("Access denied")
     invoice = await billing_service.get_invoice(db, invoice_id)
 
-    from fastapi.responses import Response
-    from app.services import jurisdiction_service
-    from app.services.invoice_pdf import generate_invoice_pdf
+    filename, pdf_bytes = await invoice_document(db, invoice, await _get_tenant(db))
+    await audit_pdf(
+        db, request, document_type="invoice", document_id=invoice.id,
+        filename=filename, student_id=invoice.student_id,
+        extra={"invoice_number": invoice.invoice_number},
+    )
+    return pdf_response(pdf_bytes, filename)
+
+
+@router.get("/students/{student_id}/statement/pdf")
+async def student_statement_pdf(
+    request: Request,
+    student_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """A child's fees statement as a PDF.
+
+    Access: SCHOOL_ADMIN / SUPER_ADMIN (any student on the tenant) and
+    PARENT (own children only). Everything comes from the existing,
+    viewer-scoped ``get_student_statement`` (parents: own child, drafts
+    hidden; teachers: not found) and the scoped ``get_student`` — the
+    same ledger and totals as "Show full statement" on the Fees page.
+    """
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    role = get_current_user_role()
+    if role not in (Role.PARENT.value, Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
+        raise ForbiddenException("Access denied")
+
+    billing_service = get_billing_service()
+    statement = await billing_service.get_student_statement(db, student_id)
+    student = await get_student_service().get_student(db, student_id)
 
     tenant = await _get_tenant(db)
-    jurisdiction = await jurisdiction_service.get_jurisdiction_for_tenant(db, tenant)
+    currency = await billing_currency_code(db, tenant)
+    rows = []
+    for e in statement.entries:
+        if e.type == "INVOICE":
+            what = f"Invoice {e.reference}"
+        else:
+            what = f"Payment ({payment_method_label((e.description or '').replace('Payment - ', ''))})"
+        rows.append(StatementRow(
+            date=e.date.strftime("%d %b %Y") if e.date else "",
+            what=what,
+            charged=money(e.debit, currency) if e.debit else "",
+            paid=money(e.credit, currency) if e.credit else "",
+            balance=money(e.running_balance, currency),
+        ))
+    today = date.today()
     htp = _how_to_pay(tenant)
-    student_name = (
-        f"{invoice.student.first_name} {invoice.student.last_name}"
-        if invoice.student else "Student"
-    )
-    pdf_bytes = generate_invoice_pdf(
-        invoice_number=invoice.invoice_number,
-        student_name=student_name,
-        due_date=invoice.due_date.strftime("%d %b %Y"),
-        total_amount=f"{invoice.total_amount:.2f}",
-        currency=jurisdiction.currency_symbol,
-        line_items=[
-            {
-                "description": item.description,
-                "quantity": item.quantity,
-                "unit_amount": float(item.unit_amount),
-                "total_amount": float(item.total_amount),
-            }
-            for item in (invoice.items or [])
-        ],
-        tenant_name=tenant.name if tenant else "School",
-        tenant_address=tenant.address if tenant else None,
-        tenant_phone=tenant.phone if tenant else None,
-        tenant_email=tenant.email if tenant else None,
+    pdf_bytes = await asyncio.to_thread(
+        generate_statement_pdf,
+        school=school_info(tenant),
+        student_name=f"{student.first_name} {student.last_name}".strip(),
+        class_name=student.school_class.name if student.school_class else None,
+        as_at=today.strftime("%d %b %Y"),
+        rows=rows,
+        total_charged=money(statement.total_invoiced, currency),
+        total_paid=money(statement.total_paid, currency),
+        balance=money(statement.balance, currency),
+        balance_is_owed=statement.balance > 0,
+        credit=money(-statement.balance, currency) if statement.balance < 0 else None,
         banking_details=htp["banking_details"],
         payment_instructions=htp["payment_instructions"],
-        # Stored values straight off the invoice (no recalculation).
-        amount_paid=invoice.amount_paid,
-        balance_due=invoice.balance,
     )
-    import re
-    safe_number = re.sub(r"[^A-Za-z0-9._-]+", "_", invoice.invoice_number or "invoice")
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": f'attachment; filename="{safe_number}.pdf"',
-            "Cache-Control": "private, no-store",
-        },
+    filename = safe_pdf_filename(
+        student.first_name, student.last_name, "Fees-Statement", today.isoformat(),
+        default="fees-statement",
     )
+    await audit_pdf(
+        db, request, document_type="fees_statement", document_id=student.id,
+        filename=filename, student_id=student.id,
+    )
+    return pdf_response(pdf_bytes, filename)
+
+
+@router.get("/payments/{payment_id}/receipt/pdf")
+async def payment_receipt_pdf(
+    request: Request,
+    payment_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """A receipt for one recorded payment, as a PDF.
+
+    Access: SCHOOL_ADMIN / SUPER_ADMIN and PARENT. The payment row is
+    looked up on this tenant only; authorisation is then the existing
+    viewer-scoped ``get_invoice`` for the payment's invoice (parents: own
+    children, never drafts → not found; teachers: not found). Figures
+    are the stored payment + invoice values — nothing is recalculated.
+    """
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    role = get_current_user_role()
+    if role not in (Role.PARENT.value, Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
+        raise ForbiddenException("Access denied")
+
+    from sqlalchemy import select
+    from app.exceptions import NotFoundException
+    from app.models.billing import BillingPayment
+
+    payment = (await db.execute(
+        select(BillingPayment).where(
+            BillingPayment.id == payment_id,
+            BillingPayment.tenant_id == get_tenant_id(),
+            BillingPayment.deleted_at.is_(None),
+        )
+    )).scalar_one_or_none()
+    if payment is None:
+        raise NotFoundException("Payment not found")
+    # Viewer-scoped: raises NotFound for another family's / a draft invoice.
+    invoice = await get_billing_service().get_invoice(db, payment.invoice_id)
+    if invoice.student_id != payment.student_id:
+        raise NotFoundException("Payment not found")
+
+    filename, pdf_bytes = await receipt_document(db, payment, invoice, await _get_tenant(db))
+    await audit_pdf(
+        db, request, document_type="payment_receipt", document_id=payment.id,
+        filename=filename, student_id=payment.student_id,
+        extra={"invoice_number": invoice.invoice_number},
+    )
+    return pdf_response(pdf_bytes, filename)
 
 
 @router.get("/payments", response_class=HTMLResponse)
@@ -593,7 +680,7 @@ async def payments_list(
     total_pages = (total + 19) // 20
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     context = {
         "request": request,
@@ -632,7 +719,7 @@ async def payments_import_page(
         raise ForbiddenException("Access denied")
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     context = {
         "request": request,
@@ -672,7 +759,7 @@ async def statement_page(
     user_id = get_current_user_id()
 
     tenant = await _get_tenant(db)
-    currency = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+    currency = await billing_currency_code(db, tenant)
 
     context = {
         "request": request,

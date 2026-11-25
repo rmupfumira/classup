@@ -4,6 +4,7 @@ import io
 import logging
 import mimetypes
 import urllib.parse
+import asyncio
 import uuid
 from datetime import datetime
 
@@ -437,6 +438,17 @@ class FileService:
         documents = list(result.scalars().all())
 
         return documents, total
+
+    async def read_bytes(self, file_entity: FileEntity) -> bytes:
+        """The stored file itself (callers authorise via ``get_file``)."""
+        key = file_entity.storage_path
+
+        def fetch() -> bytes:
+            obj = self.s3_client.get_object(
+                Bucket=settings.r2_bucket_name, Key=key,
+            )
+            return obj["Body"].read()
+        return await asyncio.to_thread(fetch)
 
     def generate_presigned_url(
         self,

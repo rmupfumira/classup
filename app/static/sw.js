@@ -2,27 +2,27 @@
  * ClassUp Service Worker
  *
  * Strategies:
- * - **Navigation requests** (HTML pages): network-first with cache fallback,
- *   then offline page if both fail. Keeps SSR pages fresh while offering an
- *   offline experience.
- * - **Static assets** (/static/css, /static/js): stale-while-revalidate so the
- *   UI loads instantly from cache and updates in the background.
- * - **Icons / images** under /static/img: cache-first (they rarely change),
- *   evicted via cache version bump.
- * - **API requests** (/api/v1/*): always network-first; never cache GETs of
- *   tenant-scoped data so users don't see stale data after another user
- *   changes it. Only the offline fallback HTML response is shown.
+ * - **Pages, PDFs and everything else that can hold school or family data**:
+ *   network only, never stored. Offline shows the offline page.
+ * - **Static assets** (/static/css, /static/js): stale-while-revalidate.
+ * - **Icons / images** under /static/img: cache-first.
+ * - **API requests** (/api/*): network only.
+ *
+ * Nothing the server marks no-store or private is ever stored, and the
+ * runtime cache is dropped on every sign-in and sign-out.
  *
  * Bump CACHE_VERSION below to force all clients to drop the old cache and
  * refetch — do this on every meaningful UI/static asset change.
  */
 
-const CACHE_VERSION = 'v6';
+const CACHE_VERSION = 'v7';
 const PRECACHE = `classup-precache-${CACHE_VERSION}`;
 const RUNTIME = `classup-runtime-${CACHE_VERSION}`;
 
 // Files we want immediately available offline. The login page is precached so
 // expired sessions show a meaningful page rather than a blank screen.
+const AUTH_PATHS = ['/login', '/logout', '/api/v1/auth/login', '/api/v1/auth/logout'];
+
 const PRECACHE_URLS = [
   '/offline',
   '/static/css/app.css',
@@ -73,6 +73,11 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
 
+  // Signing in or out (any method): drop whatever the last person left.
+  if (AUTH_PATHS.includes(new URL(request.url).pathname)) {
+    event.waitUntil(caches.delete(RUNTIME));
+  }
+
   // Only handle GETs — POST/PUT/DELETE always hit the network and never cache
   if (request.method !== 'GET') return;
 
@@ -93,7 +98,7 @@ self.addEventListener('fetch', (event) => {
 
   // Navigation (HTML pages)
   if (request.mode === 'navigate' || (request.headers.get('accept') || '').includes('text/html')) {
-    event.respondWith(networkFirstNavigation(request));
+    event.respondWith(networkOnlyPage(request));
     return;
   }
 
@@ -109,49 +114,28 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Default: network with cache fallback
-  event.respondWith(networkFirst(request));
+  // Anything else (PDFs, files, data): the browser handles it, uncached.
 });
 
 // ============================================================================
 // Strategies
 // ============================================================================
 
-async function networkFirstNavigation(request) {
+function mayStore(response) {
+  if (!response || !response.ok || response.type !== 'basic') return false;
+  return !/no-store|private/i.test(response.headers.get('Cache-Control') || '');
+}
+
+async function networkOnlyPage(request) {
   try {
-    const response = await fetch(request);
-    // Cache successful HTML responses so we can serve them when offline
-    if (response && response.ok && response.type === 'basic') {
-      const cache = await caches.open(RUNTIME);
-      cache.put(request, response.clone()).catch(() => {});
-    }
-    return response;
+    return await fetch(request);
   } catch (err) {
-    const cache = await caches.open(RUNTIME);
-    const cached = await cache.match(request);
-    if (cached) return cached;
-    // Last resort — the offline page
     const offline = await caches.match('/offline');
     if (offline) return offline;
     return new Response('Offline', {
       status: 503,
       headers: { 'Content-Type': 'text/plain' },
     });
-  }
-}
-
-async function networkFirst(request) {
-  try {
-    const response = await fetch(request);
-    if (response && response.ok) {
-      const cache = await caches.open(RUNTIME);
-      cache.put(request, response.clone()).catch(() => {});
-    }
-    return response;
-  } catch (err) {
-    const cached = await caches.match(request);
-    if (cached) return cached;
-    throw err;
   }
 }
 
@@ -178,7 +162,7 @@ async function cacheFirst(request) {
   if (cached) return cached;
   try {
     const response = await fetch(request);
-    if (response && response.ok) {
+    if (mayStore(response)) {
       const cache = await caches.open(RUNTIME);
       cache.put(request, response.clone()).catch(() => {});
     }
@@ -193,7 +177,7 @@ async function staleWhileRevalidate(request) {
   const cached = await cache.match(request);
   const networkPromise = fetch(request)
     .then((response) => {
-      if (response && response.ok) {
+      if (mayStore(response)) {
         cache.put(request, response.clone()).catch(() => {});
       }
       return response;

@@ -12,8 +12,9 @@
 {% else %}<span class="cu-status cu-status--info">{{ status|replace('_', ' ')|title }}</span>{% endif %}
 {%- endmacro %}
 
-{% macro period_qs(extra='') -%}{% if period and period != 'custom' %}period={{ period }}{% elif date_from or date_to %}date_from={{ date_from or '' }}&date_to={{ date_to or '' }}{% endif %}{{ extra }}{%- endmacro %}
+{% macro period_qs(extra='') -%}{% if period and period != 'custom' %}period={{ period }}{% else %}{% if date_from %}date_from={{ date_from }}{% endif %}{% if date_from and date_to %}&{% endif %}{% if date_to %}date_to={{ date_to }}{% endif %}{% endif %}{{ extra }}{%- endmacro %}
 
+{% from "components/_pdf_actions.html" import pdf_actions %}
 {% block content %}
 <div class="space-y-5 md:space-y-6">
     {# ------ Header: compact on phones (P-MOB-02), hero on desktop ------ #}
@@ -62,6 +63,13 @@
         <div class="flex flex-wrap items-baseline justify-between gap-2 mb-4">
             <h2 class="text-lg font-semibold text-navy-800">{{ period_label or 'Last 30 days' }}</h2>
             {% if date_from and date_to %}<p class="text-xs text-navy-500">{{ date_from.strftime('%d %b %Y') }} &ndash; {{ date_to.strftime('%d %b %Y') }}</p>{% endif %}
+        </div>
+        {% set _att_qs = period_qs() %}
+        <div class="mb-4">
+            {{ pdf_actions('/attendance/student/' ~ student.id ~ '/pdf' ~ (('?' ~ _att_qs) if _att_qs else ''),
+                           title=student.first_name ~ ' ' ~ student.last_name ~ ' - attendance ' ~ (period_label or 'last 30 days'),
+                           text=student.first_name ~ "'s attendance (" ~ (period_label or 'last 30 days') ~ ')',
+                           label=student.first_name ~ "'s attendance summary") }}
         </div>
         {% if summary.total_days > 0 %}
         <p class="text-sm text-navy-700 mb-4">

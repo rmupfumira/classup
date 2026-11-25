@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.file_entity import FileEntity
 from app.models.photo_share import PhotoShare, PhotoShareFile, PhotoShareTag
 from app.models.school_class import SchoolClass, TeacherClass
+from app.models.parent_access import link_is_live
 from app.models.student import ParentStudent, Student
 from app.models.user import User
 from app.utils.access_scope import child_was_in_class
@@ -343,7 +344,7 @@ class PhotoService:
         tagged_student_ids = [tag.student_id for tag in (photo_share.tags or [])]
         tagged_parent_ids_q = (
             select(ParentStudent.parent_id).where(
-                ParentStudent.student_id.in_(tagged_student_ids),
+                ParentStudent.student_id.in_(tagged_student_ids), link_is_live(),
             )
         ) if tagged_student_ids else None
 

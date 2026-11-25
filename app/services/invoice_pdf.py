@@ -38,6 +38,7 @@ def generate_invoice_pdf(
     payment_instructions: str | None = None,
     amount_paid: Any = None,
     balance_due: Any = None,
+    cancelled: bool = False,
 ) -> bytes:
     """Generate a PDF invoice and return the bytes.
 
@@ -46,6 +47,7 @@ def generate_invoice_pdf(
     clear PAID state at a zero balance. Values are read from the stored
     invoice — no calculation happens here. Without them the PDF shows
     the total as the amount due (the send-time case: nothing paid yet).
+    A ``cancelled`` invoice says so and never asks for money.
     """
     show_payments = amount_paid is not None or balance_due is not None
     total_num = _num(total_amount)
@@ -95,7 +97,11 @@ def generate_invoice_pdf(
     pdf.rect(card_x, top - 2, card_w, 30, style="F", round_corners=True, corner_radius=3)
     pdf.set_fill_color(*GOLD)
     pdf.rect(card_x, top - 2, 1.4, 30, style="F")
-    if is_paid:
+    if cancelled:
+        eyebrow(pdf, "Status", card_x + 6, top + 2)
+        card_big = "CANCELLED"
+        card_small = "Nothing to pay on this invoice"
+    elif is_paid:
         eyebrow(pdf, "Status", card_x + 6, top + 2)
         card_big = "PAID"
         card_small = f"Total {money(currency, total_num)} paid in full"
@@ -155,7 +161,11 @@ def generate_invoice_pdf(
 
     # --- Totals ---
     rows: list[tuple[str, str, bool]] = []
-    if show_payments:
+    if cancelled:
+        rows.append(("ORIGINAL TOTAL", money(currency, total_num), False))
+        rows.append(("AMOUNT PAID", money(currency, paid_num), False))
+        rows.append(("STATUS", "CANCELLED", True))
+    elif show_payments:
         rows.append(("TOTAL", money(currency, total_num), False))
         rows.append(("AMOUNT PAID", money(currency, paid_num), False))
         rows.append(("BALANCE DUE", "PAID" if is_paid else money(currency, balance_num), True))
@@ -184,9 +194,9 @@ def generate_invoice_pdf(
     pdf.set_text_color(0, 0, 0)
     pdf.set_xy(pdf.l_margin, row_y + 6)
 
-    if banking_details and banking_details.strip():
+    if not cancelled and banking_details and banking_details.strip():
         info_card(pdf, "Banking details", banking_details)
-    if payment_instructions and payment_instructions.strip():
+    if not cancelled and payment_instructions and payment_instructions.strip():
         info_card(pdf, "Payment instructions", payment_instructions)
 
     buf = io.BytesIO()
@@ -209,7 +219,7 @@ def money(currency: str | None, val: Any) -> str:
     num = f"{abs(amount):,.2f}"
     if not cur:
         return f"{sign}{num}"
-    if cur.isalpha() and len(cur) == 3:
+    if cur.isalpha() and cur.isupper() and len(cur) == 3:
         return f"{sign}{cur} {num}"
     return f"{sign}{cur}{num}"
 

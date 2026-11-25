@@ -1,5 +1,7 @@
 """Documents web routes for HTML pages."""
 
+import logging
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -8,12 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
+from app.exceptions import ClassUpException, NotFoundException
 from app.models.school_class import SchoolClass
 from app.models.user import Role, User
 from app.services.auth_service import get_auth_service
 from app.services.class_service import get_class_service
 from app.services.document_service import get_document_service
 from app.services.file_service import get_file_service
+from app.services.pdf_share import audit_pdf, pdf_response, safe_pdf_filename
 from app.templates_config import templates
 from app.utils.permissions import PermissionChecker
 from app.web.helpers import get_teacher_class_context
@@ -23,6 +27,11 @@ from app.utils.tenant_context import (
     get_tenant_id,
 )
 from app.web._parent_context import login_redirect, require_login
+
+# %PDF- first, after at most a byte-order mark and whitespace.
+_PDF_START = re.compile(rb"(?:\xef\xbb\xbf)?[\x00\t\n\x0c\r ]*%PDF-")
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents")
 
@@ -162,6 +171,38 @@ async def documents_list(
             key=lambda c: (_order.get(str(c.id), len(_order)), c.name or ""),
         )
     return templates.TemplateResponse("documents/list.html", context)
+
+
+@router.get("/files/{file_id}/pdf")
+async def document_file_pdf(
+    request: Request,
+    file_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """An uploaded PDF, served from here so it can be shared as a file.
+
+    Access is the existing ``file_service.get_file`` check. Same-origin on
+    purpose: the storage link is neither shareable nor fetchable by a page.
+    """
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    file_service = get_file_service()
+    entity = await file_service.get_file(db, file_id)
+    if not entity.is_pdf:
+        raise NotFoundException("PDF")
+    try:
+        body = await file_service.read_bytes(entity)
+    except Exception:  # unreachable, missing or not configured
+        logger.exception("Could not read document %s from storage", file_id)
+        raise ClassUpException("The document could not be loaded. Please try again.", 503)
+    if not _PDF_START.match(body[:1024]):
+        raise NotFoundException("PDF")
+    filename = safe_pdf_filename(re.sub(r"\.pdf$", "", entity.original_name or "", flags=re.I))
+    await audit_pdf(
+        db, request, document_type="uploaded_document", document_id=entity.id, filename=filename,
+    )
+    return pdf_response(body, filename)
 
 
 @router.get("/upload", response_class=HTMLResponse)

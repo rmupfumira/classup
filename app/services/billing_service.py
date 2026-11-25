@@ -16,6 +16,7 @@ from app.models.billing import (
     BillingPayment,
     InvoiceStatus,
 )
+from app.models.parent_access import live_parent_ids
 from app.models.student import ParentStudent, Student
 from app.models.user import Role, User
 from app.schemas.billing import (
@@ -30,6 +31,9 @@ from app.schemas.billing import (
     StatementEntry,
     StudentStatement,
 )
+from app.services.invoice_pdf import money
+from app.services.jurisdiction_service import billing_currency_symbol
+from app.services.pdf_share import audit_emailed_pdf
 from app.utils.access_scope import parent_student_ids
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
 
@@ -618,6 +622,10 @@ class BillingService:
                 f"Payment amount ({data.amount}) exceeds invoice balance ({invoice.balance})"
             )
 
+        # Decided before the payment lands: clearing the last balance can
+        # end a leaver's parent's access, and they still get this receipt.
+        recipients = await self._get_parent_ids_for_student(db, invoice.student_id)
+
         payment = BillingPayment(
             tenant_id=tenant_id,
             invoice_id=invoice.id,
@@ -645,7 +653,7 @@ class BillingService:
 
         # Notify parents
         try:
-            await self._notify_parents_payment(db, payment, invoice)
+            await self._notify_parents_payment(db, payment, invoice, recipients)
         except Exception:
             logger.exception("Failed to notify parents for payment on invoice %s", invoice.id)
 
@@ -1317,11 +1325,7 @@ class BillingService:
         app_settings = get_settings()
         email_service = get_email_service()
         notification_service = get_notification_service()
-        from app.services import jurisdiction_service
-        # Prefer the resolved jurisdiction so tenants inherit platform
-        # defaults instead of a hardcoded ZAR — matters for ZW/KE schools.
-        jurisdiction = await jurisdiction_service.get_jurisdiction_for_tenant(db, tenant)
-        currency = jurisdiction.currency_symbol
+        currency = await billing_currency_symbol(db, tenant)
         view_url = f"{app_settings.app_base_url}/billing"
         sent_count = 0
 
@@ -1336,7 +1340,7 @@ class BillingService:
                 else "Student"
             )
             due_date_str = invoice.due_date.strftime("%d %b %Y")
-            balance_str = f"{invoice.balance:.2f}"
+            balance_str = money(currency, invoice.balance)
 
             # Load parent users for email
             parents_q = select(User).where(
@@ -1346,21 +1350,35 @@ class BillingService:
             )
             parents = list((await db.execute(parents_q)).scalars().all())
 
+            # A PDF problem must not stop the reminder.
+            attachments = None
+            if parents:
+                try:
+                    from app.services.document_pdf import invoice_document
+                    filename, pdf_bytes = await invoice_document(db, invoice, tenant)
+                    attachments = [{"filename": filename, "content": pdf_bytes}]
+                except Exception:
+                    logger.exception("Failed to generate PDF for invoice %s", invoice.id)
+
             # Send emails
+            emailed: list[uuid.UUID] = []
             for parent in parents:
                 try:
-                    await email_service.send_overdue_reminder(
+                    message_id = await email_service.send_overdue_reminder(
                         to=parent.email,
                         parent_name=parent.first_name,
                         student_name=student_name,
                         invoice_number=invoice.invoice_number,
-                        outstanding_balance=f"{currency} {balance_str}",
+                        outstanding_balance=balance_str,
                         due_date=due_date_str,
                         view_url=view_url,
                         tenant_name=tenant.name,
                         banking_details=tenant_settings.get("billing_banking_details"),
                         payment_instructions=tenant_settings.get("billing_payment_instructions"),
+                        attachments=attachments,
                     )
+                    if attachments and message_id is not None:
+                        emailed.append(parent.id)
                 except Exception:
                     logger.exception(
                         "Failed to send overdue reminder email to parent %s for invoice %s",
@@ -1388,13 +1406,19 @@ class BillingService:
                         currency=currency,
                     )
 
+            await audit_emailed_pdf(
+                db, document_type="invoice", document_id=invoice.id,
+                student_id=invoice.student_id, recipient_ids=emailed,
+                filename=attachments[0]["filename"] if attachments else "",
+            )
+
             # Send in-app notifications
             try:
                 await notification_service.create_bulk_notifications(
                     db=db,
                     user_ids=parent_ids,
                     title=f"Reminder: {invoice.invoice_number} overdue",
-                    body=f"Invoice {invoice.invoice_number} for {student_name} is still overdue. Outstanding balance: {currency} {balance_str}",
+                    body=f"Invoice {invoice.invoice_number} for {student_name} is still overdue. Outstanding balance: {balance_str}",
                     notification_type="INVOICE_OVERDUE",
                     reference_type="invoice",
                     reference_id=invoice.id,
@@ -1468,12 +1492,8 @@ class BillingService:
     async def _get_parent_ids_for_student(
         self, db: AsyncSession, student_id: uuid.UUID
     ) -> list[uuid.UUID]:
-        """Get parent user IDs for a student."""
-        q = select(ParentStudent.parent_id).where(
-            ParentStudent.student_id == student_id
-        )
-        result = await db.execute(q)
-        return [row[0] for row in result.all()]
+        """Parents to notify about a student (lapsed leavers' links excluded)."""
+        return await live_parent_ids(db, student_id)
 
     async def _email_parents_invoice(
         self, db: AsyncSession, invoice: BillingInvoice
@@ -1482,7 +1502,7 @@ class BillingService:
         from app.config import get_settings
         from app.models import Tenant
         from app.services.email_service import get_email_service
-        from app.services.invoice_pdf import generate_invoice_pdf
+        from app.services.document_pdf import invoice_document
 
         app_settings = get_settings()
         email_service = get_email_service()
@@ -1507,9 +1527,7 @@ class BillingService:
             return
 
         tenant_settings = tenant.settings or {}
-        from app.services import jurisdiction_service
-        jurisdiction = await jurisdiction_service.get_jurisdiction_for_tenant(db, tenant)
-        currency = jurisdiction.currency_symbol
+        currency = await billing_currency_symbol(db, tenant)
         banking_details = tenant_settings.get("billing_banking_details", "") or None
         payment_instructions = tenant_settings.get("billing_payment_instructions", "") or None
 
@@ -1535,35 +1553,16 @@ class BillingService:
 
         # Generate PDF attachment
         try:
-            pdf_bytes = generate_invoice_pdf(
-                invoice_number=invoice.invoice_number,
-                student_name=student_name,
-                due_date=due_date_str,
-                total_amount=total_str,
-                currency=currency,
-                line_items=line_items,
-                tenant_name=tenant.name,
-                tenant_address=tenant.address,
-                tenant_phone=tenant.phone,
-                tenant_email=tenant.email,
-                banking_details=banking_details,
-                payment_instructions=payment_instructions,
-                amount_paid=invoice.amount_paid,
-                balance_due=invoice.balance,
-            )
-            attachments = [
-                {
-                    "filename": f"{invoice.invoice_number}.pdf",
-                    "content": pdf_bytes,
-                }
-            ]
+            filename, pdf_bytes = await invoice_document(db, invoice, tenant)
+            attachments = [{"filename": filename, "content": pdf_bytes}]
         except Exception:
             logger.exception("Failed to generate PDF for invoice %s", invoice.id)
             attachments = None
 
+        emailed: list[uuid.UUID] = []
         for parent in parents:
             try:
-                await email_service.send_invoice_notification(
+                message_id = await email_service.send_invoice_notification(
                     to=parent.email,
                     parent_name=parent.first_name,
                     student_name=student_name,
@@ -1581,6 +1580,8 @@ class BillingService:
                     payment_instructions=payment_instructions,
                     attachments=attachments,
                 )
+                if attachments and message_id is not None:
+                    emailed.append(parent.id)
             except Exception:
                 logger.exception(
                     "Failed to send invoice email to parent %s for invoice %s",
@@ -1603,6 +1604,12 @@ class BillingService:
                 invoice_id=str(invoice.id),
                 currency=currency,
             )
+
+        await audit_emailed_pdf(
+            db, document_type="invoice", document_id=invoice.id,
+            student_id=invoice.student_id, recipient_ids=emailed,
+            filename=attachments[0]["filename"] if attachments else "",
+        )
 
     async def _notify_parents_invoice(
         self, db: AsyncSession, invoice: BillingInvoice
@@ -1632,7 +1639,8 @@ class BillingService:
         )
 
     async def _notify_parents_payment(
-        self, db: AsyncSession, payment: BillingPayment, invoice: BillingInvoice
+        self, db: AsyncSession, payment: BillingPayment, invoice: BillingInvoice,
+        parent_ids: list[uuid.UUID],
     ) -> None:
         """Send payment confirmation notification to parents.
 
@@ -1644,7 +1652,6 @@ class BillingService:
         from app.services.email_service import get_email_service
         from app.config import get_settings as _get_settings
 
-        parent_ids = await self._get_parent_ids_for_student(db, invoice.student_id)
         if not parent_ids:
             return
 
@@ -1671,11 +1678,9 @@ class BillingService:
         from app.models import Tenant, User
         tenant = await db.get(Tenant, invoice.tenant_id)
         tenant_name = tenant.name if tenant else "ClassUp"
-        from app.services import jurisdiction_service
-        jurisdiction = await jurisdiction_service.get_jurisdiction_for_tenant(db, tenant)
-        currency = jurisdiction.currency_symbol
-        payment_amount_str = f"{currency} {payment.amount:,.2f}"
-        remaining_str = f"{currency} {invoice.balance:,.2f}"
+        currency = await billing_currency_symbol(db, tenant)
+        payment_amount_str = money(currency, payment.amount)
+        remaining_str = money(currency, invoice.balance)
         view_url = (
             f"{_get_settings().app_base_url.rstrip('/')}/billing/invoices/{invoice.id}"
         )
@@ -1687,7 +1692,17 @@ class BillingService:
         )
         parents = list((await db.execute(parents_q)).scalars().all())
 
+        # A PDF problem must not stop the email.
+        attachments = None
+        try:
+            from app.services.document_pdf import receipt_document
+            filename, pdf_bytes = await receipt_document(db, payment, invoice, tenant)
+            attachments = [{"filename": filename, "content": pdf_bytes}]
+        except Exception:
+            logger.exception("Failed to generate receipt PDF for payment %s", payment.id)
+
         from app.services import parent_notifier
+        emailed: list[uuid.UUID] = []
         for parent in parents:
             # Email: uses the existing payment_received.html template.
             # Gated by email_opted_in + per-event prefs so a parent who
@@ -1695,7 +1710,7 @@ class BillingService:
             # (2026-11-18 audit + granular prefs).
             if parent_notifier.can_notify_email(parent, event="invoices"):
                 try:
-                    await email_service.send_payment_confirmation(
+                    message_id = await email_service.send_payment_confirmation(
                         to=parent.email,
                         parent_name=parent.first_name,
                         student_name=student_name,
@@ -1705,7 +1720,10 @@ class BillingService:
                         payment_method=(payment.payment_method or "").replace("_", " ").title(),
                         view_url=view_url,
                         tenant_name=tenant_name,
+                        attachments=attachments,
                     )
+                    if attachments and message_id is not None:
+                        emailed.append(parent.id)
                 except Exception:
                     logger.exception(
                         "Failed to email payment confirmation to %s for payment %s",
@@ -1735,6 +1753,12 @@ class BillingService:
                 logger.exception(
                     "Failed to WhatsApp payment confirmation to %s", parent.id,
                 )
+
+        await audit_emailed_pdf(
+            db, document_type="payment_receipt", document_id=payment.id,
+            student_id=payment.student_id, recipient_ids=emailed,
+            filename=attachments[0]["filename"] if attachments else "",
+        )
 
         # Admin receipt notification — one of the key enrolment / billing
         # events admins want to see in their inbox. Previously fired parent

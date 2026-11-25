@@ -2,6 +2,7 @@
 
 {% block title %}Payments - {{ app_name }}{% endblock %}
 
+{% from "components/_pdf_actions.html" import pdf_actions %}
 {% block content %}
 <style>.cu-stretched-link::after { content: ""; position: absolute; inset: 0; }</style>
 <div class="space-y-6">
@@ -20,7 +21,7 @@
     {% if payments %}
     <div class="cu-table-wrap">
         {# Desktop table #}
-        <div class="hidden md:block overflow-x-auto">
+        <div class="hidden xl:block overflow-x-auto">
             <table class="cu-table">
                 <thead>
                     <tr>
@@ -31,6 +32,7 @@
                         <th>Method</th>
                         <th>Reference</th>
                         <th>Recorded By</th>
+                        <th>Receipt</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -85,6 +87,7 @@
                                 —
                             {% endif %}
                         </td>
+                        <td>{{ pdf_actions('/billing/payments/' ~ payment.id ~ '/receipt/pdf', variant='link', title='Payment receipt', text='Payment receipt', label='this payment receipt', download_text='Receipt') }}</td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -92,7 +95,7 @@
         </div>
 
         {# Mobile cards #}
-        <div class="md:hidden border-t border-navy-50">
+        <div class="xl:hidden border-t border-navy-50">
             {% for payment in payments %}
             <div class="relative p-4 border-b border-navy-50 last:border-b-0 {% if payment.invoice %}hover:bg-navy-50 transition-colors{% endif %}">
                 <div class="flex items-center justify-between mb-2">
@@ -135,6 +138,7 @@
                 {% if payment.reference %}
                 <p class="mt-1 text-xs text-navy-500">Ref: {{ payment.reference }}</p>
                 {% endif %}
+                <div class="relative z-10 w-fit ml-auto">{{ pdf_actions('/billing/payments/' ~ payment.id ~ '/receipt/pdf', variant='link', title='Payment receipt', text='Payment receipt', label='this payment receipt', download_text='Receipt') }}</div>
             </div>
             {% endfor %}
         </div>

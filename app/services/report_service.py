@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.config import get_settings
 from app.models.grade_level import GradeLevel
 from app.models.report import DailyReport, ReportStatus, ReportTemplate, ReportTemplateGradeLevel
+from app.models.parent_access import live_parent_ids
 from app.models.school_class import SchoolClass, TeacherClass
 from app.models.student import ParentStudent, Student
 from app.models.tenant import Tenant
@@ -21,6 +22,7 @@ from app.schemas.report import (
     ReportTemplateUpdate,
     ReportUpdate,
 )
+from app.services.pdf_share import audit_emailed_pdf
 from app.utils.default_templates import get_default_templates_for_education_type
 from app.exceptions import ValidationException
 from app.utils.access_scope import teacher_class_ids, viewer_student_ids
@@ -820,10 +822,26 @@ class ReportService:
         email_service = get_email_service()
         notification_service = get_notification_service()
 
+        live = await live_parent_ids(db, student.id)
+        if not live:
+            return
+
+        # A PDF problem must not stop the email.
+        attachments = None
+        try:
+            from app.services.report_pdf import render_report_pdf, report_pdf_filename
+            attachments = [{
+                "filename": await report_pdf_filename(db, report),
+                "content": await render_report_pdf(db, report),
+            }]
+        except Exception:
+            logger.exception("Failed to render PDF for report %s", report.id)
+
         parent_ids = []
+        emailed: list[uuid.UUID] = []
         for ps in student.parent_students:
             parent = ps.parent
-            if not parent or not parent.is_active:
+            if not parent or not parent.is_active or parent.id not in live:
                 continue
 
             parent_ids.append(parent.id)
@@ -832,7 +850,7 @@ class ReportService:
             try:
                 template_sections = report.template.sections if report.template else []
                 report_sections = report.report_data.get("sections", {}) if report.report_data else {}
-                await email_service.send_report_ready(
+                message_id = await email_service.send_report_ready(
                     to=parent.email,
                     parent_name=parent.first_name,
                     student_name=student_name,
@@ -842,7 +860,10 @@ class ReportService:
                     tenant_name=tenant_name,
                     template_sections=template_sections,
                     report_sections=report_sections,
+                    attachments=attachments,
                 )
+                if attachments and message_id is not None:
+                    emailed.append(parent.id)
             except Exception as e:
                 logger.error(f"Failed to email parent {parent.email} for report {report.id}: {e}")
             # WhatsApp mirror
@@ -852,6 +873,12 @@ class ReportService:
                 report_type=report_type, student_name=student_name,
                 url=view_url,
             )
+
+        await audit_emailed_pdf(
+            db, document_type="report", document_id=report.id,
+            student_id=report.student_id, recipient_ids=emailed,
+            filename=attachments[0]["filename"] if attachments else "",
+        )
 
         # Create in-app notifications for all parents
         if parent_ids:

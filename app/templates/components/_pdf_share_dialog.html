@@ -1,0 +1,39 @@
+{#- PDF share fallback dialog (one per page, included from base.html).
+    Driven by static/js/share.js:
+      * unsupported — this browser can't send files to the share sheet:
+        offer Download PDF and explain how to attach it.
+      * ready — the PDF is prepared but the browser needs one more tap
+        to open the share sheet (Safari drops the tap while fetching).
+    No link is ever offered as a substitute for the file. -#}
+<dialog id="pdf-share-dialog" class="cu-pdf-dialog rounded-3xl shadow-xl p-0 w-full max-w-md backdrop:bg-black/50"
+        aria-labelledby="pdf-share-dialog-title">
+    <div class="p-5 sm:p-6">
+        <div class="flex items-start gap-3">
+            <span class="w-11 h-11 rounded-2xl bg-navy-50 text-navy-700 flex items-center justify-center flex-shrink-0" aria-hidden="true">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m.75 12l3 3m0 0l3-3m-3 3v-6m-1.5-9H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z"/></svg>
+            </span>
+            <div class="min-w-0">
+                <h2 id="pdf-share-dialog-title" class="text-base font-bold text-navy-900">Send this PDF</h2>
+                <div data-pdf-dialog-unsupported>
+                    <p class="mt-1 text-sm text-navy-700">This browser can't send the file straight to WhatsApp or email.</p>
+                    <p class="mt-2 text-sm text-navy-700">Download the PDF, then attach it in WhatsApp, email or another app. The person you send it to can open it without a ClassUp account.</p>
+                </div>
+                <div data-pdf-dialog-ready hidden>
+                    <p class="mt-1 text-sm text-navy-700">Your PDF is ready. Tap <strong>Share now</strong> to pick WhatsApp, email or another app.</p>
+                </div>
+                <p class="mt-2 text-xs text-navy-500 break-all" data-pdf-dialog-filename></p>
+            </div>
+        </div>
+        <div class="mt-5 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+            <button type="button" class="cu-btn-soft cu-pdf-btn" data-close-modal>Close</button>
+            <button type="button" class="cu-btn-soft cu-pdf-btn" data-pdf-dialog-download>
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/></svg>
+                <span data-pdf-label>Download PDF</span>
+            </button>
+            <button type="button" class="cu-btn-primary cu-pdf-btn" data-pdf-dialog-share hidden>
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 8.25H7.5a2.25 2.25 0 00-2.25 2.25v9a2.25 2.25 0 002.25 2.25h9a2.25 2.25 0 002.25-2.25v-9a2.25 2.25 0 00-2.25-2.25H15m0-3l-3-3m0 0l-3 3m3-3V15"/></svg>
+                Share now
+            </button>
+        </div>
+    </div>
+</dialog>

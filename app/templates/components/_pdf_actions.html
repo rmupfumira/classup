@@ -1,0 +1,59 @@
+{#- Download + Share for one authorised PDF.
+
+    {% from "components/_pdf_actions.html" import pdf_actions %}
+    {{ pdf_actions('/billing/invoices/' ~ invoice.id ~ '/pdf',
+                   title='Invoice INV-2026-0016', text='Invoice for Rudo',
+                   label='invoice INV-2026-0016') }}
+
+    * Download is a real link (works without JS) carrying ?intent=download;
+      static/js/share.js upgrades it to fetch + save with a "Preparing…"
+      state and clear errors.
+    * Share sends the actual PDF *file* via navigator.share({files}).
+      Where file sharing isn't supported the button stays, but opens a
+      dialog offering Download PDF with instructions — never a link.
+    * The filename comes from the route's Content-Disposition (server
+      sanitised); ``filename`` is only a fallback.
+
+    variant: 'soft' (default), 'primary' (download filled), 'hero' (on a
+    navy hero), 'link' (quiet text buttons in lists), 'icon' (icon-only,
+    for dense rows). Every variant keeps a 44px touch target.
+-#}
+{% macro _download_icon(cls='w-4 h-4') -%}
+<svg class="{{ cls }}" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/></svg>
+{%- endmacro %}
+
+{% macro _share_icon(cls='w-4 h-4') -%}
+{# Apple-style "share" (box + arrow) on Apple devices, the three-node share glyph elsewhere — matches the system share button people know. #}
+<svg class="{{ cls }} cu-share-icon cu-share-icon--apple" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 8.25H7.5a2.25 2.25 0 00-2.25 2.25v9a2.25 2.25 0 002.25 2.25h9a2.25 2.25 0 002.25-2.25v-9a2.25 2.25 0 00-2.25-2.25H15m0-3l-3-3m0 0l-3 3m3-3V15"/></svg>
+<svg class="{{ cls }} cu-share-icon cu-share-icon--generic" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7.217 10.907a2.25 2.25 0 100 2.186m0-2.186c.18.324.283.696.283 1.093s-.103.77-.283 1.093m0-2.186l9.566-5.314m-9.566 7.5l9.566 5.314m0 0a2.25 2.25 0 103.935 2.186 2.25 2.25 0 00-3.935-2.186zm0-12.814a2.25 2.25 0 103.933-2.185 2.25 2.25 0 00-3.933 2.185z"/></svg>
+{%- endmacro %}
+
+{% macro pdf_actions(url, title='', text='', label='document', filename='', variant='soft', download_text='Download PDF', share_text='Share', class='', share=true) -%}
+{%- set _sep = '&' if '?' in url else '?' -%}
+{%- if variant == 'primary' -%}
+    {%- set _dl_cls = 'cu-btn-primary cu-pdf-btn' -%}{%- set _sh_cls = 'cu-btn-soft cu-pdf-btn' -%}
+{%- elif variant == 'hero' -%}
+    {%- set _dl_cls = 'cu-btn-ghost-dark cu-pdf-btn' -%}{%- set _sh_cls = 'cu-btn-ghost-dark cu-pdf-btn' -%}
+{%- elif variant == 'link' -%}
+    {%- set _dl_cls = 'cu-pdf-link' -%}{%- set _sh_cls = 'cu-pdf-link' -%}
+{%- elif variant == 'icon' -%}
+    {%- set _dl_cls = 'cu-pdf-icon' -%}{%- set _sh_cls = 'cu-pdf-icon' -%}
+{%- else -%}
+    {%- set _dl_cls = 'cu-btn-soft cu-pdf-btn' -%}{%- set _sh_cls = 'cu-btn-soft cu-pdf-btn' -%}
+{%- endif -%}
+<div class="cu-pdf-actions cu-pdf-actions--{{ variant }} {{ class }}" data-pdf-actions>
+    <a href="{{ url }}{{ _sep }}intent=download" download data-no-loader data-pdf-download
+       data-pdf-url="{{ url }}"{% if filename %} data-pdf-filename="{{ filename }}"{% endif %}
+       class="{{ _dl_cls }}" aria-label="Download {{ label }} as PDF" title="Download PDF">
+        {{ _download_icon('w-5 h-5' if variant == 'icon' else 'w-4 h-4') }}
+        {%- if variant != 'icon' %}<span data-pdf-label>{{ download_text }}</span>{% endif %}
+    </a>
+    {% if share %}<button type="button" data-pdf-share
+            data-pdf-url="{{ url }}"{% if filename %} data-pdf-filename="{{ filename }}"{% endif %}
+            data-pdf-title="{{ title or label }}" data-pdf-text="{{ text }}"
+            class="{{ _sh_cls }}" aria-label="Share {{ label }} as a PDF file" title="Share PDF">
+        {{ _share_icon('w-5 h-5' if variant == 'icon' else 'w-4 h-4') }}
+        {%- if variant != 'icon' %}<span data-pdf-label>{{ share_text }}</span>{% endif %}
+    </button>{% endif %}
+</div>
+{%- endmacro %}

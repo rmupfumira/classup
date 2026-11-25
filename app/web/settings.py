@@ -435,6 +435,7 @@ async def settings_billing(
             "user": current_user,
             "tenant": tenant,
             "currencies": currencies,
+            "billing_currency": await jurisdiction_service.billing_currency_code(db, tenant),
             "active_tab": "billing",
         },
     )

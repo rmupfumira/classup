@@ -22,7 +22,9 @@ ACCESS_DAYS = 365
 OWING = (InvoiceStatus.SENT.value, InvoiceStatus.PARTIALLY_PAID.value, InvoiceStatus.OVERDUE.value)
 
 
-def _live_link():
+def link_is_live():
+    """Condition on ParentStudent: this link has not lapsed. Use it where
+    the viewer isn't the parent (emails, notifications, the WhatsApp bot)."""
     leaver, stint = aliased(Student), aliased(StudentEnrollment)
     stints = select(stint.id).where(stint.student_id == leaver.id)
     recent = stints.where(or_(
@@ -40,8 +42,15 @@ def _live_link():
     return ~lapsed.correlate(ParentStudent).exists()
 
 
+async def live_parent_ids(db, student_id) -> list:
+    """Parents who may be told about this student."""
+    return list((await db.execute(select(ParentStudent.parent_id).where(
+        ParentStudent.student_id == student_id, link_is_live(),
+    ))).scalars())
+
+
 @event.listens_for(Session, "do_orm_execute")
 def _hide_lapsed_links(state) -> None:
     if state.is_select and get_current_user_role() == Role.PARENT.value:
         state.statement = state.statement.options(
-            with_loader_criteria(ParentStudent, _live_link(), include_aliases=True))
+            with_loader_criteria(ParentStudent, link_is_live(), include_aliases=True))

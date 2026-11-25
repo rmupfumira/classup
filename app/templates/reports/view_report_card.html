@@ -2,11 +2,12 @@
 
 {% block title %}{{ report.student.first_name }}'s Report Card - {{ app_name }}{% endblock %}
 
+{% from "components/_pdf_actions.html" import pdf_actions %}
 {% block content %}
 <div class="max-w-5xl mx-auto space-y-4">
     {% set is_parent = user.role == 'PARENT' %}
     <!-- Back + download -->
-    <div class="flex items-center justify-between gap-2 print:hidden">
+    <div class="flex flex-wrap items-center justify-between gap-2 print:hidden">
         <a href="/reports{% if is_parent %}?child_id={{ report.student_id }}{% endif %}" class="cu-btn-soft !py-2 !px-4 !text-xs">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path>
@@ -14,10 +15,10 @@
             {% if is_parent %}{{ report.student.first_name }}'s reports{% else %}Back{% endif %}
         </a>
         {% if report.status == 'FINALIZED' or not is_parent %}
-        <a href="/reports/{{ report.id }}/pdf" class="cu-btn-primary !py-2 !px-4 !text-xs">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/></svg>
-            Download PDF
-        </a>
+        {{ pdf_actions('/reports/' ~ report.id ~ '/pdf',
+                       title=report.student.first_name ~ ' ' ~ report.student.last_name ~ ' - ' ~ (report.template.name if report.template else 'Report'),
+                       text=report.student.first_name ~ "'s " ~ (report.template.name if report.template else 'report') ~ ((' from ' ~ tenant.name) if tenant else ''),
+                       label=report.student.first_name ~ "'s " ~ (report.template.name if report.template else 'report'), variant='primary') }}
         {% endif %}
     </div>
 
@@ -487,10 +488,10 @@
                     Finalize & Send
                 </button>
                 {% endif %}
-                <a href="/reports/{{ report.id }}/pdf" class="cu-btn-soft">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/></svg>
-                    Download PDF
-                </a>
+                {{ pdf_actions('/reports/' ~ report.id ~ '/pdf',
+                       title=report.student.first_name ~ ' ' ~ report.student.last_name ~ ' - ' ~ (report.template.name if report.template else 'Report'),
+                       text=report.student.first_name ~ "'s " ~ (report.template.name if report.template else 'report') ~ ((' from ' ~ tenant.name) if tenant else ''),
+                       label=report.student.first_name ~ "'s " ~ (report.template.name if report.template else 'report')) }}
                 <button type="button" onclick="window.print()"
                         class="cu-btn-soft">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">

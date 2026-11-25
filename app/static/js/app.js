@@ -538,6 +538,12 @@ const ClassUp = {
     }
 };
 
+// A top-level `const` is a global binding but NOT a property of window.
+// Expose the one object so scripts that extend `window.ClassUp`
+// (pwa.js, the notifications sheet, share.js) add to it instead of
+// creating a second, disconnected object.
+window.ClassUp = ClassUp;
+
 // Initialize on DOM ready
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => ClassUp.init());

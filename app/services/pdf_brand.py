@@ -70,9 +70,15 @@ def fit(pdf: FPDF, text: str, width: float) -> str:
     text = safe(text)
     if pdf.get_string_width(text) <= width:
         return text
-    while text and pdf.get_string_width(text + "...") > width:
-        text = text[:-1]
-    return text + "..."
+    # Binary search: measuring every shorter prefix is quadratic.
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if pdf.get_string_width(text[:mid] + "...") <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + "..."
 
 
 def draw_header(

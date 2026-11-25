@@ -1,5 +1,6 @@
 """Student web routes for HTML pages."""
 
+import asyncio
 import csv
 import io
 import uuid
@@ -15,6 +16,7 @@ from app.models.user import Role, User
 from app.services.auth_service import get_auth_service
 from app.services.class_service import get_class_service
 from app.services.invitation_service import get_invitation_service
+from app.services.jurisdiction_service import billing_currency_code
 from app.services.student_service import get_student_service
 from app.templates_config import templates
 from app.utils.permissions import PermissionChecker
@@ -83,7 +85,7 @@ async def _parent_profile_extras(request: Request, db: AsyncSession, student, te
         try:
             from app.services.billing_service import get_billing_service
             extras["fee_balance"] = await get_billing_service().get_student_balance(db, student.id)
-            extras["billing_currency"] = tenant.get_setting("billing_currency", "USD") if tenant else "USD"
+            extras["billing_currency"] = await billing_currency_code(db, tenant)
         except Exception:
             extras["fee_balance"] = None
 
@@ -318,6 +320,39 @@ async def students_export_csv(
     )
 
 
+def _student_list_pdf(rows: list[list[str]], total: int) -> bytes:
+    from fpdf import FPDF
+    from app.services.pdf_brand import safe
+
+    pdf = FPDF(orientation="L", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    # Title
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 10, "Student List", ln=True, align="C")
+    pdf.set_font("Helvetica", "", 9)
+    pdf.cell(0, 6, f"Generated: {date.today().strftime('%d %B %Y')}  |  Total: {total} students", ln=True, align="C")
+    pdf.ln(4)
+
+    # Table header
+    col_widths = [50, 50, 50, 45, 30, 25, 27]
+    headers = ["First Name", "Last Name", "Class", "Grade Level", "DOB", "Gender", "Status"]
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_fill_color(240, 240, 240)
+    for i, h in enumerate(headers):
+        pdf.cell(col_widths[i], 8, h, border=1, fill=True)
+    pdf.ln()
+
+    # Table rows
+    pdf.set_font("Helvetica", "", 8)
+    for row in rows:
+        for i, val in enumerate(row):
+            pdf.cell(col_widths[i], 7, safe(str(val)[:30]), border=1)
+        pdf.ln()
+    return bytes(pdf.output())
+
+
 @router.get("/export/pdf")
 async def students_export_pdf(
     request: Request,
@@ -327,8 +362,6 @@ async def students_export_pdf(
     db: AsyncSession = Depends(get_db),
 ):
     """Export student list to PDF."""
-    from fpdf import FPDF
-
     redirect = _require_auth(request)
     if redirect:
         return redirect
@@ -361,28 +394,7 @@ async def students_export_pdf(
         search=search, page=1, page_size=5000,
     )
 
-    pdf = FPDF(orientation="L", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_page()
-
-    # Title
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 10, "Student List", ln=True, align="C")
-    pdf.set_font("Helvetica", "", 9)
-    pdf.cell(0, 6, f"Generated: {date.today().strftime('%d %B %Y')}  |  Total: {total} students", ln=True, align="C")
-    pdf.ln(4)
-
-    # Table header
-    col_widths = [50, 50, 50, 45, 30, 25, 27]
-    headers = ["First Name", "Last Name", "Class", "Grade Level", "DOB", "Gender", "Status"]
-    pdf.set_font("Helvetica", "B", 9)
-    pdf.set_fill_color(240, 240, 240)
-    for i, h in enumerate(headers):
-        pdf.cell(col_widths[i], 8, h, border=1, fill=True)
-    pdf.ln()
-
-    # Table rows
-    pdf.set_font("Helvetica", "", 8)
+    rows = []
     for s in students:
         grade = ""
         if s.school_class and hasattr(s.school_class, 'grade_level_rel') and s.school_class.grade_level_rel:
@@ -390,7 +402,7 @@ async def students_export_pdf(
         elif s.age_group:
             grade = s.age_group
 
-        row = [
+        rows.append([
             s.first_name,
             s.last_name,
             s.school_class.name if s.school_class else "",
@@ -398,24 +410,16 @@ async def students_export_pdf(
             str(s.date_of_birth) if s.date_of_birth else "",
             s.gender or "",
             "Active" if s.is_active else "Inactive",
-        ]
-        for i, val in enumerate(row):
-            pdf.cell(col_widths[i], 7, str(val)[:30], border=1)
-        pdf.ln()
-
-    # fpdf2 returns bytearray; normalize to bytes and return as a single
-    # Response (StreamingResponse iterating a bytearray can corrupt the file
-    # on some middleware combinations).
-    pdf_bytes = bytes(pdf.output())
-    today = date.today().isoformat()
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={
-            "Content-Disposition": f'attachment; filename="students_{today}.pdf"',
-            "Content-Length": str(len(pdf_bytes)),
-        },
+        ])
+    pdf_bytes = await asyncio.to_thread(_student_list_pdf, rows, total)
+    from app.services.pdf_share import audit_pdf, pdf_response, safe_pdf_filename
+    filename = safe_pdf_filename("Students", date.today().isoformat())
+    await audit_pdf(
+        db, request, document_type="student_list",
+        document_id=parsed_class_id or parsed_grade_level_id or get_tenant_id(),
+        filename=filename, extra={"students": total},
     )
+    return pdf_response(pdf_bytes, filename)
 
 
 @router.get("/{student_id}", response_class=HTMLResponse)
@@ -504,7 +508,7 @@ async def student_detail(
         "tenant": tenant,
         "subject_rows": subject_rows,
         "all_subjects": all_subjects,
-        "billing_currency": tenant.get_setting("billing_currency", "USD") if tenant else "USD",
+        "billing_currency": await billing_currency_code(db, tenant),
         "current_language": get_current_language(),
         "permissions": permissions,
     }

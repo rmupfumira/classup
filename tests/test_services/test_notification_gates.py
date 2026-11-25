@@ -52,6 +52,7 @@ async def test_attendance_present_skips_external_channels():
     tenant = SimpleNamespace(name="Demo School")
     with patch("app.services.email_service.get_email_service") as get_email, \
          patch("app.services.notification_service.get_notification_service") as get_notif, \
+         patch("app.services.attendance_service.live_parent_ids", AsyncMock(return_value=[parent.id])), \
          patch("app.services.parent_notifier.notify_attendance_alert", new_callable=AsyncMock) as notify_wa, \
          patch("app.services.attendance_service.AsyncSession", MagicMock()):
         email_mock = MagicMock()
@@ -91,6 +92,7 @@ async def test_attendance_absent_fires_external_channels():
     tenant = SimpleNamespace(name="Demo School")
     with patch("app.services.email_service.get_email_service") as get_email, \
          patch("app.services.notification_service.get_notification_service") as get_notif, \
+         patch("app.services.attendance_service.live_parent_ids", AsyncMock(return_value=[parent.id])), \
          patch("app.services.parent_notifier.notify_attendance_alert", new_callable=AsyncMock) as notify_wa:
         email_mock = MagicMock()
         email_mock.send_attendance_alert = AsyncMock()
