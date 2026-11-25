@@ -44,7 +44,8 @@ async def resolve_audience(
     """Return the parent Users that should be invited to this event.
 
     Scope semantics:
-      SCHOOL   → every parent user on the tenant
+      SCHOOL   → every parent user on the tenant, except those
+               whose only children here have left
       CLASS    → parents of every student in event.class_id
       STUDENT  → parents of event.student_id
 
@@ -53,7 +54,17 @@ async def resolve_audience(
     the email flow ignores WA opt-in entirely.
     """
     if event.scope == EventScope.SCHOOL.value:
+        links = (
+            select(ParentStudent.id)
+            .join(Student, Student.id == ParentStudent.student_id)
+            .where(ParentStudent.parent_id == User.id)
+        )
         stmt = select(User).where(
+            or_(
+                ~links.exists(),
+                links.where(Student.is_active.is_(True),
+                            Student.deleted_at.is_(None)).exists(),
+            ),
             User.tenant_id == event.tenant_id,
             User.role == "PARENT",
             User.is_active.is_(True),
@@ -68,6 +79,7 @@ async def resolve_audience(
             .where(
                 Student.class_id == event.class_id,
                 Student.tenant_id == event.tenant_id,
+                Student.is_active.is_(True),
                 Student.deleted_at.is_(None),
                 User.tenant_id == event.tenant_id,
                 User.is_active.is_(True),

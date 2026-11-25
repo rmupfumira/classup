@@ -1,0 +1,29 @@
+{# Class history by year for one student. Needs `student` in context. #}
+<div class="cu-card p-6" id="enrollment-history" data-student-id="{{ student.id }}">
+    <h3 class="text-lg font-semibold text-navy-900 mb-3">Class history</h3>
+    <ul class="divide-y divide-navy-100 text-sm text-navy-700"><li class="py-2 text-navy-500">Loading…</li></ul>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', async () => {
+    const list = document.querySelector('#enrollment-history ul');
+    const labels = {
+        PROMOTED: 'Promoted', REPEATED: 'Repeated', STAYED: 'Stayed', MOVED: 'Moved class',
+        AWAITING_PLACEMENT: 'Awaiting placement', GRADUATED: 'Graduated',
+        TRANSFERRED: 'Transferred out', WITHDRAWN: 'Withdrawn',
+    };
+    const show = (lines) => list.replaceChildren(...lines.map((text) => {
+        const li = document.createElement('li');
+        li.className = 'py-2';
+        li.textContent = text;
+        return li;
+    }));
+    try {
+        const { data } = await ClassUp.fetch(`/api/v1/year-end/students/${list.parentElement.dataset.studentId}/history`);
+        show(data.length ? data.map((e) => [
+            e.academic_year, e.class_name || 'No class', e.outcome ? labels[e.outcome] : 'Current',
+        ].join(' · ')) : ['No history recorded yet.']);
+    } catch {
+        show(['Class history could not be loaded.']);
+    }
+});
+</script>

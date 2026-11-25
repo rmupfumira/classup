@@ -369,14 +369,21 @@ class AttendanceService:
         # Get the class
         school_class = await self._get_class(db, class_id)
 
-        # Get all students in the class
+        # The class as it was on that date: after a year-end rollover the
+        # current class list is a different group of students.
+        from app.services.year_end_service import roster_ids
+
+        past_ids = await roster_ids(db, class_id, on=target_date)
+        roster = (
+            [Student.class_id == class_id, Student.is_active.is_(True)]
+            if past_ids is None else [Student.id.in_(past_ids)]
+        )
         students_query = (
             select(Student)
             .where(
                 Student.tenant_id == tenant_id,
-                Student.class_id == class_id,
+                *roster,
                 Student.deleted_at.is_(None),
-                Student.is_active == True,
             )
             .order_by(Student.first_name, Student.last_name)
         )

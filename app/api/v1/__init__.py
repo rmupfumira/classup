@@ -33,6 +33,7 @@ from app.api.v1 import (
     webhooks,
     websocket,
     whatsapp,
+    year_end,
 )
 from app.utils.permissions import require_feature
 
@@ -41,6 +42,7 @@ api_router = APIRouter(tags=["API v1"])
 # Core routers (always available)
 api_router.include_router(announcements.router, prefix="/announcements", tags=["Announcements"])
 api_router.include_router(auth.router, prefix="/auth", tags=["Authentication"])
+api_router.include_router(year_end.router, prefix="/year-end", tags=["Year End"])
 api_router.include_router(students.router, prefix="/students", tags=["Students"])
 api_router.include_router(classes.router, prefix="/classes", tags=["Classes"])
 api_router.include_router(attendance.router, prefix="/attendance", tags=["Attendance"])

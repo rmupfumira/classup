@@ -85,8 +85,21 @@ from app.models.ai_tool_calls import AIToolCall
 from app.models.school_event import (
     SchoolEvent, EventRsvp, EventType, EventScope, RsvpResponse,
 )
+from app.models.enrollment import (
+    EnrollmentOutcome,
+    RolloverStatus,
+    StudentEnrollment,
+    YearRollover,
+    YearRolloverItem,
+)
 
 __all__ = [
+    # Enrolment history / year end
+    "EnrollmentOutcome",
+    "RolloverStatus",
+    "StudentEnrollment",
+    "YearRollover",
+    "YearRolloverItem",
     # Base
     "Base",
     "BaseModel",

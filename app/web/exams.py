@@ -192,9 +192,8 @@ async def mark_paper(
     students = (await db.execute(
         select(Student).where(
             Student.tenant_id == get_tenant_id(),
-            Student.class_id == exam.class_id,
+            *await get_exam_service().roster_conditions(db, exam),
             Student.deleted_at.is_(None),
-            Student.is_active.is_(True),
         ).order_by(Student.last_name, Student.first_name)
     )).scalars().all()
 

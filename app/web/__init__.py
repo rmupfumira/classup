@@ -34,6 +34,7 @@ from app.web import (
     tenant_slug,
     timetable,
     unsubscribe,
+    year_end,
 )
 
 web_router = APIRouter(include_in_schema=False)
@@ -43,6 +44,7 @@ web_router.include_router(auth.router)
 web_router.include_router(dashboard.router)
 web_router.include_router(students.router)
 web_router.include_router(classes.router)
+web_router.include_router(year_end.router)
 web_router.include_router(announcements.router)
 web_router.include_router(attendance.router)
 web_router.include_router(reports.router)

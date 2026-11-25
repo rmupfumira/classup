@@ -437,6 +437,9 @@ class BillingService:
                 select(Student).where(
                     Student.id.in_(data.student_ids),
                     Student.tenant_id == tenant_id,
+                    # Leavers keep old balances but get no new invoices.
+                    Student.is_active.is_(True),
+                    Student.deleted_at.is_(None),
                 )
             )).scalars().all()
             students_by_id = {s.id: s for s in rows}
@@ -476,9 +479,9 @@ class BillingService:
             invoice_number = f"{prefix}{starting_count + i + 1:04d}"
 
             student = students_by_id.get(student_id)
-            residence = (
-                student.effective_residence(school_type) if student else "DAY"
-            )
+            if student is None:
+                continue
+            residence = student.effective_residence(school_type)
 
             subtotal = Decimal("0.00")
             line_items = []

@@ -404,6 +404,9 @@
                 </div>
             </div>
             {% endif %}
+            {% if user.role in ('SCHOOL_ADMIN', 'TEACHER') %}
+            {% include "components/_enrollment_history.html" %}
+            {% endif %}
         </div>
     </div>
     {# ─── end OVERVIEW tab ─── #}

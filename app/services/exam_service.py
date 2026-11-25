@@ -80,6 +80,16 @@ class ExamService:
     # Exam CRUD
     # ------------------------------------------------------------------
 
+    async def roster_conditions(self, db: AsyncSession, exam: Exam) -> list:
+        """Who sat this exam: the class as it was in the exam's year."""
+        from app.services.year_end_service import roster_ids
+
+        if exam.academic_year.isdigit():
+            ids = await roster_ids(db, exam.class_id, year=int(exam.academic_year))
+            if ids is not None:
+                return [Student.id.in_(ids)]
+        return [Student.class_id == exam.class_id, Student.is_active.is_(True)]
+
     async def list_exams(
         self,
         db: AsyncSession,
@@ -757,9 +767,8 @@ class ExamService:
         students = (await db.execute(
             select(Student).where(
                 Student.tenant_id == tenant_id,
-                Student.class_id == exam.class_id,
+                *await self.roster_conditions(db, exam),
                 Student.deleted_at.is_(None),
-                Student.is_active.is_(True),
             )
         )).scalars().all()
 
