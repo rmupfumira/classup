@@ -29,6 +29,7 @@ from app.models import (
     EventRsvp, EventScope, ParentStudent, RsvpResponse, SchoolEvent,
     Student, Tenant, User,
 )
+from app.utils.access_scope import parent_still_has_child
 
 logger = logging.getLogger(__name__)
 
@@ -54,17 +55,8 @@ async def resolve_audience(
     the email flow ignores WA opt-in entirely.
     """
     if event.scope == EventScope.SCHOOL.value:
-        links = (
-            select(ParentStudent.id)
-            .join(Student, Student.id == ParentStudent.student_id)
-            .where(ParentStudent.parent_id == User.id)
-        )
         stmt = select(User).where(
-            or_(
-                ~links.exists(),
-                links.where(Student.is_active.is_(True),
-                            Student.deleted_at.is_(None)).exists(),
-            ),
+            parent_still_has_child(User.id),
             User.tenant_id == event.tenant_id,
             User.role == "PARENT",
             User.is_active.is_(True),

@@ -18,7 +18,7 @@ from sqlalchemy import (
     Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text,
     UniqueConstraint, event, insert, inspect, select, text, update,
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
@@ -81,6 +81,9 @@ class YearRollover(Base, TimestampMixin):
     applied_by: Mapped[uuid.UUID | None] = _fk("users.id", "SET NULL")
     applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    parents_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # {class_id: [teacher before, teacher after]}; lets undo put them back.
+    teacher_moves: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class StudentEnrollment(Base, TimestampMixin):
@@ -125,6 +128,10 @@ class YearRolloverItem(Base, TimestampMixin):
     # True once set for this student specifically; class-wide changes
     # then leave the row alone.
     is_override: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # The class teacher's suggestion. The admin still decides.
+    recommended_outcome: Mapped[str | None] = mapped_column(String(20))
+    recommendation_note: Mapped[str | None] = mapped_column(Text)
+    recommended_by: Mapped[uuid.UUID | None] = _fk("users.id", "SET NULL")
     prior_enrollment_id: Mapped[uuid.UUID | None] = _fk("student_enrollments.id", "SET NULL")
     new_enrollment_id: Mapped[uuid.UUID | None] = _fk("student_enrollments.id", "SET NULL")
 

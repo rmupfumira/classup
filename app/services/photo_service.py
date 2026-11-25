@@ -12,6 +12,7 @@ from app.models.photo_share import PhotoShare, PhotoShareFile, PhotoShareTag
 from app.models.school_class import SchoolClass, TeacherClass
 from app.models.student import ParentStudent, Student
 from app.models.user import User
+from app.utils.access_scope import child_was_in_class
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
 
 logger = logging.getLogger(__name__)
@@ -291,18 +292,15 @@ class PhotoService:
         tenant_id: uuid.UUID,
     ) -> set[uuid.UUID]:
         """Get photo share IDs visible to a parent (class-based + tag-based)."""
-        # Path 1: Shares from children's classes
-        parent_class_ids = await self._get_parent_class_ids(db, user_id)
-        class_share_ids: set[uuid.UUID] = set()
-        if parent_class_ids:
-            result = await db.execute(
-                select(PhotoShare.id).where(
-                    PhotoShare.tenant_id == tenant_id,
-                    PhotoShare.deleted_at.is_(None),
-                    PhotoShare.class_id.in_(parent_class_ids),
-                )
+        # Path 1: Shares with a class while the child was in it
+        result = await db.execute(
+            select(PhotoShare.id).where(
+                PhotoShare.tenant_id == tenant_id,
+                PhotoShare.deleted_at.is_(None),
+                child_was_in_class(user_id, PhotoShare.class_id, PhotoShare.created_at),
             )
-            class_share_ids = {row[0] for row in result.all()}
+        )
+        class_share_ids = {row[0] for row in result.all()}
 
         # Path 2: Shares where child is tagged
         child_ids = await self._get_parent_child_ids(db, user_id)

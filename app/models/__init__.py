@@ -92,6 +92,7 @@ from app.models.enrollment import (
     YearRollover,
     YearRolloverItem,
 )
+import app.models.parent_access  # noqa: E402,F401  (registers the rule)
 
 __all__ = [
     # Enrolment history / year end

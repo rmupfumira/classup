@@ -55,9 +55,11 @@ class AttendanceService:
             )
         )
 
-        # Teachers: own classes. Parents: own children.
+        # Teachers: own classes; for one named student, also that student's
+        # earlier classes if they teach them now. Parents: own children.
         query = scope_to_viewer(
-            query, student_col=AttendanceRecord.student_id, class_col=AttendanceRecord.class_id,
+            query, student_col=AttendanceRecord.student_id,
+            class_col=None if student_id else AttendanceRecord.class_id,
         )
 
         # Apply filters
@@ -612,6 +614,8 @@ class AttendanceService:
         # Get student
         student = await self._get_student(db, student_id)
 
+        if not student.is_active:
+            raise ForbiddenException("This child has left the school")
         if not student.class_id:
             raise ValidationException("Student is not assigned to a class")
 

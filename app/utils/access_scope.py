@@ -7,9 +7,10 @@ classes, parents see their own linked children, admins see the tenant.
 
 import uuid
 
-from sqlalchemy import false, select
+from sqlalchemy import Date, and_, cast, false, or_, select
 
 from app.models.academic import ClassSubjectTeacher
+from app.models.enrollment import StudentEnrollment
 from app.models.school_class import SchoolClass, TeacherClass
 from app.models.student import ParentStudent, Student
 from app.models.tenant import Tenant
@@ -56,6 +57,58 @@ def viewer_student_ids():
     if role == Role.PARENT.value:
         return parent_student_ids(get_current_user_id())
     return None
+
+
+def child_was_in_class(parent_id: uuid.UUID, class_col, created_col):
+    """Condition: something shared with a class while one of the parent's
+    children was in it.
+
+    Classes keep the same record year after year, so matching on the
+    child's current class alone would show last year's group's content.
+    """
+    day = cast(created_col, Date)
+    in_class_then = (
+        select(StudentEnrollment.id)
+        .join(ParentStudent, ParentStudent.student_id == StudentEnrollment.student_id)
+        .join(Student, Student.id == StudentEnrollment.student_id)
+        .where(
+            ParentStudent.parent_id == parent_id,
+            Student.deleted_at.is_(None),
+            StudentEnrollment.class_id == class_col,
+            StudentEnrollment.start_date <= day,
+            or_(StudentEnrollment.end_date.is_(None), StudentEnrollment.end_date > day),
+        )
+    )
+    # A student with no recorded history: the current class is all we know.
+    no_history = (
+        select(ParentStudent.id)
+        .join(Student, Student.id == ParentStudent.student_id)
+        .where(
+            ParentStudent.parent_id == parent_id,
+            Student.class_id == class_col,
+            Student.is_active.is_(True),
+            Student.deleted_at.is_(None),
+            ~select(StudentEnrollment.id)
+            .where(StudentEnrollment.student_id == Student.id)
+            .correlate(Student).exists(),
+        )
+    )
+    table = class_col.class_
+    return or_(in_class_then.correlate(table).exists(), no_history.correlate(table).exists())
+
+
+def parent_still_has_child(user_id_col):
+    """Condition: not a parent whose only children here have left."""
+    links = (
+        select(ParentStudent.id)
+        .join(Student, Student.id == ParentStudent.student_id)
+        .where(ParentStudent.parent_id == user_id_col)
+        .correlate(user_id_col.class_)
+    )
+    return or_(
+        ~links.exists(),
+        links.where(Student.is_active.is_(True), Student.deleted_at.is_(None)).exists(),
+    )
 
 
 def scope_to_viewer(query, *, student_col=None, class_col=None):

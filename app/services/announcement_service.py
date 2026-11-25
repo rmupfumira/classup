@@ -13,6 +13,7 @@ from app.models.announcement import Announcement, AnnouncementDismissal, Announc
 from app.models.school_class import TeacherClass
 from app.models.student import ParentStudent, Student
 from app.models.user import User
+from app.utils.access_scope import child_was_in_class, parent_still_has_child
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
 
 logger = logging.getLogger(__name__)
@@ -152,7 +153,11 @@ class AnnouncementService:
         if role == "TEACHER":
             class_ids = await self._get_teacher_class_ids(db, get_current_user_id())
         elif role == "PARENT":
-            class_ids = await self._get_parent_class_ids(db, get_current_user_id())
+            return query.where(or_(
+                Announcement.level == "SCHOOL",
+                child_was_in_class(
+                    get_current_user_id(), Announcement.class_id, Announcement.created_at),
+            ))
         else:
             return query
         return query.where(
@@ -333,6 +338,7 @@ class AnnouncementService:
                     User.is_active == True,
                     User.deleted_at.is_(None),
                     User.id != announcement.created_by,  # Don't notify creator
+                    or_(User.role != "PARENT", parent_still_has_child(User.id)),
                 )
             )
         else:

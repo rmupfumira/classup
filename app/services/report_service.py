@@ -4,7 +4,7 @@ import logging
 import uuid
 from datetime import date, datetime, timezone
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import Date, and_, cast, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -23,6 +23,7 @@ from app.schemas.report import (
 )
 from app.utils.default_templates import get_default_templates_for_education_type
 from app.exceptions import ValidationException
+from app.utils.access_scope import teacher_class_ids, viewer_student_ids
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
 
 logger = logging.getLogger(__name__)
@@ -31,16 +32,29 @@ logger = logging.getLogger(__name__)
 def _scope_reports_to_viewer(query):
     """Restrict a DailyReport query to what the current user may see.
 
-    Teachers: reports in their assigned classes. Parents: finalised
+    Teachers: reports in their assigned classes, for their current
+    students or written since they took the class, plus their current
+    students' finalised reports from earlier classes. Parents: finalised
     reports for their own linked children only. Admins: unrestricted
     within the tenant (the tenant filter is applied by the caller).
     """
     role = get_current_user_role()
     if role == Role.TEACHER.value:
-        query = query.where(DailyReport.class_id.in_(
-            select(TeacherClass.class_id).where(
-                TeacherClass.teacher_id == get_current_user_id()
-            )
+        uid = get_current_user_id()
+        current = DailyReport.student_id.in_(viewer_student_ids())
+        # Classes are reused every year: without the date, a new class
+        # teacher would inherit the previous group's reports.
+        since_taking_over = select(TeacherClass.id).where(
+            TeacherClass.teacher_id == uid,
+            TeacherClass.class_id == DailyReport.class_id,
+            cast(TeacherClass.assigned_at, Date) <= DailyReport.report_date,
+        ).correlate(DailyReport).exists()
+        query = query.where(or_(
+            and_(
+                DailyReport.class_id.in_(teacher_class_ids(uid)),
+                or_(current, since_taking_over),
+            ),
+            and_(current, DailyReport.status == ReportStatus.FINALIZED.value),
         ))
     elif role == Role.PARENT.value:
         query = query.where(

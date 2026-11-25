@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+
+{% block title %}Leavers - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="max-w-5xl mx-auto space-y-6">
+    <div>
+        <span class="cu-eyebrow">People</span>
+        <h1 class="cu-page-title mt-1">Leavers</h1>
+        <p class="mt-2 text-sm text-navy-600">Students who have left. Parents can see past records for 12 months, or until fees are paid if that is later.</p>
+        <a href="/year-end" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-700 hover:text-navy-900">Back to year end</a>
+    </div>
+    <div id="ye-list" class="cu-card p-4 sm:p-6 text-sm text-navy-600" aria-live="polite">Loading…</div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(() => {
+    const root = document.getElementById('ye-list');
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    const OUTCOMES = { GRADUATED: 'Graduated', TRANSFERRED: 'Transferred out', WITHDRAWN: 'Withdrawn' };
+    const day = (iso) => new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+    const access = (s) => s.owed > 0 ? `Owes ${s.owed.toFixed(2)}. Parents keep access until it is paid`
+        : s.access_until ? `Parent access until ${day(s.access_until)}` : 'Leaving date not recorded';
+
+    async function load() {
+        const [{ data }, setup] = await Promise.all([
+            ClassUp.fetch('/api/v1/year-end/leavers'), ClassUp.fetch('/api/v1/year-end/setup')]);
+        if (!data.length) { root.textContent = 'No one has left yet.'; return; }
+        const classes = setup.data.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
+        root.innerHTML = `<ul class="divide-y divide-navy-100">${data.map((s) => `
+            <li class="py-3 flex flex-col sm:flex-row sm:items-center gap-3" data-student="${s.student_id}" data-name="${esc(s.name)}">
+                <div class="min-w-0 flex-1">
+                    <a href="/students/${s.student_id}" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-900 break-words">${esc(s.name)}</a>
+                    <p class="text-xs text-navy-500">${[s.class_name, OUTCOMES[s.outcome] || 'Inactive', s.left_on ? `left ${day(s.left_on)}` : null].filter(Boolean).map(esc).join(' · ')}</p>
+                    <p class="text-xs text-navy-500">${access(s)}</p>
+                </div>
+                <select aria-label="Class for ${esc(s.name)}" class="cu-select min-h-[44px] sm:w-44"><option value="">No class yet</option>${classes}</select>
+                <button type="button" class="cu-btn-soft min-h-[44px]">Re-enrol</button>
+            </li>`).join('')}</ul>`;
+    }
+
+    root.addEventListener('click', async (ev) => {
+        const row = ev.target.closest('button') && ev.target.closest('[data-student]');
+        if (!row || !await ClassUp.confirm(`Re-enrol ${row.dataset.name}?`, { title: 'Re-enrol', confirmText: 'Re-enrol' })) return;
+        try {
+            await ClassUp.fetch(`/api/v1/year-end/students/${row.dataset.student}/re-enrol`, { method: 'POST', body: { class_id: row.querySelector('select').value || null } });
+            ClassUp.toast('Student re-enrolled', 'success');
+        } catch { /* shown by ClassUp.fetch */ }
+        await load();
+    });
+
+    load().catch(() => { root.textContent = 'This could not be loaded. Refresh to try again.'; });
+})();
+</script>
+{% endblock %}

@@ -12,6 +12,7 @@ from app.models.file_entity import FileEntity
 from app.models.school_class import SchoolClass, TeacherClass
 from app.models.student import ParentStudent, Student
 from app.models.user import User
+from app.utils.access_scope import child_was_in_class, parent_still_has_child
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
 
 logger = logging.getLogger(__name__)
@@ -325,18 +326,16 @@ class DocumentService:
         )
         visible_ids.update(row[0] for row in result.all())
 
-        # Path 2: CLASS-scoped shares from children's classes
-        parent_class_ids = await self._get_parent_class_ids(db, user_id)
-        if parent_class_ids:
-            result = await db.execute(
-                select(DocumentShare.id).where(
-                    DocumentShare.tenant_id == tenant_id,
-                    DocumentShare.deleted_at.is_(None),
-                    DocumentShare.scope == DocumentShareScope.CLASS.value,
-                    DocumentShare.class_id.in_(parent_class_ids),
-                )
+        # Path 2: CLASS-scoped shares made while the child was in the class
+        result = await db.execute(
+            select(DocumentShare.id).where(
+                DocumentShare.tenant_id == tenant_id,
+                DocumentShare.deleted_at.is_(None),
+                DocumentShare.scope == DocumentShareScope.CLASS.value,
+                child_was_in_class(user_id, DocumentShare.class_id, DocumentShare.created_at),
             )
-            visible_ids.update(row[0] for row in result.all())
+        )
+        visible_ids.update(row[0] for row in result.all())
 
         # Path 3: STUDENT-scoped shares where child is tagged
         child_ids = await self._get_parent_child_ids(db, user_id)
@@ -372,6 +371,7 @@ class DocumentService:
                     User.deleted_at.is_(None),
                     User.role == "PARENT",
                     User.id != doc_share.shared_by,
+                    parent_still_has_child(User.id),
                 )
             )
             return [row[0] for row in result.all()]

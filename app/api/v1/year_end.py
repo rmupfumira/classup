@@ -1,16 +1,19 @@
-"""Year-end rollover API (school admins only, except a student's history)."""
+"""Year-end rollover API.
+
+Admin only, except a student's own history and class teachers' suggestions.
+"""
 
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.user import Role
 from app.schemas.common import APIResponse
-from app.services.year_end_service import get_year_end_service
+from app.services.year_end_service import get_year_end_service, send_parent_emails
 from app.utils.permissions import require_role
 
 router = APIRouter()
@@ -38,6 +41,21 @@ class StudentDecision(BaseModel):
     note: str | None = Field(None, max_length=500)
 
 
+class Recommendation(BaseModel):
+    student_id: uuid.UUID
+    outcome: str | None = None
+    note: str | None = Field(None, max_length=500)
+
+
+class CopySubjects(BaseModel):
+    from_class_id: uuid.UUID
+    to_class_id: uuid.UUID
+
+
+class ReEnrol(BaseModel):
+    class_id: uuid.UUID | None = None
+
+
 @router.get("", response_model=APIResponse)
 @require_role(Role.SCHOOL_ADMIN)
 async def list_plans(db: AsyncSession = Depends(get_db)):
@@ -59,6 +77,45 @@ async def create_plan(body: CreatePlan, db: AsyncSession = Depends(get_db)):
 @require_role(Role.SCHOOL_ADMIN, Role.TEACHER, Role.PARENT)
 async def student_history(student_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     return APIResponse(data=await get_year_end_service().history(db, student_id))
+
+
+@router.get("/recommendations", response_model=APIResponse)
+@require_role(Role.TEACHER)
+async def my_recommendations(db: AsyncSession = Depends(get_db)):
+    return APIResponse(data=await get_year_end_service().recommendations(db))
+
+
+@router.put("/recommendations", response_model=APIResponse)
+@require_role(Role.TEACHER)
+async def recommend(body: Recommendation, db: AsyncSession = Depends(get_db)):
+    await get_year_end_service().recommend(db, body.student_id, body.outcome, body.note)
+    return APIResponse(message="Suggestion saved")
+
+
+@router.get("/leavers", response_model=APIResponse)
+@require_role(Role.SCHOOL_ADMIN)
+async def leavers(db: AsyncSession = Depends(get_db)):
+    return APIResponse(data=await get_year_end_service().leavers(db))
+
+
+@router.post("/students/{student_id}/re-enrol", response_model=APIResponse)
+@require_role(Role.SCHOOL_ADMIN)
+async def re_enrol(student_id: uuid.UUID, body: ReEnrol, db: AsyncSession = Depends(get_db)):
+    await get_year_end_service().re_enrol(db, student_id, body.class_id)
+    return APIResponse(message="Student re-enrolled")
+
+
+@router.get("/setup", response_model=APIResponse)
+@require_role(Role.SCHOOL_ADMIN)
+async def setup(db: AsyncSession = Depends(get_db)):
+    return APIResponse(data=await get_year_end_service().setup(db))
+
+
+@router.post("/setup/copy-subjects", response_model=APIResponse)
+@require_role(Role.SCHOOL_ADMIN)
+async def copy_subjects(body: CopySubjects, db: AsyncSession = Depends(get_db)):
+    copied = await get_year_end_service().copy_subjects(db, body.from_class_id, body.to_class_id)
+    return APIResponse(data={"copied": copied})
 
 
 @router.get("/{plan_id}", response_model=APIResponse)
@@ -107,3 +164,30 @@ async def apply_plan(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
 @require_role(Role.SCHOOL_ADMIN)
 async def undo_plan(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     return APIResponse(data=await get_year_end_service().undo(db, plan_id))
+
+
+@router.post("/{plan_id}/accept-recommendations", response_model=APIResponse)
+@require_role(Role.SCHOOL_ADMIN)
+async def accept_recommendations(
+    plan_id: uuid.UUID, student_id: uuid.UUID | None = None, db: AsyncSession = Depends(get_db),
+):
+    used = await get_year_end_service().accept_recommendations(db, plan_id, student_id)
+    return APIResponse(data={"used": used})
+
+
+@router.post("/{plan_id}/move-teachers", response_model=APIResponse)
+@require_role(Role.SCHOOL_ADMIN)
+async def move_teachers(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    return APIResponse(data=await get_year_end_service().move_teachers(db, plan_id))
+
+
+@router.post("/{plan_id}/notify-parents", response_model=APIResponse)
+@require_role(Role.SCHOOL_ADMIN)
+async def notify_parents(
+    plan_id: uuid.UUID, background: BackgroundTasks, db: AsyncSession = Depends(get_db),
+):
+    emails = await get_year_end_service().notify_parents(db, plan_id)
+    # Commit before emailing: never tell parents about a notice that rolled back.
+    await db.commit()
+    background.add_task(send_parent_emails, emails)
+    return APIResponse(data={"parents": len(emails)})

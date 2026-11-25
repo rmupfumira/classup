@@ -517,6 +517,8 @@ class StudentService:
             )
 
         student = await self.get_student(db, student_id)
+        if not student.is_active:
+            raise ForbiddenException("This child has left the school.")
 
         update_data = data.model_dump(exclude_unset=True)
         if "emergency_contacts" in update_data and update_data["emergency_contacts"]:

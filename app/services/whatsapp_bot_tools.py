@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.exceptions import ForbiddenException
+from app.utils.access_scope import child_was_in_class
 from app.models import (
     Announcement,
     DailyReport,
@@ -630,7 +631,7 @@ async def get_recent_announcements(
         # School-wide OR one of the parent's classes.
         q = q.where(
             (Announcement.class_id.is_(None))
-            | (Announcement.class_id.in_(child_class_ids))
+            | child_was_in_class(parent_id, Announcement.class_id, Announcement.created_at)
         )
     else:
         # No classes → school-wide only.
@@ -867,9 +868,7 @@ async def get_recent_photos(
             Student.deleted_at.is_(None),
         )
     )
-    class_ids = [cid for cid in child_classes_result.scalars().all() if cid]
-
-    if not class_ids:
+    if not [cid for cid in child_classes_result.scalars().all() if cid]:
         return []
 
     # Recent PhotoShares posted to those classes.
@@ -878,7 +877,7 @@ async def get_recent_photos(
         .where(
             PhotoShare.tenant_id == tenant_id,
             PhotoShare.deleted_at.is_(None),
-            PhotoShare.class_id.in_(class_ids),
+            child_was_in_class(parent_id, PhotoShare.class_id, PhotoShare.created_at),
         )
         .options(
             selectinload(PhotoShare.files).selectinload(PhotoShareFile.file_entity),

@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 
 from app.database import async_session_factory
 from app.models import GradeLevel, SchoolClass, Student, StudentEnrollment
+from app.models.school_class import TeacherClass
 from app.models.user import Role
 from app.utils.security import create_access_token
 from tests.test_services.test_access_scope import _user
@@ -103,14 +104,64 @@ async def test_only_admins(db, school, test_tenant, role):
     async with client_for(user) as c:
         for method, url in (("GET", BASE), ("POST", BASE), ("GET", plan), ("PUT", plan),
                             ("DELETE", plan), ("PUT", f"{plan}/class"), ("PUT", f"{plan}/student"),
-                            ("POST", f"{plan}/apply"), ("POST", f"{plan}/undo")):
+                            ("POST", f"{plan}/apply"), ("POST", f"{plan}/undo"), ("GET", f"{BASE}/leavers"),
+                            ("GET", f"{BASE}/setup"), ("POST", f"{BASE}/setup/copy-subjects"),
+                            ("POST", f"{BASE}/students/{uuid.uuid4()}/re-enrol"),
+                            ("POST", f"{plan}/accept-recommendations"),
+                            ("POST", f"{plan}/move-teachers"),
+                            ("POST", f"{plan}/notify-parents")):
             payload = None if method in ("GET", "DELETE") else {
                 "to_year": YEAR, "effective_date": date.today().isoformat(),
-                "outcome": "PROMOTED", "student_id": str(uuid.uuid4())}
+                "outcome": "PROMOTED", "student_id": str(uuid.uuid4()), "from_class_id": str(uuid.uuid4()),
+                "to_class_id": str(uuid.uuid4())}
             r = await c.request(method, url, json=payload)
             assert r.status_code == 403, (method, url, r.status_code)
+        leavers = await c.get("/year-end/leavers", follow_redirects=False)
+        assert leavers.status_code == 302 and leavers.headers["location"] == "/dashboard"
         page = await c.get("/year-end", follow_redirects=False)
-        assert page.status_code == 302 and page.headers["location"] == "/dashboard"
+        mine = await c.get(f"{BASE}/recommendations")
+        if role == Role.TEACHER.value:
+            assert page.status_code == 200 and "Suggest who should move up" in page.text
+            assert mine.json()["data"]["plan"] is None
+            r = await c.put(f"{BASE}/recommendations", json={
+                "student_id": str(school[2]), "outcome": "REPEATED"})
+            assert r.status_code == 404
+        else:
+            assert page.status_code == 302 and mine.status_code == 403
+
+
+async def test_stage_two_endpoints(db, school, test_admin, test_tenant):
+    one, two, student = school
+    teacher = _user(test_tenant.id, Role.TEACHER.value, "ct")
+    db.add(teacher)
+    await db.flush()
+    db.add(TeacherClass(id=uuid.uuid4(), teacher_id=teacher.id, class_id=one, is_primary=True))
+    await db.commit()
+    async with client_for(test_admin) as admin, client_for(teacher) as t:
+        plan_id = (await admin.post(BASE, json={
+            "to_year": YEAR, "effective_date": date.today().isoformat()})).json()["data"]["id"]
+        r = await t.put(f"{BASE}/recommendations", json={
+            "student_id": str(student), "outcome": "REPEATED", "note": "x"})
+        assert r.status_code == 200, r.text
+        assert len((await t.get(f"{BASE}/recommendations")).json()["data"]["students"]) == 1
+        plan = f"{BASE}/{plan_id}"
+        r = await admin.post(f"{plan}/accept-recommendations?student_id={student}")
+        assert r.json()["data"] == {"used": 1}
+        await admin.put(f"{plan}/student", json={
+            "student_id": str(student), "outcome": "PROMOTED", "to_class_id": str(two)})
+        assert (await admin.post(f"{plan}/apply")).status_code == 200
+        assert (await admin.post(f"{plan}/move-teachers")).json()["data"]["moved"] == 1
+        assert (await admin.post(f"{plan}/notify-parents")).json()["data"] == {"parents": 0}
+        assert (await admin.post(f"{plan}/notify-parents")).status_code == 409
+        assert len((await admin.get(f"{BASE}/setup")).json()["data"]) == 2
+        r = await admin.post(f"{BASE}/setup/copy-subjects", json={
+            "from_class_id": str(one), "to_class_id": str(two)})
+        assert r.json()["data"] == {"copied": 0}
+        assert (await admin.get(f"{BASE}/leavers")).json()["data"] == []
+        r = await admin.post(f"{BASE}/students/{student}/re-enrol", json={})
+        assert r.status_code == 404
+        assert "Leavers" in (await admin.get("/year-end/leavers")).text
+        assert (await admin.post(f"{plan}/undo")).status_code == 200
 
 
 async def test_page_renders_for_admin_and_keeps_next(school, test_admin):

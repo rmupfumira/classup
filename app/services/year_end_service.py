@@ -4,16 +4,17 @@ Nothing about a student changes until ``apply``. A draft holds one item
 per active student with a proposed outcome the admin can change.
 """
 
+import logging
 import re
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import case, delete, func, insert, select, update
+from sqlalchemy import Row, case, delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.exceptions import ConflictException, NotFoundException, ValidationException
 from app.models import (
-    AttendanceRecord, BillingInvoice, DailyReport, GradeLevel, InvoiceStatus,
+    AttendanceRecord, BillingInvoice, DailyReport, GradeLevel,
     SchoolClass, Student, Tenant, User,
 )
 from app.models.enrollment import (
@@ -23,18 +24,25 @@ from app.models.enrollment import (
     YearRollover,
     YearRolloverItem,
 )
+from app.models.academic import ClassSubject
 from app.models.exam import Exam, ExamResult, ExamStatus, ExamSubject
+from app.models.notification import Notification
+from app.models.parent_access import ACCESS_DAYS, OWING
+from app.models.school_class import TeacherClass
+from app.models.student import ParentStudent
+from app.models.timetable import Timetable
 from app.services.academic_terms import list_terms
 from app.services.audit_service import get_audit_service
-from app.utils.access_scope import scope_to_viewer
+from app.utils.access_scope import scope_to_viewer, teacher_class_ids
 from app.utils.tenant_context import (
     get_current_user_id,
     get_current_user_role,
     get_tenant_id,
 )
 
+logger = logging.getLogger(__name__)
+
 UNDO_DAYS = 14
-OWING = (InvoiceStatus.SENT.value, InvoiceStatus.PARTIALLY_PAID.value, InvoiceStatus.OVERDUE.value)
 
 # Placement after these depends on public exam results and selection.
 _FORM_4 = re.compile(r"^(form|f)\s*4$", re.I)
@@ -52,7 +60,7 @@ def _bump(name: str) -> str:
 
 
 def suggest(
-    cls: SchoolClass, grades: list[GradeLevel], classes: list[SchoolClass],
+    cls, grades: list, classes: list,
 ) -> tuple[str, uuid.UUID | None]:
     """Default (outcome, destination class) for everyone in ``cls``."""
     index = next((i for i, g in enumerate(grades) if g.id == cls.grade_level_id), None)
@@ -121,14 +129,25 @@ class YearEndService:
             raise ConflictException("This year-end plan has already been applied.")
         return rollover
 
-    async def _classes(self, db: AsyncSession) -> list[SchoolClass]:
+    async def _classes(self, db: AsyncSession) -> list[Row]:
+        # Columns only: loading the entity drags in teachers and templates.
         rows = await db.execute(
-            select(SchoolClass).where(
+            select(SchoolClass.id, SchoolClass.name, SchoolClass.grade_level_id,
+                   SchoolClass.capacity).where(
                 SchoolClass.tenant_id == get_tenant_id(),
                 SchoolClass.deleted_at.is_(None), SchoolClass.is_active.is_(True),
             ).order_by(SchoolClass.name)
         )
-        return list(rows.scalars().all())
+        return list(rows.all())
+
+    async def _grades(self, db: AsyncSession) -> list[Row]:
+        rows = await db.execute(
+            select(GradeLevel.id, GradeLevel.name).where(
+                GradeLevel.tenant_id == get_tenant_id(), GradeLevel.deleted_at.is_(None),
+                GradeLevel.is_active.is_(True),
+            ).order_by(GradeLevel.display_order, GradeLevel.name)
+        )
+        return list(rows.all())
 
     async def _items(self, db: AsyncSession, rollover_id: uuid.UUID) -> list[YearRolloverItem]:
         rows = await db.execute(
@@ -235,12 +254,7 @@ class YearEndService:
             )
         )).all()
         classes = await self._classes(db)
-        grades = list((await db.execute(
-            select(GradeLevel).where(
-                GradeLevel.tenant_id == tenant_id, GradeLevel.deleted_at.is_(None),
-                GradeLevel.is_active.is_(True),
-            ).order_by(GradeLevel.display_order, GradeLevel.name)
-        )).scalars().all())
+        grades = await self._grades(db)
         default = {c.id: suggest(c, grades, classes) for c in classes}
         items = {i.student_id: i for i in await self._items(db, rollover.id)}
 
@@ -261,6 +275,7 @@ class YearEndService:
             item.from_class_id = class_id
             item.outcome, item.to_class_id = outcome, to_class_id
             item.is_override = False
+            item.recommended_outcome = item.recommendation_note = item.recommended_by = None
         for stale in items.values():
             await db.delete(stale)
         await db.flush()
@@ -319,6 +334,34 @@ class YearEndService:
 
     # ---------- review ----------
 
+    async def _progress(self, db: AsyncSession, year: int) -> tuple[dict, dict]:
+        """({student: attendance %}, {student: exam average %}) for a year."""
+        tenant_id = get_tenant_id()
+        rate = {sid: round(came / total * 100) for sid, came, total in (await db.execute(
+            select(
+                AttendanceRecord.student_id,
+                func.sum(case((AttendanceRecord.status.in_(("PRESENT", "LATE")), 1), else_=0)),
+                func.count(),
+            ).where(
+                AttendanceRecord.tenant_id == tenant_id,
+                func.extract("year", AttendanceRecord.date) == year,
+            ).group_by(AttendanceRecord.student_id)
+        )).all()}
+        marks = {sid: round(float(avg)) for sid, avg in (await db.execute(
+            select(
+                ExamResult.student_id,
+                func.avg(ExamResult.marks_obtained * 100.0 / ExamSubject.total_marks),
+            )
+            .join(ExamSubject, ExamSubject.id == ExamResult.exam_subject_id)
+            .join(Exam, Exam.id == ExamSubject.exam_id)
+            .where(
+                ExamResult.tenant_id == tenant_id, Exam.tenant_id == tenant_id,
+                Exam.academic_year == str(year),
+                ExamResult.marks_obtained.is_not(None), ExamSubject.total_marks > 0,
+            ).group_by(ExamResult.student_id)
+        )).all()}
+        return rate, marks
+
     async def detail(self, db: AsyncSession, rollover_id: uuid.UUID) -> dict:
         rollover = await self._get(db, rollover_id, lock=True)
         if rollover.status == RolloverStatus.DRAFT:
@@ -334,29 +377,7 @@ class YearEndService:
             select(SchoolClass.id, SchoolClass.name).where(SchoolClass.tenant_id == tenant_id)
         )).all()}
 
-        rate = {sid: round(came / total * 100) for sid, came, total in (await db.execute(
-            select(
-                AttendanceRecord.student_id,
-                func.sum(case((AttendanceRecord.status.in_(("PRESENT", "LATE")), 1), else_=0)),
-                func.count(),
-            ).where(
-                AttendanceRecord.tenant_id == tenant_id,
-                func.extract("year", AttendanceRecord.date) == rollover.from_year,
-            ).group_by(AttendanceRecord.student_id)
-        )).all()}
-        marks = {sid: round(float(avg)) for sid, avg in (await db.execute(
-            select(
-                ExamResult.student_id,
-                func.avg(ExamResult.marks_obtained * 100.0 / ExamSubject.total_marks),
-            )
-            .join(ExamSubject, ExamSubject.id == ExamResult.exam_subject_id)
-            .join(Exam, Exam.id == ExamSubject.exam_id)
-            .where(
-                ExamResult.tenant_id == tenant_id, Exam.tenant_id == tenant_id,
-                Exam.academic_year == str(rollover.from_year),
-                ExamResult.marks_obtained.is_not(None), ExamSubject.total_marks > 0,
-            ).group_by(ExamResult.student_id)
-        )).all()}
+        rate, marks = await self._progress(db, rollover.from_year)
         owing = {sid: float(total) for sid, total in (await db.execute(
             select(BillingInvoice.student_id, func.sum(BillingInvoice.balance)).where(
                 BillingInvoice.tenant_id == tenant_id, BillingInvoice.deleted_at.is_(None),
@@ -372,6 +393,8 @@ class YearEndService:
             "outcome": i.outcome,
             "note": i.note,
             "is_override": i.is_override,
+            "recommended": i.recommended_outcome,
+            "recommendation_note": i.recommendation_note,
             "attendance": rate.get(i.student_id),
             "average": marks.get(i.student_id),
             "balance": owing.get(i.student_id, 0),
@@ -401,6 +424,9 @@ class YearEndService:
                 r.status == RolloverStatus.APPLIED and undo_until
                 and datetime.now(timezone.utc) <= undo_until
             ),
+            "parents_notified_at": (
+                r.parents_notified_at.isoformat() if r.parents_notified_at else None),
+            "teachers_moved": bool(r.teacher_moves),
             "can_apply_today": r.effective_date <= date.today(),
         }
 
@@ -584,6 +610,7 @@ class YearEndService:
                 .values(class_id=item.from_class_id, is_active=True)
                 .execution_options(synchronize_session=False))
             restored += 1
+        await self._restore_teachers(db, rollover)
         rollover.status = RolloverStatus.UNDONE
         rollover.undone_at = datetime.now(timezone.utc)
         await db.flush()
@@ -606,6 +633,341 @@ class YearEndService:
             tenant_id=get_tenant_id(), tenant_name=tenant.name if tenant else None,
             resource_type="year_rollover", resource_id=str(rollover_id), details=details,
         )
+        await db.flush()
+
+    # ---------- class teachers' suggestions ----------
+
+    async def _draft(self, db: AsyncSession) -> YearRollover | None:
+        return (await db.execute(
+            select(YearRollover).where(
+                YearRollover.tenant_id == get_tenant_id(),
+                YearRollover.status == RolloverStatus.DRAFT)
+        )).scalar_one_or_none()
+
+    def _own_items(self, rollover_id: uuid.UUID):
+        """Items for students in the current teacher's own class(es)."""
+        return (
+            select(YearRolloverItem)
+            .join(Student, Student.id == YearRolloverItem.student_id)
+            .where(
+                YearRolloverItem.tenant_id == get_tenant_id(),
+                YearRolloverItem.rollover_id == rollover_id,
+                Student.class_id.in_(teacher_class_ids(get_current_user_id())),
+                Student.is_active.is_(True), Student.deleted_at.is_(None),
+            )
+        )
+
+    async def recommendations(self, db: AsyncSession) -> dict:
+        rollover = await self._draft(db)
+        if rollover is None:
+            return {"plan": None, "students": []}
+        items = list((await db.execute(self._own_items(rollover.id))).scalars().all())
+        people = {i: (f"{last}, {first}", cls) for i, first, last, cls in (await db.execute(
+            select(Student.id, Student.first_name, Student.last_name, SchoolClass.name)
+            .join(SchoolClass, SchoolClass.id == Student.class_id)
+            .where(Student.id.in_([i.student_id for i in items]))
+        )).all()}
+        rate, marks = await self._progress(db, rollover.from_year)
+        # The admin's decision and family finances are deliberately left out.
+        students = [{
+            "student_id": str(i.student_id),
+            "name": people[i.student_id][0],
+            "class_name": people[i.student_id][1],
+            "attendance": rate.get(i.student_id),
+            "average": marks.get(i.student_id),
+            "recommended": i.recommended_outcome,
+            "note": i.recommendation_note,
+        } for i in items]
+        students.sort(key=lambda s: (s["class_name"], s["name"].lower()))
+        return {"plan": {"from_year": rollover.from_year, "to_year": rollover.to_year},
+                "students": students}
+
+    async def recommend(
+        self, db: AsyncSession, student_id: uuid.UUID, outcome: str | None, note: str | None,
+    ) -> None:
+        if outcome not in (None, O.PROMOTED, O.REPEATED):
+            raise ValidationException([{
+                "field": "outcome", "message": "You can suggest Promote or Repeat."}])
+        rollover = await self._draft(db)
+        item = None
+        if rollover is not None:
+            await self._get_draft(db, rollover.id)  # lock against apply
+            item = (await db.execute(
+                self._own_items(rollover.id).where(YearRolloverItem.student_id == student_id)
+            )).scalar_one_or_none()
+        if item is None:
+            raise NotFoundException("Student")
+        item.recommended_outcome = outcome
+        item.recommendation_note = ((note or "").strip() or None) if outcome else None
+        item.recommended_by = get_current_user_id() if outcome else None
+        await db.flush()
+
+    async def accept_recommendations(
+        self, db: AsyncSession, rollover_id: uuid.UUID, student_id: uuid.UUID | None = None,
+    ) -> int:
+        """Use the class teachers' suggestions (all, or one student's)."""
+        rollover = await self._get_draft(db, rollover_id)
+        classes, grades = await self._classes(db), await self._grades(db)
+        default = {c.id: suggest(c, grades, classes) for c in classes}
+        used = 0
+        for item in await self._items(db, rollover.id):
+            if student_id is not None and item.student_id != student_id:
+                continue
+            if not item.recommended_outcome or item.recommended_outcome == item.outcome:
+                continue
+            item.outcome = item.recommended_outcome
+            if item.outcome == O.REPEATED:
+                item.to_class_id = item.from_class_id
+            else:
+                item.to_class_id = default.get(item.from_class_id, (None, None))[1]
+            item.is_override = True
+            used += 1
+        await db.flush()
+        return used
+
+    # ---------- setting up the new year ----------
+
+    async def setup(self, db: AsyncSession) -> list[dict]:
+        """What each class still needs."""
+        tenant_id = get_tenant_id()
+
+        async def counts(query):
+            return {k: n for k, n in (await db.execute(query)).all()}
+
+        students = await counts(
+            select(Student.class_id, func.count()).where(
+                Student.tenant_id == tenant_id, Student.deleted_at.is_(None),
+                Student.is_active.is_(True)).group_by(Student.class_id))
+        subjects = await counts(
+            select(ClassSubject.class_id, func.count())
+            .join(SchoolClass, SchoolClass.id == ClassSubject.class_id)
+            .where(SchoolClass.tenant_id == tenant_id).group_by(ClassSubject.class_id))
+        timetables = await counts(
+            select(Timetable.class_id, func.count()).where(
+                Timetable.tenant_id == tenant_id, Timetable.deleted_at.is_(None),
+                Timetable.is_active.is_(True)).group_by(Timetable.class_id))
+        teachers = {cid: f"{first} {last}".strip() for cid, first, last in (await db.execute(
+            select(TeacherClass.class_id, User.first_name, User.last_name)
+            .join(User, User.id == TeacherClass.teacher_id)
+            .where(User.tenant_id == tenant_id, User.deleted_at.is_(None))
+        )).all()}
+        return [{
+            "id": str(c.id), "name": c.name,
+            "grade_level_id": str(c.grade_level_id) if c.grade_level_id else None,
+            "students": students.get(c.id, 0),
+            "teacher": teachers.get(c.id),
+            "subjects": subjects.get(c.id, 0),
+            "timetable": c.id in timetables,
+        } for c in await self._classes(db)]
+
+    async def copy_subjects(
+        self, db: AsyncSession, from_class_id: uuid.UUID, to_class_id: uuid.UUID,
+    ) -> int:
+        """Give a class the subjects of another. Existing ones are kept."""
+        if not {from_class_id, to_class_id} <= {c.id for c in await self._classes(db)}:
+            raise NotFoundException("Class")
+        rows = (await db.execute(
+            select(ClassSubject.class_id, ClassSubject.subject_id, ClassSubject.total_marks,
+                   ClassSubject.is_compulsory, ClassSubject.display_order)
+            .where(ClassSubject.class_id.in_([from_class_id, to_class_id]))
+        )).all()
+        have = {r.subject_id for r in rows if r.class_id == to_class_id}
+        new = [r for r in rows if r.class_id == from_class_id and r.subject_id not in have]
+        db.add_all([ClassSubject(
+            class_id=to_class_id, subject_id=r.subject_id, total_marks=r.total_marks,
+            is_compulsory=r.is_compulsory, display_order=r.display_order) for r in new])
+        await db.flush()
+        return len(new)
+
+    async def _get_latest_applied(
+        self, db: AsyncSession, rollover_id: uuid.UUID,
+    ) -> YearRollover:
+        rollover = await self._get(db, rollover_id, lock=True)
+        applied = [r for r in await self.list_rollovers(db) if r.status == RolloverStatus.APPLIED]
+        if not applied or max(applied, key=lambda r: r.to_year).id != rollover.id:
+            raise ConflictException("Only the latest applied year can be changed.")
+        return rollover
+
+    async def _teacher_rows(self, db: AsyncSession) -> dict[uuid.UUID, uuid.UUID]:
+        rows = await db.execute(
+            select(TeacherClass.class_id, TeacherClass.teacher_id)
+            .join(SchoolClass, SchoolClass.id == TeacherClass.class_id)
+            .where(SchoolClass.tenant_id == get_tenant_id())
+        )
+        return {cid: tid for cid, tid in rows.all()}
+
+    async def _set_teachers(self, db: AsyncSession, wanted: dict) -> None:
+        """Replace the class teacher of each class in ``wanted`` (None clears)."""
+        await db.execute(
+            delete(TeacherClass).where(TeacherClass.class_id.in_(list(wanted)))
+            .execution_options(synchronize_session=False))
+        for class_id, teacher_id in wanted.items():
+            if teacher_id:
+                await db.execute(insert(TeacherClass).values(
+                    id=uuid.uuid4(), teacher_id=teacher_id, class_id=class_id, is_primary=True))
+        await db.flush()
+        db.expire_all()
+
+    async def move_teachers(self, db: AsyncSession, rollover_id: uuid.UUID) -> dict:
+        """Class teachers follow the class most of their students went to.
+
+        Skipped where two classes merged into one: the admin picks there.
+        """
+        rollover = await self._get_latest_applied(db, rollover_id)
+        if rollover.teacher_moves:
+            raise ConflictException("Class teachers have already been moved up.")
+        flow: dict[uuid.UUID, dict[uuid.UUID, int]] = {}
+        for i in await self._items(db, rollover.id):
+            if i.outcome == O.PROMOTED and i.from_class_id and i.to_class_id:
+                to = flow.setdefault(i.from_class_id, {})
+                to[i.to_class_id] = to.get(i.to_class_id, 0) + 1
+        target = {src: max(to, key=to.get) for src, to in flow.items()}
+        now = await self._teacher_rows(db)
+        merged = {t for t in target.values() if list(target.values()).count(t) > 1}
+        moves = {src: to for src, to in target.items()
+                 if src in now and to not in merged and src != to}
+        # A moving teacher vacates their class unless someone moves into it.
+        wanted: dict[uuid.UUID, uuid.UUID | None] = {src: None for src in moves}
+        wanted.update({to: now[src] for src, to in moves.items()})
+        if not wanted:
+            return {"moved": 0, "without_teacher": []}
+        names = {c.id: c.name for c in await self._classes(db)}
+        rollover.teacher_moves = {
+            str(cid): [str(now[cid]) if cid in now else None, str(tid) if tid else None]
+            for cid, tid in wanted.items()}
+        await db.flush()
+        await self._set_teachers(db, wanted)
+        await self._audit(db, "year_end.move_teachers", rollover_id, {"moved": len(moves)})
+        return {
+            "moved": len(moves),
+            "without_teacher": sorted(names.get(c, "?") for c, t in wanted.items() if not t),
+        }
+
+    async def _restore_teachers(self, db: AsyncSession, rollover: YearRollover) -> None:
+        """Undo ``move_teachers`` where nobody has changed the teacher since."""
+        if not rollover.teacher_moves:
+            return
+        await db.flush()
+        now = {str(c): str(t) for c, t in (await self._teacher_rows(db)).items()}
+        back = {
+            uuid.UUID(cid): uuid.UUID(before) if before else None
+            for cid, (before, after) in rollover.teacher_moves.items()
+            if now.get(cid) == after
+        }
+        rollover.teacher_moves = None
+        await db.flush()
+        if back:
+            # A remembered teacher may have been removed since.
+            alive = set((await db.execute(
+                select(User.id).where(User.tenant_id == get_tenant_id(),
+                                      User.deleted_at.is_(None))
+            )).scalars().all())
+            await self._set_teachers(db, {c: t if t in alive else None for c, t in back.items()})
+            await db.refresh(rollover)
+
+    # ---------- telling parents ----------
+
+    async def notify_parents(self, db: AsyncSession, rollover_id: uuid.UUID) -> list[dict]:
+        """In-app notice to every affected parent; returns emails to send.
+
+        Runs once per rollover. Repeating students get the same neutral
+        wording as everyone else; the school tells those families itself.
+        """
+        rollover = await self._get_latest_applied(db, rollover_id)
+        if rollover.parents_notified_at:
+            raise ConflictException("Parents have already been told.")
+        tenant_id = get_tenant_id()
+        tenant = await db.get(Tenant, tenant_id)
+        items = {i.student_id: i for i in await self._items(db, rollover.id)}
+        rows = (await db.execute(
+            select(User.id, User.email, User.first_name, Student.id.label("sid"),
+                   Student.first_name.label("child"), Student.is_active,
+                   SchoolClass.name.label("class_name"))
+            .join(ParentStudent, ParentStudent.parent_id == User.id)
+            .join(Student, Student.id == ParentStudent.student_id)
+            .outerjoin(SchoolClass, SchoolClass.id == Student.class_id)
+            .where(
+                User.tenant_id == tenant_id, User.role == "PARENT",
+                User.is_active.is_(True), User.deleted_at.is_(None),
+                Student.tenant_id == tenant_id, Student.deleted_at.is_(None),
+                Student.id.in_(list(items)),
+            ).order_by(Student.first_name)
+        )).all()
+        people: dict[uuid.UUID, dict] = {}
+        for r in rows:
+            # Say where the child is now, in case the admin has moved them since.
+            if not r.is_active:
+                line = (f"{r.child} has left {tenant.name}. You can still see past reports and "
+                        "fees for at least 12 months.")
+            elif r.class_name:
+                line = f"{r.child} will be in {r.class_name} in {rollover.to_year}."
+            else:
+                line = f"{r.child}'s class for {rollover.to_year} will be confirmed."
+            person = people.setdefault(r.id, {
+                "to": r.email, "parent_name": r.first_name, "tenant_name": tenant.name,
+                "year": rollover.to_year, "lines": []})
+            person["lines"].append(line)
+        for user_id, person in people.items():
+            db.add(Notification(
+                tenant_id=tenant_id, user_id=user_id, title=f"{rollover.to_year} school year",
+                body=" ".join(person["lines"]), notification_type="YEAR_END",
+                reference_type="year_rollover", reference_id=rollover.id))
+        rollover.parents_notified_at = datetime.now(timezone.utc)
+        await db.flush()
+        await self._audit(
+            db, "year_end.notify_parents", rollover_id, {"parents": len(people)})
+        return list(people.values())
+
+    # ---------- leavers ----------
+
+    async def leavers(self, db: AsyncSession) -> list[dict]:
+        tenant_id = get_tenant_id()
+        last = (
+            select(StudentEnrollment)
+            .where(StudentEnrollment.tenant_id == tenant_id)
+            .distinct(StudentEnrollment.student_id)
+            .order_by(StudentEnrollment.student_id, StudentEnrollment.end_date.desc().nulls_first(),
+                      StudentEnrollment.created_at.desc())
+            .subquery()
+        )
+        owing = (
+            select(BillingInvoice.student_id, func.sum(BillingInvoice.balance).label("owed"))
+            .where(BillingInvoice.tenant_id == tenant_id, BillingInvoice.deleted_at.is_(None),
+                   BillingInvoice.status.in_(OWING), BillingInvoice.balance > 0)
+            .group_by(BillingInvoice.student_id).subquery()
+        )
+        rows = (await db.execute(
+            select(Student.id, Student.first_name, Student.last_name, last.c.class_name,
+                   last.c.outcome, last.c.end_date, owing.c.owed)
+            .outerjoin(last, last.c.student_id == Student.id)
+            .outerjoin(owing, owing.c.student_id == Student.id)
+            .where(Student.tenant_id == tenant_id, Student.deleted_at.is_(None),
+                   Student.is_active.is_(False))
+            .order_by(last.c.end_date.desc().nulls_last(), Student.last_name, Student.first_name)
+        )).all()
+        return [{
+            "student_id": str(r.id), "name": f"{r.last_name}, {r.first_name}",
+            "class_name": r.class_name, "outcome": r.outcome,
+            "left_on": r.end_date.isoformat() if r.end_date else None,
+            "owed": float(r.owed or 0),
+            "access_until": (
+                (r.end_date + timedelta(days=ACCESS_DAYS)).isoformat() if r.end_date else None),
+        } for r in rows]
+
+    async def re_enrol(
+        self, db: AsyncSession, student_id: uuid.UUID, class_id: uuid.UUID | None,
+    ) -> None:
+        student = (await db.execute(
+            select(Student).where(
+                Student.id == student_id, Student.tenant_id == get_tenant_id(),
+                Student.deleted_at.is_(None), Student.is_active.is_(False))
+        )).scalar_one_or_none()
+        if student is None:
+            raise NotFoundException("Leaver")
+        if class_id and class_id not in {c.id for c in await self._classes(db)}:
+            raise ValidationException([{"field": "class_id", "message": "Class not found."}])
+        student.class_id = class_id
+        student.is_active = True
         await db.flush()
 
     # ---------- history ----------
@@ -638,3 +1000,23 @@ _service = YearEndService()
 
 def get_year_end_service() -> YearEndService:
     return _service
+
+
+async def send_parent_emails(emails: list[dict]) -> None:
+    """Best effort, after the response: one failure must not stop the rest."""
+    from app.config import get_settings
+    from app.services.email_service import get_email_service
+
+    settings = get_settings()
+    for person in emails:
+        try:
+            await get_email_service().send(
+                to=person["to"],
+                subject=f"{person['tenant_name']}: the {person['year']} school year",
+                template_name="year_end.html",
+                context={**person, "login_url": f"{settings.app_base_url}/login",
+                         "app_name": settings.app_name},
+                from_name=person["tenant_name"],
+            )
+        except Exception:
+            logger.exception("year-end email failed")
