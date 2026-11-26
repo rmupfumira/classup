@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import lazyload
 
 from app.database import get_db
 from app.services.auth_service import get_auth_service
@@ -133,6 +134,8 @@ async def _get_school_admin_dashboard_data(db: AsyncSession):
         select(SC)
         .where(SC.tenant_id == tenant_id, SC.deleted_at.is_(None), SC.is_active == True)
         .order_by(SC.name)
+        # Only class columns are read; skip teachers / grade level graphs.
+        .options(lazyload("*"))
     )
     classes = list((await db.execute(classes_q)).scalars().all())
     class_ids = [c.id for c in classes]

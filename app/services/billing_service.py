@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from sqlalchemy import and_, func, select, update
+from sqlalchemy.orm import lazyload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.exceptions import ForbiddenException, NotFoundException, ValidationException
@@ -201,8 +202,13 @@ class BillingService:
         status: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        light: bool = False,
     ) -> tuple[list[BillingInvoice], int]:
-        """List invoices with optional filters."""
+        """List invoices with optional filters.
+
+        ``light=True`` loads only each invoice's student (for the name),
+        not items, payments or the student's own eager graph.
+        """
         tenant_id = get_tenant_id()
 
         query = select(BillingInvoice).where(
@@ -224,6 +230,10 @@ class BillingService:
 
         query = query.order_by(BillingInvoice.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
+        if light:
+            query = query.options(
+                lazyload("*"), selectinload(BillingInvoice.student).lazyload("*"),
+            )
 
         result = await db.execute(query)
         return list(result.scalars().unique().all()), total
@@ -578,8 +588,12 @@ class BillingService:
         invoice_id: uuid.UUID | None = None,
         page: int = 1,
         page_size: int = 20,
+        light: bool = False,
     ) -> tuple[list[BillingPayment], int]:
-        """List payments."""
+        """List payments.
+
+        ``light=True`` loads only each payment's student and invoice row.
+        """
         tenant_id = get_tenant_id()
 
         query = select(BillingPayment).where(
@@ -597,6 +611,12 @@ class BillingService:
 
         query = query.order_by(BillingPayment.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
+        if light:
+            query = query.options(
+                lazyload("*"),
+                selectinload(BillingPayment.student).lazyload("*"),
+                selectinload(BillingPayment.invoice).lazyload("*"),
+            )
 
         result = await db.execute(query)
         return list(result.scalars().all()), total

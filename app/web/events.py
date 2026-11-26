@@ -80,7 +80,7 @@ async def events_index(
     if user.role in ("SCHOOL_ADMIN", "TEACHER"):
         try:
             classes, _total = await get_class_service().get_classes(
-                db, is_active=True, page=1, page_size=200,
+                db, is_active=True, page=1, page_size=200, light=True,
             )
         except Exception:
             classes = []

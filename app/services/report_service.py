@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 
 from sqlalchemy import Date, and_, cast, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.config import get_settings
 from app.models.grade_level import GradeLevel
@@ -508,14 +508,16 @@ class ReportService:
         """Get reports with optional filters."""
         tenant_id = get_tenant_id()
 
-        # Build query with joins
+        # Build query with joins. The result is flattened to dicts below,
+        # which read only the student / class / template columns, so their
+        # own eager relationships are skipped (they cascaded to ~17 queries).
         query = (
             select(DailyReport)
             .options(
-                selectinload(DailyReport.student),
-                selectinload(DailyReport.school_class),
-                selectinload(DailyReport.template),
-                selectinload(DailyReport.created_by_user),
+                selectinload(DailyReport.student).lazyload("*"),
+                selectinload(DailyReport.school_class).lazyload("*"),
+                selectinload(DailyReport.template).lazyload("*"),
+                lazyload(DailyReport.created_by_user),
             )
             .where(
                 DailyReport.tenant_id == tenant_id,

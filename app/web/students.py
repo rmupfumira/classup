@@ -151,7 +151,7 @@ async def students_list(
     parent_ctx: dict = {}
     if user.role == Role.PARENT.value:
         from app.web._parent_context import get_parent_child_context
-        students = await student_service.get_my_children(db, user.id)
+        students = await student_service.get_my_children(db, user.id, light=True)
         students = sorted(students, key=lambda s: (
             (s.first_name or "").lower(), (s.last_name or "").lower(), str(s.id),
         ))
@@ -166,9 +166,12 @@ async def students_list(
             search=search,
             page=page,
             page_size=20,
+            light=True,
         )
         # Get classes for filter dropdown
-        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+        classes, _ = await class_service.get_classes(
+            db, is_active=True, page_size=100, light=True,
+        )
 
     total_pages = (total + 19) // 20
 

@@ -166,10 +166,14 @@ async def billing_dashboard(
     summary = await billing_service.get_billing_summary(db)
 
     # Recent invoices
-    recent_invoices, _ = await billing_service.get_invoices(db, page=1, page_size=5)
+    recent_invoices, _ = await billing_service.get_invoices(
+        db, page=1, page_size=5, light=True,
+    )
 
     # Recent payments
-    recent_payments, _ = await billing_service.get_payments(db, page=1, page_size=5)
+    recent_payments, _ = await billing_service.get_payments(
+        db, page=1, page_size=5, light=True,
+    )
 
     # Get tenant for currency
     tenant = await _get_tenant(db)

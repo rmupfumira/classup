@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 
 from sqlalchemy import func, select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.config import get_settings
 from app.exceptions import ConflictException, ForbiddenException, NotFoundException, ValidationException
@@ -369,8 +369,8 @@ class AttendanceService:
         """Get attendance data for a class on a specific date."""
         tenant_id = get_tenant_id()
 
-        # Get the class
-        school_class = await self._get_class(db, class_id)
+        # Get the class (only its name is read here)
+        school_class = await self._get_class(db, class_id, light=True)
 
         # The class as it was on that date: after a year-end rollover the
         # current class list is a different group of students.
@@ -389,6 +389,8 @@ class AttendanceService:
                 Student.deleted_at.is_(None),
             )
             .order_by(Student.first_name, Student.last_name)
+            # Only student columns are read; skip the eager graph.
+            .options(lazyload("*"))
         )
         students_result = await db.execute(students_query)
         students = list(students_result.scalars().all())
@@ -401,6 +403,7 @@ class AttendanceService:
                 AttendanceRecord.class_id == class_id,
                 AttendanceRecord.date == target_date,
             )
+            .options(lazyload("*"))
         )
         records_result = await db.execute(records_query)
         existing_records = {r.student_id: r for r in records_result.scalars().all()}
@@ -902,8 +905,14 @@ class AttendanceService:
 
         return student
 
-    async def _get_class(self, db: AsyncSession, class_id: uuid.UUID) -> SchoolClass:
-        """Get and verify a class exists."""
+    async def _get_class(
+        self, db: AsyncSession, class_id: uuid.UUID, *, light: bool = False,
+    ) -> SchoolClass:
+        """Get and verify a class exists.
+
+        ``light`` skips the class's eager relationships (teachers, grade
+        level, ...) for callers that only read its columns.
+        """
         tenant_id = get_tenant_id()
 
         query = select(SchoolClass).where(
@@ -913,6 +922,8 @@ class AttendanceService:
         )
         if get_current_user_role() == Role.TEACHER.value:
             query = query.where(SchoolClass.id.in_(teacher_class_ids(get_current_user_id())))
+        if light:
+            query = query.options(lazyload("*"))
         result = await db.execute(query)
         school_class = result.scalar_one_or_none()
 

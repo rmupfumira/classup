@@ -5,7 +5,7 @@ from datetime import datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.exceptions import ConflictException, ForbiddenException, NotFoundException
 from app.models import SchoolClass, Student, TeacherClass, User
@@ -32,8 +32,15 @@ class ClassService:
         search: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        light: bool = False,
     ) -> tuple[list[SchoolClass], int]:
-        """Get list of classes with optional filters."""
+        """Get list of classes with optional filters.
+
+        ``light=True`` is for pick-lists that only read the class's own
+        columns (id, name, ...): it skips loading every student and
+        teacher of every class (and their eager graphs). ``student_count``
+        is still attached.
+        """
         tenant_id = get_tenant_id()
         role = get_current_user_role()
         user_id = get_current_user_id()
@@ -41,12 +48,15 @@ class ClassService:
         query = (
             select(SchoolClass)
             .where(SchoolClass.tenant_id == tenant_id, SchoolClass.deleted_at.is_(None))
-            .options(
+        )
+        if light:
+            query = query.options(lazyload("*"))
+        else:
+            query = query.options(
                 selectinload(SchoolClass.students),
                 selectinload(SchoolClass.teacher_classes).selectinload(TeacherClass.teacher),
                 selectinload(SchoolClass.grade_level_rel),
             )
-        )
 
         # Teachers only see their assigned classes
         if role == Role.TEACHER.value:
@@ -537,8 +547,12 @@ class ClassService:
         self,
         db: AsyncSession,
         teacher_id: uuid.UUID,
+        light: bool = False,
     ) -> list[SchoolClass]:
         """Get all classes a teacher is associated with.
+
+        ``light=True`` loads only each class's columns and grade level
+        (the class picker / navbar) — not its teachers and their graphs.
 
         Two sources:
           1. ``teacher_classes`` — the general class teacher assignment
@@ -564,6 +578,10 @@ class ClassService:
         include_subject_teaching = bool(
             tenant and tenant.subject_teacher_enabled
         )
+        class_opts = (
+            (lazyload("*"), selectinload(SchoolClass.grade_level_rel).lazyload("*"))
+            if light else (selectinload(SchoolClass.grade_level_rel),)
+        )
 
         # Base: classes where this teacher is a general class teacher.
         general_q = (
@@ -574,7 +592,7 @@ class ClassService:
                 SchoolClass.tenant_id == tenant_id,
                 SchoolClass.deleted_at.is_(None),
             )
-            .options(selectinload(SchoolClass.grade_level_rel))
+            .options(*class_opts)
         )
         classes_by_id: dict = {}
         for cls in (await db.execute(general_q)).scalars().all():
@@ -594,7 +612,7 @@ class ClassService:
                     SchoolClass.tenant_id == tenant_id,
                     SchoolClass.deleted_at.is_(None),
                 )
-                .options(selectinload(SchoolClass.grade_level_rel))
+                .options(*class_opts)
                 .distinct()
             )
             for cls in (await db.execute(subject_q)).scalars().unique().all():
@@ -605,10 +623,11 @@ class ClassService:
     async def get_my_classes(
         self,
         db: AsyncSession,
+        light: bool = False,
     ) -> list[SchoolClass]:
         """Get classes for the current teacher user."""
         user_id = get_current_user_id()
-        return await self.get_teacher_classes(db, user_id)
+        return await self.get_teacher_classes(db, user_id, light=light)
 
     async def _unset_primary_teacher(
         self,

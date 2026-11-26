@@ -27,9 +27,8 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
-from app.models import ParentStudent, Student
+from app.models import ParentStudent, SchoolClass, Student
 from app.services.jurisdiction_service import CURRENCY_SYMBOLS
 from app.templates_config import templates
 from app.utils.tenant_context import (
@@ -113,24 +112,34 @@ async def load_parent_children(
 ) -> list[ParentChild]:
     """The parent's own, non-deleted children at this tenant — canonical order."""
     tenant_id = tenant_id or get_tenant_id()
+    # Plain columns, not Student entities: loading entities pulled in their
+    # whole eager graph (class, teachers, parents, ...) — ~8 queries a page
+    # for four strings. The lapsed-link rule (app.models.parent_access)
+    # still applies to the ParentStudent join.
     rows = (await db.execute(
-        select(Student)
+        select(
+            Student.id,
+            Student.first_name,
+            Student.last_name,
+            Student.class_id,
+            SchoolClass.name.label("class_name"),
+        )
         .join(ParentStudent, ParentStudent.student_id == Student.id)
+        .outerjoin(SchoolClass, SchoolClass.id == Student.class_id)
         .where(
             ParentStudent.parent_id == parent_id,
             Student.tenant_id == tenant_id,
             Student.deleted_at.is_(None),
         )
-        .options(selectinload(Student.school_class))
-    )).scalars().unique().all()
-    rows = sorted(rows, key=_sort_key)
+    )).all()
+    rows = sorted({r.id: r for r in rows}.values(), key=_sort_key)
     return [
         ParentChild(
             id=s.id,
             first_name=s.first_name or "",
             last_name=s.last_name or "",
             class_id=s.class_id,
-            class_name=s.school_class.name if s.school_class else None,
+            class_name=s.class_name,
         )
         for s in rows
     ]

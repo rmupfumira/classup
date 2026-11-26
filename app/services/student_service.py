@@ -5,7 +5,7 @@ from datetime import date
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 import logging
 
@@ -40,17 +40,31 @@ class StudentService:
         search: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        light: bool = False,
     ) -> tuple[list[Student], int]:
-        """Get list of students with optional filters."""
+        """Get list of students with optional filters.
+
+        ``light=True`` (the list page) loads only each student's class and
+        the class's grade level — not parents, teachers, etc.
+        """
         tenant_id = get_tenant_id()
 
         query = (
             select(Student)
             .where(Student.tenant_id == tenant_id, Student.deleted_at.is_(None))
-            .options(
+        )
+        if light:
+            query = query.options(
+                lazyload("*"),
+                selectinload(Student.school_class).options(
+                    lazyload("*"),
+                    selectinload(SchoolClass.grade_level_rel).lazyload("*"),
+                ),
+            )
+        else:
+            query = query.options(
                 selectinload(Student.school_class).selectinload(SchoolClass.grade_level_rel)
             )
-        )
 
         # Teachers only see students from their assigned classes
         role = get_current_user_role()
@@ -1148,8 +1162,13 @@ class StudentService:
         self,
         db: AsyncSession,
         parent_id: uuid.UUID,
+        light: bool = False,
     ) -> list[Student]:
-        """Get students linked to a parent (for parent users)."""
+        """Get students linked to a parent (for parent users).
+
+        ``light=True`` (the list page) loads only the class and its grade
+        level, not the rest of each student's eager graph.
+        """
         tenant_id = get_tenant_id()
         query = (
             select(Student)
@@ -1159,10 +1178,19 @@ class StudentService:
                 Student.tenant_id == tenant_id,
                 Student.deleted_at.is_(None),
             )
-            .options(
+        )
+        if light:
+            query = query.options(
+                lazyload("*"),
+                selectinload(Student.school_class).options(
+                    lazyload("*"),
+                    selectinload(SchoolClass.grade_level_rel).lazyload("*"),
+                ),
+            )
+        else:
+            query = query.options(
                 selectinload(Student.school_class).selectinload(SchoolClass.grade_level_rel)
             )
-        )
 
         result = await db.execute(query)
         return list(result.scalars().all())

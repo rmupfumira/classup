@@ -168,20 +168,25 @@ async def attendance_daily(
     class_service = get_class_service()
     attendance_service = get_attendance_service()
 
-    # Get teacher's classes
-    if user.role == Role.TEACHER.value:
-        classes = await class_service.get_my_classes(db)
-    else:
-        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
-
-    # Default to today's date
-    if not target_date:
-        target_date = date.today()
-
     # Get teacher class context for navbar
     class_ctx = {}
     if user.role == Role.TEACHER.value:
         class_ctx = await get_teacher_class_context(request, db)
+
+    # Get teacher's classes (the class context already loaded them)
+    if user.role == Role.TEACHER.value:
+        classes = (
+            list(class_ctx["teacher_classes"]) if class_ctx
+            else await class_service.get_my_classes(db)
+        )
+    else:
+        classes, _ = await class_service.get_classes(
+            db, is_active=True, page_size=100, light=True,
+        )
+
+    # Default to today's date
+    if not target_date:
+        target_date = date.today()
 
     # Attendance is taken by the class teacher, so a teacher only gets
     # classes they're class teacher of; subject-only classes get a friendly

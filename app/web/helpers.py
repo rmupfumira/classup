@@ -39,7 +39,8 @@ async def get_teacher_class_context(
 
     class_service = get_class_service()
     try:
-        my_classes = await class_service.get_my_classes(db)
+        # Light: the picker and pages read class columns only.
+        my_classes = await class_service.get_my_classes(db, light=True)
     except Exception:
         return {
             "teacher_classes": [], "selected_class": None,
@@ -75,8 +76,10 @@ async def get_teacher_class_context(
     # "only teaches a subject here". Attendance writes gate on this
     # server-side, so matching the UX avoids dead-end CTAs.
     tc_rows = (await db.execute(
-        select(TeacherClass).where(TeacherClass.teacher_id == user_id)
-    )).scalars().all()
+        select(
+            TeacherClass.class_id, TeacherClass.is_primary, TeacherClass.assigned_at,
+        ).where(TeacherClass.teacher_id == user_id)
+    )).all()
     general_class_ids: set = {tc.class_id for tc in tc_rows}
     primary_assignment = None
     for tc in tc_rows:

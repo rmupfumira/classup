@@ -104,9 +104,15 @@ async def reports_list(
 
     # Get classes for filter dropdown
     if user.role == Role.TEACHER.value:
-        classes = await class_service.get_my_classes(db)
+        # Same list the class context just loaded; don't fetch it twice.
+        classes = (
+            teacher_ctx["teacher_classes"] if teacher_ctx
+            else await class_service.get_my_classes(db)
+        )
     elif user.role in (Role.SUPER_ADMIN.value, Role.SCHOOL_ADMIN.value):
-        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+        classes, _ = await class_service.get_classes(
+            db, is_active=True, page_size=100, light=True,
+        )
     else:
         classes = []
 

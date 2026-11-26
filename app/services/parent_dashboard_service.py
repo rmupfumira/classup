@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import lazyload
 
 from app.models import (
     Announcement,
@@ -30,6 +31,7 @@ from app.models import (
     DailyReport,
     EventRsvp,
     ParentStudent,
+    SchoolClass,
     SchoolEvent,
     Student,
     Tenant,
@@ -163,20 +165,24 @@ async def _load_children(
     db: AsyncSession, parent_id: uuid.UUID, tenant_id: uuid.UUID,
 ) -> list[ChildCard]:
     """All non-deleted children linked to this parent at this tenant."""
-    from sqlalchemy.orm import selectinload
-
+    # Plain columns: Student entities would drag in their eager graph.
     stmt = (
-        select(Student)
+        select(
+            Student.id,
+            Student.first_name,
+            Student.last_name,
+            SchoolClass.name.label("class_name"),
+        )
         .join(ParentStudent, ParentStudent.student_id == Student.id)
+        .outerjoin(SchoolClass, SchoolClass.id == Student.class_id)
         .where(
             ParentStudent.parent_id == parent_id,
             Student.tenant_id == tenant_id,
             Student.deleted_at.is_(None),
         )
-        .options(selectinload(Student.school_class))
         .order_by(Student.first_name, Student.last_name)
     )
-    rows = (await db.execute(stmt)).scalars().unique().all()
+    rows = list({r.id: r for r in (await db.execute(stmt)).all()}.values())
     # Canonical parent-portal order (same key as app/web/_parent_context).
     rows = sorted(rows, key=lambda s: (
         (s.first_name or "").lower(), (s.last_name or "").lower(), str(s.id),
@@ -186,7 +192,7 @@ async def _load_children(
             id=s.id,
             first_name=s.first_name,
             last_name=s.last_name,
-            class_name=s.school_class.name if s.school_class else None,
+            class_name=s.class_name,
         )
         for s in rows
     ]
@@ -229,6 +235,9 @@ async def _unpaid_invoices(
         )
         .order_by(BillingInvoice.due_date.asc().nulls_last())
         .limit(50)
+        # Only invoice columns are read below; skip the eager graph
+        # (student, class, teachers, payments, ...).
+        .options(lazyload("*"))
     )
     rows = (await db.execute(stmt)).scalars().all()
     if not rows:
@@ -242,6 +251,7 @@ async def _unpaid_invoices(
         select(BillingInvoiceItem)
         .where(BillingInvoiceItem.invoice_id.in_(inv_ids))
         .order_by(BillingInvoiceItem.invoice_id, BillingInvoiceItem.id)
+        .options(lazyload("*"))
     )
     item_rows = (await db.execute(items_stmt)).scalars().all()
     items_by_invoice: dict[uuid.UUID, list[str]] = {}
