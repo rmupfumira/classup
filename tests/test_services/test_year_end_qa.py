@@ -298,3 +298,34 @@ async def test_merged_class_whose_old_teacher_stayed_stays_open(db, school):
     assert len(merged) == 1 and merged[0]["teacher_id"] == str(t5)
     assert (await _primary(db, school))[school.cls["5A"]] == t5
     assert any(p["kind"] == "merged" for p in (await svc.dashboard_alert(db))["problems"])
+
+
+# QA round two ---------------------------------------------------------------
+class TestRunThatMovedNobody:
+    async def _empty_run(self, db, school):
+        # Grades above every class but no classes for them: all held.
+        await _grade(db, school, "Form 6", 6)
+        await db.execute(update(SchoolClass).where(
+            SchoolClass.tenant_id == school.tid, SchoolClass.id != school.cls["5A"]
+        ).values(is_active=False))
+        await db.flush()
+        run = await db.get(YearRollover, await _run(db, school))
+        return run
+
+    def test_moved_anyone(self):
+        assert ye.moved_anyone(YearRollover(report={"students_moved": 0, "students_left": 0})) is False
+        assert ye.moved_anyone(YearRollover(report={"students_moved": 0, "students_left": 2}))
+        assert ye.moved_anyone(YearRollover(report=None))
+
+    async def test_does_not_lock_run_now_or_claim_everyone_moved(self, db, school):
+        run = await self._empty_run(db, school)
+        assert not ye.moved_anyone(run)
+        assert (await svc.overview(db))["run_now_blocked"] is None
+        # Fix the problem, then run again: the empty run is closed, not a blocker.
+        await db.execute(update(SchoolClass).where(
+            SchoolClass.tenant_id == school.tid).values(is_active=True))
+        await db.flush()
+        second = await db.get(YearRollover, await _run(db, school))
+        assert ye.moved_anyone(second)
+        await db.refresh(run)
+        assert run.status == "UNDONE"

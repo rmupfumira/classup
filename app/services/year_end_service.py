@@ -50,6 +50,14 @@ logger = logging.getLogger(__name__)
 
 UNDO_DAYS = 14
 MIN_DAYS_BETWEEN_RUNS = 180
+
+
+def moved_anyone(rollover) -> bool:
+    """False for a run where every class was held (nobody moved or left)."""
+    report = rollover.report
+    if not report:
+        return True  # runs from before reports existed did move people
+    return bool(report.get("students_moved") or report.get("students_left"))
 SYSTEM_ACTOR = "Automatic year end"  # audit "who" for runs nobody pressed
 
 # Placement after these depends on public exam results and selection.
@@ -395,6 +403,11 @@ class YearEndService:
         for existing in await self.list_rollovers(db):
             if existing.status == RolloverStatus.DRAFT:
                 await db.delete(existing)  # left over from the old per-student planner
+            elif existing.status == RolloverStatus.APPLIED and not moved_anyone(existing):
+                # Every class was held, so nothing happened: close it off
+                # (nothing to restore) instead of locking Run now.
+                existing.status = RolloverStatus.UNDONE
+                existing.undone_at = datetime.now(timezone.utc)
             elif existing.status == RolloverStatus.APPLIED and (
                 existing.to_year >= to_year
                 # A second move-up within half a year is a slip, not a new year.
@@ -934,7 +947,8 @@ class YearEndService:
             out.append(data)
         nxt = await self.next_run(db)
         blocked = None
-        if latest and latest.effective_date > date.today() - timedelta(days=MIN_DAYS_BETWEEN_RUNS):
+        if (latest and moved_anyone(latest)
+                and latest.effective_date > date.today() - timedelta(days=MIN_DAYS_BETWEEN_RUNS)):
             blocked = (f"Everyone moved up into {latest.to_year} on "
                        f"{latest.effective_date:%d %B %Y}.")
         return {
@@ -1020,7 +1034,8 @@ class YearEndService:
             {m["teacher"] for m in report.get("subject_teachers") or []})
         problems = report.get("problems") or []
         how = "automatically" if rollover.trigger == RolloverTrigger.AUTO else "by an admin"
-        title = f"Everyone moved up into {rollover.to_year}"
+        title = (f"Everyone moved up into {rollover.to_year}" if moved_anyone(rollover)
+                 else f"Year end into {rollover.to_year}: no class could be moved")
         cfg = report.get("settings") or {}
         teachers_stayed = all(
             _value(k, cfg.get(k, STAY)) == STAY for k in ("class_teachers", "subject_teachers"))
