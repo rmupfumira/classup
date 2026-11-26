@@ -47,3 +47,7 @@ docker-compose*.yml
 logs/
 .DS_Store
 Thumbs.db
+
+# Tailwind standalone binary cache + local CSS build (rebuilt in the image)
+.tailwind/
+app/static/css/tailwind.css

@@ -8,6 +8,15 @@
 <html lang="{{ current_language | default('en') }}" class="{% if user %}has-navbar{% endif %}">
 <head>
     <meta charset="UTF-8">
+    {# Styles (speed plan WP4): TAILWIND_MODE=built (default) loads the prebuilt,
+       content-hashed app/static/css/tailwind.css + self-hosted Inter;
+       TAILWIND_MODE=cdn (rollback, one release) — or a missing build — uses
+       the in-browser Tailwind CDN + Google Fonts exactly as before.
+       asset_url() adds ?v=<content hash>; those URLs are cached a year. #}
+    {% set tw_built = tailwind_built is defined and tailwind_built() %}
+    {% macro static_url(path, v) -%}
+        {%- if asset_url is defined %}{{ asset_url(path) }}{% else %}{{ url_for('static', path=path) }}?v={{ v }}{% endif -%}
+    {%- endmacro %}
     <title>{% block title %}{{ app_name }}{% endblock %}</title>
 
     {# Anti-FOUC: apply the user's saved sidebar-collapsed state before Tailwind
@@ -25,7 +34,32 @@
     {# PWA head — viewport + manifest + apple touch + splash screens #}
     {% include 'components/_pwa_head.html' %}
 
-    <!-- Tailwind CSS -->
+    {% if tw_built %}
+    {# Inter, self-hosted: the same variable font files Google Fonts served
+       (one file covers every weight 100-900), latin + latin-ext subsets. #}
+    <link rel="preload" href="{{ asset_url('fonts/inter-latin-var.woff2') }}" as="font" type="font/woff2" crossorigin>
+    <style>
+        @font-face {
+            font-family: 'Inter';
+            font-style: normal;
+            font-weight: 100 900;
+            font-display: swap;
+            src: url({{ asset_url('fonts/inter-latin-ext-var.woff2') }}) format('woff2');
+            unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+        }
+        @font-face {
+            font-family: 'Inter';
+            font-style: normal;
+            font-weight: 100 900;
+            font-display: swap;
+            src: url({{ asset_url('fonts/inter-latin-var.woff2') }}) format('woff2');
+            unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+        }
+    </style>
+    {# The stylesheet itself is linked at the END of <head> (below), where the
+       CDN used to inject its <style>, so the cascade order is unchanged. #}
+    {% else %}
+    <!-- Tailwind CSS (CDN mode; the theme is mirrored in tailwind.config.js) -->
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
         tailwind.config = {
@@ -177,6 +211,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+    {% endif %}
 
     <!-- Custom Styles -->
     <style>
@@ -289,7 +324,7 @@
         button:active, a:active { transform: scale(0.98); transition: transform 0.05s; }
     </style>
 
-    <link rel="stylesheet" href="{{ url_for('static', path='css/app.css') }}?v=15">
+    <link rel="stylesheet" href="{{ static_url('css/app.css', 15) }}">
 
     {# UI_SPECULATION_ENABLED gates both cross-page View Transitions and
        prefetching (speed plan rollback switch, env UI_SPECULATION_ENABLED). #}
@@ -325,9 +360,12 @@
        any page that calls ClassUp.fetch() during parse-time (e.g. the
        accounting pages auto-loading on mount). app.js is ~5KB so the
        parse-blocking cost is negligible. #}
-    <script src="{{ url_for('static', path='js/app.js') }}?v=6"></script>
+    <script src="{{ static_url('js/app.js', 6) }}"></script>
 
     {% block head %}{% endblock %}
+    {% if tw_built %}
+    <link rel="stylesheet" href="{{ asset_url('css/tailwind.css') }}">
+    {% endif %}
 </head>
 <body class="cu-app-bg text-neutral-800 antialiased text-sm">
     {# Global page loader — thin top progress bar shown during same-origin
@@ -400,22 +438,22 @@
     {# app.js is loaded in <head> (above) so ClassUp is defined before any
        content-block inline scripts run. pwa.js can be deferred — it doesn't
        need to be available during initial parse. #}
-    <script src="{{ url_for('static', path='js/pwa.js') }}?v=3" defer></script>
+    <script src="{{ static_url('js/pwa.js', 3) }}" defer></script>
     {# push.js depends on ClassUp.fetch (defined in head-loaded app.js) so
        it can defer-load alongside pwa.js. Loaded everywhere because:
        (a) the SW push handler needs no help from this file but (b) the
        Notifications settings page uses ClassUpPush.* helpers. #}
-    <script src="{{ url_for('static', path='js/push.js') }}?v=3" defer></script>
+    <script src="{{ static_url('js/push.js', 3) }}" defer></script>
     {# Global page loader — progress bar + pressed link on same-origin
        navigations, speculation rules, standalone refresh button. Loaded
        everywhere (auth + public) so login submits get it too. #}
-    <script src="{{ url_for('static', path='js/loader.js') }}?v=2" defer></script>
+    <script src="{{ static_url('js/loader.js', 2) }}" defer></script>
     {# Global navbar search — depends on ClassUp.fetch, which the head-
        loaded app.js has already defined. Safe to defer-load. #}
     {% if user %}
-    <script src="{{ url_for('static', path='js/search.js') }}?v=2" defer></script>
+    <script src="{{ static_url('js/search.js', 2) }}" defer></script>
     {# PDF download + direct file sharing (ClassUp.sharePdf / downloadPdf). #}
-    <script src="{{ url_for('static', path='js/share.js') }}?v=2" defer></script>
+    <script src="{{ static_url('js/share.js', 2) }}" defer></script>
     {% endif %}
     <script>
     // Last-resort fallback if app.js failed to load (e.g. network failure

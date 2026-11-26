@@ -1,0 +1,9 @@
+/*
+ * Tailwind entry point for the prebuilt stylesheet (speed plan WP4).
+ * Build: python scripts/build_css.py  ->  app/static/css/tailwind.css
+ * (the output is gitignored; the Dockerfile builds it for production).
+ * Do not add app styles here — they live in app.css.
+ */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;

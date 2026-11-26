@@ -26,6 +26,15 @@ class Settings(BaseSettings):
     app_log_level: str = "INFO"
     # Page fade + prefetch-on-touch (speed plan rollback switch)
     ui_speculation_enabled: bool = True
+    # Styles: "built" = prebuilt, hashed app/static/css/tailwind.css (falls
+    # back to the CDN if the file was not built); "cdn" = the old in-browser
+    # Tailwind build. Rollback switch for one release (speed plan WP4).
+    tailwind_mode: Literal["built", "cdn"] = "built"
+
+    @field_validator("tailwind_mode", mode="before")
+    @classmethod
+    def _normalize_tailwind_mode(cls, v):
+        return v.strip().lower() if isinstance(v, str) else v
 
     @field_validator("app_env", mode="before")
     @classmethod

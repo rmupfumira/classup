@@ -67,3 +67,7 @@ logs/
 # and the DBeaver .sql file still work for the maintainer.
 scripts/seed_mis_demo_data.py
 scripts/sql/
+
+# Prebuilt Tailwind (speed plan WP4): built by scripts/build_css.py / Dockerfile
+.tailwind/
+app/static/css/tailwind.css

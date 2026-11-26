@@ -1,3 +1,22 @@
+# ---------------------------------------------------------------------------
+# Stage 1 — prebuilt Tailwind CSS (speed plan WP4).
+# scripts/build_css.py downloads the pinned Tailwind v3.4 standalone binary
+# (SHA-256 checked) and scans templates, static JS and app/**/*.py for class
+# names. No Node.js, and nothing from this stage reaches the final image
+# except the built stylesheet.
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim AS css
+
+WORKDIR /src
+COPY scripts/build_css.py scripts/build_css.py
+COPY tailwind.config.js ./
+COPY app ./app
+RUN python scripts/build_css.py \
+    && test -s app/static/css/tailwind.css
+
+# ---------------------------------------------------------------------------
+# Stage 2 — the app.
+# ---------------------------------------------------------------------------
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -27,6 +46,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY . .
+
+# Prebuilt, content-hashed Tailwind stylesheet from the css stage
+# (gitignored locally; TAILWIND_MODE=cdn switches back to the CDN).
+COPY --from=css /src/app/static/css/tailwind.css app/static/css/tailwind.css
 
 # Create non-root user for security
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app

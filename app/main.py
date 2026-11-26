@@ -7,7 +7,6 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -256,8 +255,11 @@ def create_app() -> FastAPI:
     app.add_middleware(PrefetchGuardMiddleware)
     app.add_middleware(ResponseHeadersMiddleware)
 
-    # Mount static files
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    # Mount static files. Content-hashed URLs (asset_url(), ?v=<sha256[:12]>)
+    # get a one-year immutable Cache-Control; everything else revalidates.
+    from app.utils.static_assets import HashedStaticFiles
+
+    app.mount("/static", HashedStaticFiles(directory=str(STATIC_DIR)), name="static")
 
     # Register exception handlers
     exception_handlers = create_exception_handlers(templates)

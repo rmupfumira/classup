@@ -13,6 +13,9 @@
  * - **Static css/js/fonts** (/static/…): stale-while-revalidate. Looks in the
  *   runtime cache first (exact URL), then the precache (ignoring `?v=` so the
  *   versioned URLs in templates match the precached ones).
+ * - **Content-hashed static** (`?v=<12 hex>`, see asset_url()): exact URL
+ *   from the runtime cache, else network; the precache (ignoring `?v=`)
+ *   only when offline. Never serves an older build for a new hash.
  * - **Icons / images** under /static/img: cache-first, same lookup order.
  * - **API requests** (/api/…): network only, JSON error body when offline.
  * - **Everything else** (PDFs, CSV exports, downloads, …): not intercepted —
@@ -30,7 +33,7 @@
  * phones pick up the new worker and drop the old caches.
  */
 
-const CACHE_VERSION = 'v8';
+const CACHE_VERSION = 'v9';
 const PRECACHE = `classup-precache-${CACHE_VERSION}`;
 const RUNTIME = `classup-runtime-${CACHE_VERSION}`;
 const RUNTIME_PREFIX = 'classup-runtime-';
@@ -40,6 +43,12 @@ const OFFLINE_URL = '/offline';
 const PRECACHE_URLS = [
   OFFLINE_URL,
   '/static/css/app.css',
+  // Prebuilt Tailwind + self-hosted Inter, so the offline page is styled.
+  // (In TAILWIND_MODE=cdn the CSS file may not exist: a precache miss is
+  // logged and ignored.)
+  '/static/css/tailwind.css',
+  '/static/fonts/inter-latin-var.woff2',
+  '/static/fonts/inter-latin-ext-var.woff2',
   '/static/js/app.js',
   '/static/img/icons/icon-192.png',
   '/static/img/icons/icon-512.png',
@@ -149,7 +158,9 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (url.pathname.startsWith('/static/') && CACHEABLE_STATIC.test(url.pathname)) {
-    if (url.pathname.startsWith('/static/img/')) {
+    if (isContentHashed(url)) {
+      event.respondWith(hashedFirst(request));
+    } else if (url.pathname.startsWith('/static/img/')) {
       event.respondWith(cacheFirst(request));
     } else {
       event.respondWith(staleWhileRevalidate(request));
@@ -254,6 +265,30 @@ async function cacheFirst(request) {
     return response;
   } catch (err) {
     return new Response('', { status: 504 });
+  }
+}
+
+/**
+ * Content-hashed URL (`?v=<12 hex>` from asset_url()): the bytes at this URL
+ * never change, so an exact cached copy is always right. A new hash must
+ * NOT be answered from the precache (that would serve the previous build's
+ * CSS) unless the network is down.
+ */
+function isContentHashed(url) {
+  return /^[0-9a-f]{12}$/.test(url.searchParams.get('v') || '');
+}
+
+async function hashedFirst(request) {
+  const runtime = await caches.open(RUNTIME);
+  const hit = await runtime.match(request);
+  if (hit) return hit;
+  try {
+    const response = await fetch(request);
+    await putRuntime(request, response.clone());
+    return response;
+  } catch (err) {
+    const precache = await caches.open(PRECACHE);
+    return (await precache.match(request, { ignoreSearch: true })) || new Response('', { status: 504 });
   }
 }
 

@@ -22,7 +22,7 @@
 
 **Backend**: Python 3.12+, FastAPI 0.115+, SQLAlchemy 2.0+ (async), Alembic, Pydantic 2.0+, PyJWT + passlib[bcrypt], Jinja2, arq (Redis-backed tasks), aiosmtplib + resend (email), boto3 (R2), httpx (WhatsApp), pandas (CSV import)
 
-**Frontend**: Tailwind CSS 3.4+ (CDN), Vanilla ES2022+ JS, Heroicons (SVG), Chart.js 4+ (CDN), Flatpickr (CDN), Dropzone.js (CDN), Native WebSocket API
+**Frontend**: Tailwind CSS 3.4 (prebuilt with the standalone binary; CDN fallback), Vanilla ES2022+ JS, Heroicons (SVG), Chart.js 4+ (CDN), Flatpickr (CDN), Dropzone.js (CDN), Native WebSocket API
 
 **Infrastructure**: Railway (app + PostgreSQL 16 + Redis 7), Cloudflare R2 (files), SMTP or Resend (email, runtime-configurable), Meta Cloud API (WhatsApp)
 
@@ -71,7 +71,7 @@ tests/, scripts/, alembic/
 
 ## Configuration
 
-Settings via `pydantic-settings` from `.env`. Key vars: `APP_SECRET_KEY`, `APP_BASE_URL`, `DATABASE_URL` (asyncpg), `REDIS_URL`, `JWT_*`, `R2_*`, `WHATSAPP_*`, `DEFAULT_LANGUAGE=en`, `SUPPORTED_LANGUAGES=en,af`, `MAX_UPLOAD_SIZE_MB=10`, `INVITATION_CODE_EXPIRY_DAYS=7`.
+Settings via `pydantic-settings` from `.env`. Key vars: `APP_SECRET_KEY`, `APP_BASE_URL`, `DATABASE_URL` (asyncpg), `REDIS_URL`, `JWT_*`, `R2_*`, `WHATSAPP_*`, `DEFAULT_LANGUAGE=en`, `SUPPORTED_LANGUAGES=en,af`, `MAX_UPLOAD_SIZE_MB=10`, `INVITATION_CODE_EXPIRY_DAYS=7`, `TAILWIND_MODE=built|cdn` (default `built`; rollback switch for one release).
 
 Email provider config stored in `system_settings` DB table (not env vars), switchable via super admin UI.
 
@@ -302,7 +302,7 @@ Two entry paths — the admin picks one when adding a student.
 
 ## Frontend Architecture
 
-**Design**: Primary color `#7C3AED` (purple), Inter font, Tailwind CDN with custom config. `rounded-lg` cards, `rounded-md` buttons, `shadow-sm`/`shadow-md`.
+**Design**: Primary color `#7C3AED` (purple), Inter font (self-hosted, `app/static/fonts/`), Tailwind theme in `tailwind.config.js` (mirrored inline in base.html for CDN mode). `rounded-lg` cards, `rounded-md` buttons, `shadow-sm`/`shadow-md`.
 
 **Layout**: Sticky navbar (logo, search, class selector, notifications, avatar) + sidebar (desktop) + bottom tab nav (mobile, < md breakpoint). Main content area with toast container.
 
@@ -500,6 +500,8 @@ Every URL we drop into a WhatsApp template button or email hyperlink must surviv
 ## Recent architecture changes (since 2026-03-09)
 
 Kept as a running log — most-recent first.
+
+- **Prebuilt Tailwind (speed plan WP4)** — `python scripts/build_css.py` downloads the pinned Tailwind v3.4.17 standalone binary (SHA-256 checked, into gitignored `.tailwind/`) and builds `app/static/css/tailwind.css` (gitignored) from `tailwind.config.js` (content: templates, static JS, `app/**/*.py`). The Dockerfile runs the same script in a `css` build stage. `asset_url()` adds `?v=<sha256[:12]>`; only those URLs are served `Cache-Control: public, max-age=31536000, immutable`. `TAILWIND_MODE=cdn` — or a missing build, with a warning — falls back to the CDN. Class names must appear in full in source (no `bg-${color}-100`).
 
 - **Parent capture at student enrollment** (`StudentCreate.parents[]` + inline UI section in `students/create.html`) — admins now attach parent details (name, email, phone, primary flag, "send WhatsApp signup link" checkbox) as part of Add Student. Existing parents get linked + notified "new child added"; new parents get invited (email + optional WhatsApp signup nudge). Per-parent failures never roll back the student — response returns `{student, parent_results}`.
 - **Parent-notifier gate** — every parent-facing WhatsApp goes through `parent_notifier._can_notify_whatsapp` with 6 conditions; each fail path logs at INFO with the specific reason so operators can grep.

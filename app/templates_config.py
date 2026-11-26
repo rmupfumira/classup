@@ -6,6 +6,7 @@ from starlette.templating import Jinja2Templates
 
 from app.config import settings
 from app.services.i18n_service import get_i18n_service
+from app.utils.static_assets import asset_url, tailwind_built
 
 # Initialize templates
 templates = Jinja2Templates(
@@ -25,3 +26,5 @@ def t(key: str, lang: str = "en", **kwargs) -> str:
 templates.env.globals["settings"] = settings
 templates.env.globals["t"] = t
 templates.env.globals["app_name"] = settings.app_name
+templates.env.globals["asset_url"] = asset_url
+templates.env.globals["tailwind_built"] = tailwind_built
