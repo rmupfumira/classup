@@ -80,9 +80,13 @@ button:active {
     transform: scale(0.98);
 }
 
-/* Smooth transitions for interactive elements */
+/* Smooth transitions for interactive elements — named properties only
+   (never `all`: that also animated layout properties on every link and
+   button and made style changes more expensive). */
 a, button {
-    transition: all 0.15s ease-in-out;
+    transition-property: color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform;
+    transition-duration: 0.15s;
+    transition-timing-function: ease-in-out;
 }
 
 /* Card hover effect */
@@ -112,45 +116,183 @@ dialog[open]::backdrop { animation: backdrop-enter 0.2s ease-out; }
 @keyframes backdrop-enter { from { opacity: 0; } to { opacity: 1; } }
 
 /* =============================================================
-   Page loader — brand-mark overlay shown during same-origin
-   navigations and form submits (see static/js/loader.js).
-   The timing (150ms delay to show, 160ms fade) is tuned so fast
-   navigations never flash the overlay: anything that completes
-   in under ~300ms never shows one at all.
+   Navigation feel (speed plan WP3)
+   - thin top progress bar + pressed link   (static/js/loader.js)
+   - cross-document View Transitions        (@view-transition in base.html)
+   - zoom, touch-action, overscroll, standalone refresh button
    ============================================================= */
-.page-loader-overlay {
+
+/* ---- Progress bar (components/_page_loader.html) ---- */
+.cu-progress {
     position: fixed;
-    inset: 0;
+    top: env(safe-area-inset-top, 0px);
+    left: 0;
+    right: 0;
     z-index: 9999;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    /* Neutral wash (not a dark backdrop) so the loader blends
-       into the app shell rather than reading as a modal. The
-       navy navbar + sidebar stay faintly visible through it. */
-    background: rgba(248, 250, 252, 0.88);
+    height: 3px;
+    pointer-events: none;   /* never blocks the page */
     opacity: 0;
     visibility: hidden;
-    transition: opacity 0.16s ease-out, visibility 0.16s ease-out;
-    pointer-events: none;
+    transition: opacity 0.2s ease-out, visibility 0s linear 0.2s;
 }
-.page-loader-overlay.visible {
+.cu-progress.visible {
     opacity: 1;
     visibility: visible;
-    pointer-events: all;
+    transition: opacity 0.1s ease-out, visibility 0s;
 }
-.page-loader-arc {
-    transform-origin: 20px 20px;
-    animation: page-loader-arc-spin 1.2s linear infinite;
+.cu-progress-bar {
+    height: 100%;
+    width: 100%;
+    transform-origin: 0 50%;
+    transform: scaleX(0);
+    background: linear-gradient(90deg, #1B3A6B 0%, #3a5f96 60%, #C9962A 100%);
+    border-radius: 0 3px 3px 0;
+    box-shadow: 0 0 8px rgba(201, 150, 42, 0.45);
 }
-@keyframes page-loader-arc-spin { to { transform: rotate(360deg); } }
-/* Honour the system-wide reduced-motion preference — a static logo
-   is still a valid "something is loading" signal, and users who set
-   this flag have told the browser they do not want spinning motion. */
+/* Trickle: quick start, then crawl towards ~90% while the server works.
+   The next page replaces the whole document, so it never needs to "finish". */
+.cu-progress.visible .cu-progress-bar {
+    animation: cu-progress-trickle 8s cubic-bezier(0.08, 0.7, 0.2, 1) forwards;
+}
+@keyframes cu-progress-trickle {
+    0%   { transform: scaleX(0); }
+    10%  { transform: scaleX(0.35); }
+    100% { transform: scaleX(0.9); }
+}
+
+/* ---- Pressed state on the tapped link (set by loader.js at once) ---- */
+a.cu-link-pressed {
+    opacity: 0.6;
+    transition: opacity 0.06s ease-out;
+}
+
+/* ---- Cross-document View Transitions ----
+   @view-transition { navigation: auto } lives in base.html behind the
+   UI_SPECULATION_ENABLED flag and prefers-reduced-motion. These rules only
+   tune it: a short, subtle root fade, and fixed names for the header, the
+   mobile tab bar and the desktop sidebar so they swap in place instead of
+   fading (no flash).
+   Names must be unique per page. They go on the frosted pills
+   themselves, not their wrappers: a named element becomes a backdrop
+   root, which would stop a backdrop-filter inside it from blurring the
+   page. `body > header > .cu-shell > nav` is the header pill
+   (components/_navbar.html); .cu-tabbar-inner the mobile tab bar pill
+   (components/_mobile_nav.html; display:none on md+, so not captured);
+   #cu-sidebar .cu-sidebar-scroll the desktop sidebar column
+   (components/_sidebar.html; display:none below md). */
+::view-transition-old(root),
+::view-transition-new(root) {
+    animation-duration: 0.16s;
+    animation-timing-function: ease-out;
+}
+body > header > .cu-shell > nav { view-transition-name: cu-header; }
+.cu-tabbar-inner { view-transition-name: cu-tabbar; }
+#cu-sidebar .cu-sidebar-scroll { view-transition-name: cu-sidebar; }
+::view-transition-group(cu-header),
+::view-transition-group(cu-tabbar),
+::view-transition-group(cu-sidebar) {
+    animation-duration: 0s;
+}
+/* Swap in place: the new snapshot replaces the old one with no fade. */
+::view-transition-old(cu-header),
+::view-transition-old(cu-tabbar),
+::view-transition-old(cu-sidebar) {
+    display: none;
+}
+::view-transition-new(cu-header),
+::view-transition-new(cu-tabbar),
+::view-transition-new(cu-sidebar) {
+    animation: none;
+}
+/* If the new page had no such element yet, hold the old one on screen
+   instead of letting it blink out. */
+::view-transition-old(cu-header):only-child,
+::view-transition-old(cu-tabbar):only-child,
+::view-transition-old(cu-sidebar):only-child {
+    display: block;
+    animation: none;
+}
 @media (prefers-reduced-motion: reduce) {
-    .page-loader-arc { animation: none; }
+    ::view-transition-group(*),
+    ::view-transition-old(*),
+    ::view-transition-new(*) {
+        animation: none !important;
+    }
+    .cu-progress.visible .cu-progress-bar {
+        animation: none;
+        transform: scaleX(0.6);
+    }
 }
-/* Screen-reader-only text — standard a11y pattern. The overlay has
+
+/* ---- Zoom + touch ----
+   Pinch-zoom is enabled (viewport meta, _pwa_head.html). `manipulation`
+   keeps panning + pinch-zoom but drops double-tap-to-zoom, so taps fire
+   without the old 300ms wait. */
+html,
+a, button, input, select, textarea, label, summary,
+[role="button"], [onclick] {
+    touch-action: manipulation;
+}
+/* iOS zooms in on a focused field whose font is under 16px. Keep every
+   text-like field at 16px on phones / touch screens. !important because
+   Tailwind utility classes (text-sm, text-xs) would otherwise win. */
+@media (max-width: 767.98px), (pointer: coarse) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]),
+    select,
+    textarea {
+        font-size: 16px !important;
+    }
+}
+
+/* ---- Overscroll ----
+   The page itself keeps the browser default so pull-to-refresh works.
+   Inner scrollers contain their scroll so reaching their end doesn't
+   scroll (or refresh) the page behind them. */
+dialog,
+.cu-drawer,
+.cu-drawer-body,
+.cu-sidebar-scroll,
+#mobile-class-switcher,
+#notifications-sheet {
+    overscroll-behavior: contain;
+}
+
+/* ---- Refresh button for the installed app ----
+   Standalone display mode has no reload button and no pull-to-refresh.
+   Shown only there (display-mode media query, or body.is-standalone set
+   by pwa.js for iOS). Sits bottom-left, above the mobile tab bar; hidden
+   on pages with a sticky bottom action bar so it never covers Save. */
+.cu-refresh-btn {
+    display: none;
+    position: fixed;
+    left: max(1rem, env(safe-area-inset-left));
+    bottom: calc(var(--cu-tabbar-space) + 0.75rem);
+    z-index: 39;
+    width: 2.75rem;     /* 44px touch target */
+    height: 2.75rem;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 9999px;
+    color: #1B3A6B;
+    background: rgba(255, 255, 255, 0.92);
+    -webkit-backdrop-filter: blur(16px);
+    backdrop-filter: blur(16px);
+    box-shadow: 0 8px 24px -8px rgba(27, 58, 107, 0.25), inset 0 0 0 1px #dce4f0;
+    cursor: pointer;
+}
+.cu-refresh-btn:hover { background: #f0f4f9; }
+.cu-refresh-btn:focus-visible { outline: 2px solid #1B3A6B; outline-offset: 2px; }
+@media (min-width: 768px) {
+    .cu-refresh-btn { bottom: 1.5rem; left: auto; right: 1.5rem; }
+}
+@media (display-mode: standalone) {
+    .cu-refresh-btn { display: inline-flex; }
+}
+body.is-standalone .cu-refresh-btn { display: inline-flex; }
+body:has(.cu-above-tabbar) .cu-refresh-btn { display: none; }
+
+/* Screen-reader-only text — standard a11y pattern. The progress bar has
    role="status" aria-live="polite" so AT announces "Loading…" when
    it appears. */
 .sr-only {
@@ -166,7 +308,7 @@ dialog[open]::backdrop { animation: backdrop-enter 0.2s ease-out; }
 }
 
 /* Status button transition */
-.status-btn { transition: all 0.15s ease-out; }
+.status-btn { transition-property: color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform; transition-duration: 0.15s; transition-timing-function: ease-out; }
 
 /* Student row border transition */
 [data-student-id] { transition: border-color 0.2s ease; }
@@ -255,7 +397,9 @@ dialog[open]::backdrop { animation: backdrop-enter 0.2s ease-out; }
     font-size: 0.875rem;
     padding: 0.5rem 1rem;
     border-radius: 8px;
-    transition: all 0.15s ease;
+    transition-property: color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform;
+    transition-duration: 0.15s;
+    transition-timing-function: ease;
     cursor: pointer;
     gap: 0.5rem;
     border: 1px solid transparent;

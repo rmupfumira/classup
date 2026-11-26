@@ -208,9 +208,13 @@
             box-shadow: 0 0 0 3px rgba(27, 58, 107, 0.15);
         }
 
-        /* Smooth transitions */
+        /* Smooth transitions — named properties only. Transitioning
+           every property on each link/button also animated layout
+           properties (width, padding, top...) on every style change. */
         button, a {
-            transition: all 0.15s ease;
+            transition-property: color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform;
+            transition-duration: 0.15s;
+            transition-timing-function: ease;
         }
 
         /* Table row hover */
@@ -221,10 +225,12 @@
         /* ============================================================
            PWA / native-mobile polish
            ============================================================ */
-        html, body {
-            /* Disable bounce/overscroll on iOS standalone — feels more app-like */
-            overscroll-behavior-y: none;
-        }
+        /* Page-level overscroll is left at the browser default so
+           pull-to-refresh works in the browser. Inner scrollers (drawer,
+           sheets, dialogs, sidebar) use overscroll-behavior: contain in
+           app.css so their scroll doesn't chain into the page. The
+           installed app gets a refresh button instead
+           (.cu-refresh-btn). */
         /* Navy painted into the iOS notch / status-bar area so the navy
            navbar visually extends to the top of the screen. The navbar
            itself has padding-top:env(safe-area-inset-top), so it covers
@@ -255,12 +261,8 @@
             -moz-appearance: auto;
             appearance: auto;
         }
-        /* iOS bumps font-size on focus if input is < 16px — prevent that */
-        @supports (-webkit-touch-callout: none) {
-            input, textarea, select {
-                font-size: max(16px, 1em);
-            }
-        }
+        /* iOS zooms in on a focused field under 16px — app.css keeps
+           fields at >= 16px on phones (pinch-zoom is enabled). */
         /* ============================================================
            Safe-area handling for notched / home-indicator devices
            ============================================================ */
@@ -279,17 +281,45 @@
         /* iOS standalone uses a different env */
         body.is-standalone .hide-in-standalone { display: none !important; }
 
-        /* (Removed) main { overscroll-behavior-y: contain; } — no longer
-           needed now that <main> isn't its own scroll container; the html/body
-           overscroll-behavior above handles bounce prevention for the whole
-           page. Kept as a comment as a signpost for anyone tracing the
-           previous "can't scroll to bottom" bug. */
+        /* (Removed) main { overscroll-behavior-y: contain; } — <main> is
+           not its own scroll container (see the note at the top of this
+           file about the old "can't scroll to bottom" bug). */
 
         /* Native-feeling tap response on buttons + links */
         button:active, a:active { transform: scale(0.98); transition: transform 0.05s; }
     </style>
 
-    <link rel="stylesheet" href="{{ url_for('static', path='css/app.css') }}?v=13">
+    <link rel="stylesheet" href="{{ url_for('static', path='css/app.css') }}?v=14">
+
+    {# UI_SPECULATION_ENABLED gates both cross-page View Transitions and
+       prefetching (speed plan rollback switch).
+       TODO(python owner): add `ui_speculation_enabled: bool = True` to
+       app/config.py Settings (env UI_SPECULATION_ENABLED). Until then the
+       attribute is undefined on `settings` and this defaults to on. #}
+    {% if settings is defined and settings.ui_speculation_enabled is defined %}
+        {% set ui_speculation_enabled = settings.ui_speculation_enabled %}
+    {% else %}
+        {% set ui_speculation_enabled = true %}
+    {% endif %}
+    {% if ui_speculation_enabled %}
+    {# Cross-document View Transitions: a short fade between pages, with
+       the header and tab bar pinned (names + timing in app.css). Off for
+       people who ask for reduced motion. Browsers without support just
+       navigate as before. #}
+    <style>
+        @media (prefers-reduced-motion: no-preference) {
+            @view-transition { navigation: auto; }
+        }
+    </style>
+    {% if user %}
+    {# The mobile tab bar is included near the end of <body>; without this
+       the transition can capture the new page before the parser reaches
+       it, and the tab bar blinks out for a few frames. Holds the first
+       paint (old page stays on screen) until the tab bar's last control
+       is parsed. Chromium only; others ignore it. #}
+    <link rel="expect" href="#mobile-menu-toggle" blocking="render">
+    {% endif %}
+    {% endif %}
 
     {# Load app.js in <head> as a blocking script so window.ClassUp is
        always defined BEFORE any inline <script> inside {% block content %}
@@ -303,7 +333,7 @@
     {% block head %}{% endblock %}
 </head>
 <body class="cu-app-bg text-neutral-800 antialiased text-sm">
-    {# Global page loader — brand-mark overlay shown during same-origin
+    {# Global page loader — thin top progress bar shown during same-origin
        navigations. Rendered BEFORE the layout branches so auth, public
        and PWA installs all get it. Hidden by default; static/js/loader.js
        reveals it on link clicks and form submits. #}
@@ -343,6 +373,25 @@
            when this browser can't hand a file to the share sheet. Never
            offers a link: the person downloads the PDF and attaches it. #}
         {% include 'components/_pdf_share_dialog.html' %}
+
+        {# Refresh control for the installed app (display-mode: standalone),
+           which has no browser reload button or pull-to-refresh. Hidden in
+           a normal browser tab by app.css. #}
+        <button type="button" class="cu-refresh-btn" data-cu-refresh
+                aria-label="Refresh page" title="Refresh">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                 stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+                <path d="M21 3v6h-6"></path>
+            </svg>
+        </button>
+
+        {# Prefetch main-menu links on touch (prefetch only, never
+           prerender). Inert JSON; loader.js installs it when supported and
+           Data Saver is off. #}
+        {% if ui_speculation_enabled %}
+        {% include 'components/_speculation_rules.html' %}
+        {% endif %}
     {% else %}
         <!-- Unauthenticated Layout -->
         <main class="min-h-screen bg-neutral-50">
@@ -360,10 +409,10 @@
        (a) the SW push handler needs no help from this file but (b) the
        Notifications settings page uses ClassUpPush.* helpers. #}
     <script src="{{ url_for('static', path='js/push.js') }}?v=2" defer></script>
-    {# Global page loader — intercepts same-origin navigations to show
-       the brand-mark overlay. Loaded everywhere (auth + public) so
-       login submits and dashboard navigations both get it. #}
-    <script src="{{ url_for('static', path='js/loader.js') }}?v=1" defer></script>
+    {# Global page loader — progress bar + pressed link on same-origin
+       navigations, speculation rules, standalone refresh button. Loaded
+       everywhere (auth + public) so login submits get it too. #}
+    <script src="{{ url_for('static', path='js/loader.js') }}?v=2" defer></script>
     {# Global navbar search — depends on ClassUp.fetch, which the head-
        loaded app.js has already defined. Safe to defer-load. #}
     {% if user %}
