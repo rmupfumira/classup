@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     app_base_url: str = "http://localhost:8000"
     app_debug: bool = False
     app_log_level: str = "INFO"
+    # Page fade + prefetch-on-touch (speed plan rollback switch)
+    ui_speculation_enabled: bool = True
 
     @field_validator("app_env", mode="before")
     @classmethod

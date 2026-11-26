@@ -292,10 +292,7 @@
     <link rel="stylesheet" href="{{ url_for('static', path='css/app.css') }}?v=14">
 
     {# UI_SPECULATION_ENABLED gates both cross-page View Transitions and
-       prefetching (speed plan rollback switch).
-       TODO(python owner): add `ui_speculation_enabled: bool = True` to
-       app/config.py Settings (env UI_SPECULATION_ENABLED). Until then the
-       attribute is undefined on `settings` and this defaults to on. #}
+       prefetching (speed plan rollback switch, env UI_SPECULATION_ENABLED). #}
     {% if settings is defined and settings.ui_speculation_enabled is defined %}
         {% set ui_speculation_enabled = settings.ui_speculation_enabled %}
     {% else %}
@@ -403,12 +400,12 @@
     {# app.js is loaded in <head> (above) so ClassUp is defined before any
        content-block inline scripts run. pwa.js can be deferred — it doesn't
        need to be available during initial parse. #}
-    <script src="{{ url_for('static', path='js/pwa.js') }}?v=2" defer></script>
+    <script src="{{ url_for('static', path='js/pwa.js') }}?v=3" defer></script>
     {# push.js depends on ClassUp.fetch (defined in head-loaded app.js) so
        it can defer-load alongside pwa.js. Loaded everywhere because:
        (a) the SW push handler needs no help from this file but (b) the
        Notifications settings page uses ClassUpPush.* helpers. #}
-    <script src="{{ url_for('static', path='js/push.js') }}?v=2" defer></script>
+    <script src="{{ url_for('static', path='js/push.js') }}?v=3" defer></script>
     {# Global page loader — progress bar + pressed link on same-origin
        navigations, speculation rules, standalone refresh button. Loaded
        everywhere (auth + public) so login submits get it too. #}

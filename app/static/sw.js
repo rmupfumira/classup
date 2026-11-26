@@ -1,30 +1,44 @@
 /**
  * ClassUp Service Worker
  *
+ * PRIVACY RULE — this worker never stores pages (HTML navigations), PDFs, CSV
+ * exports or API responses. On a shared phone the next person must not be
+ * able to see the last person's data from Cache Storage. Only versioned
+ * static assets (css/js/fonts/images) and the offline fallback page are kept.
+ *
  * Strategies:
- * - **Pages, PDFs and everything else that can hold school or family data**:
- *   network only, never stored. Offline shows the offline page.
- * - **Static assets** (/static/css, /static/js): stale-while-revalidate.
- * - **Icons / images** under /static/img: cache-first.
- * - **API requests** (/api/*): network only.
+ * - **Navigation requests** (HTML pages): network only. Uses navigation
+ *   preload so the request starts while the worker boots. If the network
+ *   fails, the precached offline page is shown. Pages are never cached.
+ * - **Static css/js/fonts** (/static/…): stale-while-revalidate. Looks in the
+ *   runtime cache first (exact URL), then the precache (ignoring `?v=` so the
+ *   versioned URLs in templates match the precached ones).
+ * - **Icons / images** under /static/img: cache-first, same lookup order.
+ * - **API requests** (/api/…): network only, JSON error body when offline.
+ * - **Everything else** (PDFs, CSV exports, downloads, …): not intercepted —
+ *   the browser fetches it directly and nothing is stored.
  *
- * Nothing the server marks no-store or private is ever stored, and the
- * runtime cache is dropped on every sign-in and sign-out.
+ * Login / logout wipe the runtime cache (never the precache), so nothing
+ * picked up during one session survives into the next.
  *
- * Bump CACHE_VERSION below to force all clients to drop the old cache and
- * refetch — do this on every meaningful UI/static asset change.
+ * Updates: a new worker installs and then WAITS. It only takes over when the
+ * user taps "Reload" on the "New version available" toast (pwa.js posts
+ * SKIP_WAITING), or when every ClassUp tab has been closed. This way an
+ * update never reloads a page with a half-filled form.
+ *
+ * Bump CACHE_VERSION below on every meaningful UI/static asset change so
+ * phones pick up the new worker and drop the old caches.
  */
 
-const CACHE_VERSION = 'v7';
+const CACHE_VERSION = 'v8';
 const PRECACHE = `classup-precache-${CACHE_VERSION}`;
 const RUNTIME = `classup-runtime-${CACHE_VERSION}`;
+const RUNTIME_PREFIX = 'classup-runtime-';
+const OFFLINE_URL = '/offline';
 
-// Files we want immediately available offline. The login page is precached so
-// expired sessions show a meaningful page rather than a blank screen.
-const AUTH_PATHS = ['/login', '/logout', '/api/v1/auth/login', '/api/v1/auth/logout'];
-
+// Files we want immediately available offline.
 const PRECACHE_URLS = [
-  '/offline',
+  OFFLINE_URL,
   '/static/css/app.css',
   '/static/js/app.js',
   '/static/img/icons/icon-192.png',
@@ -33,37 +47,70 @@ const PRECACHE_URLS = [
   '/static/manifest.webmanifest',
 ];
 
+// Requests that start or end a session. Any request to one of these (any
+// method) wipes the runtime cache.
+const AUTH_BOUNDARY_PATHS = new Set([
+  '/login',
+  '/logout',
+  '/register',
+  '/api/v1/auth/login',
+  '/api/v1/auth/logout',
+  '/api/v1/auth/register',
+  '/api/v1/auth/trial-signup',
+]);
+
+// Only these static file types are ever stored. Anything else under /static
+// (a PDF, a CSV, …) passes straight through to the network.
+const CACHEABLE_STATIC = /\.(?:css|js|mjs|woff2?|ttf|otf|svg|png|jpe?g|gif|webp|avif|ico|webmanifest)$/i;
+
 // ============================================================================
-// Install — precache the shell
+// Install — precache the shell. No skipWaiting: the new worker waits until
+// the user asks for the update (see pwa.js).
 // ============================================================================
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(PRECACHE).then((cache) => {
-      // addAll is atomic — if any one fails, the install fails and we keep the
-      // old SW. Use individual adds with catch so a missing file doesn't block.
-      return Promise.all(
-        PRECACHE_URLS.map((url) =>
-          cache.add(url).catch((err) => {
-            console.warn('[SW] Precache miss:', url, err);
+    Promise.all([
+      caches.open(PRECACHE).then((cache) =>
+        // Individual adds with catch so one missing file doesn't fail the
+        // install. The offline page is fetched without cookies so it never
+        // carries anything user-specific.
+        Promise.all(
+          PRECACHE_URLS.map((url) => {
+            const req = url === OFFLINE_URL
+              ? new Request(url, { credentials: 'omit' })
+              : url;
+            return cache.add(req).catch((err) => {
+              console.warn('[SW] Precache miss:', url, err);
+            });
           })
         )
-      );
-    }).then(() => self.skipWaiting())
+      ),
+      // Older workers stored pages in their runtime cache. Drop those now,
+      // even before this worker activates.
+      clearRuntimeCaches({ keepCurrent: true }),
+    ])
   );
 });
 
 // ============================================================================
-// Activate — clean up old caches
+// Activate — clean up old caches, turn on navigation preload
 // ============================================================================
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(
         keys
           .filter((k) => k !== PRECACHE && k !== RUNTIME)
           .map((k) => caches.delete(k))
-      )
-    ).then(() => self.clients.claim())
+      );
+      if (self.registration.navigationPreload) {
+        try {
+          await self.registration.navigationPreload.enable();
+        } catch (err) { /* not supported — plain fetch is used */ }
+      }
+      await self.clients.claim();
+    })()
   );
 });
 
@@ -72,70 +119,111 @@ self.addEventListener('activate', (event) => {
 // ============================================================================
 self.addEventListener('fetch', (event) => {
   const { request } = event;
+  const url = new URL(request.url);
+  const sameOrigin = url.origin === self.location.origin;
 
-  // Signing in or out (any method): drop whatever the last person left.
-  if (AUTH_PATHS.includes(new URL(request.url).pathname)) {
-    event.waitUntil(caches.delete(RUNTIME));
+  // Session boundary — wipe the runtime cache (any method).
+  if (sameOrigin && AUTH_BOUNDARY_PATHS.has(url.pathname)) {
+    event.waitUntil(clearRuntimeCaches());
   }
 
-  // Only handle GETs — POST/PUT/DELETE always hit the network and never cache
+  // Only handle GETs — POST/PUT/DELETE always hit the network.
   if (request.method !== 'GET') return;
 
-  const url = new URL(request.url);
+  // Cross-origin (CDN, fonts, analytics…) — let the browser handle it.
+  if (!sameOrigin) return;
 
-  // Skip cross-origin requests (CDN, fonts, analytics, etc.) — let the browser
-  // handle them normally
-  if (url.origin !== self.location.origin) return;
+  // Server-Sent Events
+  if ((request.headers.get('accept') || '').includes('text/event-stream')) return;
 
-  // Skip Server-Sent Events / WebSocket upgrades
-  if (request.headers.get('accept')?.includes('text/event-stream')) return;
-
-  // Skip authenticated API requests entirely — never cache user data
+  // API — network only, never cached.
   if (url.pathname.startsWith('/api/')) {
     event.respondWith(networkOnlyWithJsonOffline(request));
     return;
   }
 
-  // Navigation (HTML pages)
-  if (request.mode === 'navigate' || (request.headers.get('accept') || '').includes('text/html')) {
-    event.respondWith(networkOnlyPage(request));
+  // Page loads — network only (with navigation preload), offline fallback.
+  if (request.mode === 'navigate') {
+    event.respondWith(navigationNetworkOnly(event));
     return;
   }
 
-  // Static images / icons → cache-first
-  if (url.pathname.startsWith('/static/img/')) {
-    event.respondWith(cacheFirst(request));
+  if (url.pathname.startsWith('/static/') && CACHEABLE_STATIC.test(url.pathname)) {
+    if (url.pathname.startsWith('/static/img/')) {
+      event.respondWith(cacheFirst(request));
+    } else {
+      event.respondWith(staleWhileRevalidate(request));
+    }
     return;
   }
 
-  // Other static assets (css, js) → stale-while-revalidate
-  if (url.pathname.startsWith('/static/')) {
-    event.respondWith(staleWhileRevalidate(request));
-    return;
-  }
-
-  // Anything else (PDFs, files, data): the browser handles it, uncached.
+  // Everything else (PDFs, CSV exports, downloads, HTML fragments…) is left
+  // to the browser so nothing is stored.
 });
+
+// ============================================================================
+// Cache helpers
+// ============================================================================
+
+/** Delete runtime caches. The precache is never touched here. */
+async function clearRuntimeCaches(opts) {
+  const keepCurrent = !!(opts && opts.keepCurrent);
+  const keys = await caches.keys();
+  await Promise.all(
+    keys
+      .filter((k) => k.startsWith(RUNTIME_PREFIX) && !(keepCurrent && k === RUNTIME))
+      .map((k) => caches.delete(k))
+  );
+}
+
+/**
+ * Look up a static asset: runtime cache (exact URL, so a new `?v=` gets the
+ * new file once fetched), then the precache ignoring the query string.
+ */
+async function lookupStatic(request) {
+  const runtime = await caches.open(RUNTIME);
+  const hit = await runtime.match(request);
+  if (hit) return hit;
+  const precache = await caches.open(PRECACHE);
+  return (await precache.match(request)) || (await precache.match(request, { ignoreSearch: true }));
+}
+
+function isStorable(response) {
+  if (!response || !response.ok || response.type !== 'basic') return false;
+  const type = (response.headers.get('content-type') || '').toLowerCase();
+  if (/no-store|private/i.test(response.headers.get('Cache-Control') || '')) return false;
+  // Belt and braces: never store HTML, JSON, PDF or CSV, whatever the URL.
+  return !/text\/html|application\/json|application\/pdf|text\/csv/.test(type);
+}
+
+async function putRuntime(request, response) {
+  if (!isStorable(response)) return;
+  try {
+    const cache = await caches.open(RUNTIME);
+    await cache.put(request, response);
+  } catch (err) { /* quota etc. — ignore */ }
+}
 
 // ============================================================================
 // Strategies
 // ============================================================================
 
-function mayStore(response) {
-  if (!response || !response.ok || response.type !== 'basic') return false;
-  return !/no-store|private/i.test(response.headers.get('Cache-Control') || '');
+async function offlineResponse() {
+  const offline = await caches.match(OFFLINE_URL, { cacheName: PRECACHE });
+  if (offline) return offline;
+  return new Response('Offline', {
+    status: 503,
+    headers: { 'Content-Type': 'text/plain' },
+  });
 }
 
-async function networkOnlyPage(request) {
+async function navigationNetworkOnly(event) {
   try {
-    return await fetch(request);
+    const preloaded = await event.preloadResponse;
+    if (preloaded) return preloaded;
+    return await fetch(event.request);
   } catch (err) {
-    const offline = await caches.match('/offline');
-    if (offline) return offline;
-    return new Response('Offline', {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain' },
-    });
+    return offlineResponse();
   }
 }
 
@@ -158,14 +246,11 @@ async function networkOnlyWithJsonOffline(request) {
 }
 
 async function cacheFirst(request) {
-  const cached = await caches.match(request);
+  const cached = await lookupStatic(request);
   if (cached) return cached;
   try {
     const response = await fetch(request);
-    if (mayStore(response)) {
-      const cache = await caches.open(RUNTIME);
-      cache.put(request, response.clone()).catch(() => {});
-    }
+    await putRuntime(request, response.clone());
     return response;
   } catch (err) {
     return new Response('', { status: 504 });
@@ -173,25 +258,29 @@ async function cacheFirst(request) {
 }
 
 async function staleWhileRevalidate(request) {
-  const cache = await caches.open(RUNTIME);
-  const cached = await cache.match(request);
+  const cached = await lookupStatic(request);
   const networkPromise = fetch(request)
-    .then((response) => {
-      if (mayStore(response)) {
-        cache.put(request, response.clone()).catch(() => {});
-      }
+    .then(async (response) => {
+      await putRuntime(request, response.clone());
       return response;
     })
     .catch(() => null);
-  return cached || (await networkPromise) || new Response('', { status: 504 });
+  if (cached) return cached;
+  return (await networkPromise) || new Response('', { status: 504 });
 }
 
 // ============================================================================
-// Messaging — let the page tell us to skip waiting (used by "new version" UI)
+// Messaging
+//   SKIP_WAITING   — the user tapped "Reload" on the update toast
+//   CLEAR_RUNTIME  — a page signalled a session boundary (login page shown)
 // ============================================================================
 self.addEventListener('message', (event) => {
-  if (event.data === 'SKIP_WAITING' || (event.data && event.data.type === 'SKIP_WAITING')) {
+  const data = event.data;
+  const type = typeof data === 'string' ? data : data && data.type;
+  if (type === 'SKIP_WAITING') {
     self.skipWaiting();
+  } else if (type === 'CLEAR_RUNTIME') {
+    event.waitUntil(clearRuntimeCaches());
   }
 });
 

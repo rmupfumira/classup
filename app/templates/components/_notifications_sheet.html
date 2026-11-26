@@ -229,8 +229,9 @@
 
         // VAPID — fetch + cache result for the lifetime of the sheet
         try {
-            const res = await ClassUp.fetch('/api/v1/push/public-key');
-            const ok = !!(res && res.data && res.data.configured);
+            const ok = window.ClassUpPush && ClassUpPush.getServerKey
+                ? (await ClassUpPush.getServerKey()).configured
+                : !!(await ClassUp.fetch('/api/v1/push/public-key'))?.data?.configured;
             set('diag-vapid', ok ? 'yes' : 'NO — admin must configure', ok);
         } catch (_) {
             set('diag-vapid', 'request failed', false);

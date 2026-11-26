@@ -8,7 +8,7 @@
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui", "browser"],
   "orientation": "portrait-primary",
-  "background_color": "#0C192C",
+  "background_color": "#f4f7fb",
   "theme_color": "#1B3A6B",
   "lang": "en",
   "dir": "ltr",
@@ -51,25 +51,67 @@
       "name": "Dashboard",
       "short_name": "Home",
       "url": "/dashboard",
-      "icons": [{"src": "/static/img/icons/icon-192.png", "sizes": "192x192", "type": "image/png"}]
+      "icons": [
+        {"src": "/static/img/icons/shortcut-home-96.png", "sizes": "96x96", "type": "image/png"},
+        {"src": "/static/img/icons/shortcut-home-192.png", "sizes": "192x192", "type": "image/png"}
+      ]
     },
     {
       "name": "Attendance",
       "short_name": "Attendance",
       "url": "/attendance",
-      "icons": [{"src": "/static/img/icons/icon-192.png", "sizes": "192x192", "type": "image/png"}]
+      "icons": [
+        {"src": "/static/img/icons/shortcut-attendance-96.png", "sizes": "96x96", "type": "image/png"},
+        {"src": "/static/img/icons/shortcut-attendance-192.png", "sizes": "192x192", "type": "image/png"}
+      ]
     },
     {
       "name": "Messages",
       "short_name": "Messages",
       "url": "/messages",
-      "icons": [{"src": "/static/img/icons/icon-192.png", "sizes": "192x192", "type": "image/png"}]
+      "icons": [
+        {"src": "/static/img/icons/shortcut-messages-96.png", "sizes": "96x96", "type": "image/png"},
+        {"src": "/static/img/icons/shortcut-messages-192.png", "sizes": "192x192", "type": "image/png"}
+      ]
     },
     {
       "name": "Reports",
       "short_name": "Reports",
       "url": "/reports",
-      "icons": [{"src": "/static/img/icons/icon-192.png", "sizes": "192x192", "type": "image/png"}]
+      "icons": [
+        {"src": "/static/img/icons/shortcut-reports-96.png", "sizes": "96x96", "type": "image/png"},
+        {"src": "/static/img/icons/shortcut-reports-192.png", "sizes": "192x192", "type": "image/png"}
+      ]
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/static/img/icons/screenshot-narrow-dashboard.png",
+      "sizes": "780x1688",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "School dashboard at a glance"
+    },
+    {
+      "src": "/static/img/icons/screenshot-narrow-attendance.png",
+      "sizes": "780x1688",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Take daily attendance in a few taps"
+    },
+    {
+      "src": "/static/img/icons/screenshot-wide-dashboard.png",
+      "sizes": "1280x800",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "School dashboard at a glance"
+    },
+    {
+      "src": "/static/img/icons/screenshot-wide-attendance.png",
+      "sizes": "1280x800",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Take daily attendance for every class"
     }
   ]
 }

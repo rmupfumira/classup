@@ -11,7 +11,9 @@
  *    `ClassUp.installApp()` so any UI element can trigger it
  * 4. Shows a one-time iOS install hint (since iOS Safari has no install API —
  *    only a manual "Add to Home Screen" via the Share menu)
- * 5. Notifies when a new SW version is waiting and offers a one-tap reload
+ * 5. Notifies when a new SW version is waiting and offers a one-tap reload.
+ *    The page only reloads when the user taps "Reload" — never on its own,
+ *    so a half-filled form is never lost to an update.
  */
 
 (function () {
@@ -32,11 +34,26 @@
   // ---------------------------------------------------------------------------
   // Service worker — register on load to avoid blocking first paint
   // ---------------------------------------------------------------------------
+  // Set only when the user taps "Reload" on the update toast. A new worker
+  // taking control for any other reason (first install, another tab) must
+  // never reload this page — it may hold a half-filled form.
+  let userRequestedUpdate = false;
+
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+    // The login page marks a session boundary: ask the worker to drop its
+    // runtime cache (it also does this itself when it sees the request).
+    if (location.pathname === '/login' && navigator.serviceWorker.controller) {
+      try { navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_RUNTIME' }); } catch (e) {}
+    }
+
     window.addEventListener('load', () => {
       navigator.serviceWorker
         .register('/sw.js', { scope: '/' })
         .then((reg) => {
+          // A worker may already be waiting from an earlier visit.
+          if (reg.waiting && navigator.serviceWorker.controller) {
+            showUpdateToast(reg);
+          }
           // Listen for updates
           reg.addEventListener('updatefound', () => {
             const newSW = reg.installing;
@@ -51,11 +68,11 @@
         })
         .catch((err) => console.warn('[PWA] SW registration failed:', err));
 
-      // When the active SW changes (after skipWaiting), reload to pick up
-      // the new shell. One-shot — guarded with a flag so we don't loop.
+      // Reload once the new worker has taken over — but only if the user
+      // asked for it. One-shot, guarded so we don't loop.
       let refreshing = false;
       navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (refreshing) return;
+        if (!userRequestedUpdate || refreshing) return;
         refreshing = true;
         window.location.reload();
       });
@@ -87,7 +104,9 @@
     document.body.appendChild(toast);
 
     document.getElementById('pwa-update-btn').onclick = () => {
+      userRequestedUpdate = true;
       const waiting = reg.waiting;
+      // The controllerchange listener reloads once the new worker is active.
       if (waiting) waiting.postMessage({ type: 'SKIP_WAITING' });
       else window.location.reload();
     };

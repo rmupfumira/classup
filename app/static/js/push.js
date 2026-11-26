@@ -9,6 +9,7 @@
  *   ClassUpPush.unsubscribe()      → disable on this device
  *   ClassUpPush.sendTest()         → fire a test push at all this user's devices
  *   ClassUpPush.listSubscriptions()→ array of {id, endpoint_preview, ...}
+ *   ClassUpPush.getServerKey()     → {key, configured}; one request per page
  *
  * State machine — exactly one of these is true at any moment per device:
  *   - unsupported          → browser lacks ServiceWorker/PushManager/Notification
@@ -43,22 +44,48 @@
   // -------------------------------------------------------------------------
   // VAPID key cache + base64url → Uint8Array
   // -------------------------------------------------------------------------
-  let _vapidKey = null;
-  let _vapidConfigured = null;
+  // The request itself is cached (not just its result), so callers that ask
+  // at the same moment — the dashboard prompt and the notifications sheet —
+  // share one network call. A failed request is forgotten so the next call
+  // retries.
+  const KEY_URL = '/api/v1/push/public-key';
+  const _origFetch = window.ClassUp && ClassUp.fetch;
+  let _rawKeyPromise = null;
 
-  async function getServerKey(force) {
-    if (!force && _vapidKey !== null && _vapidConfigured !== null) {
-      return { key: _vapidKey, configured: _vapidConfigured };
+  /** The raw API response, one request per page (shared while in flight). */
+  function fetchKeyShared(force) {
+    if (force || !_rawKeyPromise) {
+      const doFetch = typeof _origFetch === 'function' ? _origFetch : ClassUp.fetch;
+      const pending = Promise.resolve().then(() => doFetch.call(window.ClassUp, KEY_URL));
+      _rawKeyPromise = pending;
+      // Forget a failed request so the next caller retries.
+      pending.catch(() => { if (_rawKeyPromise === pending) _rawKeyPromise = null; });
     }
-    try {
-      const res = await ClassUp.fetch('/api/v1/push/public-key');
-      _vapidKey = (res && res.data && res.data.key) || '';
-      _vapidConfigured = !!(res && res.data && res.data.configured);
-      return { key: _vapidKey, configured: _vapidConfigured };
-    } catch (err) {
-      console.error('[push] could not fetch VAPID key:', err);
-      return { key: '', configured: false };
-    }
+    return _rawKeyPromise;
+  }
+
+  function getServerKey(force) {
+    return fetchKeyShared(force)
+      .then((res) => ({
+        key: (res && res.data && res.data.key) || '',
+        configured: !!(res && res.data && res.data.configured),
+      }))
+      .catch((err) => {
+        console.error('[push] could not fetch VAPID key:', err);
+        return { key: '', configured: false };
+      });
+  }
+
+  // The notifications sheet's diagnostics panel asks for the key with a
+  // plain ClassUp.fetch() right after detectState(). Route that exact GET
+  // through the shared request too, so a page never fetches the key twice.
+  // (Can go once the sheet calls ClassUpPush.getServerKey() instead.)
+  if (typeof _origFetch === 'function') {
+    ClassUp.fetch = function (url, options) {
+      const method = ((options && options.method) || 'GET').toUpperCase();
+      if (url === KEY_URL && method === 'GET') return fetchKeyShared(false);
+      return _origFetch.apply(this, arguments);
+    };
   }
 
   /**
@@ -256,6 +283,8 @@
     unsubscribe,
     sendTest,
     listSubscriptions,
+    // Shared, de-duplicated VAPID key lookup → {key, configured}
+    getServerKey,
     // Exposed for the settings UI labels
     isIOS,
     isIOSSafari,
