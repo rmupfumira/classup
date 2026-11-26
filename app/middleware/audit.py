@@ -136,7 +136,10 @@ class AuditMiddleware(BaseHTTPMiddleware):
     def _snapshot(
         self, request: Request, response: Response, path: str, method: str
     ) -> _AuditSnapshot:
-        tenant = getattr(request.state, "tenant", None)
+        try:
+            tenant_name = getattr(getattr(request.state, "tenant", None), "name", None)
+        except Exception:  # detached/expired row — look it up later instead
+            tenant_name = None
         return _AuditSnapshot(
             path=path,
             method=method,
@@ -147,7 +150,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
             ip=self._client_ip(request),
             user_agent=request.headers.get("user-agent"),
             query=str(request.url.query) if request.url.query else None,
-            tenant_name=getattr(tenant, "name", None),
+            tenant_name=tenant_name,
         )
 
     async def _record_safely(self, snap: _AuditSnapshot) -> None:
