@@ -687,6 +687,7 @@ async def _recent_report(
         )
         .order_by(DailyReport.finalized_at.desc())
         .limit(1)
+        .options(lazyload("*"))  # only the report's own columns are read
     )
     report = (await db.execute(stmt)).scalar_one_or_none()
     if report is None:
