@@ -81,7 +81,7 @@
             {# Plain-income fields (hidden in invoice mode) #}
             <div data-mode="plain">
                 <label class="block text-xs font-medium text-navy-700 mb-1">Bank account</label>
-                <select id="i-bank" class="cu-select">
+                <select id="i-bank" class="cu-select" onchange="showAmountCurrency()">
                     <option value="">—</option>
                 </select>
             </div>
@@ -136,8 +136,15 @@
 </dialog>
 
 <script>
-const CURRENCY_SYMBOL = {{ currency_symbol | tojson }};
-function fmt(n) { return CURRENCY_SYMBOL + ' ' + (Number(n) || 0).toLocaleString('en-ZA', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+const fmt = (n, code) => Acct.fmt(n, code);
+// Plain income is in the chosen bank's currency; an invoice payment is in
+// the fees currency.
+function showAmountCurrency() {
+    const invoiceMode = document.getElementById('i-invoice').required;
+    const bank = _banks.find(b => b.id === document.getElementById('i-bank').value);
+    document.getElementById('i-amount-ccy').textContent =
+        (!invoiceMode && bank && bank.currency) || Acct.HOME;
+}
 
 async function load() {
     const body = document.getElementById('tx-body');
@@ -169,13 +176,13 @@ async function load() {
                         <span class="font-semibold text-navy-800">${t.account_name || '—'}</span>
                         ${t.is_auto_linked ? '<span class="ml-1 cu-chip-navy">Billing</span>' : ''}
                     </span>
-                    <span class="sm:hidden whitespace-nowrap font-bold text-emerald-700">+${fmt(t.amount)}</span>
+                    <span class="sm:hidden whitespace-nowrap font-bold text-emerald-700">+${fmt(t.amount, t.currency)}</span>
                 </div>
             </td>
             <td data-label="Student" class="text-navy-600 ${t.student_name ? '' : 'cu-stack-hide'}">${t.student_name || '—'}</td>
             <td data-label="Description" class="text-navy-600 ${t.description || t.reference ? '' : 'cu-stack-hide'}"><div>${t.description || ''}${t.reference ? `<div class="text-xs text-navy-400">Ref: ${t.reference}</div>` : ''}</div></td>
             <td data-label="Bank" class="text-navy-600">${t.bank_account_name || '—'}</td>
-            <td data-label="Amount" style="text-align:right" class="cu-stack-hide whitespace-nowrap font-bold text-emerald-700">+${fmt(t.amount)}</td>
+            <td data-label="Amount" style="text-align:right" class="cu-stack-hide whitespace-nowrap font-bold text-emerald-700">+${fmt(t.amount, t.currency)}</td>
             <td class="${t.is_auto_linked ? 'cu-stack-hide' : 'cu-stack-actions'}" style="text-align:right">
                 ${t.is_auto_linked ? '<span class="text-xs text-navy-400">Auto</span>' : `<button onclick="deleteTx('${t.id}')" class="cu-btn-soft !py-1.5 !px-3 !text-xs !text-rose-700">Delete</button>`}
             </td>
@@ -258,6 +265,7 @@ function setMode(mode) {
     document.getElementById('i-bank').required = mode === 'plain';
     document.getElementById('i-student').required = mode === 'invoice';
     document.getElementById('i-invoice').required = mode === 'invoice';
+    showAmountCurrency();
 }
 
 async function onAccountChange() {

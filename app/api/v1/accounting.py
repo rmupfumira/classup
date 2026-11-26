@@ -89,8 +89,7 @@ class BankAccountIn(BaseModel):
     account_number: str | None = None
     branch_code: str | None = None
     account_type: str = Field("OPERATING")
-    # Optional — when omitted, the create endpoint falls back to the tenant's
-    # billing_currency setting (or ZAR as a final fallback).
+    # Optional: when omitted the bank takes the school's fees currency.
     currency: str | None = None
     opening_balance: Decimal = Field(default=Decimal("0"))
     opening_balance_date: date | None = None
@@ -340,15 +339,6 @@ async def list_banks(
 @require_role(Role.SCHOOL_ADMIN)
 async def create_bank(body: BankAccountIn, db: AsyncSession = Depends(get_db)):
     payload = body.model_dump()
-    # If the caller didn't supply a currency, default to the tenant's
-    # billing_currency so a school using USD doesn't get a ZAR-labelled bank.
-    if not payload.get("currency"):
-        from app.models import Tenant
-        tenant_id = get_tenant_id()
-        tenant = await db.get(Tenant, tenant_id) if tenant_id else None
-        payload["currency"] = (
-            (tenant.settings or {}).get("billing_currency", "USD") if tenant else "USD"
-        )
     b = await get_accounting_service().create_bank_account(db, **payload)
     await db.commit()
     return APIResponse(data=_bank_dict(b), message="Bank account created")
@@ -509,6 +499,10 @@ async def delete_transaction(tx_id: uuid.UUID, db: AsyncSession = Depends(get_db
 
 # ──────────────── Reports ────────────────
 
+def _floats(d: dict) -> dict:
+    return {k: float(v) if isinstance(v, Decimal) else v for k, v in d.items()}
+
+
 @router.get("/dashboard", response_model=APIResponse[dict])
 @require_role(Role.SCHOOL_ADMIN)
 async def dashboard_summary(db: AsyncSession = Depends(get_db)):
@@ -524,6 +518,7 @@ async def dashboard_summary(db: AsyncSession = Depends(get_db)):
             "expense_this_month": float(summary["expense_this_month"]),
             "net_this_month": float(summary["net_this_month"]),
             "cash_total": float(summary["cash_total"]),
+            "totals": [_floats(t) for t in summary["totals"]],
             "banks": [
                 {**b, "balance": float(b["balance"])} for b in summary["banks"]
             ],
@@ -547,6 +542,7 @@ async def profit_loss(
     pl["income_total"] = float(pl["income_total"])
     pl["expense_total"] = float(pl["expense_total"])
     pl["net_profit"] = float(pl["net_profit"])
+    pl["totals"] = [_floats(t) for t in pl["totals"]]
     return APIResponse(data=pl)
 
 
@@ -572,6 +568,7 @@ async def cash_position(
 ):
     cp = await get_accounting_service().cash_position(db, as_of=as_of)
     cp["total"] = float(cp["total"])
+    cp["totals"] = [_floats(t) for t in cp["totals"]]
     cp["banks"] = [{**b, "balance": float(b["balance"])} for b in cp["banks"]]
     return APIResponse(data=cp)
 
@@ -591,16 +588,19 @@ async def profit_loss_csv(
         raise HTTPException(status_code=400, detail="from_date must be ≤ to_date")
     pl = await get_accounting_service().profit_and_loss(db, from_date, to_date)
     rows: list[list] = [[f"Profit & Loss  {from_date.isoformat()} to {to_date.isoformat()}"], []]
-    rows.append(["Section", "Code", "Name", "Total"])
+    rows.append(["Section", "Code", "Name", "Currency", "Total"])
     for r in pl["income"]:
-        rows.append(["Income", r["code"], r["name"], str(r["total"])])
-    rows.append(["Income total", "", "", str(pl["income_total"])])
+        rows.append(["Income", r["code"], r["name"], r["currency"], str(r["total"])])
+    for t in pl["totals"]:
+        rows.append(["Income total", "", "", t["currency"], str(t["income_total"])])
     rows.append([])
     for r in pl["expense"]:
-        rows.append(["Expense", r["code"], r["name"], str(r["total"])])
-    rows.append(["Expense total", "", "", str(pl["expense_total"])])
+        rows.append(["Expense", r["code"], r["name"], r["currency"], str(r["total"])])
+    for t in pl["totals"]:
+        rows.append(["Expense total", "", "", t["currency"], str(t["expense_total"])])
     rows.append([])
-    rows.append(["Net profit / (loss)", "", "", str(pl["net_profit"])])
+    for t in pl["totals"]:
+        rows.append(["Net profit / (loss)", "", "", t["currency"], str(t["net_profit"])])
     return _csv_response(
         f"profit-loss_{from_date.isoformat()}_{to_date.isoformat()}.csv", rows
     )
@@ -616,13 +616,17 @@ async def expenses_by_category_csv(
     if from_date > to_date:
         raise HTTPException(status_code=400, detail="from_date must be ≤ to_date")
     rows_in = await get_accounting_service().expenses_by_category(db, from_date, to_date)
-    grand = sum((r["total"] for r in rows_in), Decimal("0"))
-    rows: list[list] = [[f"Expenses by category  {from_date.isoformat()} to {to_date.isoformat()}"], []]
-    rows.append(["Code", "Category", "Entries", "Total", "Share %"])
+    grand: dict[str, Decimal] = {}
     for r in rows_in:
-        share = (float(r["total"]) / float(grand) * 100.0) if grand > 0 else 0.0
-        rows.append([r["code"], r["name"], r["count"], str(r["total"]), f"{share:.2f}"])
-    rows.append(["", "Total", "", str(grand), ""])
+        grand[r["currency"]] = grand.get(r["currency"], Decimal("0")) + r["total"]
+    rows: list[list] = [[f"Expenses by category  {from_date.isoformat()} to {to_date.isoformat()}"], []]
+    rows.append(["Code", "Category", "Entries", "Currency", "Total", "Share %"])
+    for r in rows_in:
+        g = grand[r["currency"]]
+        share = (float(r["total"]) / float(g) * 100.0) if g > 0 else 0.0
+        rows.append([r["code"], r["name"], r["count"], r["currency"], str(r["total"]), f"{share:.2f}"])
+    for code, total in grand.items():
+        rows.append(["", "Total", "", code, str(total), ""])
     return _csv_response(
         f"expenses-by-category_{from_date.isoformat()}_{to_date.isoformat()}.csv", rows
     )
@@ -642,7 +646,8 @@ async def cash_position_csv(
             b["name"], b.get("bank_name") or "", b.get("account_type") or "",
             b.get("currency") or "", str(b["balance"]),
         ])
-    rows.append(["", "", "", "Total", str(cp["total"])])
+    for t in cp["totals"]:
+        rows.append(["", "", "Total", t["currency"], str(t["total"])])
     tag = cp["as_of"] if isinstance(cp["as_of"], str) else cp["as_of"].isoformat()
     return _csv_response(f"cash-position_{tag}.csv", rows)
 

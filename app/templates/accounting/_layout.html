@@ -29,6 +29,18 @@
     }
 </style>
 <script>
+// Money is always shown in its own currency. Amounts in different
+// currencies are never added together (there are no exchange rates).
+window.Acct = {
+    HOME: {{ currency_code | tojson }},
+    SYMBOLS: {{ currency_symbols | tojson }},
+    sym(code) { const c = code || this.HOME; return this.SYMBOLS[c] || c; },
+    num(n) { return (Number(n) || 0).toLocaleString('en-ZA', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); },
+    fmt(n, code) { return this.sym(code) + ' ' + this.num(n); },
+    codes(extra) {
+        return [...new Set([this.HOME, ...Object.keys(this.SYMBOLS), ...(extra ? [extra] : [])])].sort();
+    },
+};
 (() => {
     const nav = document.querySelector('[data-acct-nav]');
     const active = nav && nav.querySelector('[aria-current="page"]');

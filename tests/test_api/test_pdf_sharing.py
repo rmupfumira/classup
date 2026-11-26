@@ -952,7 +952,10 @@ class TestDocumentsLayout:
         assert html.count("min-h-[44px]") >= 5 and html.count("[overflow-wrap:anywhere]") == 2
 
 
-class TestAccountingUntouched:
-    def test_fees_currency_is_not_used_by_accounting(self):
-        for f in ("web/accounting.py", "api/v1/accounting.py", "services/accounting_service.py"):
-            assert "billing_currency_code" not in (ROOT / "app" / f).read_text(encoding="utf-8")
+class TestAccountingCurrencyLabels:
+    def test_accounting_pages_label_money_with_its_own_currency(self):
+        # Stored amounts carry their own currency (see test_accounting_currency);
+        # no page may relabel them with one school-wide symbol.
+        for page in ("dashboard", "banks", "expenses", "income", "reports"):
+            html = (ROOT / "app/templates/accounting" / f"{page}.html").read_text(encoding="utf-8")
+            assert "CURRENCY_SYMBOL" not in html and "Acct.fmt" in html

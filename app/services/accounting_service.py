@@ -14,8 +14,9 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import and_, desc, func, or_, select
+from sqlalchemy import and_, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.exceptions import NotFoundException, ValidationException
 from app.models import (
@@ -156,6 +157,7 @@ class AccountingService:
             db.add(BankAccount(
                 tenant_id=tenant_id,
                 name="Operating Account",
+                currency=await home_currency(db, tenant_id),
                 account_type=BankAccountType.OPERATING.value,
                 opening_balance=Decimal("0.00"),
                 is_default=True,
@@ -388,7 +390,7 @@ class AccountingService:
         account_number: str | None = None,
         branch_code: str | None = None,
         account_type: str = "OPERATING",
-        currency: str = "USD",
+        currency: str | None = None,
         opening_balance: Decimal = Decimal("0"),
         opening_balance_date: date | None = None,
         is_default: bool = False,
@@ -411,7 +413,7 @@ class AccountingService:
             account_number=account_number.strip() if account_number else None,
             branch_code=branch_code.strip() if branch_code else None,
             account_type=account_type.upper(),
-            currency=(currency or "USD").strip().upper()[:3],
+            currency=(currency or await home_currency(db, tenant_id)).strip().upper()[:3],
             opening_balance=opening_balance or Decimal("0"),
             opening_balance_date=opening_balance_date,
             is_default=is_default,
@@ -448,12 +450,49 @@ class AccountingService:
                 raise ValidationException([{"field": "account_type", "message": "Invalid"}])
             if k == "currency":
                 v = (v or "USD").strip().upper()[:3]
+                if v != bank.currency:
+                    await self._check_currency_change(db, bank, v)
             elif k == "account_type":
                 v = v.upper()
             setattr(bank, k, v)
+        # A transaction is always in its bank's currency, so correcting the
+        # bank's currency corrects every amount recorded against it.
+        await db.execute(
+            update(AccountingTransaction)
+            .where(AccountingTransaction.bank_account_id == bank.id,
+                   AccountingTransaction.currency != bank.currency)
+            .values(currency=bank.currency)
+        )
         await db.flush()
         await db.refresh(bank)
         return bank
+
+    async def _check_currency_change(
+        self, db: AsyncSession, bank: BankAccount, new_currency: str
+    ) -> None:
+        """Refuse a currency change that would leave a transfer between two
+        banks in different currencies (there are no exchange rates)."""
+        other = aliased(BankAccount)
+        clash = await db.execute(
+            select(func.count(AccountingTransaction.id))
+            .join(other, or_(
+                and_(AccountingTransaction.bank_account_id == bank.id,
+                     other.id == AccountingTransaction.transfer_to_bank_account_id),
+                and_(AccountingTransaction.transfer_to_bank_account_id == bank.id,
+                     other.id == AccountingTransaction.bank_account_id),
+            ))
+            .where(
+                AccountingTransaction.type == TransactionType.TRANSFER.value,
+                AccountingTransaction.deleted_at.is_(None),
+                other.currency != new_currency,
+            )
+        )
+        if clash.scalar():
+            raise ValidationException([{
+                "field": "currency",
+                "message": "This account has transfers with an account in another currency. "
+                           "Remove those transfers before changing its currency.",
+            }])
 
     async def delete_bank_account(
         self, db: AsyncSession, bank_id: uuid.UUID
@@ -729,7 +768,7 @@ class AccountingService:
             raise ValidationException([
                 {"field": "account_id", "message": "Selected account must be an Expense account"}
             ])
-        await self.get_bank_account(db, bank_account_id)
+        bank = await self.get_bank_account(db, bank_account_id)
 
         tenant_id = get_tenant_id()
         tx = AccountingTransaction(
@@ -737,6 +776,7 @@ class AccountingService:
             date=date_,
             type=TransactionType.EXPENSE.value,
             amount=amount,
+            currency=bank.currency,
             account_id=account_id,
             bank_account_id=bank_account_id,
             vendor_id=vendor_id,
@@ -785,7 +825,7 @@ class AccountingService:
                     "Record a payment against the student's invoice instead."
                 ),
             }])
-        await self.get_bank_account(db, bank_account_id)
+        bank = await self.get_bank_account(db, bank_account_id)
 
         tenant_id = get_tenant_id()
         tx = AccountingTransaction(
@@ -793,6 +833,7 @@ class AccountingService:
             date=date_,
             type=TransactionType.INCOME.value,
             amount=amount,
+            currency=bank.currency,
             account_id=account_id,
             bank_account_id=bank_account_id,
             student_id=student_id,
@@ -824,8 +865,14 @@ class AccountingService:
             raise ValidationException([
                 {"field": "to_bank_id", "message": "Source and destination must differ"}
             ])
-        await self.get_bank_account(db, from_bank_id)
-        await self.get_bank_account(db, to_bank_id)
+        source = await self.get_bank_account(db, from_bank_id)
+        target = await self.get_bank_account(db, to_bank_id)
+        if source.currency != target.currency:
+            raise ValidationException([{
+                "field": "to_bank_id",
+                "message": f"Transfers must be between accounts in the same currency "
+                           f"({source.currency} and {target.currency} differ).",
+            }])
 
         tenant_id = get_tenant_id()
         tx = AccountingTransaction(
@@ -833,6 +880,7 @@ class AccountingService:
             date=date_,
             type=TransactionType.TRANSFER.value,
             amount=amount,
+            currency=source.currency,
             bank_account_id=from_bank_id,
             transfer_to_bank_account_id=to_bank_id,
             description=description,
@@ -864,6 +912,16 @@ class AccountingService:
         }
         for k, v in fields.items():
             if k in editable and v is not None:
+                if k == "bank_account_id":
+                    bank = await self.get_bank_account(db, v)
+                    if tx.type == TransactionType.TRANSFER.value and tx.transfer_to_bank_account_id:
+                        target = await self.get_bank_account(db, tx.transfer_to_bank_account_id)
+                        if target.currency != bank.currency:
+                            raise ValidationException([{
+                                "field": "bank_account_id",
+                                "message": "Transfers must be between accounts in the same currency.",
+                            }])
+                    tx.currency = bank.currency
                 setattr(tx, k, v)
         await db.flush()
         await db.refresh(tx)
@@ -934,8 +992,27 @@ class AccountingService:
                 )
                 return None
 
-        # Pick the default bank account, or any active one
+        # Fees are in the school's fees currency: prefer the default bank if it
+        # holds that currency, else any active bank that does. Only fall back
+        # to a default bank in another currency (flagged in the log).
+        fees_currency = await home_currency(db, tenant_id)
         bank = await self.get_default_bank_account(db)
+        if bank and bank.currency != fees_currency:
+            match = (await db.execute(
+                select(BankAccount).where(
+                    BankAccount.tenant_id == tenant_id,
+                    BankAccount.deleted_at.is_(None),
+                    BankAccount.is_active.is_(True),
+                    BankAccount.currency == fees_currency,
+                ).order_by(BankAccount.created_at).limit(1)
+            )).scalar_one_or_none()
+            if match:
+                bank = match
+            else:
+                logger.warning(
+                    f"Payment {billing_payment.id}: no {fees_currency} bank account for "
+                    f"tenant {tenant_id}; recording in {bank.name} ({bank.currency})"
+                )
         if not bank:
             logger.warning(
                 f"Payment {billing_payment.id} not linked: no default bank account "
@@ -952,6 +1029,7 @@ class AccountingService:
             date=billing_payment.payment_date,
             type=TransactionType.INCOME.value,
             amount=amount,
+            currency=bank.currency,
             account_id=income_acct.id,
             bank_account_id=bank.id,
             student_id=student_id,
@@ -984,15 +1062,12 @@ class AccountingService:
     ) -> dict[str, Any]:
         """Aggregate income vs expenses for the date range.
 
-        Returns:
-            {
-                "from_date": ..., "to_date": ...,
-                "income": [{account_id, code, name, total}, ...],
-                "expense": [{account_id, code, name, total}, ...],
-                "income_total": Decimal,
-                "expense_total": Decimal,
-                "net_profit": Decimal,
-            }
+        Amounts in different currencies are never added together. Each
+        account row carries its ``currency``; ``totals`` has one entry per
+        currency, home currency first. The flat ``income_total`` /
+        ``expense_total`` / ``net_profit`` / ``currency`` describe the home
+        currency (the school's fees currency), so single-currency schools
+        see no change.
         """
         tenant_id = get_tenant_id()
 
@@ -1002,6 +1077,7 @@ class AccountingService:
                     ChartAccount.id,
                     ChartAccount.code,
                     ChartAccount.name,
+                    AccountingTransaction.currency,
                     func.coalesce(func.sum(AccountingTransaction.amount), 0).label("total"),
                 )
                 .join(
@@ -1015,8 +1091,9 @@ class AccountingService:
                     AccountingTransaction.date >= from_date,
                     AccountingTransaction.date <= to_date,
                 )
-                .group_by(ChartAccount.id, ChartAccount.code, ChartAccount.name)
-                .order_by(ChartAccount.code)
+                .group_by(ChartAccount.id, ChartAccount.code, ChartAccount.name,
+                          AccountingTransaction.currency)
+                .order_by(ChartAccount.code, AccountingTransaction.currency)
             )
             rows = (await db.execute(stmt)).all()
             return [
@@ -1024,6 +1101,7 @@ class AccountingService:
                     "account_id": str(r.id),
                     "code": r.code,
                     "name": r.name,
+                    "currency": r.currency,
                     "total": Decimal(str(r.total or 0)),
                 }
                 for r in rows
@@ -1031,18 +1109,29 @@ class AccountingService:
 
         income = await _aggregate(TransactionType.INCOME.value)
         expense = await _aggregate(TransactionType.EXPENSE.value)
+        home = await home_currency(db, tenant_id)
 
-        income_total = sum((r["total"] for r in income), Decimal("0"))
-        expense_total = sum((r["total"] for r in expense), Decimal("0"))
-
+        zero = Decimal("0")
+        by: dict[str, dict[str, Decimal]] = {home: {"income_total": zero, "expense_total": zero}}
+        for key, rows in (("income_total", income), ("expense_total", expense)):
+            for r in rows:
+                line = by.setdefault(r["currency"], {"income_total": zero, "expense_total": zero})
+                line[key] += r["total"]
+        totals = [
+            {"currency": c, **t, "net_profit": t["income_total"] - t["expense_total"]}
+            for c, t in sorted(by.items(), key=lambda kv: (kv[0] != home, kv[0]))
+        ]
+        main = totals[0]
         return {
             "from_date": from_date.isoformat(),
             "to_date": to_date.isoformat(),
+            "currency": home,
             "income": income,
             "expense": expense,
-            "income_total": income_total,
-            "expense_total": expense_total,
-            "net_profit": income_total - expense_total,
+            "income_total": main["income_total"],
+            "expense_total": main["expense_total"],
+            "net_profit": main["net_profit"],
+            "totals": totals,
         }
 
     async def expenses_by_category(
@@ -1051,13 +1140,14 @@ class AccountingService:
         from_date: date,
         to_date: date,
     ) -> list[dict[str, Any]]:
-        """Sum of expenses per category, sorted by total descending."""
+        """Sum of expenses per category and currency, largest first."""
         tenant_id = get_tenant_id()
         stmt = (
             select(
                 ChartAccount.id,
                 ChartAccount.code,
                 ChartAccount.name,
+                AccountingTransaction.currency,
                 func.coalesce(func.sum(AccountingTransaction.amount), 0).label("total"),
                 func.count(AccountingTransaction.id).label("count"),
             )
@@ -1072,8 +1162,9 @@ class AccountingService:
                 AccountingTransaction.date >= from_date,
                 AccountingTransaction.date <= to_date,
             )
-            .group_by(ChartAccount.id, ChartAccount.code, ChartAccount.name)
-            .order_by(desc("total"))
+            .group_by(ChartAccount.id, ChartAccount.code, ChartAccount.name,
+                      AccountingTransaction.currency)
+            .order_by(AccountingTransaction.currency, desc("total"))
         )
         rows = (await db.execute(stmt)).all()
         return [
@@ -1081,6 +1172,7 @@ class AccountingService:
                 "account_id": str(r.id),
                 "code": r.code,
                 "name": r.name,
+                "currency": r.currency,
                 "total": Decimal(str(r.total or 0)),
                 "count": int(r.count or 0),
             }
@@ -1088,14 +1180,16 @@ class AccountingService:
         ]
 
     async def cash_position(self, db: AsyncSession, as_of: date | None = None) -> dict:
-        """Cash on hand across all bank accounts."""
+        """Cash on hand across all bank accounts, totalled per currency.
+        ``total`` / ``currency`` are the home-currency total."""
         as_of = as_of or date.today()
         banks = await self.list_bank_accounts(db, active_only=False)
+        home = await home_currency(db, get_tenant_id())
         items = []
-        total = Decimal("0")
+        by: dict[str, Decimal] = {home: Decimal("0")}
         for b in banks:
             bal = await self.get_bank_balance(db, b.id, as_of=as_of)
-            total += bal
+            by[b.currency] = by.get(b.currency, Decimal("0")) + bal
             items.append({
                 "bank_account_id": str(b.id),
                 "name": b.name,
@@ -1106,11 +1200,15 @@ class AccountingService:
                 "is_active": b.is_active,
                 "balance": bal,
             })
-        return {"as_of": as_of.isoformat(), "total": total, "banks": items}
+        totals = [{"currency": c, "total": t}
+                  for c, t in sorted(by.items(), key=lambda kv: (kv[0] != home, kv[0]))]
+        return {"as_of": as_of.isoformat(), "currency": home, "total": by[home],
+                "totals": totals, "banks": items}
 
     async def dashboard_summary(self, db: AsyncSession) -> dict:
         """A small summary for the accounting landing page: this-month income
-        & expense, cash position, and counts.
+        & expense and cash position. Per-currency figures are in ``totals``
+        (home currency first); the flat fields are the home currency.
         """
         today = date.today()
         first = today.replace(day=1)
@@ -1123,16 +1221,37 @@ class AccountingService:
 
         pl = await self.profit_and_loss(db, first, month_end)
         cash = await self.cash_position(db, today)
+        cash_by = {c["currency"]: c["total"] for c in cash["totals"]}
+        pl_by = {t["currency"]: t for t in pl["totals"]}
+        currencies = list(pl_by) + [c for c in cash_by if c not in pl_by]
+        zero = Decimal("0")
+        totals = [{
+            "currency": c,
+            "income_this_month": pl_by.get(c, {}).get("income_total", zero),
+            "expense_this_month": pl_by.get(c, {}).get("expense_total", zero),
+            "net_this_month": pl_by.get(c, {}).get("net_profit", zero),
+            "cash_total": cash_by.get(c, zero),
+        } for c in currencies]
         return {
             "month_label": today.strftime("%B %Y"),
             "from_date": first.isoformat(),
             "to_date": month_end.isoformat(),
+            "currency": pl["currency"],
             "income_this_month": pl["income_total"],
             "expense_this_month": pl["expense_total"],
             "net_this_month": pl["net_profit"],
             "cash_total": cash["total"],
+            "totals": totals,
             "banks": cash["banks"],
         }
+
+
+async def home_currency(db: AsyncSession, tenant_id) -> str:
+    """The school's main currency: the same answer the fees screens use."""
+    from app.models import Tenant
+    from app.services.jurisdiction_service import billing_currency_code
+    tenant = await db.get(Tenant, tenant_id) if tenant_id else None
+    return await billing_currency_code(db, tenant)
 
 
 _accounting_service: AccountingService | None = None

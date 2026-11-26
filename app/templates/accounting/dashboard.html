@@ -67,22 +67,27 @@
 </div>
 
 <script>
-const CURRENCY_SYMBOL = {{ currency_symbol | tojson }};
-function fmt(n) { return CURRENCY_SYMBOL + ' ' + (Number(n) || 0).toLocaleString('en-ZA', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+const fmt = (n, code) => Acct.fmt(n, code);
 
 // Tile value: small currency unit + a number that never wraps mid-figure.
-function setTile(id, n) {
+// Other currencies (never added in) go on their own smaller lines below.
+function setTile(id, n, others) {
     const el = document.getElementById(id);
     if (!el) return;
-    const num = (Number(n) || 0).toLocaleString('en-ZA', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     el.innerHTML = '';
     const unit = document.createElement('span');
     unit.className = 'cu-stat-unit';
-    unit.textContent = CURRENCY_SYMBOL;
+    unit.textContent = Acct.sym();
     const val = document.createElement('span');
     val.className = 'whitespace-nowrap';
-    val.textContent = num;
+    val.textContent = Acct.num(n);
     el.append(unit, val);
+    for (const [code, amount] of others || []) {
+        const line = document.createElement('span');
+        line.className = 'block text-sm font-semibold whitespace-nowrap';
+        line.textContent = Acct.fmt(amount, code);
+        el.append(line);
+    }
 }
 
 function setCardsError() {
@@ -108,10 +113,12 @@ async function load() {
             return;
         }
 
-        setTile('card-income', d.income_this_month);
-        setTile('card-expense', d.expense_this_month);
-        setTile('card-net', d.net_this_month);
-        setTile('card-cash', d.cash_total);
+        const extra = (d.totals || []).filter(t => t.currency !== Acct.HOME);
+        const others = (key) => extra.filter(t => t[key]).map(t => [t.currency, t[key]]);
+        setTile('card-income', d.income_this_month, others('income_this_month'));
+        setTile('card-expense', d.expense_this_month, others('expense_this_month'));
+        setTile('card-net', d.net_this_month, others('net_this_month'));
+        setTile('card-cash', d.cash_total, others('cash_total'));
 
         if (!d.banks || !d.banks.length) {
             body.innerHTML = '<p class="text-center text-navy-400 py-6 text-sm">No bank accounts yet. <a href="/accounting/banks" class="text-navy-600 hover:text-navy-800 font-semibold">Add one →</a></p>';
@@ -123,7 +130,7 @@ async function load() {
                     <p class="text-sm font-semibold text-navy-800">${b.name}${b.is_default ? ' <span class="ml-1 cu-chip-gold">Default</span>' : ''}</p>
                     <p class="text-xs text-navy-500">${b.bank_name || '—'} · ${b.account_type}</p>
                 </div>
-                <p class="text-sm font-bold whitespace-nowrap ${b.balance >= 0 ? 'text-navy-800' : 'text-rose-700'}">${fmt(b.balance)}</p>
+                <p class="text-sm font-bold whitespace-nowrap ${b.balance >= 0 ? 'text-navy-800' : 'text-rose-700'}">${fmt(b.balance, b.currency)}</p>
             </div>
         `).join('');
     } catch (err) {

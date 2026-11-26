@@ -35,44 +35,17 @@ def _require_school_admin(user: User | None) -> None:
         raise ForbiddenException("Access denied")
 
 
-# ISO 4217 → display symbol. Anything not in this map falls back to the
-# code itself (e.g. "CHF 1,234.56") which is the safe default.
-_CURRENCY_SYMBOLS = {
-    "ZAR": "R",
-    "USD": "$",
-    "GBP": "£",
-    "EUR": "€",
-    "KES": "KSh",
-    "NGN": "₦",
-    "GHS": "GH₵",
-    "BWP": "P",
-    "ZMW": "K",
-    "MWK": "MK",
-    "NAD": "N$",
-    "AUD": "A$",
-    "CAD": "C$",
-    "INR": "₹",
-    "JPY": "¥",
-    "CNY": "¥",
-}
-
-
-def _currency_symbol(code: str) -> str:
-    return _CURRENCY_SYMBOLS.get((code or "USD").upper(), code or "USD")
-
-
 async def _tenant_currency(db: AsyncSession) -> tuple[str, str]:
-    """Return (currency_code, currency_symbol) for the current tenant. Falls
-    back to USD/$ so the page never blanks if settings haven't been touched."""
-    from app.models import Tenant
-    tenant_id = get_tenant_id_or_none()
-    if not tenant_id:
-        return ("USD", "$")
-    tenant = await db.get(Tenant, tenant_id)
-    if not tenant:
-        return ("USD", "$")
-    code = (tenant.settings or {}).get("billing_currency", "USD")
-    return (code, _currency_symbol(code))
+    """(code, symbol) of the school's home currency: the fees currency."""
+    from app.services.accounting_service import home_currency
+    from app.services.jurisdiction_service import CURRENCY_SYMBOLS
+    code = await home_currency(db, get_tenant_id_or_none())
+    return (code, CURRENCY_SYMBOLS.get(code, code))
+
+
+def _symbols() -> dict[str, str]:
+    from app.services.jurisdiction_service import CURRENCY_SYMBOLS
+    return {k: v for k, v in CURRENCY_SYMBOLS.items() if len(k) == 3}
 
 
 def _ctx(request: Request, user: User, *, currency: tuple[str, str], **extra) -> dict:
@@ -83,6 +56,7 @@ def _ctx(request: Request, user: User, *, currency: tuple[str, str], **extra) ->
         "permissions": PermissionChecker(user.role),
         "currency_code": currency[0],
         "currency_symbol": currency[1],
+        "currency_symbols": _symbols(),
         **extra,
     }
 

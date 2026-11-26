@@ -85,8 +85,9 @@
 </style>
 
 <script>
-const CURRENCY_SYMBOL = {{ currency_symbol | tojson }};
-function fmt(n) { return CURRENCY_SYMBOL + ' ' + (Number(n) || 0).toLocaleString('en-ZA', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+const fmt = (n, code) => Acct.fmt(n, code);
+// One figure per currency, stacked. Currencies are never added together.
+const fmtEach = (lines, key) => lines.map(t => `<div>${fmt(t[key], t.currency)}</div>`).join('');
 function isoDate(d) { return d.toISOString().slice(0, 10); }
 
 const REPORT_META = {
@@ -139,8 +140,9 @@ async function loadPL(from, to) {
         <tr style="border-top: 1px solid #f4f7fb;">
             <td style="padding: 0.75rem; font-family: ui-monospace, monospace; font-size: 0.75rem; color: #3a5f96; width: 4rem;">${r.code}</td>
             <td style="padding: 0.75rem;" class="text-navy-800">${r.name}</td>
-            <td style="padding: 0.75rem; text-align: right;" class="whitespace-nowrap font-semibold text-navy-800">${fmt(r.total)}</td>
+            <td style="padding: 0.75rem; text-align: right;" class="whitespace-nowrap font-semibold text-navy-800">${fmt(r.total, r.currency)}</td>
         </tr>`;
+    const totals = (d.totals || []).filter(t => t.currency === Acct.HOME || t.income_total || t.expense_total);
     const incRows = d.income.length ? d.income.map(rowHtml).join('') :
         '<tr><td colspan="3" style="padding: 1rem; text-align: center;" class="text-navy-400 text-sm">No income in range.</td></tr>';
     const expRows = d.expense.length ? d.expense.map(rowHtml).join('') :
@@ -154,7 +156,7 @@ async function loadPL(from, to) {
                     <tfoot>
                         <tr style="border-top: 2px solid #c2d2e7; background: #ecfdf5;">
                             <td colspan="2" style="padding: 0.75rem;" class="font-bold text-navy-800">Total income</td>
-                            <td style="padding: 0.75rem; text-align: right;" class="whitespace-nowrap font-bold text-emerald-700">${fmt(d.income_total)}</td>
+                            <td style="padding: 0.75rem; text-align: right;" class="whitespace-nowrap font-bold text-emerald-700">${fmtEach(totals, 'income_total')}</td>
                         </tr>
                     </tfoot>
                 </table></div>
@@ -166,7 +168,7 @@ async function loadPL(from, to) {
                     <tfoot>
                         <tr style="border-top: 2px solid #c2d2e7; background: #fdf9ec;">
                             <td colspan="2" style="padding: 0.75rem;" class="font-bold text-navy-800">Total expenses</td>
-                            <td style="padding: 0.75rem; text-align: right;" class="whitespace-nowrap font-bold text-gold-700">${fmt(d.expense_total)}</td>
+                            <td style="padding: 0.75rem; text-align: right;" class="whitespace-nowrap font-bold text-gold-700">${fmtEach(totals, 'expense_total')}</td>
                         </tr>
                     </tfoot>
                 </table></div>
@@ -174,7 +176,7 @@ async function loadPL(from, to) {
         </div>
         <div class="mt-4 pt-4 border-t border-navy-100 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <p class="text-sm font-bold text-navy-800">Net profit / (loss)</p>
-            <p class="text-xl font-extrabold whitespace-nowrap ${d.net_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}">${fmt(d.net_profit)}</p>
+            <div class="text-right">${totals.map(t => `<p class="text-xl font-extrabold whitespace-nowrap ${t.net_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}">${fmt(t.net_profit, t.currency)}</p>`).join('')}</div>
         </div>
     `;
 }
@@ -184,7 +186,9 @@ async function loadCategories(from, to) {
     const res = await ClassUp.fetch(`/api/v1/accounting/reports/expenses-by-category?from_date=${from}&to_date=${to}`);
     const rows = res.data || [];
     if (!rows.length) return '<p class="text-center text-navy-400 py-6 text-sm">No expenses in range.</p>';
-    const grand = rows.reduce((s, r) => s + Number(r.total || 0), 0);
+    const grand = {};
+    for (const r of rows) grand[r.currency] = (grand[r.currency] || 0) + Number(r.total || 0);
+    const grandLines = Object.entries(grand).map(([currency, total]) => ({ currency, total }));
     return `
         <p class="cu-scroll-hint">Swipe sideways for totals and share</p>
         <div class="cu-table-scroll"><table class="cu-table">
@@ -199,13 +203,14 @@ async function loadCategories(from, to) {
             </thead>
             <tbody>
                 ${rows.map(r => {
-                    const pct = grand > 0 ? (Number(r.total) / grand * 100) : 0;
+                    const g = grand[r.currency];
+                    const pct = g > 0 ? (Number(r.total) / g * 100) : 0;
                     return `
                         <tr>
                             <td class="hidden sm:table-cell font-mono text-xs text-navy-500" style="width: 5rem;">${r.code}</td>
                             <td class="cu-sticky-col text-navy-800"><span class="sm:hidden font-mono text-xs text-navy-500 mr-1">${r.code}</span>${r.name}</td>
                             <td style="text-align:right" class="text-navy-600">${r.count}</td>
-                            <td style="text-align:right" class="whitespace-nowrap font-semibold text-navy-800">${fmt(r.total)}</td>
+                            <td style="text-align:right" class="whitespace-nowrap font-semibold text-navy-800">${fmt(r.total, r.currency)}</td>
                             <td style="text-align:right">
                                 <div class="inline-flex items-center gap-2">
                                     <div class="w-16 cu-progress"><div class="cu-progress-fill" style="width: ${pct}%"></div></div>
@@ -221,7 +226,7 @@ async function loadCategories(from, to) {
                     <td class="hidden sm:table-cell" style="padding: 0.75rem 1rem;"></td>
                     <td style="padding: 0.75rem 1rem; background: #f4f7fb;" class="cu-sticky-col font-bold text-navy-800">Total</td>
                     <td style="padding: 0.75rem 1rem;"></td>
-                    <td style="padding: 0.75rem 1rem; text-align: right;" class="whitespace-nowrap font-bold text-navy-800">${fmt(grand)}</td>
+                    <td style="padding: 0.75rem 1rem; text-align: right;" class="whitespace-nowrap font-bold text-navy-800">${fmtEach(grandLines, 'total')}</td>
                     <td></td>
                 </tr>
             </tfoot>
@@ -255,7 +260,7 @@ async function loadCash() {
                         </td>
                         <td class="text-navy-600">${b.bank_name || '—'}</td>
                         <td><span class="cu-chip-navy">${b.account_type}</span></td>
-                        <td style="text-align:right" class="font-bold ${Number(b.balance) >= 0 ? 'text-navy-800' : 'text-rose-700'}">${fmt(b.balance)}</td>
+                        <td style="text-align:right" class="font-bold ${Number(b.balance) >= 0 ? 'text-navy-800' : 'text-rose-700'}">${fmt(b.balance, b.currency)}</td>
                     </tr>
                 `).join('')}
             </tbody>
@@ -263,7 +268,7 @@ async function loadCash() {
                 <tr style="border-top: 2px solid #c2d2e7; background: #f4f7fb;">
                     <td style="padding: 0.75rem 1rem; background: #f4f7fb;" class="cu-sticky-col font-bold text-navy-800">Total cash on hand</td>
                     <td colspan="2" style="padding: 0.75rem 1rem;"></td>
-                    <td style="padding: 0.75rem 1rem; text-align: right;" class="whitespace-nowrap font-extrabold text-navy-800">${fmt(d.total)}</td>
+                    <td style="padding: 0.75rem 1rem; text-align: right;" class="whitespace-nowrap font-extrabold text-navy-800">${fmtEach((d.totals || []).filter(t => t.currency === Acct.HOME || t.total), 'total')}</td>
                 </tr>
             </tfoot>
         </table></div>
@@ -302,7 +307,7 @@ async function loadTx(from, to) {
                         <td data-label="Account" class="text-navy-800">${t.account_name || (t.type === 'TRANSFER' ? 'Transfer' : '—')}</td>
                         <td data-label="Description" class="text-navy-600 ${t.description || t.reference ? '' : 'cu-stack-hide'}"><div>${t.description || ''}${t.reference ? `<div class="text-xs text-navy-400">Ref: ${t.reference}</div>` : ''}</div></td>
                         <td data-label="Bank" class="text-navy-600">${t.bank_account_name || '—'}${t.transfer_to_bank_account_name ? ` → ${t.transfer_to_bank_account_name}` : ''}</td>
-                        <td data-label="Amount" style="text-align:right" class="whitespace-nowrap font-bold ${t.type === 'INCOME' ? 'text-emerald-700' : (t.type === 'EXPENSE' ? 'text-gold-800' : 'text-navy-700')}">${fmt(t.amount)}</td>
+                        <td data-label="Amount" style="text-align:right" class="whitespace-nowrap font-bold ${t.type === 'INCOME' ? 'text-emerald-700' : (t.type === 'EXPENSE' ? 'text-gold-800' : 'text-navy-700')}">${fmt(t.amount, t.currency)}</td>
                     </tr>
                 `).join('')}
             </tbody>
