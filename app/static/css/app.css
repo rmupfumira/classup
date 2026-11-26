@@ -1406,9 +1406,14 @@ thead .cu-sticky-col, th.cu-sticky-col { z-index: 2; background: #f4f7fb; }
         text-transform: uppercase;
         color: #3a5f96;
     }
-    .cu-table--stack tbody td.cu-stack-primary { display: block; text-align: left; padding-bottom: 0.5rem; }
-    .cu-table--stack tbody td.cu-stack-hide { display: none; }
-    .cu-table--stack tbody td.cu-stack-actions { justify-content: flex-end; padding-top: 0.5rem; }
+    /* The :hover forms match the hover reset above, which would otherwise
+       out-rank these and show hidden cells / shift the actions on tap. */
+    .cu-table--stack tbody td.cu-stack-primary,
+    .cu-table--stack tbody tr:hover td.cu-stack-primary { display: block; text-align: left; padding-bottom: 0.5rem; }
+    .cu-table--stack tbody td.cu-stack-hide,
+    .cu-table--stack tbody tr:hover td.cu-stack-hide { display: none; }
+    .cu-table--stack tbody td.cu-stack-actions,
+    .cu-table--stack tbody tr:hover td.cu-stack-actions { justify-content: flex-end; padding-top: 0.5rem; }
 }
 
 /* ---------- Filter / toolbar rows ----------
