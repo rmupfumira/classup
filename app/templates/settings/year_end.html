@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+
+{% block title %}Year End Settings - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <section class="cu-hero">
+        <div>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Configuration</span>
+            <h1 class="cu-page-title leading-tight text-white">Settings</h1>
+            <p class="mt-2 text-sm text-white/80">Choose what happens to students and teachers when the school year ends.</p>
+        </div>
+    </section>
+
+    <div class="border-b border-navy-100">
+        <nav class="-mb-px flex space-x-6 overflow-x-auto">
+            {% set inactive = 'border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold' %}
+            <a href="/settings/general" class="{{ inactive }}">General</a>
+            <a href="/settings/features" class="{{ inactive }}">Features</a>
+            <a href="/settings/grade-levels" class="{{ inactive }}">Grade Levels</a>
+            <a href="/settings/terminology" class="{{ inactive }}">Terminology</a>
+            <a href="/settings/billing" class="{{ inactive }}">Billing</a>
+            <a href="/settings/year-end" class="border-gold-500 text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold" aria-current="page">Year End</a>
+            <a href="/settings/webhooks" class="{{ inactive }}">Webhooks</a>
+        </nav>
+    </div>
+
+    {% macro choice(name, value, current, title, hint) %}
+    <label class="flex items-start gap-3 rounded-xl border border-navy-100 p-3 min-h-[44px] cursor-pointer has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+        <input type="radio" name="{{ name }}" value="{{ value }}" class="mt-1 h-5 w-5" {% if current == value %}checked{% endif %}>
+        <span>
+            <span class="block text-sm font-semibold text-navy-900">{{ title }}</span>
+            <span class="block text-sm text-navy-600">{{ hint }}</span>
+        </span>
+    </label>
+    {% endmacro %}
+
+    <form id="year-end-settings" class="space-y-6">
+        <div class="cu-card p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-1">Moving students up</h3>
+            <p class="text-sm text-navy-500 mb-4">Each class goes to the matching class one grade higher (Form 1A to Form 2A). The top grade leaves the school.
+                The new academic year starts on <strong>{{ next_run.date.strftime('%d %B %Y') }}</strong>{% if settings.students == 'auto' %}, when everyone moves into {{ next_run.to_year }} by itself{% endif %}.
+                <a href="/settings/academic/terms" class="font-semibold text-navy-700 underline">Change term dates</a></p>
+            <fieldset class="space-y-2">
+                <legend class="sr-only">Moving students up</legend>
+                {{ choice('students', 'auto', settings.students, 'Automatically', 'On the first day of the new academic year, without anyone pressing a button. You get an email with what moved.') }}
+                {{ choice('students', 'manual', settings.students, 'I will do it myself', 'Nothing moves by itself. Use "Run now" on the Year End page, or move students from each class page.') }}
+            </fieldset>
+        </div>
+
+        <div class="cu-card p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-4">Class teachers</h3>
+            <fieldset class="space-y-2">
+                <legend class="sr-only">Class teachers</legend>
+                {{ choice('class_teachers', 'move_with_class', settings.class_teachers, 'Move up with their class', 'The class teacher of Form 1A becomes the class teacher of Form 2A.') }}
+                {{ choice('class_teachers', 'manual', settings.class_teachers, 'Stay where they are', 'Class teachers keep their class; you change them yourself.') }}
+            </fieldset>
+        </div>
+
+        {% if settings.has_subject_teachers %}
+        <div class="cu-card p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-4">Subject teachers</h3>
+            <fieldset class="space-y-2">
+                <legend class="sr-only">Subject teachers</legend>
+                {{ choice('subject_teachers', 'move_with_class', settings.subject_teachers, 'Move up with their class', 'Whoever teaches Maths to Form 1A teaches Maths to Form 2A next year.') }}
+                {{ choice('subject_teachers', 'manual', settings.subject_teachers, 'Stay where they are', 'Subject teachers keep their classes; you change them yourself.') }}
+            </fieldset>
+        </div>
+        {% endif %}
+
+        <div class="cu-card p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-1">End of a stage (Grade 7 to Form 1, Form 4 to Form 5)</h3>
+            <p class="text-sm text-navy-500 mb-4">Only matters if your school has classes on both sides.</p>
+            <fieldset class="space-y-2">
+                <legend class="sr-only">End of a stage</legend>
+                {{ choice('stage_transition', 'auto_enrol', settings.stage_transition, 'Carry our own pupils on', 'They move into the first class of the next stage like any other move up.') }}
+                {{ choice('stage_transition', 'enrol_fresh', settings.stage_transition, 'They leave; the next stage is filled by new enrolments', 'They are recorded as having left the school.') }}
+            </fieldset>
+        </div>
+
+        <div class="flex justify-end">
+            <button type="submit" class="cu-btn-primary min-h-[44px]">Save</button>
+        </div>
+    </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(() => {
+    const form = document.getElementById('year-end-settings');
+    form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const data = new FormData(form);
+        const body = {};
+        for (const key of ['students', 'class_teachers', 'subject_teachers', 'stage_transition']) {
+            if (data.get(key)) body[key] = data.get(key);
+        }
+        if (body.students === 'auto' && {{ (settings.students != 'auto') | tojson }}) {
+            const ok = await ClassUp.confirm('From the next academic year, every class will move up by itself on its first day. You can undo a run for 14 days.', { title: 'Move students up automatically', confirmText: 'Turn on' });
+            if (!ok) return;
+        }
+        try {
+            const { data: saved } = await ClassUp.fetch('/api/v1/year-end/settings', { method: 'PUT', body });
+            ClassUp.toast(saved.students === 'auto'
+                ? `Saved. Everyone moves into ${saved.next_run.to_year} on ${new Date(saved.next_run.date + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })}.`
+                : 'Saved', 'success');
+            setTimeout(() => location.reload(), 900);
+        } catch { /* ClassUp.fetch has shown the reason */ }
+    });
+})();
+</script>
+{% endblock %}

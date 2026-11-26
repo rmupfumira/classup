@@ -10,6 +10,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         PROMOTED: 'Promoted', REPEATED: 'Repeated', STAYED: 'Stayed', MOVED: 'Moved class',
         AWAITING_PLACEMENT: 'Awaiting placement', GRADUATED: 'Graduated',
         TRANSFERRED: 'Transferred out', WITHDRAWN: 'Withdrawn',
+        AUTO_ENROLLED: 'Finished the stage, carried on here',
     };
     const show = (lines) => list.replaceChildren(...lines.map((text) => {
         const li = document.createElement('li');

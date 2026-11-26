@@ -184,6 +184,22 @@
                class="inline-flex items-center min-h-[2.75rem] sm:min-h-0 px-3 py-1.5 text-sm text-white bg-primary-500 rounded-md hover:bg-primary-600">+ Add student</a>
             {% endif %}
         </div>
+        {% if user.role == 'SCHOOL_ADMIN' %}
+        <form id="bulk-move" class="hidden p-4 border-b border-neutral-100 bg-neutral-50 flex flex-col sm:flex-row sm:items-end gap-3" aria-label="Move selected students">
+            <p class="text-sm font-medium text-neutral-800 sm:self-center"><span id="bulk-move-count">0</span> selected</p>
+            <label class="text-sm text-neutral-700 flex-1">Move to
+                <select id="bulk-move-class" required class="cu-select mt-1 min-h-[44px]"><option value="">Choose a class</option></select></label>
+            <label class="text-sm text-neutral-700 flex-1">Reason
+                <select id="bulk-move-reason" class="cu-select mt-1 min-h-[44px]">
+                    <option value="MOVED">Changed class</option>
+                    <option value="PROMOTED">Moving up a year</option>
+                    <option value="REPEATED">Repeating the year</option>
+                    <option value="TRANSFERRED_IN">Transferred in from another school</option>
+                    <option value="CORRECTION">Fixing a mistake</option>
+                </select></label>
+            <button type="submit" class="cu-btn-primary min-h-[44px]">Move</button>
+        </form>
+        {% endif %}
         <div id="students-list" class="divide-y divide-neutral-100">
             <p class="text-center text-neutral-400 py-8 text-sm">Loading…</p>
         </div>
@@ -365,7 +381,9 @@
             return;
         }
         el.innerHTML = list.map(s => `
-            <a href="/students/${s.id}" class="flex items-center gap-3 p-3 min-h-[3.5rem] hover:bg-neutral-50">
+            <div class="flex items-center">
+            ${CAN_MOVE ? `<label class="flex items-center justify-center w-11 h-11 shrink-0 ml-1 cursor-pointer"><input type="checkbox" data-move-student="${s.id}" ${selected.has(s.id) ? 'checked' : ''} class="h-5 w-5" aria-label="Select ${esc(s.first_name)} ${esc(s.last_name)}"></label>` : ''}
+            <a href="/students/${s.id}" class="flex-1 min-w-0 flex items-center gap-3 p-3 min-h-[3.5rem] hover:bg-neutral-50">
                 <div class="h-10 w-10 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
                     <span class="text-primary-700 font-medium text-sm">${(s.first_name[0] || '?')}${(s.last_name[0] || '')}</span>
                 </div>
@@ -380,8 +398,55 @@
                     ? '<span class="text-xs px-2 py-0.5 rounded bg-success-50 text-success-700">Active</span>'
                     : '<span class="text-xs px-2 py-0.5 rounded bg-neutral-100 text-neutral-600">Inactive</span>'}
             </a>
+            </div>
         `).join('');
     }
+
+    // ───── Students: move the selected ones to another class (admin) ─────
+    const CAN_MOVE = {{ (user.role == 'SCHOOL_ADMIN') | tojson }};
+    const selected = new Set();
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    if (CAN_MOVE) {
+        const bar = document.getElementById('bulk-move');
+        const target = document.getElementById('bulk-move-class');
+        let classesLoaded = false;
+        const sync = () => {
+            document.getElementById('bulk-move-count').textContent = selected.size;
+            bar.classList.toggle('hidden', selected.size === 0);
+        };
+        document.getElementById('students-list').addEventListener('change', async (ev) => {
+            const id = ev.target.dataset.moveStudent;
+            if (!id) return;
+            if (ev.target.checked) selected.add(id); else selected.delete(id);
+            sync();
+            if (!classesLoaded) {
+                classesLoaded = true;
+                try {
+                    const r = await ClassUp.fetch('/api/v1/classes?page_size=100');
+                    target.insertAdjacentHTML('beforeend', (r.data || [])
+                        .filter((c) => String(c.id) !== CLASS_ID)
+                        .map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join(''));
+                } catch { classesLoaded = false; }
+            }
+        });
+        bar.addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            if (!target.value || !selected.size) return;
+            const name = target.options[target.selectedIndex].text;
+            if (!await ClassUp.confirm(`Move ${selected.size} student${selected.size === 1 ? '' : 's'} to ${name}?`, { title: 'Move students', confirmText: 'Move' })) return;
+            try {
+                const r = await ClassUp.fetch('/api/v1/students/bulk-move', { method: 'POST', body: {
+                    student_ids: [...selected], class_id: target.value,
+                    reason: document.getElementById('bulk-move-reason').value,
+                } });
+                ClassUp.toast(r.message || 'Students moved', 'success');
+                selected.clear();
+                sync();
+                await loadStudents();
+            } catch { /* ClassUp.fetch has shown the reason */ }
+        });
+    }
+
     document.getElementById('student-search').addEventListener('input', (e) => {
         const q = e.target.value.trim().toLowerCase();
         if (!q) { renderStudents(allStudents); return; }

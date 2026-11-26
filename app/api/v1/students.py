@@ -12,6 +12,7 @@ from app.schemas.common import APIResponse, PaginationMeta
 from app.schemas.student import (
     LinkParentRequest,
     ParentInfo,
+    StudentBulkMove,
     StudentCreate,
     StudentDetailResponse,
     StudentListResponse,
@@ -203,6 +204,22 @@ async def create_student(
         },
         message="Student created successfully",
     )
+
+
+@router.post("/bulk-move", response_model=APIResponse[dict])
+@require_role(Role.SCHOOL_ADMIN)
+async def bulk_move_students(
+    data: StudentBulkMove,
+    db: AsyncSession = Depends(get_db),
+):
+    """Move several students into one class; the reason goes into their class history."""
+    from app.services.year_end_service import get_year_end_service
+
+    moved = await get_year_end_service().move_students(
+        db, data.student_ids, data.class_id, data.reason)
+    await db.commit()
+    return APIResponse(data={"moved": moved},
+                       message=f"{moved} student{'s' if moved != 1 else ''} moved")
 
 
 @router.get("/my-children", response_model=APIResponse[list[StudentListResponse]])

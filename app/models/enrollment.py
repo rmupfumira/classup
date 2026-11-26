@@ -6,9 +6,10 @@ fast "current class" pointer; the listeners at the bottom keep the open
 enrolment row in step with it whenever a student is saved through the
 ORM, so every entry point (form, import, API) is covered.
 
-``YearRollover`` / ``YearRolloverItem`` hold the draft plan an admin
-reviews before applying it. Applied items remember the previous state,
-which is what makes undo possible.
+``YearRollover`` / ``YearRolloverItem`` record one year-end run (automatic
+or "Run now") and the students it moved. Items remember the previous
+state, which is what makes undo possible. A DRAFT status only exists
+inside a run (older rows may be left over from the per-student planner).
 """
 
 import uuid
@@ -38,10 +39,32 @@ class EnrollmentOutcome:
     TRANSFERRED = "TRANSFERRED"
     WITHDRAWN = "WITHDRAWN"
     MOVED = "MOVED"  # changed class mid-year; never a year-end outcome
+    # Finished a school stage (Grade 7, Form 4) and carried straight into
+    # the school's own first class of the next stage.
+    AUTO_ENROLLED = "AUTO_ENROLLED"
 
-    NEEDS_CLASS = frozenset({PROMOTED, REPEATED, STAYED})
+    NEEDS_CLASS = frozenset({PROMOTED, REPEATED, STAYED, AUTO_ENROLLED})
     LEAVING = frozenset({GRADUATED, TRANSFERRED, WITHDRAWN})
     YEAR_END = NEEDS_CLASS | LEAVING | {AWAITING_PLACEMENT}
+    # Moving up into the next grade (class teachers follow these).
+    MOVING_UP = frozenset({PROMOTED, AUTO_ENROLLED})
+
+
+class ClassChangeReason:
+    """Why an admin changed a student's class by hand (student page)."""
+
+    MOVED = "MOVED"  # changed class; history shows "Moved class"
+    PROMOTED = "PROMOTED"  # moving up a year by hand
+    REPEATED = "REPEATED"  # repeating the year
+    TRANSFERRED_IN = "TRANSFERRED_IN"  # first class after joining from another school
+    CORRECTION = "CORRECTION"  # fixing a mistake: not a real move
+
+    ALL = frozenset({MOVED, PROMOTED, REPEATED, TRANSFERRED_IN, CORRECTION})
+
+
+class RolloverTrigger:
+    AUTO = "AUTO"
+    MANUAL = "MANUAL"
 
 
 class RolloverStatus:
@@ -84,6 +107,16 @@ class YearRollover(Base, TimestampMixin):
     parents_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # {class_id: [teacher before, teacher after]}; lets undo put them back.
     teacher_moves: Mapped[dict | None] = mapped_column(JSONB)
+    # AUTO (daily job on the new year's first day) or MANUAL ("Run now").
+    trigger: Mapped[str] = mapped_column(
+        String(10), nullable=False, default=RolloverTrigger.MANUAL,
+        server_default=RolloverTrigger.MANUAL,
+    )
+    # What the run did: classes moved, leavers, teacher moves, problems.
+    report: Mapped[dict | None] = mapped_column(JSONB)
+    # {"added": [[class, subject, teacher]], "removed": [...]}; for undo.
+    subject_teacher_moves: Mapped[dict | None] = mapped_column(JSONB)
+    problems_dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class StudentEnrollment(Base, TimestampMixin):
@@ -182,8 +215,34 @@ def _student_inserted(mapper, connection, student) -> None:
         _open(connection, student, date.today().year)
 
 
+def _repeat_after_rollover(connection, row, student) -> bool:
+    """A student just moved up by a rollover turns out to be repeating.
+
+    Rewrites the move instead of logging a second one: last year's row
+    ends as REPEATED, this year's row points at the new class, and the
+    rollover item follows so undo still recognises the student.
+    """
+    item = connection.execute(
+        select(YearRolloverItem.id, YearRolloverItem.prior_enrollment_id)
+        .join(YearRollover, YearRollover.id == YearRolloverItem.rollover_id)
+        .where(YearRolloverItem.new_enrollment_id == row.id,
+               YearRollover.status == RolloverStatus.APPLIED)
+    ).first()
+    if item is None:
+        return False
+    if item.prior_enrollment_id:
+        _change(connection, item.prior_enrollment_id, outcome=EnrollmentOutcome.REPEATED)
+    _change(connection, row.id, **_class_snapshot(connection, student.class_id))
+    items = YearRolloverItem.__table__
+    connection.execute(update(items).where(items.c.id == item.id).values(
+        outcome=EnrollmentOutcome.REPEATED, to_class_id=student.class_id))
+    return True
+
+
 @event.listens_for(Student, "after_update")
 def _student_updated(mapper, connection, student) -> None:
+    # Set by the student page / bulk move (see ClassChangeReason); one use.
+    reason = student.__dict__.pop("_class_change_reason", None)
     attrs = inspect(student).attrs
     if not any(attrs[a].history.has_changes() for a in ("class_id", "is_active", "deleted_at")):
         return
@@ -195,8 +254,15 @@ def _student_updated(mapper, connection, student) -> None:
     elif row is None:
         _open(connection, student, today.year)
     elif row.class_id != student.class_id:
-        if row.start_date == today:
-            # Corrected on the day it was set: not a real stint.
+        R = ClassChangeReason
+        if reason == R.REPEATED and _repeat_after_rollover(connection, row, student):
+            return
+        if reason in (R.PROMOTED, R.REPEATED):
+            # Decided by hand: the old year ends and the next one starts.
+            _change(connection, row.id, end_date=today, outcome=reason)
+            _open(connection, student, row.academic_year + 1)
+        elif reason in (R.CORRECTION, R.TRANSFERRED_IN) or row.start_date == today:
+            # A correction, or the first real class after joining: not a stint.
             _change(connection, row.id, **_class_snapshot(connection, student.class_id))
         else:
             _change(connection, row.id, end_date=today, outcome=EnrollmentOutcome.MOVED)

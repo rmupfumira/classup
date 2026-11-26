@@ -7,8 +7,11 @@
     <div>
         <span class="cu-eyebrow">People</span>
         <h1 class="cu-page-title mt-1">Year end</h1>
-        <p class="mt-2 text-sm text-navy-600">Move every student into the next academic year. Nothing changes until you apply the plan.</p>
-        <a href="/year-end/leavers" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-700 hover:text-navy-900">View leavers</a>
+        <p class="mt-2 text-sm text-navy-600">Move everyone up a year: each class goes to the matching class one grade higher and the top grade leaves the school. Repeats, transfers and class changes are done from each student's page at any time.</p>
+        <div class="flex flex-wrap gap-x-4">
+            <a href="/settings/year-end" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-700 hover:text-navy-900">Year-end settings</a>
+            <a href="/year-end/leavers" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-700 hover:text-navy-900">View leavers</a>
+        </div>
     </div>
     <div id="ye-root" class="space-y-6" aria-live="polite"><div class="cu-card p-6 text-sm text-navy-500">Loading…</div></div>
 </div>
@@ -18,79 +21,116 @@
 <script>
 (() => {
     const root = document.getElementById('ye-root');
-    const OUTCOMES = {
-        PROMOTED: 'Promote', REPEATED: 'Repeat', STAYED: 'Stay in class',
-        AWAITING_PLACEMENT: 'Awaiting placement', GRADUATED: 'Graduate',
-        TRANSFERRED: 'Transferred out', WITHDRAWN: 'Withdrawn',
+    const LABELS = {
+        students: { auto: 'Moved up automatically on the first day of the new year', manual: 'Nobody is moved automatically' },
+        class_teachers: { move_with_class: 'Move up with their class', manual: 'Stay where they are' },
+        subject_teachers: { move_with_class: 'Move up with their class', manual: 'Stay where they are' },
+        stage_transition: { auto_enrol: 'Carried into the first class of the next stage', enrol_fresh: 'Leave the school; the next stage takes new enrolments' },
     };
-    const PICKS_CLASS = ['PROMOTED', 'REPEATED'];
+    const OUTCOMES = { PROMOTED: 'moved up', AUTO_ENROLLED: 'carried into the next stage', GRADUATED: 'left the school' };
     const api = (path, options) => ClassUp.fetch('/api/v1/year-end' + path, options);
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
     const day = (iso) => new Date(iso.length === 10 ? iso + 'T00:00:00' : iso)
         .toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
-    const openGroups = new Set();
-    let plan = null;
-    let setup = [];
-
+    const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
     const options = (pairs, selected) => pairs.map(([v, label]) =>
         `<option value="${esc(v)}" ${v === (selected ?? '') ? 'selected' : ''}>${esc(label)}</option>`).join('');
-    const outcomeSelect = (attrs, value, label) =>
-        `<select ${attrs} aria-label="${esc(label)}" class="cu-select min-h-[44px] w-full">${options(Object.entries(OUTCOMES), value)}</select>`;
-    const classSelect = (attrs, value, label) =>
-        `<select ${attrs} aria-label="${esc(label)}" class="cu-select min-h-[44px] w-full">${options([['', 'Choose a class'], ...plan.classes.map((c) => [c.id, c.name])], value)}</select>`;
-    const notice = (title, lines, tone) => lines.length ? `
-        <div class="cu-card p-4 border-l-4 ${tone}">
-            <p class="text-sm font-semibold text-navy-900">${title}</p>
-            <ul class="mt-1 list-disc pl-5 text-sm text-navy-700">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>
-        </div>` : '';
+    const list = (items) => `<ul class="mt-1 list-disc pl-5 text-sm text-navy-700 space-y-1">${items.map((i) => `<li class="break-words">${i}</li>`).join('')}</ul>`;
+    let state = null;
+    let setup = [];
 
     async function load() {
         try {
-            const { data } = await api('');
-            const current = data.plans.find((p) => p.status === 'DRAFT');
-            if (current) {
-                plan = (await api('/' + current.id)).data;
-                renderPlan();
-            } else {
-                plan = null;
-                setup = data.plans.some((p) => p.status === 'APPLIED') ? (await api('/setup')).data : [];
-                renderStart(data);
-            }
+            state = (await api('')).data;
+            setup = state.runs.some((r) => r.status === 'APPLIED') ? (await api('/setup')).data : [];
+            render();
         } catch {
-            if (root.textContent.trim() === 'Loading…') {
-                root.innerHTML = '<div class="cu-card p-6 text-sm text-navy-600">The year-end plan could not be loaded. Refresh to try again.</div>';
-            }
+            if (!state) root.innerHTML = '<div class="cu-card p-6 text-sm text-navy-600">Year end could not be loaded. Refresh to try again.</div>';
         }
     }
 
-    function renderStart({ defaults, plans }) {
-        const done = plans.filter((p) => p.status === 'APPLIED');
-        const last = [...done].sort((a, b) => b.to_year - a.to_year)[0];
-        root.innerHTML = `
-            ${last ? `
-            <div class="cu-card p-6 space-y-3">
-                <h2 class="text-lg font-semibold text-navy-900">${last.from_year} to ${last.to_year} is applied</h2>
-                ${last.can_undo ? `<p class="text-sm text-navy-600">You can undo this until ${day(last.undo_until)}. Students you have changed by hand since will be left as they are.</p>` : ''}
-                <div class="flex flex-wrap gap-2">
-                    ${last.teachers_moved ? '' : `<button type="button" data-move="${last.id}" class="cu-btn-soft min-h-[44px]">Move class teachers up</button>`}
-                    ${last.parents_notified_at ? '' : `<button type="button" data-notify="${last.id}" class="cu-btn-soft min-h-[44px]">Tell parents</button>`}
-                    ${last.can_undo ? `<button type="button" data-undo="${last.id}" class="cu-btn-soft min-h-[44px]">Undo</button>` : ''}
+    function render() {
+        root.innerHTML = renderSettings() + renderRuns() + (setup.length ? renderSetup() : '');
+    }
+
+    function renderSettings() {
+        const s = state.settings;
+        const n = state.next_run;
+        const rows = [
+            ['Students', LABELS.students[s.students]],
+            ['Class teachers', LABELS.class_teachers[s.class_teachers]],
+            ...(s.has_subject_teachers ? [['Subject teachers', LABELS.subject_teachers[s.subject_teachers]]] : []),
+            ['Grade 7 and Form 4 pupils', LABELS.stage_transition[s.stage_transition]],
+        ];
+        const when = n.auto
+            ? `Everyone moves into ${n.to_year} by itself on <strong>${day(n.date)}</strong>.`
+            : `The new academic year starts on ${day(n.date)}. Nothing moves by itself: press Run now, or move students from each class page.`;
+        return `
+        <section class="cu-card p-6 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+                <div>
+                    <h2 class="text-lg font-semibold text-navy-900">How year end works here</h2>
+                    <p class="mt-1 text-sm text-navy-600">${when}</p>
                 </div>
-                ${last.parents_notified_at ? `<p class="text-sm text-navy-600">Parents were told on ${day(last.parents_notified_at)}.</p>` : ''}
+                <a href="/settings/year-end" class="cu-btn-soft min-h-[44px] inline-flex items-center justify-center">Change settings</a>
             </div>
-            ${renderSetup()}` : ''}
-            <form id="ye-start" class="cu-card p-6 space-y-4">
-                <h2 class="text-lg font-semibold text-navy-900">Start a year-end plan</h2>
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <label class="text-sm font-medium text-navy-700">Moving into
-                        <input name="to_year" type="number" min="2020" max="2100" required value="${defaults.to_year}" class="cu-input mt-1 min-h-[44px]"></label>
-                    <label class="text-sm font-medium text-navy-700">First day of the new year
-                        <input name="effective_date" type="date" required value="${defaults.effective_date}" class="cu-input mt-1 min-h-[44px]"></label>
+            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-3">${rows.map(([k, v]) => `
+                <div class="rounded-xl bg-navy-50 p-3"><dt class="text-xs font-semibold uppercase tracking-wide text-navy-500">${k}</dt><dd class="mt-1 text-sm text-navy-800">${esc(v)}</dd></div>`).join('')}
+            </dl>
+            ${state.run_now_blocked ? `<p class="text-sm text-navy-600">${esc(state.run_now_blocked)}</p>` : `
+            <div>
+                <button type="button" id="ye-run" class="cu-btn-gold min-h-[44px]">Run now: move everyone into ${state.run_now}</button>
+                <p class="mt-2 text-xs text-navy-500">You can undo a run for 14 days.</p>
+            </div>`}
+        </section>`;
+    }
+
+    function renderRuns() {
+        if (!state.runs.length) {
+            return '<section class="cu-card p-6 text-sm text-navy-600">No year end has run yet.</section>';
+        }
+        return `
+        <section class="space-y-3">
+            <h2 class="text-lg font-semibold text-navy-900">Past runs</h2>
+            ${state.runs.map(renderRun).join('')}
+        </section>`;
+    }
+
+    function renderRun(r) {
+        const rep = r.report || {};
+        const problems = r.is_latest ? (r.open_problems || []) : (rep.problems || []);
+        const how = r.trigger === 'AUTO' ? 'Automatic' : 'Run by an admin';
+        const status = r.status === 'UNDONE' ? ' · Undone' : '';
+        const classes = (rep.classes || []).map((c) =>
+            `${esc(c.from)} → ${c.to ? esc(c.to) : 'left the school'}: ${plural(c.count, 'student')}${c.outcome === 'AUTO_ENROLLED' ? ' (auto-enrolled into the next stage)' : ''}`);
+        const teachers = (rep.class_teachers || []).map((m) => `${esc(m.teacher)}: ${esc(m.from)} → ${esc(m.to)}`);
+        const subjects = (rep.subject_teachers || []).map((m) => `${esc(m.teacher)} (${esc(m.subject)}): ${esc(m.from)} → ${esc(m.to)}`);
+        const canNotify = r.is_latest && !r.parents_notified_at;
+        return `
+        <details class="cu-card p-4 sm:p-6" ${r.is_latest ? 'open' : ''}>
+            <summary class="cursor-pointer min-h-[44px] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                <span class="font-semibold text-navy-900">${r.from_year} → ${r.to_year}</span>
+                <span class="text-sm text-navy-600">${how} · ${r.applied_at ? day(r.applied_at) : ''}${status} · ${plural(rep.students_moved || 0, 'student')} moved, ${rep.students_left || 0} left${problems.length ? ` · <span class="font-semibold text-red-700">${plural(problems.length, 'problem')}</span>` : ''}</span>
+            </summary>
+            <div class="mt-4 space-y-4">
+                ${problems.length ? `
+                <div class="border-l-4 border-gold-500 pl-3">
+                    <p class="text-sm font-semibold text-navy-900">Needs you</p>
+                    ${list(problems.map((p) => esc(p.message)))}
+                </div>` : ''}
+                <div><p class="text-sm font-semibold text-navy-900">Classes</p>${classes.length ? list(classes) : '<p class="text-sm text-navy-600">Nobody moved.</p>'}</div>
+                ${(rep.leavers || []).length ? `<div><p class="text-sm font-semibold text-navy-900">Left the school (${rep.leavers.length})</p><p class="mt-1 text-sm text-navy-700 break-words">${rep.leavers.map(esc).join(', ')}</p></div>` : ''}
+                ${teachers.length ? `<div><p class="text-sm font-semibold text-navy-900">Class teachers moved</p>${list(teachers)}</div>` : ''}
+                ${subjects.length ? `<div><p class="text-sm font-semibold text-navy-900">Subject teachers moved</p>${list(subjects)}</div>` : ''}
+                ${r.can_undo ? `<p class="text-sm text-navy-600">You can undo this until ${day(r.undo_until)}. Students and teachers you have changed by hand since are left as they are.</p>` : ''}
+                ${r.parents_notified_at ? `<p class="text-sm text-navy-600">Parents were told on ${day(r.parents_notified_at)}.</p>` : ''}
+                <div class="flex flex-wrap gap-2">
+                    ${canNotify && r.status === 'APPLIED' ? `<button type="button" data-notify="${r.id}" class="cu-btn-soft min-h-[44px]">Tell parents</button>` : ''}
+                    ${r.can_undo ? `<button type="button" data-undo="${r.id}" class="cu-btn-soft min-h-[44px]">Undo</button>` : ''}
+                    ${r.is_latest && problems.length ? `<button type="button" data-dismiss="${r.id}" class="cu-btn-soft min-h-[44px]">Dismiss problems</button>` : ''}
                 </div>
-                <p class="text-sm text-navy-600">The plan can be prepared now and applied from that day.</p>
-                <button type="submit" class="cu-btn-gold min-h-[44px]">Start plan</button>
-            </form>
-            ${done.length ? `<p class="text-sm text-navy-500">Already applied: ${done.map((p) => `${p.from_year} to ${p.to_year}`).join(', ')}</p>` : ''}`;
+            </div>
+        </details>`;
     }
 
     function renderSetup() {
@@ -103,187 +143,45 @@
             <ul class="mt-2 divide-y divide-navy-100">${setup.map((c) => `
                 <li class="py-3 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
                     <a href="/classes/${c.id}" class="sm:w-40 min-h-[44px] inline-flex items-center text-sm font-semibold text-navy-900">${esc(c.name)}</a>
-                    <p class="flex-1 text-sm text-navy-600">${c.students} student${c.students === 1 ? '' : 's'} · ${mark(c.teacher, c.teacher, 'No class teacher')} · ${mark(c.subjects, `${c.subjects} subject${c.subjects === 1 ? '' : 's'}`, 'No subjects')} · ${mark(c.timetable, 'Timetable ready', 'No timetable')}</p>
+                    <p class="flex-1 text-sm text-navy-600">${plural(c.students, 'student')} · ${mark(c.teacher, c.teacher, 'No class teacher')} · ${mark(c.subjects, plural(c.subjects, 'subject'), 'No subjects')} · ${mark(c.timetable, 'Timetable ready', 'No timetable')}</p>
                     ${c.subjects || !sources.length ? '' : `<select data-copy-to="${c.id}" aria-label="Copy subjects to ${esc(c.name)}" class="cu-select min-h-[44px] sm:w-56">${options([['', 'Copy subjects from'], ...sources], '')}</select>`}
                 </li>`).join('')}</ul>
         </section>`;
     }
 
-    function renderPlan() {
-        const groups = new Map();
-        for (const item of plan.items) {
-            const key = item.from_class_id || '';
-            if (!groups.has(key)) groups.set(key, []);
-            groups.get(key).push(item);
-        }
-        const label = (key) => key ? (plan.class_names[key] || 'Removed class') : 'No class';
-        const ordered = [...groups].sort((a, b) => label(a[0]).localeCompare(label(b[0]), undefined, { numeric: true }));
-        const totals = {};
-        plan.items.forEach((i) => { totals[i.outcome] = (totals[i.outcome] || 0) + 1; });
-
-        const suggested = plan.items.filter((i) => i.recommended && i.recommended !== i.outcome).length;
-
-        root.innerHTML = `
-            <div class="cu-card p-6 space-y-3">
-                <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
-                    <div>
-                        <h2 class="text-lg font-semibold text-navy-900">${plan.from_year} to ${plan.to_year}</h2>
-                        <p class="text-sm text-navy-600">${Object.entries(totals).map(([k, n]) => `${OUTCOMES[k]}: ${n}`).join(' · ') || 'No students'}</p>
-                    </div>
-                    <label class="text-sm font-medium text-navy-700">First day of the new year
-                        <input id="ye-date" type="date" value="${plan.effective_date}" class="cu-input mt-1 min-h-[44px]"></label>
-                </div>
-                <div class="flex flex-wrap gap-2">
-                    <button type="button" id="ye-apply" class="cu-btn-gold min-h-[44px]" ${plan.blockers.length || !plan.can_apply_today ? 'disabled' : ''}>Apply plan</button>
-                    ${suggested ? `<button type="button" id="ye-accept" class="cu-btn-soft min-h-[44px]">Use ${suggested} teacher suggestion${suggested === 1 ? '' : 's'}</button>` : ''}
-                    <button type="button" id="ye-discard" class="cu-btn-soft min-h-[44px]">Discard plan</button>
-                </div>
-                ${plan.can_apply_today ? '' : `<p class="text-sm text-navy-600">You can apply this from ${day(plan.effective_date)}.</p>`}
-            </div>
-            ${notice('Fix before applying', plan.blockers, 'border-red-500')}
-            ${notice('Worth checking', plan.warnings, 'border-gold-500')}
-            ${ordered.map(([key, items]) => renderGroup(key, label(key), items)).join('')}`;
-    }
-
-    function renderGroup(key, name, items) {
-        const shared = items.find((i) => !i.is_override) || items[0];
-        const own = items.filter((i) => i.is_override).length;
-        return `
-        <section class="cu-card p-4 sm:p-6 space-y-3" data-group="${key}">
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:items-center">
-                <div>
-                    <h3 class="font-semibold text-navy-900">${esc(name)}</h3>
-                    <p class="text-xs text-navy-500">${items.length} student${items.length === 1 ? '' : 's'}${own ? `, ${own} set individually` : ''}</p>
-                </div>
-                ${outcomeSelect('data-class-outcome', shared.outcome, `Outcome for ${name}`)}
-                ${PICKS_CLASS.includes(shared.outcome) ? classSelect('data-class-target', shared.to_class_id, `Next class for ${name}`) : ''}
-            </div>
-            <details ${openGroups.has(key) ? 'open' : ''}>
-                <summary class="cursor-pointer min-h-[44px] flex items-center text-sm font-semibold text-navy-700">Students</summary>
-                <ul class="divide-y divide-navy-100">${items.map(renderStudent).join('')}</ul>
-            </details>
-        </section>`;
-    }
-
-    function renderStudent(i) {
-        const facts = [
-            i.attendance === null ? null : `Attendance ${i.attendance}%`,
-            i.average === null ? null : `Average ${i.average}%`,
-            i.balance > 0 ? `Owes ${i.balance.toFixed(2)}` : null,
-        ].filter(Boolean).join(' · ');
-        return `
-        <li class="py-3 grid grid-cols-1 sm:grid-cols-3 gap-3 sm:items-center" data-student="${i.student_id}">
-            <div class="min-w-0">
-                <p class="text-sm font-medium text-navy-900 break-words">${esc(i.name)}</p>
-                <p class="text-xs text-navy-500">${facts || 'No marks or attendance recorded'}</p>
-                ${i.recommended ? `<p class="mt-1 text-xs text-navy-700 break-words">Class teacher suggests: <strong>${OUTCOMES[i.recommended]}</strong>${i.recommendation_note ? `. ${esc(i.recommendation_note)}` : ''}</p>` : ''}
-                ${i.recommended && i.recommended !== i.outcome ? `<button type="button" data-use="${i.student_id}" class="min-h-[44px] text-sm font-semibold text-navy-800 underline">Use suggestion</button>` : ''}
-            </div>
-            ${outcomeSelect('data-outcome', i.outcome, `Outcome for ${i.name}`)}
-            ${PICKS_CLASS.includes(i.outcome) ? classSelect('data-target', i.to_class_id, `Next class for ${i.name}`) : ''}
-        </li>`;
-    }
-
-    async function save(path, options) {
+    async function act(button, path, done) {
+        button.disabled = true;
         try {
-            await api(path, options);
+            const { data } = await api(path, { method: 'POST' });
+            if (done) ClassUp.toast(done(data), 'success');
         } catch { /* ClassUp.fetch has shown the reason */ }
-        if (plan && (options.method === 'PUT' || path.includes('/accept-recommendations'))) {
-            try {
-                plan = (await api('/' + plan.id)).data;
-                renderPlan();
-                return;
-            } catch { /* the plan is gone: fall through to a full reload */ }
-        }
         await load();
     }
 
-    root.addEventListener('toggle', (ev) => {
-        const key = ev.target.closest('[data-group]')?.dataset.group;
-        if (key === undefined) return;
-        if (ev.target.open) openGroups.add(key); else openGroups.delete(key);
-    }, true);
-
-    root.addEventListener('submit', async (ev) => {
-        ev.preventDefault();
-        const form = new FormData(ev.target);
-        await save('', { method: 'POST', body: {
-            to_year: Number(form.get('to_year')), effective_date: form.get('effective_date'),
-        } });
-    });
-
     root.addEventListener('change', async (ev) => {
         const el = ev.target;
-        if (el.id === 'ye-date') {
-            if (el.value) await save('/' + plan.id, { method: 'PUT', body: { effective_date: el.value } });
-            return;
-        }
-        if (el.dataset.copyTo) {
-            if (el.value) await save('/setup/copy-subjects', { method: 'POST', body: { from_class_id: el.value, to_class_id: el.dataset.copyTo } });
-            return;
-        }
-        const row = el.closest('[data-student]');
-        const group = el.closest('[data-group]');
-        if (!plan || !group) return;
-        const box = row || group;
-        const outcome = box.querySelector(row ? '[data-outcome]' : '[data-class-outcome]').value;
-        const target = box.querySelector(row ? '[data-target]' : '[data-class-target]');
-        const changedOutcome = el.matches('[data-outcome], [data-class-outcome]');
-        const from = group.dataset.group || null;
-        // A fresh "Repeat" means the same class; a fresh "Promote" needs picking.
-        const to = !PICKS_CLASS.includes(outcome) ? null
-            : changedOutcome ? (outcome === 'REPEATED' ? from : null)
-            : (target?.value || null);
-        const body = { outcome, to_class_id: to };
-        if (row) {
-            const item = plan.items.find((i) => i.student_id === row.dataset.student);
-            await save(`/${plan.id}/student`, { method: 'PUT', body: { ...body, student_id: row.dataset.student, note: item?.note ?? null } });
-        } else {
-            await save(`/${plan.id}/class`, { method: 'PUT', body: { ...body, from_class_id: from } });
+        if (el.dataset.copyTo && el.value) {
+            try {
+                await api('/setup/copy-subjects', { method: 'POST', body: { from_class_id: el.value, to_class_id: el.dataset.copyTo } });
+            } catch { /* shown by ClassUp.fetch */ }
+            await load();
         }
     });
 
     root.addEventListener('click', async (ev) => {
         const button = ev.target.closest('button');
         if (!button) return;
-        if (button.id === 'ye-apply') {
-            if (!await ClassUp.confirm(`Move ${plan.items.length} students into ${plan.to_year}? You can undo this for 14 days.`, { title: 'Apply plan', confirmText: 'Apply plan' })) return;
-            button.disabled = true;
-            await save(`/${plan.id}/apply`, { method: 'POST' });
-            if (!plan) ClassUp.toast('Students moved into the new year', 'success');
-        } else if (button.id === 'ye-discard') {
-            if (!await ClassUp.confirm('Discard this plan? Your choices in it will be lost. Students are not affected.', { title: 'Discard plan', confirmText: 'Discard' })) return;
-            await save('/' + plan.id, { method: 'DELETE' });
-        } else if (button.id === 'ye-accept') {
-            button.disabled = true;
-            await save(`/${plan.id}/accept-recommendations`, { method: 'POST' });
-        } else if (button.dataset.use) {
-            button.disabled = true;
-            await save(`/${plan.id}/accept-recommendations?student_id=${button.dataset.use}`, { method: 'POST' });
-        } else if (button.dataset.move) {
-            if (!await ClassUp.confirm('Move each class teacher to the class most of their students went to? Classes that merged are left for you.', { title: 'Move class teachers up', confirmText: 'Move teachers' })) return;
-            button.disabled = true;
-            try {
-                const { data } = await api(`/${button.dataset.move}/move-teachers`, { method: 'POST' });
-                ClassUp.toast(`Class teachers moved: ${data.moved}`, 'success');
-            } catch { /* shown by ClassUp.fetch */ }
-            await load();
+        if (button.id === 'ye-run') {
+            if (!await ClassUp.confirm(`Move every class up into ${state.run_now} now? The top grade leaves the school. Teachers move as your settings say. You can undo this for 14 days.`, { title: 'Move everyone up', confirmText: 'Run now' })) return;
+            await act(button, '/run', (d) => `Done: ${d.report.students_moved} moved, ${d.report.students_left} left`);
         } else if (button.dataset.notify) {
             if (!await ClassUp.confirm("Send every affected parent a notification and an email with their child's class for the new year? This can only be sent once.", { title: 'Tell parents', confirmText: 'Send' })) return;
-            button.disabled = true;
-            try {
-                const { data } = await api(`/${button.dataset.notify}/notify-parents`, { method: 'POST' });
-                ClassUp.toast(`Parents told: ${data.parents}`, 'success');
-            } catch { /* shown by ClassUp.fetch */ }
-            await load();
+            await act(button, `/${button.dataset.notify}/notify-parents`, (d) => `Parents told: ${d.parents}`);
         } else if (button.dataset.undo) {
-            if (!await ClassUp.confirm('Put every student back in their previous class? Class teachers you moved up go back too. Notices already sent to parents cannot be recalled.', { title: 'Undo year end', confirmText: 'Undo' })) return;
-            button.disabled = true;
-            try {
-                const { data } = await api(`/${button.dataset.undo}/undo`, { method: 'POST' });
-                ClassUp.toast(`${data.restored} students put back${data.skipped.length ? `, ${data.skipped.length} changed since and left as they are` : ''}`, 'success');
-            } catch { /* shown by ClassUp.fetch */ }
-            await load();
+            if (!await ClassUp.confirm('Put every student back in their previous class? Teachers that moved go back too. Notices already sent cannot be recalled.', { title: 'Undo year end', confirmText: 'Undo' })) return;
+            await act(button, `/${button.dataset.undo}/undo`, (d) => `${d.restored} students put back${d.skipped.length ? `, ${d.skipped.length} changed since and left as they are` : ''}`);
+        } else if (button.dataset.dismiss) {
+            await act(button, `/${button.dataset.dismiss}/dismiss-problems`, () => 'Problems dismissed');
         }
     });
 

@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
@@ -157,6 +158,18 @@ class StudentUpdate(BaseModel):
     national_id: str | None = Field(None, max_length=50)
     medical_aid: MedicalAidInfo | None = None
     residence: str | None = Field(None, max_length=20)
+    # Why the class changed, for the class history (ClassChangeReason).
+    class_change_reason: Literal[
+        "MOVED", "PROMOTED", "REPEATED", "TRANSFERRED_IN", "CORRECTION"] | None = None
+
+
+class StudentBulkMove(BaseModel):
+    """Move several students into one class at once (class page)."""
+
+    student_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=500)
+    class_id: uuid.UUID
+    reason: Literal[
+        "MOVED", "PROMOTED", "REPEATED", "TRANSFERRED_IN", "CORRECTION"] = "MOVED"
 
 
 class StudentParentEditable(BaseModel):

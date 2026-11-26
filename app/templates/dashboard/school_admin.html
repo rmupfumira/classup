@@ -102,6 +102,37 @@
     {% endif %}
     {% endif %}
 
+    {% if year_end_alert %}
+    <!-- Year-end problems: shown until fixed or dismissed -->
+    <section id="year-end-alert" class="cu-card p-4 sm:p-6 border-l-4 border-gold-500" aria-labelledby="year-end-alert-title">
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div class="min-w-0">
+                <h2 id="year-end-alert-title" class="text-base font-semibold text-navy-900">
+                    Year end into {{ year_end_alert.to_year }}: {{ year_end_alert.problems|length }} thing{{ 's' if year_end_alert.problems|length != 1 }} to sort out
+                </h2>
+                <ul class="mt-2 list-disc pl-5 text-sm text-navy-700 space-y-1">
+                    {% for p in year_end_alert.problems[:4] %}<li class="break-words">{{ p.message }}</li>{% endfor %}
+                    {% if year_end_alert.problems|length > 4 %}<li>And {{ year_end_alert.problems|length - 4 }} more.</li>{% endif %}
+                </ul>
+            </div>
+            <div class="flex flex-wrap gap-2 shrink-0">
+                <a href="/year-end" class="cu-btn-gold min-h-[44px] inline-flex items-center">Open year end</a>
+                <button type="button" id="year-end-alert-dismiss" data-run="{{ year_end_alert.id }}" class="cu-btn-soft min-h-[44px]">Dismiss</button>
+            </div>
+        </div>
+    </section>
+    <script>
+    document.getElementById('year-end-alert-dismiss').addEventListener('click', async (ev) => {
+        const button = ev.currentTarget;
+        button.disabled = true;
+        try {
+            await ClassUp.fetch(`/api/v1/year-end/${button.dataset.run}/dismiss-problems`, { method: 'POST' });
+            document.getElementById('year-end-alert').remove();
+        } catch { button.disabled = false; }
+    });
+    </script>
+    {% endif %}
+
     {% if setup_status and not setup_status.is_complete %}
     <!-- Setup Progress Card -->
     <div class="cu-card !overflow-visible p-4 sm:p-6">

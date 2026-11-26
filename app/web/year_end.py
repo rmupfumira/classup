@@ -1,4 +1,4 @@
-"""Year-end pages: rollover (admin), suggestions (class teacher), leavers (admin)."""
+"""Year-end pages (admin): runs and leavers."""
 
 from urllib.parse import quote
 
@@ -45,7 +45,6 @@ async def _render(request: Request, db: AsyncSession, by_role: dict[str, str]):
 async def year_end_page(request: Request, db: AsyncSession = Depends(get_db)):
     return await _render(request, db, {
         Role.SCHOOL_ADMIN.value: "year_end/index.html",
-        Role.TEACHER.value: "year_end/teacher.html",
     })
 
 

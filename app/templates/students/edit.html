@@ -81,6 +81,19 @@
                     <p class="mt-1 text-xs text-neutral-500">
                         The student's grade level is determined by their assigned class.
                     </p>
+                    <div id="class-change-reason-wrap" class="hidden mt-3">
+                        <label for="class_change_reason" class="block text-sm font-medium text-neutral-700 mb-1">
+                            Why is the class changing?
+                        </label>
+                        <select id="class_change_reason" name="class_change_reason" class="cu-select min-h-[44px]">
+                            <option value="MOVED">Changed class</option>
+                            <option value="PROMOTED">Moving up a year</option>
+                            <option value="REPEATED">Repeating the year</option>
+                            <option value="TRANSFERRED_IN">Transferred in from another school</option>
+                            <option value="CORRECTION">Fixing a mistake</option>
+                        </select>
+                        <p class="mt-1 text-xs text-neutral-500">This is kept in the student's class history.</p>
+                    </div>
                 </div>
                 <div>
                     <label for="is_active" class="block text-sm font-medium text-neutral-700 mb-1">
@@ -306,6 +319,12 @@ document.addEventListener('DOMContentLoaded', function() {
     const contactTemplate = document.getElementById('contact-template');
     const deleteBtn = document.getElementById('delete-btn');
     const studentId = '{{ student.id }}';
+    const classSelect = document.getElementById('class_id');
+    const originalClass = classSelect.value;
+    const reasonWrap = document.getElementById('class-change-reason-wrap');
+    classSelect.addEventListener('change', () => {
+        reasonWrap.classList.toggle('hidden', !classSelect.value || classSelect.value === originalClass);
+    });
 
     // Add contact
     addContactBtn.addEventListener('click', function() {
@@ -338,6 +357,9 @@ document.addEventListener('DOMContentLoaded', function() {
             is_active: formData.get('is_active') === 'true',
             emergency_contacts: []
         };
+        if (!reasonWrap.classList.contains('hidden')) {
+            data.class_change_reason = formData.get('class_change_reason');
+        }
 
         // Gather emergency contacts
         const contactItems = contactsContainer.querySelectorAll('.contact-item');

@@ -634,3 +634,36 @@ async def settings_notifications(
             "active_tab": "notifications",
         },
     )
+
+
+# ============================================================================
+# Year end (what happens to students and teachers when the year ends)
+# ============================================================================
+
+@router.get("/year-end", response_class=HTMLResponse)
+async def settings_year_end(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Year-end settings. Saved through PUT /api/v1/year-end/settings."""
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login?next=/settings/year-end", status_code=302)
+
+    if get_current_user_role() != "SCHOOL_ADMIN":
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from app.services.year_end_service import get_year_end_service
+
+    svc = get_year_end_service()
+    current_user = await get_auth_service().get_current_user(db, user_id)
+    return templates.TemplateResponse(
+        "settings/year_end.html",
+        {
+            "request": request,
+            "user": current_user,
+            "settings": await svc.get_settings(db),
+            "next_run": await svc.next_run(db),
+            "active_tab": "year_end",
+        },
+    )

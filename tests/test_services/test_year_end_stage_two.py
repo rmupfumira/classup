@@ -1,4 +1,4 @@
-"""Year end stage two: suggestions, setup, parent notice, leavers, access."""
+"""Year end: teachers, setup, parent notice, leavers, access after a run."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 from app.exceptions import ConflictException, ForbiddenException, NotFoundException, ValidationException
 from app.models import (
     AttendanceRecord, BillingInvoice, ClassSubject, DailyReport, ReportTemplate,
-    StudentEnrollment, Subject,
+    StudentEnrollment, Subject, YearRollover,
 )
 from app.models.document_share import DocumentShare
 from app.models.enrollment import EnrollmentOutcome as O
@@ -31,7 +31,7 @@ from app.services.report_service import get_report_service
 from app.services.student_service import get_student_service
 from tests.test_services.test_access_scope import _user, as_user
 from tests.test_services.test_year_end_service import (  # noqa: F401  (fixture)
-    TODAY, YEAR, _items, _plan, _row, _student, school, svc,
+    TODAY, YEAR, _row, _run, school, svc,
 )
 
 
@@ -61,54 +61,13 @@ async def people(db, school):  # noqa: F811
 
 
 async def _teachers(db):
+    """{class: teacher} for this test's school only (the DB is shared)."""
+    from app.models import SchoolClass
+    from app.utils.tenant_context import get_tenant_id
     return {c: t for c, t in (await db.execute(
-        select(TeacherClass.class_id, TeacherClass.teacher_id))).all()}
-
-
-class TestSuggestions:
-    async def test_teacher_sees_and_suggests_own_class_only(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        with as_user(people["t1"]):
-            data = await svc.recommendations(db)
-            assert {s["name"] for s in data["students"]} == {"Z, Ann", "Z, Bob"}
-            assert not {"outcome", "balance"} & set(data["students"][0])
-            await svc.recommend(db, school.ids["ann"], O.REPEATED, " needs maths ")
-            with pytest.raises(NotFoundException):
-                await svc.recommend(db, school.ids["cat"], O.REPEATED, None)
-            with pytest.raises(ValidationException):
-                await svc.recommend(db, school.ids["ann"], O.GRADUATED, None)
-        item = (await _items(db, plan))[school.ids["ann"]]
-        assert (item.recommended_outcome, item.recommendation_note) == (O.REPEATED, "needs maths")
-        assert item.outcome == O.PROMOTED  # a suggestion decides nothing
-
-    async def test_accept_one_then_all(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        with as_user(people["t1"]):
-            await svc.recommend(db, school.ids["ann"], O.REPEATED, None)
-            await svc.recommend(db, school.ids["bob"], O.REPEATED, None)
-        assert await svc.accept_recommendations(db, plan, school.ids["ann"]) == 1
-        assert await svc.accept_recommendations(db, plan) == 1
-        bob = (await _items(db, plan))[school.ids["bob"]]
-        assert (bob.outcome, bob.to_class_id, bob.is_override) == (O.REPEATED, school.cls["1A"], True)
-        # Back to promote picks the normal next class again.
-        with as_user(people["t1"]):
-            await svc.recommend(db, school.ids["bob"], O.PROMOTED, None)
-        await svc.accept_recommendations(db, plan)
-        assert (await _items(db, plan))[school.ids["bob"]].to_class_id == school.cls["2A"]
-
-    async def test_withdrawing_a_suggestion(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        with as_user(people["t1"]):
-            await svc.recommend(db, school.ids["ann"], O.REPEATED, "x")
-            await svc.recommend(db, school.ids["ann"], None, "x")
-        item = (await _items(db, plan))[school.ids["ann"]]
-        assert item.recommended_outcome is item.recommendation_note is item.recommended_by is None
-
-    async def test_nothing_to_suggest_without_a_plan(self, db, school, people):  # noqa: F811
-        with as_user(people["t1"]):
-            assert await svc.recommendations(db) == {"plan": None, "students": []}
-            with pytest.raises(NotFoundException):
-                await svc.recommend(db, school.ids["ann"], O.REPEATED, None)
+        select(TeacherClass.class_id, TeacherClass.teacher_id)
+        .join(SchoolClass, SchoolClass.id == TeacherClass.class_id)
+        .where(SchoolClass.tenant_id == get_tenant_id()))).all()}
 
 
 class TestSetup:
@@ -127,53 +86,49 @@ class TestSetup:
         with pytest.raises(NotFoundException):
             await svc.copy_subjects(db, uuid.uuid4(), school.cls["1B"])
 
-    async def test_teachers_move_up_and_undo_puts_them_back(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        await svc.apply(db, plan)
-        result = await svc.move_teachers(db, plan)
-        assert result == {"moved": 1, "without_teacher": ["Form 1A"]}
+    async def test_class_teachers_move_up_and_undo_puts_them_back(self, db, school, people):  # noqa: F811
+        run_id = await _run(db, school, class_teachers="move_with_class")
         now = await _teachers(db)
+        # 1A -> 2A and 2A -> 4A; the teacher of a class that left stays put.
         assert now[school.cls["2A"]] == people["t1"].id and school.cls["1A"] not in now
+        assert now[school.cls["4A"]] == people["t2"].id
         assert now[school.cls["5A"]] == people["t5"].id
-        with pytest.raises(ConflictException):
-            await svc.move_teachers(db, plan)
-        await svc.undo(db, plan)
+        report = (await db.get(YearRollover, run_id)).report
+        assert {(m["from"], m["to"]) for m in report["class_teachers"]} == {
+            ("Form 1A", "Form 2A"), ("Form 2A", "Form 4A")}
+        assert [p["message"] for p in report["problems"]] == ["Form 1A has no class teacher now."]
+        await svc.undo(db, run_id)
         now = await _teachers(db)
         assert now[school.cls["1A"]] == people["t1"].id
         assert now[school.cls["2A"]] == people["t2"].id
+        assert school.cls["4A"] not in now
+
+    async def test_class_teachers_stay_when_manual(self, db, school, people):  # noqa: F811
+        before = await _teachers(db)
+        run_id = await _run(db, school)
+        assert await _teachers(db) == before
+        assert (await db.get(YearRollover, run_id)).report["class_teachers"] == []
 
     async def test_undo_keeps_a_teacher_chosen_since(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        await svc.apply(db, plan)
-        await svc.move_teachers(db, plan)
+        run_id = await _run(db, school, class_teachers="move_with_class")
         await db.execute(update(TeacherClass).where(TeacherClass.class_id == school.cls["2A"])
                          .values(teacher_id=people["t5"].id))
-        await svc.undo(db, plan)
+        await svc.undo(db, run_id)
         assert (await _teachers(db))[school.cls["2A"]] == people["t5"].id
 
-    async def test_merged_classes_are_left_alone(self, db, school, people):  # noqa: F811
-        await _student(db, school.tid, "Moe", school.cls["1B"])
-        await db.execute(update(StudentEnrollment).where(
-            StudentEnrollment.tenant_id == school.tid).values(academic_year=YEAR - 1))
-        plan = await _plan(db, school)
-        await svc.set_class(db, plan, school.cls["1B"], O.PROMOTED, school.cls["2A"])
-        await svc.apply(db, plan)
-        assert (await svc.move_teachers(db, plan))["moved"] == 0
-
-    async def test_only_an_applied_plan(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        for call in (svc.move_teachers, svc.notify_parents):
-            with pytest.raises(ConflictException):
-                await call(db, plan)
+    async def test_only_the_latest_applied_run(self, db, school, people):  # noqa: F811
+        run_id = await _run(db, school)
+        await svc.undo(db, run_id)
+        with pytest.raises(ConflictException):
+            await svc.notify_parents(db, run_id)
 
 
 class TestTellingParents:
     async def test_once_with_neutral_wording(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)  # Cat repeats into 2B
-        await svc.apply(db, plan)
+        plan = await _run(db, school)  # Cat goes on to 4A
         emails = {e["to"]: e["lines"][0] for e in await svc.notify_parents(db, plan)}
         assert emails[people["pa"].email] == f"Ann will be in Form 2A in {YEAR}."
-        assert emails[people["pc"].email] == f"Cat will be in Form 2B in {YEAR}."
+        assert emails[people["pc"].email] == f"Cat will be in Form 4A in {YEAR}."
         assert "Eve has left" in emails[people["pe"].email]
         notes = (await db.execute(select(Notification.user_id).where(
             Notification.tenant_id == school.tid))).scalars().all()
@@ -208,26 +163,23 @@ class TestTellingParents:
 
 class TestLeavers:
     async def test_list_and_re_enrol(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        await svc.apply(db, plan)
+        await _run(db, school)
         rows = await svc.leavers(db)
         assert [(r["name"], r["class_name"], r["outcome"]) for r in rows] == [
-            ("Z, Eve", "Form 5A", O.GRADUATED)]
+            ("Z, Dan", "Form 4A", O.GRADUATED), ("Z, Eve", "Form 5A", O.GRADUATED)]
         await svc.re_enrol(db, school.ids["eve"], school.cls["4A"])
         assert await _row(db, school.ids["eve"]) == (school.cls["4A"], True)
-        assert await svc.leavers(db) == []
+        assert [r["name"] for r in await svc.leavers(db)] == ["Z, Dan"]
         with pytest.raises(NotFoundException):
             await svc.re_enrol(db, school.ids["ann"], None)
 
     async def test_re_enrol_rejects_foreign_class(self, db, school, people):  # noqa: F811
-        plan = await _plan(db, school)
-        await svc.apply(db, plan)
+        await _run(db, school)
         with pytest.raises(ValidationException):
             await svc.re_enrol(db, school.ids["eve"], uuid.uuid4())
 
     async def _leave(self, db, school, days):  # noqa: F811
-        plan = await _plan(db, school)
-        await svc.apply(db, plan)
+        await _run(db, school)
         await db.execute(update(StudentEnrollment).where(
             StudentEnrollment.student_id == school.ids["eve"],
         ).values(end_date=TODAY - timedelta(days=days)))
@@ -312,8 +264,7 @@ class TestClassSharingAcrossYears:
                               created_at=when)
             db.add_all([p, d])
             shares[p.id] = shares[d.id] = label
-        plan = await _plan(db, school)
-        await svc.apply(db, plan)
+        await _run(db, school)
         for who, expected in (("pa", {"old1", "new2"}), ("pc", {"old2"})):
             uid = people[who].id
             with as_user(people[who]):
@@ -358,8 +309,7 @@ class TestNewTeacherHistory:
             id=uuid.uuid4(), tenant_id=school.tid, student_id=school.ids["ann"],
             class_id=school.cls["1A"], date=day, status="PRESENT", recorded_by=school.admin.id))
         await db.flush()
-        plan = await _plan(db, school)
-        await svc.apply(db, plan)
+        await _run(db, school)
 
         new = _user(school.tid, Role.TEACHER.value, "new")
         db.add(new)

@@ -385,6 +385,27 @@ async def dashboard(
 
     # Add school admin-specific data (setup status + stats)
     if role == "SCHOOL_ADMIN":
+        from app.services import year_end_service
+
+        # Safety net for the daily job: an "auto" school whose new year
+        # has started moves up on its admin's first visit. Idempotent.
+        try:
+            # A savepoint, so a failure leaves the rest of the page usable.
+            async with db.begin_nested():
+                emails = await year_end_service.run_if_due(db)
+            if emails is not None:
+                await db.commit()
+                await db.refresh(user)  # the run expires the session
+                await year_end_service.send_admin_emails(emails)
+        except Exception:
+            logger.exception("Automatic year end from the dashboard failed")
+            await db.refresh(user)
+        try:
+            context["year_end_alert"] = await year_end_service.get_year_end_service(
+            ).dashboard_alert(db)
+        except Exception:
+            logger.exception("Year-end problems could not be loaded for the dashboard")
+
         academic_service = get_academic_service()
         setup_status = await academic_service.get_setup_status(db)
         context["setup_status"] = setup_status

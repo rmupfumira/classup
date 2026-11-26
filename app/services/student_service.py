@@ -567,6 +567,10 @@ class StudentService:
 
         # Update fields
         update_data = data.model_dump(exclude_unset=True)
+        reason = update_data.pop("class_change_reason", None)
+        if reason:
+            # Read by the enrolment-history listener when class_id changes.
+            student._class_change_reason = reason
         if "emergency_contacts" in update_data and update_data["emergency_contacts"]:
             update_data["emergency_contacts"] = [
                 c.model_dump() if hasattr(c, "model_dump") else c
