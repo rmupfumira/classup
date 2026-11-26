@@ -1,0 +1,54 @@
+{#
+  Speculation Rules — PREFETCH ONLY, never prerender (prerendering would
+  run page scripts and side effects before the person asked for the
+  page).
+
+  This block is inert data (type="application/json"). static/js/loader.js
+  copies it into a real <script type="speculationrules"> only when the
+  browser supports it AND Data Saver is off (navigator.connection.saveData).
+
+  Eagerness "conservative": the browser fetches a link only when a finger
+  or mouse button goes down on it, so mobile data is spent only on links
+  the person is actually tapping. Prefetched responses live in memory for
+  a few minutes; they never reach the HTTP disk cache or the service
+  worker cache.
+
+  Allow-list: main menu links only (desktop sidebar, bottom tab bar,
+  mobile drawer). Deny-list: every GET with a side effect or a download:
+    /logout                 ends the session
+    /dashboard/select-child sets the selected-child cookie
+    /messages/thread/{id}   marks messages read
+    /events/{id}/rsvp       records an RSVP
+    .../pdf, *.pdf          PDF downloads
+    .../export, *.csv       exports
+    [download]              explicit downloads
+
+  Gated by UI_SPECULATION_ENABLED (see base.html).
+#}
+<script type="application/json" id="cu-speculation-rules">
+{
+  "prefetch": [
+    {
+      "source": "document",
+      "eagerness": "conservative",
+      "where": {
+        "and": [
+          { "href_matches": { "pathname": "/*" } },
+          { "selector_matches": "#cu-sidebar nav a, .cu-tabbar a, #mobile-menu a" },
+          { "not": { "selector_matches": "[download], [target=_blank], [data-no-prefetch], [data-no-loader]" } },
+          { "not": { "href_matches": { "pathname": "/logout*" } } },
+          { "not": { "href_matches": { "pathname": "/*select-child*" } } },
+          { "not": { "href_matches": { "pathname": "/messages/thread/*" } } },
+          { "not": { "href_matches": { "pathname": "/*/rsvp*" } } },
+          { "not": { "href_matches": { "pathname": "/pdf*" } } },
+          { "not": { "href_matches": { "pathname": "/*/pdf*" } } },
+          { "not": { "href_matches": { "pathname": "/*.pdf" } } },
+          { "not": { "href_matches": { "pathname": "/export*" } } },
+          { "not": { "href_matches": { "pathname": "/*/export*" } } },
+          { "not": { "href_matches": { "pathname": "/*.csv" } } }
+        ]
+      }
+    }
+  ]
+}
+</script>

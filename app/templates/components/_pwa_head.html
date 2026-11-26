@@ -12,9 +12,13 @@
 
 {# Viewport tuned for iOS notched devices. cover lets us paint into the
    notch / home indicator areas, then we use env(safe-area-inset-*) in CSS
-   to keep content out of those zones. #}
+   to keep content out of those zones.
+   Pinch-zoom stays ON (accessibility: never add user-scalable=no or
+   maximum-scale=1). app.css sets touch-action: manipulation so a
+   double-tap doesn't zoom, and keeps form fields at >= 16px on phones
+   so iOS doesn't zoom in when one is focused. #}
 <meta name="viewport"
-      content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 
 {# Theme color for browser chrome. Two values cover light/dark systems. #}
 <meta name="theme-color" content="#1B3A6B" media="(prefers-color-scheme: light)">
