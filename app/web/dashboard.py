@@ -399,7 +399,8 @@ async def dashboard(
         # Safety net for the daily job: an "auto" school whose new year
         # has started moves up on its admin's first visit. Idempotent.
         # Never on a speculative (prefetch / prerender) load.
-        if not _is_prefetch(request):
+        # Cheap check first (the tenant row) so most dashboards pay one query.
+        if not _is_prefetch(request) and await year_end_service.auto_is_on(db):
             try:
                 # A savepoint, so a failure leaves the rest of the page usable.
                 async with db.begin_nested():

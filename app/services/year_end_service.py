@@ -193,6 +193,22 @@ async def roster_ids(
     return list(rows.scalars().all())
 
 
+# Rows a run or undo changes with core statements, behind the session's back.
+_CHANGED_BY_CORE = (Student, StudentEnrollment, YearRolloverItem, TeacherClass,
+                    ClassSubject, ClassSubjectTeacher)
+
+
+def _expire_changed(db: AsyncSession) -> None:
+    """Expire only the rows changed with core statements.
+
+    Not ``expire_all``: that would also expire the caller's user, tenant
+    and run, and any later attribute read in async code would fail.
+    """
+    for obj in list(db.identity_map.values()):
+        if isinstance(obj, _CHANGED_BY_CORE):
+            db.expire(obj)
+
+
 def _names(people) -> str:
     return ", ".join(sorted(people))
 
@@ -419,9 +435,7 @@ class YearEndService:
         rollover.applied_by = rollover.created_by
         rollover.applied_at = datetime.now(timezone.utc)
         await db.flush()
-        # Students and teachers were changed with core statements.
-        db.expire_all()
-        await db.refresh(rollover)
+        _expire_changed(db)
         details = {"trigger": trigger, "to_year": to_year, "counts": counts,
                    "problems": len(problems)}
         auto = trigger == RolloverTrigger.AUTO
@@ -861,7 +875,7 @@ class YearEndService:
         rollover.status = RolloverStatus.UNDONE
         rollover.undone_at = datetime.now(timezone.utc)
         await db.flush()
-        db.expire_all()
+        _expire_changed(db)
         result = {"restored": restored, "skipped": skipped}
         await self._audit(db, "year_end.undo", rollover_id, result)
         return result
@@ -1360,6 +1374,12 @@ async def _run_one(factory, today: date) -> list[dict] | None:
         except Exception:
             await db.rollback()
             raise
+
+
+async def auto_is_on(db: AsyncSession) -> bool:
+    """Whether this school moves up by itself (one query at most: the tenant)."""
+    tenant = await db.get(Tenant, get_tenant_id())
+    return tenant is not None and read_settings(tenant)["students"] == AUTO
 
 
 async def run_if_due(db: AsyncSession) -> list[dict] | None:

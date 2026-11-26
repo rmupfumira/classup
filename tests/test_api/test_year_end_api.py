@@ -213,9 +213,20 @@ class TestDashboardSafetyNet:
         async def fake_send(emails):
             seen["emails"].append(emails)
 
+        async def auto_on(db):
+            return seen["auto"]
+
+        seen["auto"] = True
         monkeypatch.setattr(ye, "run_if_due", fake_run)
         monkeypatch.setattr(ye, "send_admin_emails", fake_send)
+        monkeypatch.setattr(ye, "auto_is_on", auto_on)
         return seen
+
+    async def test_manual_school_never_tries(self, school, test_admin, calls):
+        calls["auto"] = False
+        async with client_for(test_admin) as c:
+            assert (await c.get("/dashboard")).status_code == 200
+        assert calls["runs"] == 0
 
     async def test_prefetch_does_not_run_it(self, school, test_admin, calls):
         async with client_for(test_admin) as c:
@@ -257,7 +268,11 @@ class TestDashboardSafetyNet:
             def __getattr__(self, level):
                 return lambda msg, *a, **k: logged.append((level, msg % a if a else msg))
 
+        async def auto_on(db):
+            return True
+
         monkeypatch.setattr(ye, "run_if_due", raced)
+        monkeypatch.setattr(ye, "auto_is_on", auto_on)
         monkeypatch.setattr(dashboard, "logger", Spy())
         async with client_for(test_admin) as c:
             assert (await c.get("/dashboard")).status_code == 200
