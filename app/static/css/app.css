@@ -123,7 +123,7 @@ dialog[open]::backdrop { animation: backdrop-enter 0.2s ease-out; }
    ============================================================= */
 
 /* ---- Progress bar (components/_page_loader.html) ---- */
-.cu-progress {
+.cu-navload {
     position: fixed;
     top: env(safe-area-inset-top, 0px);
     left: 0;
@@ -135,12 +135,12 @@ dialog[open]::backdrop { animation: backdrop-enter 0.2s ease-out; }
     visibility: hidden;
     transition: opacity 0.2s ease-out, visibility 0s linear 0.2s;
 }
-.cu-progress.visible {
+.cu-navload.visible {
     opacity: 1;
     visibility: visible;
     transition: opacity 0.1s ease-out, visibility 0s;
 }
-.cu-progress-bar {
+.cu-navload-bar {
     height: 100%;
     width: 100%;
     transform-origin: 0 50%;
@@ -151,10 +151,10 @@ dialog[open]::backdrop { animation: backdrop-enter 0.2s ease-out; }
 }
 /* Trickle: quick start, then crawl towards ~90% while the server works.
    The next page replaces the whole document, so it never needs to "finish". */
-.cu-progress.visible .cu-progress-bar {
-    animation: cu-progress-trickle 8s cubic-bezier(0.08, 0.7, 0.2, 1) forwards;
+.cu-navload.visible .cu-navload-bar {
+    animation: cu-navload-trickle 8s cubic-bezier(0.08, 0.7, 0.2, 1) forwards;
 }
-@keyframes cu-progress-trickle {
+@keyframes cu-navload-trickle {
     0%   { transform: scaleX(0); }
     10%  { transform: scaleX(0.35); }
     100% { transform: scaleX(0.9); }
@@ -218,7 +218,7 @@ body > header > .cu-shell > nav { view-transition-name: cu-header; }
     ::view-transition-new(*) {
         animation: none !important;
     }
-    .cu-progress.visible .cu-progress-bar {
+    .cu-navload.visible .cu-navload-bar {
         animation: none;
         transform: scaleX(0.6);
     }

@@ -160,17 +160,25 @@ class TestPageLoader:
     def test_progress_bar_not_overlay(self):
         html = _render("components/_page_loader.html")
         assert 'id="page-loader"' in html
-        assert "cu-progress" in html
+        assert "cu-navload" in html
         assert "page-loader-overlay" not in html
         assert "<svg" not in html  # the old full-screen brand mark
 
     def test_css_bar_is_thin_and_never_blocks(self):
         css = (STATIC / "css/app.css").read_text(encoding="utf-8")
         assert ".page-loader-overlay" not in css
-        block = re.search(r"\.cu-progress \{(.*?)\}", css, re.S).group(1)
+        block = re.search(r"\.cu-navload \{(.*?)\}", css, re.S).group(1)
         assert "inset: 0" not in block
         assert "height: 3px" in block
         assert "pointer-events: none" in block
+
+    def test_bar_class_does_not_clash_with_progress_meter(self):
+        # .cu-progress is the exams/onboarding meter; the nav bar used the
+        # same name once and hid every meter (fixed, opacity 0).
+        css = (STATIC / "css/app.css").read_text(encoding="utf-8")
+        blocks = re.findall(r"^\.cu-progress \{(.*?)\}", css, re.S | re.M)
+        assert len(blocks) == 1
+        assert "position: fixed" not in blocks[0]
 
     def test_loader_skips_non_navigations(self):
         js = (STATIC / "js/loader.js").read_text(encoding="utf-8")
@@ -228,7 +236,7 @@ def _base(user=None, settings=None) -> str:
 class TestBaseLayout:
     def test_signed_out_has_progress_bar_and_zoomable_viewport(self):
         html = _base()
-        assert 'id="page-loader"' in html and "cu-progress" in html
+        assert 'id="page-loader"' in html and "cu-navload" in html
         assert "user-scalable" not in re.search(r'name="viewport"[^>]*>', html).group(0)
         # No menu, so no prefetch rules on public pages.
         assert "cu-speculation-rules" not in html

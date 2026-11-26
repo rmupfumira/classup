@@ -419,7 +419,8 @@ const put = [], deleted = [], handlers = {};
 const caches = { open: async () => ({ put: async (r) => { put.push(r.url); }, match: async () => undefined, add: async () => {} }),
   match: async (r) => r === '/offline' ? 'OFFLINE' : undefined, keys: async () => ['classup-runtime-v6'],
   delete: async (k) => { deleted.push(k); } };
-const self = { addEventListener: (n, h) => { handlers[n] = h; }, location: { origin: 'https://x' }, clients: { claim() {} }, skipWaiting() {} };
+const self = { addEventListener: (n, h) => { handlers[n] = h; }, location: { origin: 'https://x' }, clients: { claim() {} }, skipWaiting() {},
+  registration: { navigationPreload: { enable: async () => {} } } };
 const fetch = async () => { if (s.offline) throw new Error('offline');
   return { ok: true, type: 'basic', headers: { get: () => s.cacheControl || null }, clone() { return this; } }; };
 vm.runInNewContext(fs.readFileSync(file, 'utf8'), { self, caches, fetch, URL, console, Promise, clients: {}, Response: function (b) { this.body = b; } });

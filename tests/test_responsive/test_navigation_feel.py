@@ -31,17 +31,27 @@ def _bar_state(page):
     }""")
 
 
+def _stop_navigation(page):
+    """Let the loader see the click, then cancel the navigation.
+
+    The loader listens on document; a window listener runs after it in the
+    bubble phase, so the loader reacts to a real-looking click while no
+    request goes out. (Holding a navigation with page.route hangs or crashes
+    the page in Playwright 1.65 / headless Chromium, even on a blank page.)
+    """
+    page.evaluate("window.addEventListener('click', e => e.preventDefault())")
+
+
 @pytest.mark.parametrize("viewport", [PHONE, DESKTOP], ids=["phone", "desktop"])
 def test_progress_bar_and_pressed_link(open_page, viewport):
     page = open_page("admin", viewport, "/dashboard")
-    # Hold the next navigation open so the in-flight state can be inspected.
-    page.route("**/students", lambda route: None)
+    # Keep the page in place so the in-flight state can be inspected.
+    _stop_navigation(page)
     link = ".cu-tabbar a[href='/students']" if viewport[0] < MOBILE_BREAKPOINT \
         else "#cu-sidebar nav a[href='/students']"
     if not page.locator(link).count():
         pytest.skip("no /students menu link for this role")
     page.click(link, no_wait_after=True)
-    # Playwright's own waiters block on the pending navigation; poll in-page.
     assert page.evaluate("""() => new Promise(resolve => {
         const t0 = performance.now();
         (function tick() {
@@ -74,9 +84,7 @@ def test_progress_bar_and_pressed_link(open_page, viewport):
 ], ids=["hash", "bare-hash", "javascript", "download", "opt-out", "pdf", "csv"])
 def test_no_bar_for_non_navigations(open_page, href, attrs):
     page = open_page("admin", PHONE, "/dashboard")
-    page.route("**/reports/abc/pdf", lambda route: None)
-    page.route("**/students/export/**", lambda route: None)
-    page.route("**/students", lambda route: None)
+    _stop_navigation(page)
     page.evaluate(
         """([href, attrs]) => {
             const a = document.createElement('a');
