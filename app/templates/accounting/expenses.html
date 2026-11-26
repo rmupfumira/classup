@@ -43,7 +43,7 @@
                 </tr>
             </thead>
             <tbody id="tx-body">
-                <tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>
+                {% if not initial %}<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>{% endif %}
             </tbody>
         </table>
         </div>
@@ -96,18 +96,23 @@
     </form>
 </dialog>
 
+{# First screen, built on the server by the same API functions the JS
+   calls. null when that failed: the page then fetches it as before. #}
+<script type="application/json" id="acct-initial">{{ initial | tojson }}</script>
 <script>
+const INITIAL = JSON.parse(document.getElementById('acct-initial').textContent);
 const fmt = (n, code) => Acct.fmt(n, code);
 function showBankCurrency() {
     const bank = _banks.find(b => b.id === document.getElementById('f-bank').value);
     document.getElementById('f-amount-ccy').textContent = (bank && bank.currency) || Acct.HOME;
 }
 
-async function load() {
+// `initial`: the rows embedded by the server; without it, fetch.
+async function load(initial) {
     const body = document.getElementById('tx-body');
-    body.innerHTML = '<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>';
-    let items;
-    try {
+    let items = initial;
+    if (!items) try {
+        body.innerHTML = '<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>';
         const res = await ClassUp.fetch('/api/v1/accounting/transactions?type=EXPENSE&page_size=100');
         items = (res && res.data) || [];
     } catch (err) {
@@ -145,9 +150,11 @@ async function load() {
 }
 
 let _accounts = [], _banks = [], _vendors = [];
-async function loadOptions() {
+async function loadOptions(initial) {
     try {
-        const [acctRes, bankRes, venRes] = await Promise.all([
+        const [acctRes, bankRes, venRes] = initial
+            ? [{ data: initial.accounts }, { data: initial.banks }, { data: initial.vendors }]
+            : await Promise.all([
             ClassUp.fetch('/api/v1/accounting/accounts?type=EXPENSE&active_only=true'),
             ClassUp.fetch('/api/v1/accounting/banks?active_only=true'),
             ClassUp.fetch('/api/v1/accounting/vendors?active_only=true'),
@@ -208,7 +215,7 @@ async function deleteTx(id) {
     }
 }
 
-loadOptions();
-load();
+loadOptions(INITIAL);
+load(INITIAL && INITIAL.transactions);
 </script>
 {% endblock %}

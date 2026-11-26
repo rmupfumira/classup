@@ -42,7 +42,7 @@
                 </tr>
             </thead>
             <tbody id="body">
-                <tr><td colspan="6" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>
+                {% if not initial %}<tr><td colspan="6" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>{% endif %}
             </tbody>
         </table>
         </div>
@@ -106,14 +106,19 @@
     </form>
 </dialog>
 
+{# First screen, built on the server by the same API functions the JS
+   calls. null when that failed: the page then fetches it as before. #}
+<script type="application/json" id="acct-initial">{{ initial | tojson }}</script>
 <script>
+const INITIAL = JSON.parse(document.getElementById('acct-initial').textContent);
 const fmt = (n, code) => Acct.fmt(n, code);
 
-async function load() {
+// `initial`: the banks embedded by the server; without it, fetch.
+async function load(initial) {
     const body = document.getElementById('body');
-    body.innerHTML = '<tr><td colspan="6" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>';
-    let items;
-    try {
+    let items = initial;
+    if (!items) try {
+        body.innerHTML = '<tr><td colspan="6" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>';
         const res = await ClassUp.fetch('/api/v1/accounting/banks?with_balance=true');
         items = (res && res.data) || [];
     } catch (err) {
@@ -207,6 +212,6 @@ async function deleteBank(id) {
     }
 }
 
-load();
+load(INITIAL && INITIAL.banks);
 </script>
 {% endblock %}

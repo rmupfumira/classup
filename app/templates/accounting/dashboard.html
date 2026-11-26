@@ -45,7 +45,7 @@
             <a href="/accounting/banks" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-600 hover:text-navy-800">Manage banks →</a>
         </div>
         <div id="banks-body" class="divide-y divide-navy-50">
-            <p class="text-center text-navy-400 py-8 text-sm">Loading...</p>
+            {% if not initial %}<p class="text-center text-navy-400 py-8 text-sm">Loading...</p>{% endif %}
         </div>
     </div>
 
@@ -66,7 +66,11 @@
     </div>
 </div>
 
+{# First screen, built on the server by the same API functions the JS
+   calls. null when that failed: the page then fetches it as before. #}
+<script type="application/json" id="acct-initial">{{ initial | tojson }}</script>
 <script>
+const INITIAL = JSON.parse(document.getElementById('acct-initial').textContent);
 const fmt = (n, code) => Acct.fmt(n, code);
 
 // Tile value: small currency unit + a number that never wraps mid-figure.
@@ -101,12 +105,16 @@ function setCardsEmpty() {
     for (const id of ['card-income', 'card-expense', 'card-net', 'card-cash']) setTile(id, 0);
 }
 
-async function load() {
+// `initial`: the summary embedded by the server; without it, fetch.
+async function load(initial) {
     const body = document.getElementById('banks-body');
-    body.innerHTML = '<p class="text-center text-navy-400 py-6 text-sm">Loading...</p>';
     try {
-        const res = await ClassUp.fetch('/api/v1/accounting/dashboard');
-        const d = res && res.data;
+        let d = initial;
+        if (!d) {
+            body.innerHTML = '<p class="text-center text-navy-400 py-6 text-sm">Loading...</p>';
+            const res = await ClassUp.fetch('/api/v1/accounting/dashboard');
+            d = res && res.data;
+        }
         if (!d) {
             setCardsEmpty();
             body.innerHTML = '<p class="text-center text-navy-400 py-6 text-sm">No data yet.</p>';
@@ -145,6 +153,6 @@ async function load() {
     }
 }
 
-load();
+load(INITIAL && INITIAL.dashboard);
 </script>
 {% endblock %}

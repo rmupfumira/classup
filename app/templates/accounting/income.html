@@ -43,7 +43,7 @@
                 </tr>
             </thead>
             <tbody id="tx-body">
-                <tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>
+                {% if not initial %}<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>{% endif %}
             </tbody>
         </table>
         </div>
@@ -135,7 +135,11 @@
     </form>
 </dialog>
 
+{# First screen, built on the server by the same API functions the JS
+   calls. null when that failed: the page then fetches it as before. #}
+<script type="application/json" id="acct-initial">{{ initial | tojson }}</script>
 <script>
+const INITIAL = JSON.parse(document.getElementById('acct-initial').textContent);
 const fmt = (n, code) => Acct.fmt(n, code);
 // Plain income is in the chosen bank's currency; an invoice payment is in
 // the fees currency.
@@ -146,11 +150,12 @@ function showAmountCurrency() {
         (!invoiceMode && bank && bank.currency) || Acct.HOME;
 }
 
-async function load() {
+// `initial`: the rows embedded by the server; without it, fetch.
+async function load(initial) {
     const body = document.getElementById('tx-body');
-    body.innerHTML = '<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>';
-    let items;
-    try {
+    let items = initial;
+    if (!items) try {
+        body.innerHTML = '<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">Loading...</td></tr>';
         const res = await ClassUp.fetch('/api/v1/accounting/transactions?type=INCOME&page_size=100');
         items = (res && res.data) || [];
     } catch (err) {
@@ -191,8 +196,10 @@ async function load() {
 }
 
 let _accounts = [], _banks = [], _students = [];
-async function loadOptions() {
-    const [a, b] = await Promise.all([
+async function loadOptions(initial) {
+    const [a, b] = initial
+        ? [{ data: initial.accounts }, { data: initial.banks }]
+        : await Promise.all([
         ClassUp.fetch('/api/v1/accounting/accounts?type=INCOME&active_only=true'),
         ClassUp.fetch('/api/v1/accounting/banks?active_only=true'),
     ]);
@@ -352,7 +359,7 @@ document.getElementById('i-invoice').addEventListener('change', (e) => {
     }
 });
 
-loadOptions();
-load();
+loadOptions(INITIAL);
+load(INITIAL && INITIAL.transactions);
 </script>
 {% endblock %}

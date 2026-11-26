@@ -29,7 +29,7 @@
     {% include 'accounting/_layout.html' %}
 
     <div id="groups" class="space-y-4">
-        <p class="text-center text-navy-400 py-8">Loading...</p>
+        {% if not initial %}<p class="text-center text-navy-400 py-8">Loading...</p>{% endif %}
     </div>
 </div>
 
@@ -84,7 +84,11 @@
     </form>
 </dialog>
 
+{# First screen, built on the server by the same API functions the JS
+   calls. null when that failed: the page then fetches it as before. #}
+<script type="application/json" id="acct-initial">{{ initial | tojson }}</script>
 <script>
+const INITIAL = JSON.parse(document.getElementById('acct-initial').textContent);
 const TYPE_META = {
     INCOME: { label: 'Income', chipClass: 'cu-chip-emerald' },
     EXPENSE: { label: 'Expense', chipClass: 'cu-chip-gold' },
@@ -93,11 +97,12 @@ const TYPE_META = {
     EQUITY: { label: 'Equity', chipClass: 'cu-chip-neutral' },
 };
 
-async function load() {
+// `initial`: the accounts embedded by the server; without it, fetch.
+async function load(initial) {
     const wrap = document.getElementById('groups');
-    wrap.innerHTML = '<p class="text-center text-navy-400 py-8">Loading...</p>';
-    let items;
-    try {
+    let items = initial;
+    if (!items) try {
+        wrap.innerHTML = '<p class="text-center text-navy-400 py-8">Loading...</p>';
         const res = await ClassUp.fetch('/api/v1/accounting/accounts?active_only=false');
         items = (res && res.data) || [];
     } catch (err) {
@@ -236,6 +241,6 @@ async function toggleAccount(id, active) {
     }
 }
 
-load();
+load(INITIAL && INITIAL.accounts);
 </script>
 {% endblock %}
