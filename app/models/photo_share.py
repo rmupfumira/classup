@@ -35,7 +35,7 @@ class PhotoShare(TenantScopedModel):
     )
 
     # Relationships
-    tenant = relationship("Tenant", lazy="selectin")
+    tenant = relationship("Tenant", lazy="select")  # loaded on access only; nothing reads it per page
     school_class = relationship("SchoolClass", lazy="selectin")
     sharer = relationship("User", lazy="selectin")
     files = relationship(

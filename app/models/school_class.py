@@ -66,7 +66,7 @@ class SchoolClass(TenantScopedModel):
     )
 
     # Relationships
-    tenant = relationship("Tenant", back_populates="school_classes", lazy="selectin")
+    tenant = relationship("Tenant", back_populates="school_classes", lazy="select")  # loaded on access only; nothing reads it per page
     grade_level_rel = relationship("GradeLevel", back_populates="school_classes", lazy="selectin")
     grading_system = relationship(
         "GradingSystem",

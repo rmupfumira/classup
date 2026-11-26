@@ -135,7 +135,9 @@ class SubscriptionPlan(Base, TimestampMixin, SoftDeleteMixin):
     )
 
     # Relationships
-    subscriptions = relationship("TenantSubscription", back_populates="plan", lazy="selectin")
+    # lazy="select": nothing reads it, and eager-loading it pulled every
+    # tenant's subscription (and their invoices) into each plan lookup.
+    subscriptions = relationship("TenantSubscription", back_populates="plan", lazy="select")
 
 
 class TenantSubscription(Base, TimestampMixin):
@@ -204,7 +206,7 @@ class TenantSubscription(Base, TimestampMixin):
     # Relationships
     tenant = relationship("Tenant", lazy="selectin")
     plan = relationship("SubscriptionPlan", back_populates="subscriptions", lazy="selectin")
-    invoices = relationship("PlatformInvoice", back_populates="subscription", lazy="selectin")
+    invoices = relationship("PlatformInvoice", back_populates="subscription", lazy="select")  # unused reverse side
 
 
 class PlatformInvoice(Base, TimestampMixin):

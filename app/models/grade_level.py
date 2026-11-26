@@ -44,17 +44,17 @@ class GradeLevel(TenantScopedModel):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
     # Relationships
-    tenant = relationship("Tenant", back_populates="grade_levels", lazy="selectin")
+    tenant = relationship("Tenant", back_populates="grade_levels", lazy="select")  # loaded on access only; nothing reads it per page
     school_classes = relationship(
         "SchoolClass",
         back_populates="grade_level_rel",
-        lazy="selectin",
+        lazy="select",  # unused reverse side; eager-loading it cascaded per page
     )
     report_templates = relationship(
         "ReportTemplate",
         secondary="report_template_grade_levels",
         back_populates="grade_levels",
-        lazy="selectin",
+        lazy="select",  # unused reverse side; eager-loading it cascaded per page
     )
 
     def __repr__(self) -> str:

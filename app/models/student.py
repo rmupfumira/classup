@@ -150,7 +150,7 @@ class Student(TenantScopedModel):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
     # Relationships
-    tenant = relationship("Tenant", back_populates="students", lazy="selectin")
+    tenant = relationship("Tenant", back_populates="students", lazy="select")  # loaded on access only; nothing reads it per page
     school_class = relationship("SchoolClass", back_populates="students", lazy="selectin")
     parent_students = relationship(
         "ParentStudent",

@@ -112,7 +112,7 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
     )
 
     # Relationships
-    tenant = relationship("Tenant", back_populates="users", lazy="selectin")
+    tenant = relationship("Tenant", back_populates="users", lazy="select")  # loaded on access only; nothing reads it per page
     parent_students = relationship(
         "ParentStudent",
         back_populates="parent",

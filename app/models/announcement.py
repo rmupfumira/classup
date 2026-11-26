@@ -80,7 +80,7 @@ class Announcement(TenantScopedModel):
     )
 
     # Relationships
-    tenant = relationship("Tenant", lazy="selectin")
+    tenant = relationship("Tenant", lazy="select")  # loaded on access only; nothing reads it per page
     school_class = relationship("SchoolClass", lazy="selectin")
     creator = relationship("User", lazy="selectin")
     dismissals = relationship("AnnouncementDismissal", back_populates="announcement", cascade="all, delete-orphan")

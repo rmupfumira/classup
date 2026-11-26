@@ -55,12 +55,12 @@ class Subject(TenantScopedModel):
     )
 
     # Relationships
-    tenant = relationship("Tenant", back_populates="subjects", lazy="selectin")
+    tenant = relationship("Tenant", back_populates="subjects", lazy="select")  # loaded on access only; nothing reads it per page
     class_subjects = relationship(
         "ClassSubject",
         back_populates="subject",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",  # unused reverse side; eager-loading it cascaded per page
     )
 
 
@@ -350,7 +350,7 @@ class GradingSystem(TenantScopedModel):
     grades: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
 
     # Relationships
-    tenant = relationship("Tenant", back_populates="grading_systems", lazy="selectin")
+    tenant = relationship("Tenant", back_populates="grading_systems", lazy="select")  # loaded on access only; nothing reads it per page
 
     def get_grade_for_percentage(self, percentage: float) -> dict | None:
         """Get the grade info for a given percentage."""

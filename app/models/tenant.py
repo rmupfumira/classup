@@ -88,23 +88,29 @@ class Tenant(Base, TimestampMixin, SoftDeleteMixin):
     # at the ORM level — the DB's ON DELETE CASCADE handles them in
     # one shot during the parent DELETE. This is the correct pattern
     # for every tenant-scoped relationship.
+    #
+    # These collections are lazy="select" (load on access only). Nothing
+    # reads them, and as "selectin" every Tenant load (which most model
+    # loads reach through their own ``tenant`` relationship) pulled in the
+    # whole school: every user, student, class, subject, grade level and
+    # their eager relationships — ~100+ extra queries per page.
     users = relationship(
-        "User", back_populates="tenant", lazy="selectin", passive_deletes="all",
+        "User", back_populates="tenant", lazy="select", passive_deletes="all",
     )
     students = relationship(
-        "Student", back_populates="tenant", lazy="selectin", passive_deletes="all",
+        "Student", back_populates="tenant", lazy="select", passive_deletes="all",
     )
     school_classes = relationship(
-        "SchoolClass", back_populates="tenant", lazy="selectin", passive_deletes="all",
+        "SchoolClass", back_populates="tenant", lazy="select", passive_deletes="all",
     )
     subjects = relationship(
-        "Subject", back_populates="tenant", lazy="selectin", passive_deletes="all",
+        "Subject", back_populates="tenant", lazy="select", passive_deletes="all",
     )
     grading_systems = relationship(
-        "GradingSystem", back_populates="tenant", lazy="selectin", passive_deletes="all",
+        "GradingSystem", back_populates="tenant", lazy="select", passive_deletes="all",
     )
     grade_levels = relationship(
-        "GradeLevel", back_populates="tenant", lazy="selectin", passive_deletes="all",
+        "GradeLevel", back_populates="tenant", lazy="select", passive_deletes="all",
     )
 
     def get_setting(self, key: str, default: any = None) -> any:
