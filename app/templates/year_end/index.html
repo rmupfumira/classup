@@ -23,8 +23,8 @@
     const root = document.getElementById('ye-root');
     const LABELS = {
         students: { auto: 'Moved up automatically on the first day of the new year', manual: 'Nobody is moved automatically' },
-        class_teachers: { move_with_class: 'Move up with their class', manual: 'Stay where they are' },
-        subject_teachers: { move_with_class: 'Move up with their class', manual: 'Stay where they are' },
+        class_teachers: { move_with_class: 'Move up with their students', stay: 'Stay with their class' },
+        subject_teachers: { move_with_class: 'Move up with their students', stay: 'Stay with their class' },
         stage_transition: { auto_enrol: 'Carried into the first class of the next stage', enrol_fresh: 'Leave the school; the next stage takes new enrolments' },
     };
     const OUTCOMES = { PROMOTED: 'moved up', AUTO_ENROLLED: 'carried into the next stage', GRADUATED: 'left the school' };
@@ -106,6 +106,8 @@
         const teachers = (rep.class_teachers || []).map((m) => `${esc(m.teacher)}: ${esc(m.from)} → ${esc(m.to)}`);
         const subjects = (rep.subject_teachers || []).map((m) => `${esc(m.teacher)} (${esc(m.subject)}): ${esc(m.from)} → ${esc(m.to)}`);
         const canNotify = r.is_latest && !r.parents_notified_at;
+        // Older runs saved "manual" for what is now called "stay".
+        const stayed = (k) => ['stay', 'manual', undefined].includes((rep.settings || {})[k]);
         return `
         <details class="cu-card p-4 sm:p-6" ${r.is_latest ? 'open' : ''}>
             <summary class="cursor-pointer min-h-[44px] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
@@ -120,8 +122,8 @@
                 </div>` : ''}
                 <div><p class="text-sm font-semibold text-navy-900">Classes</p>${classes.length ? list(classes) : '<p class="text-sm text-navy-600">Nobody moved.</p>'}</div>
                 ${(rep.leavers || []).length ? `<div><p class="text-sm font-semibold text-navy-900">Left the school (${rep.leavers.length})</p><p class="mt-1 text-sm text-navy-700 break-words">${rep.leavers.map(esc).join(', ')}</p></div>` : ''}
-                ${teachers.length ? `<div><p class="text-sm font-semibold text-navy-900">Class teachers moved</p>${list(teachers)}</div>` : ''}
-                ${subjects.length ? `<div><p class="text-sm font-semibold text-navy-900">Subject teachers moved</p>${list(subjects)}</div>` : ''}
+                ${stayed('class_teachers') ? '<p class="text-sm text-navy-700">Class teachers stayed with their class.</p>' : (teachers.length ? `<div><p class="text-sm font-semibold text-navy-900">Class teachers moved up with their students</p>${list(teachers)}</div>` : '')}
+                ${state.settings.has_subject_teachers ? (stayed('subject_teachers') ? '<p class="text-sm text-navy-700">Subject teachers stayed with their class.</p>' : (subjects.length ? `<div><p class="text-sm font-semibold text-navy-900">Subject teachers moved up with their students</p>${list(subjects)}</div>` : '')) : ''}
                 ${r.can_undo ? `<p class="text-sm text-navy-600">You can undo this until ${day(r.undo_until)}. Students and teachers you have changed by hand since are left as they are.</p>` : ''}
                 ${r.parents_notified_at ? `<p class="text-sm text-navy-600">Parents were told on ${day(r.parents_notified_at)}.</p>` : ''}
                 <div class="flex flex-wrap gap-2">
@@ -172,7 +174,7 @@
         const button = ev.target.closest('button');
         if (!button) return;
         if (button.id === 'ye-run') {
-            if (!await ClassUp.confirm(`Move every class up into ${state.run_now} now? The top grade leaves the school. Teachers move as your settings say. You can undo this for 14 days.`, { title: 'Move everyone up', confirmText: 'Run now' })) return;
+            if (!await ClassUp.confirm(`Move every class up into ${state.run_now} now? The top grade leaves the school. Teachers stay or move as your settings say; you can reassign any teacher by hand at any time. You can undo this for 14 days.`, { title: 'Move everyone up', confirmText: 'Run now' })) return;
             await act(button, '/run', (d) => `Done: ${d.report.students_moved} moved, ${d.report.students_left} left`);
         } else if (button.dataset.notify) {
             if (!await ClassUp.confirm("Send every affected parent a notification and an email with their child's class for the new year? This can only be sent once.", { title: 'Tell parents', confirmText: 'Send' })) return;

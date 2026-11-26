@@ -49,21 +49,23 @@
         </div>
 
         <div class="cu-card p-6">
-            <h3 class="text-lg font-medium text-navy-900 mb-4">Class teachers</h3>
+            <h3 class="text-lg font-medium text-navy-900 mb-1">Class teachers</h3>
+            <p class="text-sm text-navy-500 mb-4">You can reassign any teacher by hand at any time, from the class or teacher pages.</p>
             <fieldset class="space-y-2">
                 <legend class="sr-only">Class teachers</legend>
-                {{ choice('class_teachers', 'move_with_class', settings.class_teachers, 'Move up with their class', 'The class teacher of Form 1A becomes the class teacher of Form 2A.') }}
-                {{ choice('class_teachers', 'manual', settings.class_teachers, 'Stay where they are', 'Class teachers keep their class; you change them yourself.') }}
+                {{ choice('class_teachers', 'stay', settings.class_teachers, 'Stay with their class (default)', 'The class teacher of Form 1A stays with Form 1A and gets the students coming up from the grade below.') }}
+                {{ choice('class_teachers', 'move_with_class', settings.class_teachers, 'Move up with their students', 'The class teacher of Form 1A becomes the class teacher of Form 2A.') }}
             </fieldset>
         </div>
 
         {% if settings.has_subject_teachers %}
         <div class="cu-card p-6">
-            <h3 class="text-lg font-medium text-navy-900 mb-4">Subject teachers</h3>
+            <h3 class="text-lg font-medium text-navy-900 mb-1">Subject teachers</h3>
+            <p class="text-sm text-navy-500 mb-4">You can reassign any teacher by hand at any time, from the class or teacher pages.</p>
             <fieldset class="space-y-2">
                 <legend class="sr-only">Subject teachers</legend>
-                {{ choice('subject_teachers', 'move_with_class', settings.subject_teachers, 'Move up with their class', 'Whoever teaches Maths to Form 1A teaches Maths to Form 2A next year.') }}
-                {{ choice('subject_teachers', 'manual', settings.subject_teachers, 'Stay where they are', 'Subject teachers keep their classes; you change them yourself.') }}
+                {{ choice('subject_teachers', 'stay', settings.subject_teachers, 'Stay with their class (default)', 'Whoever teaches Maths to Form 1A keeps teaching Form 1A Maths, to the students coming up.') }}
+                {{ choice('subject_teachers', 'move_with_class', settings.subject_teachers, 'Move up with their students', 'Whoever teaches Maths to Form 1A teaches Maths to Form 2A next year.') }}
             </fieldset>
         </div>
         {% endif %}

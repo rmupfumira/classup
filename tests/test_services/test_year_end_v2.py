@@ -89,7 +89,7 @@ class TestSettings:
     async def test_defaults_are_safe(self, db, test_tenant, test_admin):
         cfg = await svc.get_settings(db)
         assert {k: cfg[k] for k in ye.SETTINGS} == {
-            "students": "manual", "class_teachers": "manual", "subject_teachers": "manual",
+            "students": "manual", "class_teachers": "stay", "subject_teachers": "stay",
             "stage_transition": "enrol_fresh"}
         assert cfg["has_subject_teachers"] is False
 
@@ -98,13 +98,21 @@ class TestSettings:
         assert saved["students"] == "auto" and saved["auto_from"] == date.today().isoformat()
         # Subject teachers only exist in high schools.
         assert (await svc.save_settings(db, {"subject_teachers": "move_with_class"}))[
-            "subject_teachers"] == "manual"
+            "subject_teachers"] == "stay"
         with pytest.raises(ValidationException):
             await svc.save_settings(db, {"students": "sometimes"})
         assert (await svc.save_settings(db, {"students": "manual"}))["auto_from"] is None
         assert (await db.execute(select(AuditLog).where(
             AuditLog.action == "year_end.settings", AuditLog.tenant_id == test_tenant.id)
         )).scalars().first()
+
+    async def test_old_manual_value_reads_as_stay(self, db, test_tenant, test_admin):
+        test_tenant.settings = {**test_tenant.settings, "year_end": {
+            "students": "manual", "class_teachers": "manual", "subject_teachers": "manual"}}
+        await db.flush()
+        assert (await svc.get_settings(db))["class_teachers"] == "stay"
+        assert (await svc.save_settings(db, {"class_teachers": "manual"}))["class_teachers"] == "stay"
+        assert test_tenant.settings["year_end"]["class_teachers"] == "stay"
 
     async def test_high_school_can_move_subject_teachers(self, db, test_tenant, test_admin):
         test_tenant.education_type = "HIGH_SCHOOL"
@@ -161,7 +169,8 @@ class TestRunVariants:
         run = await db.get(YearRollover, await _run(db, school))
         emails = await svc.notify_admins(db, run)
         assert [e["to"] for e in emails] == [school.admin.email]
-        assert "3 students moved up, 2 left the school" in emails[0]["body"]
+        assert ("3 students moved up, 2 left the school and teachers stayed with their class"
+                in emails[0]["body"])
         note = (await db.execute(select(Notification).where(
             Notification.tenant_id == school.tid, Notification.user_id == school.admin.id)
         )).scalar_one()
@@ -213,9 +222,10 @@ class TestSubjectTeachers:
         assert await _subject_rows(db, school) == {
             ("1A", t["a"]), ("2A", t["b"]), ("4A", t["c"])}
 
-    async def test_manual_leaves_them(self, db, school, subjects):
+    @pytest.mark.parametrize("value", ["stay", "manual"])  # "manual" = old name
+    async def test_stay_leaves_them(self, db, school, subjects, value):
         _, t = subjects
-        await _run(db, school, subject_teachers="manual")
+        await _run(db, school, subject_teachers=value)
         assert await _subject_rows(db, school) == {
             ("1A", t["a"]), ("2A", t["b"]), ("4A", t["c"])}
 

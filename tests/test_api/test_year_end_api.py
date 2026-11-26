@@ -68,7 +68,8 @@ async def _class_of(student_id):
 async def test_settings_save_and_validate(school, test_admin, test_tenant):
     async with client_for(test_admin) as c:
         got = (await c.get(f"{BASE}/settings")).json()["data"]
-        assert (got["students"], got["stage_transition"]) == ("manual", "enrol_fresh")
+        assert (got["students"], got["class_teachers"], got["stage_transition"]) == (
+            "manual", "stay", "enrol_fresh")
         r = await c.put(f"{BASE}/settings", json={
             "students": "auto", "class_teachers": "move_with_class"})
         assert r.status_code == 200, r.text
@@ -78,9 +79,13 @@ async def test_settings_save_and_validate(school, test_admin, test_tenant):
         page = await c.get("/settings/year-end")
         assert page.status_code == 200 and 'id="year-end-settings"' in page.text
         assert "Subject teachers" not in page.text  # primary school
+        assert "Stay with their class (default)" in page.text
+        assert "reassign any teacher by hand at any time" in page.text
+        r = await c.put(f"{BASE}/settings", json={"class_teachers": "stay"})
+        assert r.json()["data"]["class_teachers"] == "stay"
     async with async_session_factory() as fresh:
         tenant = await fresh.get(Tenant, test_tenant.id)
-        assert tenant.settings["year_end"]["class_teachers"] == "move_with_class"
+        assert tenant.settings["year_end"]["class_teachers"] == "stay"
         assert tenant.settings["features"]["messaging"] is True  # rest kept
 
 

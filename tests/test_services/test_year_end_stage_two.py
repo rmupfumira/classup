@@ -103,7 +103,7 @@ class TestSetup:
         assert now[school.cls["2A"]] == people["t2"].id
         assert school.cls["4A"] not in now
 
-    async def test_class_teachers_stay_when_manual(self, db, school, people):  # noqa: F811
+    async def test_class_teachers_stay_with_their_class_by_default(self, db, school, people):  # noqa: F811
         before = await _teachers(db)
         run_id = await _run(db, school)
         assert await _teachers(db) == before

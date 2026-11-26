@@ -59,18 +59,27 @@ _FORM_1 = re.compile(r"^(form|f)\s*1$", re.I)
 # ---------- settings ----------
 
 AUTO, MANUAL = "auto", "manual"
-MOVE_WITH_CLASS = "move_with_class"
+# Teachers: STAY keeps every class / subject assignment as it is (they get
+# the students coming up from the grade below); MOVE_WITH_CLASS sends them
+# up with their students. Either way an admin can reassign anyone by hand.
+STAY, MOVE_WITH_CLASS = "stay", "move_with_class"
 AUTO_ENROL, ENROL_FRESH = "auto_enrol", "enrol_fresh"
 
 SETTINGS = {
     "students": (MANUAL, AUTO),
-    "class_teachers": (MANUAL, MOVE_WITH_CLASS),
-    "subject_teachers": (MANUAL, MOVE_WITH_CLASS),
+    "class_teachers": (STAY, MOVE_WITH_CLASS),
+    "subject_teachers": (STAY, MOVE_WITH_CLASS),
     "stage_transition": (ENROL_FRESH, AUTO_ENROL),
 }
 # First choice of each is the default: nothing happens by itself until
-# an admin opts in.
+# an admin opts in, and teachers stay with their class.
 DEFAULTS = {key: choices[0] for key, choices in SETTINGS.items()}
+# Older saved values that mean the same as a current one.
+_ALIASES = {"class_teachers": {MANUAL: STAY}, "subject_teachers": {MANUAL: STAY}}
+
+
+def _value(key: str, value):
+    return _ALIASES.get(key, {}).get(value, value)
 # Only these schools have subject teachers worth moving.
 SUBJECT_TEACHER_TYPES = frozenset({"HIGH_SCHOOL", "K12", "COMBINED"})
 
@@ -82,9 +91,12 @@ def has_subject_teachers(tenant: Tenant) -> bool:
 def read_settings(tenant: Tenant) -> dict:
     """The school's year-end settings, with defaults filled in."""
     stored = (tenant.settings or {}).get("year_end") or {}
-    out = {k: stored.get(k) if stored.get(k) in SETTINGS[k] else DEFAULTS[k] for k in SETTINGS}
+    out = {}
+    for k in SETTINGS:
+        value = _value(k, stored.get(k))
+        out[k] = value if value in SETTINGS[k] else DEFAULTS[k]
     if not has_subject_teachers(tenant):
-        out["subject_teachers"] = MANUAL
+        out["subject_teachers"] = STAY
     out["auto_from"] = stored.get("auto_from") if out["students"] == AUTO else None
     return out
 
@@ -290,11 +302,12 @@ class YearEndService:
         for key, value in values.items():
             if value is None:
                 continue
+            value = _value(key, value)
             if key not in SETTINGS or value not in SETTINGS[key]:
                 raise ValidationException([{"field": key, "message": "Unknown choice."}])
             new[key] = value
         if not has_subject_teachers(tenant):
-            new["subject_teachers"] = MANUAL
+            new["subject_teachers"] = STAY
         # Turning auto on only counts from today: a year that has already
         # started is never rolled over by itself.
         if new["students"] == AUTO:
@@ -912,9 +925,13 @@ class YearEndService:
         problems = report.get("problems") or []
         how = "automatically" if rollover.trigger == RolloverTrigger.AUTO else "by an admin"
         title = f"Everyone moved up into {rollover.to_year}"
+        cfg = report.get("settings") or {}
+        teachers_stayed = all(
+            _value(k, cfg.get(k, STAY)) == STAY for k in ("class_teachers", "subject_teachers"))
+        teachers = ("teachers stayed with their class" if teachers_stayed
+                    else f"{moved_teachers} teacher(s) moved up with their students")
         body = (f"The year end ran {how}: {report.get('students_moved', 0)} students moved up, "
-                f"{report.get('students_left', 0)} left the school and {moved_teachers} "
-                f"teacher(s) moved with their class.")
+                f"{report.get('students_left', 0)} left the school and {teachers}.")
         if problems:
             body += (f" {len(problems)} problem(s) need you: "
                      + " ".join(p["message"] for p in problems[:3]))

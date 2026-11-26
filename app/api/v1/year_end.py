@@ -26,8 +26,9 @@ router = APIRouter()
 
 class YearEndSettings(BaseModel):
     students: Literal["auto", "manual"] | None = None
-    class_teachers: Literal["move_with_class", "manual"] | None = None
-    subject_teachers: Literal["move_with_class", "manual"] | None = None
+    # "manual" is the old name for "stay"; still accepted.
+    class_teachers: Literal["stay", "move_with_class", "manual"] | None = None
+    subject_teachers: Literal["stay", "move_with_class", "manual"] | None = None
     stage_transition: Literal["auto_enrol", "enrol_fresh"] | None = None
 
 
