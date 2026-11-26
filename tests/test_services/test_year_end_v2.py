@@ -258,7 +258,7 @@ class TestSubjectTeachers:
 
 
 class TestClassChangeReasons:
-    async def test_repeating_after_a_run_rewrites_the_move(self, db, school):
+    async def test_repeating_after_a_run_is_a_hand_change(self, db, school):
         run_id = await _run(db, school)
         await svc.move_students(db, [school.ids["ann"]], school.cls["1A"], "REPEATED")
         assert await _history(db, school.ids["ann"]) == [
@@ -266,11 +266,14 @@ class TestClassChangeReasons:
         item = (await db.execute(select(YearRolloverItem).where(
             YearRolloverItem.rollover_id == run_id,
             YearRolloverItem.student_id == school.ids["ann"]))).scalar_one()
-        assert (item.outcome, item.to_class_id) == (O.REPEATED, school.cls["1A"])
-        # Undo still recognises her and puts her back where she was.
+        # The run's record is kept but marked as changed by hand...
+        assert (item.outcome, item.to_class_id, item.is_override) == (
+            O.PROMOTED, school.cls["2A"], True)
+        # ...so undo leaves her, and her Repeated history, alone.
         result = await svc.undo(db, run_id)
-        assert str(school.ids["ann"]) not in result["skipped"]
-        assert await _history(db, school.ids["ann"]) == [(YEAR - 1, school.cls["1A"], None)]
+        assert str(school.ids["ann"]) in result["skipped"]
+        assert await _history(db, school.ids["ann"]) == [
+            (YEAR - 1, school.cls["1A"], O.REPEATED), (YEAR, school.cls["1A"], None)]
 
     async def test_repeating_without_a_run_starts_the_year_again(self, db, school):
         await svc.move_students(db, [school.ids["cat"]], school.cls["1A"], "REPEATED")

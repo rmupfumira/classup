@@ -302,16 +302,6 @@
         }
     }
 
-    // Pre-run overview loader to populate quick-stats tiles even
-    // if the user never clicks the tab (the panel is visible on load).
-    loaders.overview();
-    loaded.add('overview');
-
-    // Deep-link to a tab via hash
-    const initial = (location.hash || '#overview').slice(1);
-    if (['students', 'subjects', 'teachers', 'timetable'].includes(initial)) {
-        activate(initial);
-    }
 
     function fmtDate(iso) {
         if (!iso) return '—';
@@ -600,6 +590,19 @@
                 el.innerHTML = `<p class="text-danger-600 text-sm py-6 text-center">${err.message || 'Failed to load timetable'}</p>`;
             }
         }
+    }
+
+    // Start loading only now: every let/const the loaders use is declared
+    // above, so a deep link (#students) can't hit them before they exist.
+    // Pre-run overview loader to populate quick-stats tiles even
+    // if the user never clicks the tab (the panel is visible on load).
+    loaders.overview();
+    loaded.add('overview');
+
+    // Deep-link to a tab via hash
+    const initial = (location.hash || '#overview').slice(1);
+    if (['students', 'subjects', 'teachers', 'timetable'].includes(initial)) {
+        activate(initial);
     }
 })();
 </script>

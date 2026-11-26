@@ -5,13 +5,14 @@ from datetime import date, timedelta
 
 logger = logging.getLogger(__name__)
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload
 
 from app.database import get_db
+from app.exceptions import ConflictException
 from app.services.auth_service import get_auth_service
 from app.services.attendance_service import get_attendance_service
 from app.services.report_service import get_report_service
@@ -343,9 +344,17 @@ async def _get_teacher_dashboard_data(db: AsyncSession, user_id, selected_class=
     }
 
 
+def _is_prefetch(request: Request) -> bool:
+    """A speculative load (link prefetch / prerender), not a real visit."""
+    purpose = (request.headers.get("sec-purpose", "") + " "
+               + request.headers.get("purpose", "")).lower()
+    return "prefetch" in purpose or "prerender" in purpose
+
+
 @router.get("/dashboard", response_class=HTMLResponse)
 async def dashboard(
     request: Request,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     """Render the role-based dashboard."""
@@ -389,17 +398,24 @@ async def dashboard(
 
         # Safety net for the daily job: an "auto" school whose new year
         # has started moves up on its admin's first visit. Idempotent.
-        try:
-            # A savepoint, so a failure leaves the rest of the page usable.
-            async with db.begin_nested():
-                emails = await year_end_service.run_if_due(db)
-            if emails is not None:
-                await db.commit()
-                await db.refresh(user)  # the run expires the session
-                await year_end_service.send_admin_emails(emails)
-        except Exception:
-            logger.exception("Automatic year end from the dashboard failed")
-            await db.refresh(user)
+        # Never on a speculative (prefetch / prerender) load.
+        if not _is_prefetch(request):
+            try:
+                # A savepoint, so a failure leaves the rest of the page usable.
+                async with db.begin_nested():
+                    emails = await year_end_service.run_if_due(db)
+                if emails is not None:
+                    await db.commit()
+                    await db.refresh(user)  # the run expires the session
+                    # Mailed after the response, not while the page waits.
+                    background.add_task(year_end_service.send_admin_emails, emails)
+            except ConflictException as exc:
+                # Another request (or the worker) ran it first.
+                logger.info("Automatic year end from the dashboard skipped: %s", exc)
+                await db.refresh(user)
+            except Exception:
+                logger.exception("Automatic year end from the dashboard failed")
+                await db.refresh(user)
         try:
             context["year_end_alert"] = await year_end_service.get_year_end_service(
             ).dashboard_alert(db)

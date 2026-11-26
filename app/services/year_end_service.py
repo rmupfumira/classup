@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 UNDO_DAYS = 14
 MIN_DAYS_BETWEEN_RUNS = 180
+SYSTEM_ACTOR = "Automatic year end"  # audit "who" for runs nobody pressed
 
 # Placement after these depends on public exam results and selection.
 _FORM_4 = re.compile(r"^(form|f)\s*4$", re.I)
@@ -131,12 +132,18 @@ class Step:
 
 
 def next_step(cls, grades: list, classes: list, stage_transition: str = ENROL_FRESH) -> Step:
-    """Where a class moves up to. ``grades`` in order, ``classes`` all live ones."""
+    """Where a class moves up to.
+
+    ``grades`` are the school's ACTIVE grade levels in order and
+    ``classes`` all live classes. Only the highest active grade leaves the
+    school; any other class with no class to go to is a problem and stays.
+    """
+    if cls.grade_level_id is None:
+        return Step(problem="no_grade")
     index = next((i for i, g in enumerate(grades) if g.id == cls.grade_level_id), None)
     if index is None:
-        return Step(problem="no_grade")
-    in_use = {c.grade_level_id for c in classes}
-    if not any(g.id in in_use for g in grades[index + 1:]):
+        return Step(problem="inactive_grade")
+    if index == len(grades) - 1:
         return Step(O.GRADUATED)  # top grade: leaves the school
     here, following = grades[index].name.strip(), grades[index + 1]
     stage_end = bool(_FORM_4.match(here) or (
@@ -330,6 +337,9 @@ class YearEndService:
         today = today or date.today()
         planned = await self.defaults(db, today)
         to_year, start = planned["to_year"], planned["effective_date"]
+        if cfg["students"] != AUTO:
+            # Nothing runs by itself: the next year is the one "Run now" moves into.
+            return {"to_year": to_year, "date": start, "auto": False}
         done = {r.to_year for r in await self.list_rollovers(db)
                 if r.status in (RolloverStatus.APPLIED, RolloverStatus.UNDONE)}
         auto_from = date.fromisoformat(cfg["auto_from"]) if cfg["auto_from"] else None
@@ -412,9 +422,13 @@ class YearEndService:
         # Students and teachers were changed with core statements.
         db.expire_all()
         await db.refresh(rollover)
-        await self._audit(db, "year_end.run", rollover.id, {
-            "trigger": trigger, "to_year": to_year, "counts": counts,
-            "problems": len(problems)})
+        details = {"trigger": trigger, "to_year": to_year, "counts": counts,
+                   "problems": len(problems)}
+        auto = trigger == RolloverTrigger.AUTO
+        if auto and get_current_user_id_or_none():
+            # The system ran it; say whose page load happened to start it.
+            details["triggered_by"] = str(get_current_user_id_or_none())
+        await self._audit(db, "year_end.run", rollover.id, details, system=auto)
         return rollover
 
     async def _plan(self, db: AsyncSession, rollover: YearRollover, stage: str) -> list[dict]:
@@ -434,39 +448,67 @@ class YearEndService:
             )
         )).all()
         classes = await self._classes(db)
+        names = {c.id: c.name for c in classes}
         grades = await self._grades(db)
         steps = {c.id: next_step(c, grades, classes, stage) for c in classes}
-        per_class: dict[uuid.UUID, int] = {}
+        per_class: dict[uuid.UUID, list[uuid.UUID]] = {}
         for student_id, class_id in students:
-            step = steps.get(class_id)
-            if step is None:  # inactive or removed class: leave them be
+            if class_id in steps:  # inactive or removed class: leave them be
+                per_class.setdefault(class_id, []).append(student_id)
+
+        # Plan the whole school before moving anyone: a class whose own
+        # pupils stay can't take the class below it, or it would hold two
+        # year groups. That holds the class below too, and so on down.
+        held = {cid: steps[cid].problem for cid in per_class if steps[cid].problem}
+        blocked_by: dict[uuid.UUID, uuid.UUID] = {}
+        changed = True
+        while changed:
+            changed = False
+            for cid in per_class:
+                step = steps[cid]
+                if cid not in held and step.outcome in O.MOVING_UP and step.to_class_id in held:
+                    held[cid] = "blocked"
+                    blocked_by[cid] = step.to_class_id
+                    changed = True
+
+        for cid, pupils in per_class.items():
+            if cid in held:
                 continue
-            if step.problem:
-                per_class[class_id] = per_class.get(class_id, 0) + 1
-                continue
-            db.add(YearRolloverItem(
-                id=uuid.uuid4(), tenant_id=tenant_id, rollover_id=rollover.id,
-                student_id=student_id, from_class_id=class_id,
-                to_class_id=None if step.outcome in O.LEAVING else step.to_class_id,
-                outcome=step.outcome,
-            ))
+            step = steps[cid]
+            for student_id in pupils:
+                db.add(YearRolloverItem(
+                    id=uuid.uuid4(), tenant_id=tenant_id, rollover_id=rollover.id,
+                    student_id=student_id, from_class_id=cid,
+                    to_class_id=None if step.outcome in O.LEAVING else step.to_class_id,
+                    outcome=step.outcome,
+                ))
         await db.flush()
 
         problems = []
         for c in classes:
-            n = per_class.get(c.id)
-            if not n:
+            if c.id not in held:
                 continue
+            n = len(per_class[c.id])
             step = steps[c.id]
             who = f"{n} student{'s' if n != 1 else ''}"
+            nxt = step.next_grade
             message = {
-                "no_grade": f"{c.name} has no grade level, so its {who} were not moved.",
-                "no_next_class": f"There is no {step.next_grade} class for {c.name}'s {who} "
-                                 "to move into. They were not moved.",
-                "ambiguous": f"{c.name}'s {who} could go to {' or '.join(step.options)}. "
-                             "They were not moved.",
-            }[step.problem]
-            problems.append({"kind": step.problem, "class_id": str(c.id), "message": message})
+                "no_grade": f"{c.name} has no grade level, so its {who} were not moved. "
+                            "Give the class a grade level, then move them.",
+                "inactive_grade": f"{c.name}'s grade level is switched off, so its {who} were "
+                                  "not moved. Switch the grade level back on in Settings > "
+                                  "Grade Levels or move the class to another grade.",
+                "no_next_class": f"There is no {nxt} class for {c.name}'s {who} to move into, "
+                                 f"so they were not moved. Create a {nxt} class, or if you "
+                                 f"don't offer {nxt}, switch that grade level off in Settings > "
+                                 f"Grade Levels so {c.name} becomes the top grade.",
+                "ambiguous": f"{c.name}'s {who} could go to {' or '.join(step.options)}, so "
+                             "they were not moved. Move them from the class page.",
+                "blocked": f"{c.name} was not moved because "
+                           f"{names.get(blocked_by.get(c.id), '?')} still has its pupils. "
+                           f"Sort that class out first, then move {c.name}'s {who}.",
+            }[held[c.id]]
+            problems.append({"kind": held[c.id], "class_id": str(c.id), "message": message})
         return problems
 
     async def _apply(self, db: AsyncSession, rollover: YearRollover) -> dict[str, int]:
@@ -594,23 +636,35 @@ class YearEndService:
         # A moving teacher vacates their class unless someone moves into it.
         wanted: dict[uuid.UUID, uuid.UUID | None] = {src: None for src in moves}
         wanted.update({to: now[src] for src, to in moves.items()})
+        if wanted:
+            rollover.teacher_moves = {
+                str(cid): [str(now[cid]) if cid in now else None, str(tid) if tid else None]
+                for cid, tid in wanted.items()}
+            await db.flush()
+            await self._set_teachers(db, wanted)
+        after = await self._teacher_rows(db)
+        people = await self._user_names(db)
+        # A problem about a class's teacher stays open until that class's
+        # teacher is changed (``teacher_id`` is who has it after the run).
         problems = [{
             "kind": "merged", "class_id": str(dst),
+            "teacher_id": str(after[dst]) if dst in after else None,
             "message": f"Two classes moved into {names.get(dst, '?')}, so their class "
                        "teachers were not moved. Choose its class teacher.",
         } for dst in sorted(merged, key=lambda c: names.get(c, ""))]
-        if not wanted:
-            return {"moves": [], "problems": problems}
-        rollover.teacher_moves = {
-            str(cid): [str(now[cid]) if cid in now else None, str(tid) if tid else None]
-            for cid, tid in wanted.items()}
-        await db.flush()
-        await self._set_teachers(db, wanted)
-        people = await self._user_names(db)
         # Classes left without a class teacher, e.g. the first year.
-        for cid in sorted((c for c, t in wanted.items() if not t), key=lambda c: names.get(c, "")):
-            problems.append({"kind": "no_class_teacher", "class_id": str(cid),
+        for cid in sorted((c for c, t in wanted.items() if not t and c not in merged),
+                          key=lambda c: names.get(c, "")):
+            problems.append({"kind": "no_class_teacher", "class_id": str(cid), "teacher_id": None,
                              "message": f"{names.get(cid, '?')} has no class teacher now."})
+        # Teachers whose class went to someone else and who got none back,
+        # e.g. the teacher of the top class when the class below moves in.
+        for tid in sorted(set(now.values()) - set(after.values()), key=lambda t: people.get(t, "")):
+            problems.append({
+                "kind": "teacher_without_class", "teacher_id": str(tid),
+                "message": f"{people.get(tid, '?')} is no longer a class teacher of any class. "
+                           "Give them a class, or dismiss this if that is right.",
+            })
         return {
             "moves": [{"teacher": people.get(now[src], "?"), "from": names.get(src, "?"),
                        "to": names.get(to, "?")} for src, to in moves.items()],
@@ -655,6 +709,9 @@ class YearEndService:
         current = await self._subject_rows(db)
         kept = {r for r in current if r[0] not in moves}
         moved = {(moves[c], s, t) for c, s, t in current if c in moves}
+        # Every teacher who goes up with a class, even onto a row they
+        # already had (one teacher with Maths in both 6A and 7A).
+        followed = sorted((c, moves[c], s, t) for c, s, t in current if c in moves)
         new = kept | moved
         added, removed = new - current, current - new
         names = await self._class_names(db)
@@ -674,7 +731,8 @@ class YearEndService:
             select(ClassSubject).where(ClassSubject.class_id.in_(list(moves) or [uuid.uuid4()])))
         ).scalars().all()}
         reverse = {to: src for src, to in moves.items()}
-        for c, s in sorted({(c, s) for c, s, _ in added} - have):
+        created = sorted({(c, s) for c, s, _ in added} - have)
+        for c, s in created:
             like = source.get((reverse.get(c), s))
             db.add(ClassSubject(
                 class_id=c, subject_id=s, total_marks=like.total_marks if like else None,
@@ -693,6 +751,8 @@ class YearEndService:
         rollover.subject_teacher_moves = {
             "added": [[str(x) for x in r] for r in sorted(added)],
             "removed": [[str(x) for x in r] for r in sorted(removed)],
+            # Undo removes these again (only these: the run made them).
+            "class_subjects": [[str(c), str(s)] for c, s in created],
         }
         await db.flush()
 
@@ -713,8 +773,9 @@ class YearEndService:
         return {
             "moves": sorted(({
                 "teacher": people.get(t, "?"), "subject": subjects.get(s, "?"),
-                "from": names.get(reverse.get(c), "?"), "to": names.get(c, "?"),
-            } for c, s, t in added), key=lambda m: (m["teacher"], m["subject"])),
+                "from": names.get(src, "?"), "to": names.get(dst, "?"),
+            } for src, dst, s, t in followed),
+                key=lambda m: (m["teacher"], m["subject"], m["from"])),
             "problems": problems,
         }
 
@@ -737,6 +798,14 @@ class YearEndService:
                     id=uuid.uuid4(), class_id=c, subject_id=s, teacher_id=t,
                     assigned_at=datetime.now(timezone.utc),
                     created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc)))
+        # Subjects the run added to a class go again, unless someone has
+        # since given that subject a teacher there.
+        taught = {(c, s) for c, s, _ in await self._subject_rows(db)}
+        for c, s in (tuple(uuid.UUID(x) for x in r) for r in moves.get("class_subjects", [])):
+            if (c, s) not in taught:
+                await db.execute(delete(ClassSubject).where(
+                    ClassSubject.class_id == c, ClassSubject.subject_id == s,
+                ).execution_options(synchronize_session=False))
         rollover.subject_teacher_moves = None
         await db.flush()
 
@@ -767,7 +836,8 @@ class YearEndService:
             else:
                 untouched = (s.is_active and s.class_id == item.to_class_id
                              and open_id == item.new_enrollment_id)
-            if not untouched or s.deleted_at is not None:
+            # is_override: changed by hand after the run (any class change).
+            if item.is_override or not untouched or s.deleted_at is not None:
                 skipped.append(str(item.student_id))
                 continue
             if item.new_enrollment_id:
@@ -798,15 +868,17 @@ class YearEndService:
 
     async def _audit(
         self, db: AsyncSession, action: str, resource_id, details: dict,
-        resource_type: str = "year_rollover",
+        resource_type: str = "year_rollover", system: bool = False,
     ) -> None:
-        user_id = get_current_user_id_or_none()
+        """Audit as the current user, or as the system for an automatic run."""
+        user_id = None if system else get_current_user_id_or_none()
         tenant = await db.get(Tenant, get_tenant_id())
         user = await db.get(User, user_id) if user_id else None
         await get_audit_service().log_event(
             db, action=action, user_id=user_id,
             user_email=user.email if user else None,
-            user_name=f"{user.first_name} {user.last_name}".strip() if user else None,
+            user_name=(f"{user.first_name} {user.last_name}".strip() if user
+                       else SYSTEM_ACTOR if system else None),
             user_role=get_current_user_role() if user else None,
             tenant_id=get_tenant_id(), tenant_name=tenant.name if tenant else None,
             resource_type=resource_type, resource_id=str(resource_id), details=details,
@@ -860,9 +932,13 @@ class YearEndService:
         }
 
     async def open_problems(self, db: AsyncSession, rollover: YearRollover) -> list[dict]:
-        """The run's problems that still need the admin, in order."""
+        """The run's problems that still need the admin, in order.
+
+        None once the admin has dismissed them or the run was undone.
+        """
         problems = (rollover.report or {}).get("problems") or []
-        if not problems:
+        if (not problems or rollover.problems_dismissed_at is not None
+                or rollover.status != RolloverStatus.APPLIED):
             return []
         tenant_id = get_tenant_id()
         waiting = {c for c, in (await db.execute(
@@ -876,17 +952,23 @@ class YearEndService:
                 ).exists(),
             ).distinct()
         )).all()}
-        with_teacher = set(await self._teacher_rows(db))
+        class_teacher = await self._teacher_rows(db)
+        has_a_class = set(class_teacher.values())
         taught: dict[tuple, int] = {}
         for c, s, _ in await self._subject_rows(db):
             taught[(c, s)] = taught.get((c, s), 0) + 1
 
         def still_open(p: dict) -> bool:
             cid = uuid.UUID(p["class_id"]) if p.get("class_id") else None
-            if p["kind"] in ("no_grade", "no_next_class", "ambiguous"):
+            if p["kind"] in ("no_grade", "inactive_grade", "no_next_class", "ambiguous",
+                             "blocked"):
                 return cid in waiting
             if p["kind"] in ("no_class_teacher", "merged"):
-                return cid not in with_teacher
+                # Open until this class's teacher is changed after the run.
+                now = class_teacher.get(cid)
+                return (str(now) if now else None) == p.get("teacher_id")
+            if p["kind"] == "teacher_without_class":
+                return uuid.UUID(p["teacher_id"]) not in has_a_class
             if p["kind"] == "subject_conflict":
                 return taught.get((cid, uuid.UUID(p["subject_id"])), 0) > 1
             return True

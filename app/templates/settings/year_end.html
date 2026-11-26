@@ -38,9 +38,13 @@
     <form id="year-end-settings" class="space-y-6">
         <div class="cu-card p-6">
             <h3 class="text-lg font-medium text-navy-900 mb-1">Moving students up</h3>
-            <p class="text-sm text-navy-500 mb-4">Each class goes to the matching class one grade higher (Form 1A to Form 2A). The top grade leaves the school.
-                The new academic year starts on <strong>{{ next_run.date.strftime('%d %B %Y') }}</strong>{% if settings.students == 'auto' %}, when everyone moves into {{ next_run.to_year }} by itself{% endif %}.
-                <a href="/settings/academic/terms" class="font-semibold text-navy-700 underline">Change term dates</a></p>
+            <p class="text-sm text-navy-500">Each class goes to the matching class one grade higher (Form 1A to Form 2A).
+                The top grade is the highest active grade level: its pupils leave the school. If you don't offer a grade,
+                switch it off in <a href="/settings/grade-levels" class="inline-flex items-center min-h-[44px] font-semibold text-navy-700 underline">Settings &gt; Grade Levels</a>.
+                Nobody leaves without that: a class with no class to go to stays where it is and is reported to you.</p>
+            <p class="text-sm text-navy-500 mb-4">The {% if settings.students == 'auto' %}next move into {{ next_run.to_year }} happens by itself on{% else %}{{ next_run.to_year }} academic year starts on{% endif %}
+                <strong>{{ next_run.date.strftime('%d %B %Y') }}</strong>.
+                <a href="/settings/academic/terms" class="inline-flex items-center min-h-[44px] font-semibold text-navy-700 underline">Change term dates</a></p>
             <fieldset class="space-y-2">
                 <legend class="sr-only">Moving students up</legend>
                 {{ choice('students', 'auto', settings.students, 'Automatically', 'On the first day of the new academic year, without anyone pressing a button. You get an email with what moved.') }}

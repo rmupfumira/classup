@@ -215,28 +215,32 @@ def _student_inserted(mapper, connection, student) -> None:
         _open(connection, student, date.today().year)
 
 
-def _repeat_after_rollover(connection, row, student) -> bool:
-    """A student just moved up by a rollover turns out to be repeating.
-
-    Rewrites the move instead of logging a second one: last year's row
-    ends as REPEATED, this year's row points at the new class, and the
-    rollover item follows so undo still recognises the student.
-    """
-    item = connection.execute(
+def _run_item(connection, row):
+    """The year-end item that opened this enrolment row, if a run did."""
+    return connection.execute(
         select(YearRolloverItem.id, YearRolloverItem.prior_enrollment_id)
         .join(YearRollover, YearRollover.id == YearRolloverItem.rollover_id)
         .where(YearRolloverItem.new_enrollment_id == row.id,
                YearRollover.status == RolloverStatus.APPLIED)
     ).first()
-    if item is None:
-        return False
+
+
+def _mark_hand_change(connection, item) -> None:
+    """Undo must leave a student alone once anyone has changed them by hand."""
+    items = YearRolloverItem.__table__
+    connection.execute(update(items).where(items.c.id == item.id).values(is_override=True))
+
+
+def _repeat_after_rollover(connection, row, student, item) -> None:
+    """A student just moved up by a run turns out to be repeating.
+
+    Last year's row ends as REPEATED and this year's row points at the
+    class they repeat in. The run's item is marked as changed by hand, so
+    undo skips the student and this history survives.
+    """
     if item.prior_enrollment_id:
         _change(connection, item.prior_enrollment_id, outcome=EnrollmentOutcome.REPEATED)
     _change(connection, row.id, **_class_snapshot(connection, student.class_id))
-    items = YearRolloverItem.__table__
-    connection.execute(update(items).where(items.c.id == item.id).values(
-        outcome=EnrollmentOutcome.REPEATED, to_class_id=student.class_id))
-    return True
 
 
 @event.listens_for(Student, "after_update")
@@ -248,6 +252,9 @@ def _student_updated(mapper, connection, student) -> None:
         return
     row = _open_row(connection, student.id)
     today = date.today()
+    item = _run_item(connection, row) if row is not None else None
+    if item is not None:
+        _mark_hand_change(connection, item)
     if not student.is_active or student.deleted_at is not None:
         if row:
             _change(connection, row.id, end_date=today, outcome=EnrollmentOutcome.WITHDRAWN)
@@ -255,7 +262,8 @@ def _student_updated(mapper, connection, student) -> None:
         _open(connection, student, today.year)
     elif row.class_id != student.class_id:
         R = ClassChangeReason
-        if reason == R.REPEATED and _repeat_after_rollover(connection, row, student):
+        if reason == R.REPEATED and item is not None:
+            _repeat_after_rollover(connection, row, student, item)
             return
         if reason in (R.PROMOTED, R.REPEATED):
             # Decided by hand: the old year ends and the next one starts.

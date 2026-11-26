@@ -181,3 +181,85 @@ async def test_pages_render_for_admin_and_keep_next(school, test_admin):
     ) as anon:
         r = await anon.get("/year-end", follow_redirects=False)
         assert r.status_code == 302 and "next=/year-end" in r.headers["location"]
+
+
+async def test_student_page_change_after_a_run_survives_undo(school, test_admin):
+    """QA 1: a hand change from the student page means undo leaves the pupil alone."""
+    one, two, student, odd, stuck = school
+    async with client_for(test_admin) as c:
+        run_id = (await c.post(f"{BASE}/run")).json()["data"]["id"]
+        r = await c.put(f"/api/v1/students/{student}", json={
+            "class_id": str(one), "class_change_reason": "REPEATED"})
+        assert r.status_code == 200, r.text
+        undo = (await c.post(f"{BASE}/{run_id}/undo")).json()["data"]
+        assert undo["restored"] == 0 and undo["skipped"] == [str(student)]
+        history = (await c.get(f"{BASE}/students/{student}/history")).json()["data"]
+        assert [(h["class_name"], h["outcome"]) for h in history] == [
+            ("Form 1A", None), ("Form 1A", "REPEATED")]
+
+
+class TestDashboardSafetyNet:
+    """QA 8: emails after the response, quiet on a lost race, never on prefetch."""
+
+    @pytest.fixture
+    def calls(self, monkeypatch):
+        from app.services import year_end_service as ye
+        seen = {"runs": 0, "emails": []}
+
+        async def fake_run(db):
+            seen["runs"] += 1
+            return seen.get("result")
+
+        async def fake_send(emails):
+            seen["emails"].append(emails)
+
+        monkeypatch.setattr(ye, "run_if_due", fake_run)
+        monkeypatch.setattr(ye, "send_admin_emails", fake_send)
+        return seen
+
+    async def test_prefetch_does_not_run_it(self, school, test_admin, calls):
+        async with client_for(test_admin) as c:
+            for header in ({"Sec-Purpose": "prefetch;prerender"}, {"Purpose": "prefetch"}):
+                assert (await c.get("/dashboard", headers=header)).status_code == 200
+            assert calls["runs"] == 0
+            await c.get("/dashboard")
+            assert calls["runs"] == 1
+
+    async def test_emails_go_out_as_a_background_task(self, school, test_admin, calls, monkeypatch):
+        from starlette.background import BackgroundTasks
+
+        from app.services import year_end_service as ye
+        calls["result"] = [{"to": "x"}]
+        added = []
+        real_add = BackgroundTasks.add_task
+
+        def spy(self, func, *args, **kwargs):
+            added.append(func)
+            return real_add(self, func, *args, **kwargs)
+
+        monkeypatch.setattr(BackgroundTasks, "add_task", spy)
+        async with client_for(test_admin) as c:
+            assert (await c.get("/dashboard")).status_code == 200
+        assert ye.send_admin_emails in added
+        assert calls["emails"] == [[{"to": "x"}]]
+
+    async def test_lost_race_logs_info_not_an_error(self, school, test_admin, monkeypatch):
+        from app.exceptions import ConflictException
+        from app.services import year_end_service as ye
+        from app.web import dashboard
+
+        async def raced(db):
+            raise ConflictException("Everyone already moved up")
+
+        logged = []
+
+        class Spy:
+            def __getattr__(self, level):
+                return lambda msg, *a, **k: logged.append((level, msg % a if a else msg))
+
+        monkeypatch.setattr(ye, "run_if_due", raced)
+        monkeypatch.setattr(dashboard, "logger", Spy())
+        async with client_for(test_admin) as c:
+            assert (await c.get("/dashboard")).status_code == 200
+        mine = [(lvl, m) for lvl, m in logged if "year end" in m.lower()]
+        assert mine and all(lvl == "info" for lvl, _ in mine)
