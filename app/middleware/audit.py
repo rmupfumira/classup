@@ -1,15 +1,19 @@
 """Audit middleware — records user actions per the configured audit level.
 
 Runs after the auth middleware so tenant_id / user_id / role context is
-already set. Writes an AuditLog row for each qualifying request.
+already set. Writes an AuditLog row for each qualifying request, after the
+response has been sent.
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
+from dataclasses import dataclass
 from typing import Callable
 
 from fastapi import Request, Response
+from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.models import AuditLevel
@@ -55,33 +59,134 @@ AUTH_PATHS = {
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
+def is_prefetch_request(headers) -> bool:
+    """True for browser speculative fetches (Speculation Rules / <link
+    rel=prefetch>). Chrome sends ``Sec-Purpose: prefetch`` (optionally
+    ``;prerender``); older engines send ``Purpose: prefetch``."""
+    for name in ("sec-purpose", "purpose"):
+        value = headers.get(name)
+        if value and "prefetch" in value.lower():
+            return True
+    return False
+
+
+def prefetch_declined_response() -> Response:
+    """Answer a prefetch of a side-effecting GET without running it.
+
+    Browsers discard a prefetch that comes back non-2xx and fetch the page
+    normally when the user actually navigates, so the side effect (marking
+    messages read, logging out, recording an RSVP) only happens on a real
+    visit. ``no-store`` keeps it out of every cache.
+    """
+    return Response(
+        status_code=503,
+        headers={"Cache-Control": "no-store", "Retry-After": "0"},
+    )
+
+
+@dataclass(slots=True)
+class _AuditSnapshot:
+    """Everything the post-response audit writer needs, captured while the
+    request context (contextvars, request.state) is still populated."""
+
+    path: str
+    method: str
+    status_code: int
+    user_id: uuid.UUID | None
+    tenant_id: uuid.UUID | None
+    role: str | None
+    ip: str | None
+    user_agent: str | None
+    query: str | None
+    tenant_name: str | None
+
+
 class AuditMiddleware(BaseHTTPMiddleware):
-    """Write an audit event for each qualifying request."""
+    """Write an audit event for each qualifying request.
+
+    The row is written in a background task that runs after the response
+    has been sent (owner decision 6): a crash at that instant can lose one
+    row, but no request waits on audit I/O any more.
+    """
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         path = request.url.path
         method = request.method
 
-        # Pre-filter obvious no-ops before doing any DB work
+        # Pre-filter obvious no-ops before doing any DB work. Prefetches are
+        # speculative — the user hasn't navigated — so they are never audited.
         if (
             path in NEVER_AUDIT_EXACT
             or any(path.startswith(p) for p in NEVER_AUDIT_PREFIXES)
+            or is_prefetch_request(request.headers)
         ):
             return await call_next(request)
 
         response = await call_next(request)
 
         try:
-            await self._maybe_audit(request, response, path, method)
+            snapshot = self._snapshot(request, response, path, method)
+            _add_background(response, self._record_safely, snapshot)
         except Exception:
             # Audit must never break the response
-            logger.exception("Audit middleware failed to record event")
+            logger.exception("Audit middleware failed to schedule event")
 
         return response
 
-    async def _maybe_audit(
+    def _snapshot(
         self, request: Request, response: Response, path: str, method: str
-    ) -> None:
+    ) -> _AuditSnapshot:
+        tenant = getattr(request.state, "tenant", None)
+        return _AuditSnapshot(
+            path=path,
+            method=method,
+            status_code=getattr(response, "status_code", 0),
+            user_id=get_current_user_id_or_none(),
+            tenant_id=get_tenant_id_or_none(),
+            role=get_current_user_role(),
+            ip=self._client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            query=str(request.url.query) if request.url.query else None,
+            tenant_name=getattr(tenant, "name", None),
+        )
+
+    async def _record_safely(self, snap: _AuditSnapshot) -> None:
+        try:
+            await self._maybe_audit(snap)
+        except Exception:
+            # Audit must never break anything — it runs after the response.
+            logger.exception("Audit middleware failed to record event")
+
+    @staticmethod
+    def should_log(config: dict, path: str, method: str, status_code: int) -> bool:
+        """Apply the configured audit level to one request."""
+        if not config.get("enabled", True):
+            return False
+
+        level = config.get("level", AuditLevel.STANDARD.value)
+
+        is_auth_event = path in AUTH_PATHS
+        is_admin_path = path.startswith("/api/v1/admin") or path.startswith("/admin")
+        is_permission_denied = status_code in {401, 402, 403, 429}
+        is_write = method in WRITE_METHODS
+
+        # MINIMAL: auth + permission-denied + all super admin writes
+        if is_auth_event or is_permission_denied:
+            return True
+        if is_admin_path and is_write:
+            return True
+
+        if level in (AuditLevel.STANDARD.value, AuditLevel.VERBOSE.value) and is_write:
+            return True
+
+        if level == AuditLevel.VERBOSE.value:
+            # Reads — filter out API health/plans/public and static
+            if not path.startswith(("/api/v1/plans", "/api/v1/paystack")):
+                return True
+
+        return False
+
+    async def _maybe_audit(self, snap: _AuditSnapshot) -> None:
         """Decide whether to log this request and, if so, do it."""
         # Lazy imports to avoid circular dependencies at app boot
         from app.database import get_db_context
@@ -89,93 +194,56 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
         service = get_audit_service()
 
-        # Get config with its own session — fast, indexed lookup
-        async with get_db_context() as cfg_db:
-            config = await service.get_config(cfg_db)
+        # Cached for 60 s; opens a session only on a cache miss.
+        config = await service.get_config_cached()
 
-        if not config.get("enabled", True):
+        if not self.should_log(config, snap.path, snap.method, snap.status_code):
             return
 
-        level = config.get("level", AuditLevel.STANDARD.value)
-        status_code = getattr(response, "status_code", 0)
+        is_auth_event = snap.path in AUTH_PATHS
+        action = self._action_for(snap.path, snap.method, snap.status_code, is_auth_event)
 
-        is_auth_event = path in AUTH_PATHS
-        is_admin_path = path.startswith("/api/v1/admin") or path.startswith("/admin")
-        is_permission_denied = status_code in {401, 402, 403, 429}
-        is_write = method in WRITE_METHODS
+        details: dict = {}
+        if snap.query:
+            details["query"] = snap.query[:500]
 
-        should_log = False
-
-        # MINIMAL: auth + permission-denied + all super admin writes
-        if is_auth_event or is_permission_denied:
-            should_log = True
-        elif is_admin_path and is_write:
-            should_log = True
-
-        if not should_log and level in (AuditLevel.STANDARD.value, AuditLevel.VERBOSE.value):
-            if is_write:
-                should_log = True
-
-        if not should_log and level == AuditLevel.VERBOSE.value:
-            # Reads — filter out API health/plans/public and static
-            if not path.startswith(("/api/v1/plans", "/api/v1/paystack")):
-                should_log = True
-
-        if not should_log:
-            return
-
-        # Collect request metadata
-        user_id = get_current_user_id_or_none()
-        tenant_id = get_tenant_id_or_none()
-        role = get_current_user_role()
-        ip = self._client_ip(request)
-        ua = request.headers.get("user-agent")
-
-        # Derive the action name from path + method
-        action = self._action_for(path, method, status_code, is_auth_event)
-
-        # Look up denormalised user / tenant names (best-effort)
-        user_email = user_name = tenant_name = None
-        if user_id or tenant_id:
+        # One session: denormalised name lookups (best-effort) + the write.
+        async with get_db_context() as db:
+            user_email = user_name = None
+            tenant_name = snap.tenant_name
             try:
                 from app.models import Tenant, User
-                async with get_db_context() as db:
-                    if user_id:
-                        u = await db.get(User, user_id)
-                        if u:
-                            user_email = u.email
-                            user_name = f"{u.first_name} {u.last_name}".strip()
-                    if tenant_id:
-                        t = await db.get(Tenant, tenant_id)
-                        if t:
-                            tenant_name = t.name
+
+                if snap.user_id:
+                    u = await db.get(User, snap.user_id)
+                    if u:
+                        user_email = u.email
+                        user_name = f"{u.first_name} {u.last_name}".strip()
+                if snap.tenant_id and tenant_name is None:
+                    t = await db.get(Tenant, snap.tenant_id)
+                    if t:
+                        tenant_name = t.name
             except Exception:
                 logger.debug("Audit: failed to load user/tenant for context", exc_info=True)
+                await db.rollback()
 
-        # Query-string summary (trimmed)
-        qs = str(request.url.query) if request.url.query else None
-        details: dict = {}
-        if qs:
-            details["query"] = qs[:500]
-
-        async with get_db_context() as write_db:
             await service.log_event(
-                write_db,
+                db,
                 action=action,
-                user_id=user_id,
+                user_id=snap.user_id,
                 user_email=user_email,
                 user_name=user_name,
-                user_role=role,
-                tenant_id=tenant_id,
+                user_role=snap.role,
+                tenant_id=snap.tenant_id,
                 tenant_name=tenant_name,
-                method=method,
-                path=path[:500],
-                status_code=status_code,
-                ip_address=ip,
-                user_agent=ua,
+                method=snap.method,
+                path=snap.path[:500],
+                status_code=snap.status_code,
+                ip_address=snap.ip,
+                user_agent=snap.user_agent,
                 details=details or None,
             )
-            await write_db.commit()
+            await db.commit()
 
     @staticmethod
     def _client_ip(request: Request) -> str | None:
@@ -230,3 +298,17 @@ class AuditMiddleware(BaseHTTPMiddleware):
         base = ".".join(cleaned[:3])
         suffix = "" if status < 400 else ".denied"
         return f"{base}.{verb}{suffix}"[:80]
+
+
+def _add_background(response: Response, func, *args) -> None:
+    """Run ``func(*args)`` after ``response`` is sent, keeping any background
+    work the response already carries."""
+    task = BackgroundTask(func, *args)
+    existing = getattr(response, "background", None)
+    if existing is None:
+        response.background = task
+    else:
+        tasks = BackgroundTasks()
+        tasks.tasks.append(existing)
+        tasks.tasks.append(task)
+        response.background = tasks

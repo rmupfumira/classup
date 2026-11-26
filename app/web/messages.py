@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
+from app.middleware.audit import is_prefetch_request, prefetch_declined_response
 from app.services.auth_service import get_auth_service
 from app.services.message_service import get_message_service
 from app.templates_config import templates
@@ -88,6 +89,12 @@ async def messages_thread(
     db: AsyncSession = Depends(get_db),
 ):
     """Render the conversation thread page."""
+    # Opening a thread marks its messages read. A browser prefetch is not
+    # the user opening it, so decline it: a non-2xx response makes the
+    # browser discard the prefetch and fetch for real when the user taps.
+    if is_prefetch_request(request.headers):
+        return prefetch_declined_response()
+
     user_id = get_current_user_id_or_none()
     if not user_id:
         return login_redirect(request)

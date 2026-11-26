@@ -1,12 +1,14 @@
 """Audit log service — writes, queries, and maintains audit events."""
 
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, delete, desc, func, or_, select
+from sqlalchemy import and_, delete, desc, event, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from app.models import AuditLevel, AuditLog, SystemSettings
 
@@ -21,10 +23,52 @@ DEFAULT_CONFIG = {
 }
 
 
+# In-process cache of the audit config for the request middleware, which
+# would otherwise read system_settings on every request.
+CONFIG_CACHE_TTL_SECONDS = 60.0
+_config_cache: dict[str, Any] = {"value": None, "expires": 0.0}
+
+
+def invalidate_config_cache() -> None:
+    """Drop the cached audit config (called whenever it is changed)."""
+    _config_cache["value"] = None
+    _config_cache["expires"] = 0.0
+
+
+_CONFIG_CHANGED_KEY = "classup_audit_config_changed"
+
+
+def _on_session_end(session: Session) -> None:
+    if session.info.pop(_CONFIG_CHANGED_KEY, False):
+        invalidate_config_cache()
+
+
+if not event.contains(Session, "after_commit", _on_session_end):
+    event.listen(Session, "after_commit", _on_session_end)
+    event.listen(Session, "after_rollback", _on_session_end)
+
+
 class AuditService:
     """Read, write, and purge audit log entries."""
 
     # ------------- Config -------------
+
+    async def get_config_cached(self) -> dict:
+        """Audit config, cached for ``CONFIG_CACHE_TTL_SECONDS`` in this process.
+
+        Opens its own short session only on a cache miss.
+        """
+        cached = _config_cache["value"]
+        if cached is not None and _config_cache["expires"] > time.monotonic():
+            return dict(cached)
+
+        from app.database import get_db_context
+
+        async with get_db_context() as db:
+            config = await self.get_config(db)
+        _config_cache["value"] = dict(config)
+        _config_cache["expires"] = time.monotonic() + CONFIG_CACHE_TTL_SECONDS
+        return config
 
     async def get_config(self, db: AsyncSession) -> dict:
         """Return the audit config, falling back to defaults."""
@@ -71,6 +115,10 @@ class AuditService:
             row = SystemSettings(key=AUDIT_CONFIG_KEY, value=current)
             db.add(row)
         await db.flush()
+        invalidate_config_cache()
+        # Drop it again once the caller commits, in case another request
+        # re-cached the old value between this flush and that commit.
+        getattr(db, "sync_session", db).info[_CONFIG_CHANGED_KEY] = True
         return current
 
     # ------------- Write -------------

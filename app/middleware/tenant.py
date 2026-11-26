@@ -31,20 +31,50 @@ class TenantMiddleware(BaseHTTPMiddleware):
         language = self._detect_language(request)
         set_current_language(language)
 
-        # Load tenant for web routes (not API) so sidebar/mobile_nav can check features
         request.state.tenant = None
         path = request.url.path
-        if not path.startswith("/api/") and not path.startswith("/static/"):
-            tenant_id = get_tenant_id_or_none()
-            if tenant_id:
-                try:
-                    from app.database import get_db_context
-                    from app.models.tenant import Tenant
+        tenant_id = get_tenant_id_or_none()
 
-                    async with get_db_context() as db:
-                        request.state.tenant = await db.get(Tenant, tenant_id)
-                except Exception:
-                    logger.debug("Failed to load tenant for nav context", exc_info=True)
+        # Load tenant for web routes (not API) so sidebar/mobile_nav can check features
+        load_tenant = bool(
+            tenant_id
+            and not path.startswith("/api/")
+            and not path.startswith("/static/")
+        )
+
+        # Subscription gate verdict — computed here so it shares this
+        # request's one middleware session with the tenant load.
+        # SubscriptionMiddleware reads request.state.subscription_active.
+        from app.middleware.subscription import (
+            cached_access_granted,
+            evaluate_subscription,
+            needs_subscription_check,
+        )
+
+        check_subscription = needs_subscription_check(path)
+        if check_subscription and cached_access_granted(tenant_id):
+            request.state.subscription_active = True
+            check_subscription = False
+
+        if load_tenant or check_subscription:
+            try:
+                from app.database import get_db_context
+                from app.models.tenant import Tenant
+
+                async with get_db_context() as db:
+                    # Subscription first: its fail paths may roll back,
+                    # which would expire an already-loaded Tenant.
+                    if check_subscription:
+                        request.state.subscription_active = await evaluate_subscription(
+                            db, tenant_id
+                        )
+                    if load_tenant:
+                        try:
+                            request.state.tenant = await db.get(Tenant, tenant_id)
+                        except Exception:
+                            logger.debug("Failed to load tenant for nav context", exc_info=True)
+            except Exception:
+                logger.debug("Tenant/subscription middleware session failed", exc_info=True)
 
         response = await call_next(request)
         return response

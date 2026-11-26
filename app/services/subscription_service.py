@@ -345,6 +345,15 @@ class SubscriptionService:
     ) -> bool:
         """Check if a tenant has an active or trialing subscription."""
         sub = await self.get_tenant_subscription(db, tenant_id)
+        return self.subscription_grants_access(sub)
+
+    @staticmethod
+    def subscription_grants_access(sub: TenantSubscription | None) -> bool:
+        """Pure status check on an already-loaded subscription row.
+
+        Lets callers that already hold the row (the request middleware)
+        decide without running the lookup query a second time.
+        """
         if not sub:
             return False
 

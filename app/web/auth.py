@@ -399,6 +399,9 @@ async def logout(response: Response):
         secure=settings.is_production,
         samesite="lax",
     )
+    # Wipe the browser's HTTP cache for this site so the next person on a
+    # shared phone can't go Back into the previous user's pages.
+    redirect.headers["Clear-Site-Data"] = '"cache"'
     return redirect
 
 

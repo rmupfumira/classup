@@ -1,20 +1,25 @@
 """FastAPI application factory and entry point."""
 
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.requests import HTTPConnection
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from app.config import settings
-from app.database import close_db
+from app.database import close_db, start_db_stats, stop_db_stats
 from app.exceptions import (
     ClassUpException,
     ValidationException,
@@ -23,21 +28,128 @@ from app.exceptions import (
 from app.rate_limit import limiter
 from app.templates_config import templates
 
-# Configure logging - force DEBUG level for development
-log_level = logging.DEBUG if settings.is_development else getattr(logging, settings.app_log_level)
+# Configure logging from config: APP_LOG_LEVEL, or DEBUG when APP_DEBUG is on.
+# (Previously DEBUG was forced on for every environment.)
+log_level = (
+    logging.DEBUG
+    if settings.app_debug
+    else getattr(logging, settings.app_log_level, logging.INFO)
+)
 logging.basicConfig(
     level=log_level,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     force=True,  # Override any existing configuration
 )
-# Set all app loggers to DEBUG
-logging.getLogger("app").setLevel(logging.DEBUG)
+logging.getLogger("app").setLevel(log_level)
 logger = logging.getLogger(__name__)
 logger.info(f"Logging configured at level: {logging.getLevelName(log_level)}")
 
 # Base paths
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+
+
+# ---------------------------------------------------------------------------
+# Pure-ASGI middlewares (no BaseHTTPMiddleware task hop, streaming-safe)
+# ---------------------------------------------------------------------------
+
+
+class ResponseHeadersMiddleware:
+    """Adds ``Server-Timing`` to every HTTP response and
+    ``Cache-Control: private, no-cache`` to signed-in HTML pages that don't
+    set their own caching (owner decision 2: the back button stays instant,
+    but the browser revalidates before reusing a personalised page).
+
+    Server-Timing reports ``app`` (time until the response starts) and
+    ``db`` (SQL time and statement count, collected by the engine hooks in
+    ``app.database`` for this request's context).
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = time.perf_counter()
+        stats, token = start_db_stats()
+        conn = HTTPConnection(scope)
+        signed_in = bool(
+            conn.cookies.get("access_token")
+            or conn.headers.get("authorization", "").startswith("Bearer ")
+        )
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                app_ms = (time.perf_counter() - started) * 1000.0
+                headers.append(
+                    "Server-Timing",
+                    f"app;dur={app_ms:.1f}, "
+                    f'db;dur={stats.elapsed_ms:.1f};desc="{stats.queries} queries, '
+                    f'{stats.checkouts} conns"',
+                )
+                if (
+                    signed_in
+                    and "cache-control" not in headers
+                    and headers.get("content-type", "").startswith("text/html")
+                ):
+                    headers["Cache-Control"] = "private, no-cache"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            stop_db_stats(token)
+
+
+# GET routes with side effects. A browser prefetch of one of these must
+# never run it (the user hasn't navigated yet).
+_PREFETCH_BLOCKED_EXACT = {"/logout", "/dashboard/select-child"}
+_PREFETCH_BLOCKED_PREFIXES = ("/messages/thread/",)
+
+
+def _is_side_effecting_get(path: str) -> bool:
+    if path in _PREFETCH_BLOCKED_EXACT or path.startswith(_PREFETCH_BLOCKED_PREFIXES):
+        return True
+    # /events/{id}/rsvp records an RSVP from a signed link
+    return path.startswith("/events/") and path.rstrip("/").endswith("/rsvp")
+
+
+class PrefetchGuardMiddleware:
+    """Declines browser prefetches of side-effecting GET routes before auth,
+    audit or the handler run (defence in depth behind the client allow-list)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "GET"
+            and _is_side_effecting_get(scope["path"])
+        ):
+            from app.middleware.audit import is_prefetch_request, prefetch_declined_response
+
+            if is_prefetch_request(Headers(scope=scope)):
+                await prefetch_declined_response()(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class AppGZipMiddleware(GZipMiddleware):
+    """Starlette gzip, minus Range requests (a gzipped 206 body would not
+    match its Content-Range). Non-HTTP scopes (WebSocket) pass straight
+    through in the parent class; ``text/event-stream`` and responses that
+    already carry Content-Encoding are left alone there too."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and Headers(scope=scope).get("range"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def create_app() -> FastAPI:
@@ -91,6 +203,12 @@ def create_app() -> FastAPI:
                 response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
             return response
 
+    # Gzip is the innermost user middleware on purpose: the
+    # BaseHTTPMiddleware layers above re-stream every body in chunks, so an
+    # outer gzip would never see a whole body, would ignore minimum_size and
+    # would drop Content-Length. Here it sees the handler's own response.
+    app.add_middleware(AppGZipMiddleware, minimum_size=1024, compresslevel=6)
+
     app.add_middleware(SecurityHeadersMiddleware)
 
     # Trust proxy headers (Railway terminates SSL at the proxy)
@@ -131,6 +249,12 @@ def create_app() -> FastAPI:
     # Add authentication middleware
     from app.middleware.auth import AuthMiddleware
     app.add_middleware(AuthMiddleware)
+
+    # Outer layers (added last = run first):
+    #   ResponseHeaders (Server-Timing, Cache-Control) → PrefetchGuard
+    #   → Auth → Tenant → Audit → Subscription → … → GZip → handler
+    app.add_middleware(PrefetchGuardMiddleware)
+    app.add_middleware(ResponseHeadersMiddleware)
 
     # Mount static files
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

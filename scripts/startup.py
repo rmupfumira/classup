@@ -52,14 +52,33 @@ def main():
 
     # Start uvicorn
     port = os.environ.get("PORT", "8000")
-    print(f"\n=== Starting uvicorn on port {port} ===\n")
+    workers = web_concurrency()
+    print(f"\n=== Starting uvicorn on port {port} with {workers} worker(s) ===\n")
 
     os.execvp("uvicorn", [
         "uvicorn",
         "app.main:app",
         "--host", "0.0.0.0",
-        "--port", port
+        "--port", port,
+        "--workers", str(workers),
     ])
+
+
+def web_concurrency(default: int = 2) -> int:
+    """Uvicorn worker count from ``WEB_CONCURRENCY`` (default 2).
+
+    Two workers keep one slow request (e.g. a PDF render) from stalling
+    every other user. Set WEB_CONCURRENCY=1 on Railway if memory is tight.
+    Each worker has its own DB pool, so pool_size + max_overflow applies
+    per worker.
+    """
+    raw = os.environ.get("WEB_CONCURRENCY", "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        print(f"Warning: ignoring invalid WEB_CONCURRENCY={raw!r}, using {default}")
+        return default
+    return max(1, value)
 
 
 if __name__ == "__main__":
