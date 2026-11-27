@@ -61,25 +61,15 @@ async def _period_range(db: AsyncSession, period: str, today: date) -> tuple[dat
         return date(today.year, 1, 1), today, f"This year ({today.year})"
     if period == "30d":
         return today - timedelta(days=30), today, "Last 30 days"
-    # term (default)
+    # term (default) — same range as the parent dashboard's concern card.
+    from app.models import Tenant
+    from app.services.attendance_service import term_range
+    from app.utils.tenant_context import get_tenant_id
     try:
-        from app.models import Tenant
-        from app.services import calendar_service
-        from app.utils.tenant_context import get_tenant_id
         tenant = await db.get(Tenant, get_tenant_id())
-        country = str(((tenant.settings if tenant else None) or {}).get("country") or "ZA").upper()
-        cal = await calendar_service.get_calendar(db, country, today.year)
-        if cal is not None and cal.terms:
-            current = cal.term_for(today)
-            if current is None:
-                past = [t for t in cal.terms if t.start <= today]
-                current = past[-1] if past else None
-            if current is not None:
-                return current.start, min(current.end, today), f"{current.name} (this term)"
     except Exception:
-        pass
-    q_start = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
-    return q_start, today, "This term"
+        tenant = None
+    return await term_range(db, tenant, today)
 
 
 async def _resolve_period(
@@ -423,8 +413,11 @@ async def student_attendance_history(
     if user.role == Role.TEACHER.value:
         context.update(await get_teacher_class_context(request, db))
     if is_parent:
+        from datetime import timedelta
         child_ctx = await get_parent_child_context(request, db, explicit=student_id)
         context.update(child_ctx)
+        # The shared absence modal (N-04) needs today + timedelta.
+        context.update(today=date.today(), timedelta=timedelta)
         response = templates.TemplateResponse("attendance/student_history.html", context)
         remember_child(response, child_ctx)
         return response

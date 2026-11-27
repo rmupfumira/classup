@@ -11,7 +11,6 @@ from app.database import get_db
 from app.models.user import Role, User
 from app.services.auth_service import get_auth_service
 from app.services.class_service import get_class_service
-from app.services.report_pdf import term_labels as _term_labels
 from app.services.report_service import get_report_service
 from app.services.student_service import get_student_service
 from app.templates_config import templates
@@ -134,7 +133,7 @@ async def reports_list(
                 "request": request, "user": user, "reports": [], "classes": [],
                 "current_class_id": None, "current_student_id": None,
                 "current_date": None, "current_status": None, "page": 1,
-                "total_pages": 0, "total": 0, "report_years": [], "term_labels": {},
+                "total_pages": 0, "total": 0, "report_years": [], "term_labels": {}, "term_info": {},
                 "current_language": get_current_language(), "permissions": permissions,
                 **child_ctx,
             }
@@ -156,8 +155,12 @@ async def reports_list(
     # Parent view groups by school year and labels terms (P-ACAD-02).
     report_years: list = []
     term_labels: dict = {}
+    term_info: dict = {}
     if child_ctx:
-        term_labels = await _term_labels(db, reports)
+        # N-07: one rule (report_terms) for the list, card and PDF.
+        from app.services.report_terms import term_label_info
+        term_info = await term_label_info(db, reports)
+        term_labels = {rid: str(label) for rid, label in term_info.items()}
         for r in reports:
             y = r["report_date"].year if r.get("report_date") else None
             if not report_years or report_years[-1][0] != y:
@@ -178,6 +181,7 @@ async def reports_list(
         "total": total,
         "report_years": report_years,
         "term_labels": term_labels,
+        "term_info": term_info,
         "current_language": get_current_language(),
         "permissions": permissions,
     }
@@ -320,20 +324,15 @@ async def reports_view(
         report.template.report_type if report.template else None
     )
     if report_type in ("REPORT_CARD", "PROGRESS_REPORT") and report.report_date:
+        # Same N-07 rule as the parent reports list (report_terms).
+        from app.services.report_terms import report_term_label
         try:
-            from app.services import calendar_service
-            country_code = str(
-                ((tenant.settings if tenant else None) or {}).get("country") or "ZA"
-            ).upper()
-            term = await calendar_service.get_term_for_date(
-                db, country_code, report.report_date,
-            )
-            if term is not None:
-                auto_term_label = term.name
-                auto_academic_year = str(report.report_date.year)
+            label = await report_term_label(db, report, tenant)
         except Exception:
-            # Calendar lookup is additive — never block rendering.
-            pass
+            label = None  # additive — never block rendering
+        if label is not None and label.is_term:
+            auto_term_label = label.name
+            auto_academic_year = str(label.year)
 
     if report.template and report.template.report_type == "REPORT_CARD":
         template_name = "reports/view_report_card.html"

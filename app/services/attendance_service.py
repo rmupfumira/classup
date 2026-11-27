@@ -29,6 +29,41 @@ from app.utils.tenant_context import get_current_user_id, get_current_user_role,
 logger = logging.getLogger(__name__)
 
 
+def attendance_rate(present_days: int, late_days: int, total_days: int) -> float:
+    """The attendance rate parents see: late days count as in school.
+
+    One definition for the attendance page and the dashboard concern
+    card (N-03), so the two numbers can never disagree.
+    """
+    if not total_days:
+        return 0
+    return round((present_days + late_days) / total_days * 100, 1)
+
+
+async def term_range(db: AsyncSession, tenant: Tenant | None, today: date) -> tuple[date, date, str]:
+    """(start, end, label) of "this term": the school calendar's current
+    (or most recent) term, capped at today; else the calendar quarter.
+
+    Shared by the attendance page's "This term" preset and the parent
+    dashboard so both count the same days. One read (the calendar row).
+    """
+    try:
+        from app.services import calendar_service
+        country = str(((tenant.settings if tenant else None) or {}).get("country") or "ZA").upper()
+        cal = await calendar_service.get_calendar(db, country, today.year)
+        if cal is not None and cal.terms:
+            current = cal.term_for(today)
+            if current is None:
+                past = [t for t in cal.terms if t.start <= today]
+                current = past[-1] if past else None
+            if current is not None:
+                return current.start, min(current.end, today), f"{current.name} (this term)"
+    except Exception:
+        logger.debug("term_range: calendar lookup failed", exc_info=True)
+    q_start = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
+    return q_start, today, "This term"
+
+
 class AttendanceService:
     """Service for managing attendance records."""
 
@@ -524,8 +559,6 @@ class AttendanceService:
         late_days = stats.late or 0
         excused_days = stats.excused or 0
 
-        attendance_rate = (present_days + late_days) / total_days * 100 if total_days > 0 else 0
-
         summary = StudentAttendanceSummary(
             student_id=student_id,
             student_name=f"{student.first_name} {student.last_name}",
@@ -534,7 +567,7 @@ class AttendanceService:
             absent_days=absent_days,
             late_days=late_days,
             excused_days=excused_days,
-            attendance_rate=round(attendance_rate, 1),
+            attendance_rate=attendance_rate(present_days, late_days, total_days),
         )
 
         return records, total, summary

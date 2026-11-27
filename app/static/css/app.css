@@ -1577,6 +1577,33 @@ a.cu-tap-row:hover .cu-tap-row-chevron { color: #1B3A6B; transform: translateX(2
 .cu-day-dot.is-excused > span:first-child { background: #7b93b8; }
 .cu-day-dot.is-upcoming > span:first-child { background: transparent; box-shadow: inset 0 0 0 1.5px #dce4f0; }
 .cu-day-dot.is-today { color: #0e1b34; }
+/* N-09: a school day with no register taken — hollow grey, not "wrong". */
+.cu-day-dot.is-unmarked > span:first-child { background: transparent; box-shadow: inset 0 0 0 2px #9ca3af; }
+.cu-day-legend:not(.hidden) { display: flex; flex-wrap: wrap; gap: 0.25rem 0.875rem; }
+.cu-day-legend .cu-day-dot { flex-direction: row; min-width: 0; gap: 0.375rem; font-weight: 500; }
+.cu-day-legend .cu-day-dot > span:first-child { width: 0.625rem; height: 0.625rem; }
+
+/* N-11: child switcher — snap scrolling, a right-edge fade while more
+   chips are off-screen, and two equal chips for a two-child family. */
+.cu-child-switcher { position: relative; }
+.cu-child-switcher .cu-filter-row--scroll { scroll-snap-type: x mandatory; scroll-padding: 0 1rem; }
+.cu-child-switcher .cu-filter-row--scroll > * { scroll-snap-align: start; }
+.cu-child-switcher.has-more::after {
+    content: ""; position: absolute; top: 0; bottom: 0.25rem; right: -1rem; width: 2.5rem;
+    pointer-events: none;
+    background: linear-gradient(to right, rgba(244, 247, 251, 0), #f4f7fb);
+}
+.cu-child-switcher--pair .cu-filter-row--scroll > * { flex: 1 1 0; max-width: none; }
+@media (max-width: 767px) {
+    /* Room for both full names: the dark fill already marks the selection. */
+    .cu-child-switcher--pair .cu-child-chip { gap: 0.5rem; padding-right: 0.625rem; }
+    .cu-child-switcher--pair .cu-child-chip-avatar { width: 2rem; height: 2rem; border-radius: 0.625rem; font-size: 0.75rem; }
+    .cu-child-switcher--pair .cu-child-chip > svg { display: none; }
+}
+@media (min-width: 768px) {
+    .cu-child-switcher.has-more::after { display: none; }
+    .cu-child-switcher--pair .cu-filter-row--scroll > * { flex: 0 1 16rem; }
+}
 
 /* Copy-to-clipboard rows on "How to pay" (P-BILL-01). */
 .cu-copy-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; padding: 0.75rem 0; border-top: 1px solid #e3ebf5; }

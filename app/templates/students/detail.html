@@ -451,7 +451,7 @@
                 <a href="/attendance/student/{{ student.id }}" class="text-sm font-semibold text-navy-700 hover:text-navy-900 min-h-[44px] inline-flex items-center">See full history</a>
             </div>
             {% if att_summary and att_summary.total_days > 0 %}
-            <p class="text-sm text-navy-700">In school <strong class="text-navy-900">{{ att_summary.present_days + att_summary.late_days }} of {{ att_summary.total_days }}</strong> marked days &middot; <strong class="text-navy-900">{{ att_summary.attendance_rate }}%</strong></p>
+            <p class="text-sm text-navy-700"><strong class="text-navy-900">{{ in_school_text(att_summary.present_days + att_summary.late_days, att_summary.total_days, att_summary.late_days) }}</strong> &middot; <strong class="text-navy-900">{{ att_summary.attendance_rate }}%</strong></p>
             <dl class="mt-3 grid grid-cols-4 gap-2 text-center">
                 <div class="rounded-xl bg-emerald-50 py-2"><dt class="text-[11px] text-emerald-700">Present</dt><dd class="text-lg font-bold text-emerald-800">{{ att_summary.present_days }}</dd></div>
                 <div class="rounded-xl bg-amber-50 py-2"><dt class="text-[11px] text-amber-700">Late</dt><dd class="text-lg font-bold text-amber-800">{{ att_summary.late_days }}</dd></div>

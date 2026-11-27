@@ -91,33 +91,14 @@ def _get_jinja_env() -> Environment:
 
 
 async def term_labels(db: AsyncSession, reports: list[dict]) -> dict:
-    """{report_id: "Term 2 2026"} for report cards / progress reports,
-    resolved from the jurisdiction school calendar (P-ACAD-02). A report
-    dated outside every term (or in a year with no calendar) gets its
-    month ("August 2026") instead; daily reports get no label."""
-    out: dict = {}
-    try:
-        from app.models import Tenant
-        from app.services import calendar_service
-        from app.utils.tenant_context import get_tenant_id
-        tenant = await db.get(Tenant, get_tenant_id())
-        country = str(((tenant.settings if tenant else None) or {}).get("country") or "ZA").upper()
-        cals: dict[int, object] = {}
-        for r in reports:
-            d = r.get("report_date")
-            if not d or r.get("report_type") not in ("REPORT_CARD", "PROGRESS_REPORT"):
-                continue
-            if d.year not in cals:
-                cals[d.year] = await calendar_service.get_calendar(db, country, d.year)
-            cal = cals[d.year]
-            term = cal.term_for(d) if cal is not None else None
-            # Only label a term when the date really falls inside that
-            # term on the tenant's calendar; otherwise (holidays, years
-            # without a calendar) say the month — never guess a term.
-            out[r["id"]] = f"{term.name} {d.year}" if term is not None else d.strftime("%B %Y")
-    except Exception:
-        pass
-    return out
+    """{report_id: "Term 2 2026"} for report cards / progress reports.
+
+    The N-07 rule lives in ``report_terms``: calendar term, else within
+    6 weeks after a term ended, else the school's own terms, else "Term
+    n" by order for TERMLY templates; otherwise the month ("August
+    2026"). Daily reports get no label."""
+    from app.services.report_terms import term_label_info
+    return {rid: str(label) for rid, label in (await term_label_info(db, reports)).items()}
 
 
 async def report_pdf_filename(db: AsyncSession, report) -> str:
@@ -135,10 +116,9 @@ async def report_pdf_filename(db: AsyncSession, report) -> str:
     report_type = template.report_type if template else None
     when = report.report_date.isoformat() if report.report_date else None
     if report.report_date and report_type in ("REPORT_CARD", "PROGRESS_REPORT"):
-        labels = await term_labels(db, [{
-            "id": report.id, "report_date": report.report_date, "report_type": report_type,
-        }])
-        when = labels.get(report.id) or when
+        from app.services.report_terms import report_term_label
+        label = await report_term_label(db, report)
+        when = str(label) if label else when
     return safe_pdf_filename(
         student.first_name if student else None,
         student.last_name if student else None,
@@ -234,16 +214,11 @@ async def _resolve_term_header(
     if rtype not in ("REPORT_CARD", "PROGRESS_REPORT"):
         return "", ""
     try:
-        from app.services import calendar_service
-        country_code = str(
-            ((tenant.settings if tenant else None) or {}).get("country") or "ZA"
-        ).upper()
-        term = await calendar_service.get_term_for_date(
-            db, country_code, report.report_date,
-        )
-        if term is None:
+        from app.services.report_terms import report_term_label
+        label = await report_term_label(db, report, tenant)
+        if label is None or not label.is_term:
             return "", ""
-        return term.name, str(report.report_date.year)
+        return label.name, str(label.year)
     except Exception:
         logger.exception(
             "Could not resolve term for report=%s; rendering without term header",

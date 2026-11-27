@@ -34,10 +34,14 @@ from app.models import (
     SchoolClass,
     SchoolEvent,
     Student,
+    TeacherClass,
     Tenant,
+    User,
 )
 from app.models.attendance import AttendanceStatus
+from app.services.attendance_service import attendance_rate, term_range
 from app.services.jurisdiction_service import CURRENCY_SYMBOLS, billing_currency_code
+from app.utils.attendance_wording import in_school_text
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +55,10 @@ logger = logging.getLogger(__name__)
 _URGENCY_CRITICAL = "critical"
 _URGENCY_WARNING = "warning"
 _URGENCY_INFO = "info"
+
+# Q-N03 (owner): flag a child whose attendance rate this term is below
+# this percentage. Same rate definition as the attendance page.
+ATTENDANCE_CONCERN_THRESHOLD = 90
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +75,7 @@ class NeedsAttentionItem:
     re-derive meaning from ``kind``. Keep the service as the source of
     presentation hints — the template only paints.
     """
-    kind: str              # "invoice" | "event_rsvp" | "urgent_announcement" | "absence_today"
+    kind: str              # "invoice" | "event_rsvp" | "urgent_announcement" | "attendance_concern"
     title: str
     detail: str
     primary_label: str | None = None   # e.g. "Pay now"
@@ -76,7 +84,7 @@ class NeedsAttentionItem:
     secondary_url: str | None = None
     ordering_key: int = 0  # Lower = more urgent
     urgency: str = _URGENCY_INFO   # "critical" | "warning" | "info"
-    icon: str = "bell"             # "invoice" | "announcement" | "rsvp" | "bell"
+    icon: str = "bell"             # "invoice" | "announcement" | "rsvp" | "attendance" | "bell"
     amount_text: str | None = None  # Big-type amount for invoice cards
     badge_text: str | None = None   # Small coloured chip (e.g. "OVERDUE")
     # Parent Portal iter 1 (P-DASH-01 / P-MULTI-03): which child(ren)
@@ -154,6 +162,13 @@ class ParentDashboard:
     family_outstanding: Decimal = Decimal("0")
     family_outstanding_text: str | None = None
     children_with_balance: int = 0
+    # N-02: children whose class has at least one active teacher. The
+    # "Message" tile becomes "Contact the school" for the others.
+    children_with_teacher: set[uuid.UUID] = field(default_factory=set)
+
+    @property
+    def selected_child_has_teacher(self) -> bool:
+        return bool(self.selected_child and self.selected_child.id in self.children_with_teacher)
 
 
 # ---------------------------------------------------------------------------
@@ -560,6 +575,65 @@ async def _urgent_announcements(
     return out
 
 
+async def _attendance_concerns(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    children: list[ChildCard],
+    start: date,
+    end: date,
+) -> list[NeedsAttentionItem]:
+    """N-03: an info card per child whose term attendance rate is below
+    ``ATTENDANCE_CONCERN_THRESHOLD``.
+
+    One read-only grouped query for the whole family (never one per
+    child). Counts the same rows, with the same rate function, as the
+    "This term" view of /attendance/student/{id}.
+    """
+    if not children:
+        return []
+    rows = (await db.execute(
+        select(
+            AttendanceRecord.student_id,
+            func.count().label("total"),
+            func.count().filter(AttendanceRecord.status == AttendanceStatus.PRESENT.value).label("present"),
+            func.count().filter(AttendanceRecord.status == AttendanceStatus.LATE.value).label("late"),
+        )
+        .where(
+            AttendanceRecord.tenant_id == tenant_id,
+            AttendanceRecord.student_id.in_([c.id for c in children]),
+            AttendanceRecord.date >= start,
+            AttendanceRecord.date <= end,
+        )
+        .group_by(AttendanceRecord.student_id)
+    )).all()
+    by_id = {r.student_id: r for r in rows}
+    out: list[NeedsAttentionItem] = []
+    for child in children:
+        r = by_id.get(child.id)
+        if r is None or not r.total:
+            continue
+        in_school = (r.present or 0) + (r.late or 0)
+        rate = attendance_rate(r.present or 0, r.late or 0, r.total)
+        if rate >= ATTENDANCE_CONCERN_THRESHOLD:
+            continue
+        missed = r.total - in_school
+        out.append(NeedsAttentionItem(
+            kind="attendance_concern",
+            title=(
+                f"{child.first_name} has missed {missed} day{'s' if missed != 1 else ''} "
+                f"this term ({rate:g}%)"
+            ),
+            detail="This term: " + in_school_text(in_school, r.total, r.late or 0),
+            primary_label="See attendance",
+            primary_url=f"/attendance/student/{child.id}?period=term",
+            ordering_key=50,  # after money and RSVPs: it is information
+            urgency=_URGENCY_INFO,
+            icon="attendance",
+            child_label=child.first_name,
+        ))
+    return out
+
+
 _DAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
@@ -649,19 +723,21 @@ async def _attendance_week(
     total_marked = present + late + absent + excused
     summary = None
     if total_marked:
-        in_school = present + late
-        title = f"Present {in_school} of {total_marked} day{'s' if total_marked != 1 else ''} this week"
         parts = []
-        if late:
-            parts.append(f"{late} late")
         if absent:
             parts.append(f"{absent} absent")
         if excused:
             parts.append(f"{excused} excused")
+        if parts:
+            detail = " · ".join(parts)
+        elif late:
+            detail = "Late days count as in school"
+        else:
+            detail = "On time every day so far"
         summary = ThisWeekItem(
             kind="attendance",
-            title=title,
-            detail=" · ".join(parts) if parts else "On time every day so far",
+            title=in_school_text(present + late, total_marked, late),
+            detail=detail,
             url=f"/attendance/student/{student_id}",
         )
     return summary, today_status, dots
@@ -761,16 +837,30 @@ async def build_parent_dashboard(
     # for the per-card child labels (P-MULTI-03).
     class_children: dict[uuid.UUID, list[str]] = {}
     try:
+        # has_teacher (N-02) rides on the same query, with the compose
+        # form's recipient rule: an active teacher assigned to the class.
+        has_teacher = (
+            select(TeacherClass.id)
+            .join(User, User.id == TeacherClass.teacher_id)
+            .where(
+                TeacherClass.class_id == Student.class_id,
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+            )
+            .exists()
+        )
         class_id_rows = (await db.execute(
-            select(Student.id, Student.class_id)
+            select(Student.id, Student.class_id, has_teacher.label("has_teacher"))
             .where(
                 Student.id.in_(child_ids),
                 Student.class_id.is_not(None),
             )
         )).all() if child_ids else []
-        for sid_, cid_ in class_id_rows:
+        for sid_, cid_, has_teacher_ in class_id_rows:
             if cid_:
                 class_children.setdefault(cid_, []).append(child_names.get(sid_, ""))
+            if has_teacher_:
+                dashboard.children_with_teacher.add(sid_)
     except Exception:
         class_children = {}
     class_ids = list(class_children.keys())
@@ -793,6 +883,11 @@ async def build_parent_dashboard(
         needs.extend(await _urgent_announcements(db, tenant_id, class_ids, tz, class_children))
     except Exception:
         logger.exception("needs_attention: urgent announcements failed for parent %s", parent_id)
+    try:
+        term_start, term_end, _ = await term_range(db, tenant, today)
+        needs.extend(await _attendance_concerns(db, tenant_id, children, term_start, term_end))
+    except Exception:
+        logger.exception("needs_attention: attendance concerns failed for parent %s", parent_id)
     needs.sort(key=lambda i: i.ordering_key)
     dashboard.needs_attention = needs
 

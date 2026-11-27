@@ -586,6 +586,7 @@ class ReportService:
                 "template_id": report.template_id,
                 "template_name": report.template.name if report.template else None,
                 "report_type": report.template.report_type if report.template else None,
+                "template_frequency": report.template.frequency if report.template else None,
                 "report_date": report.report_date,
                 "status": report.status,
                 "finalized_at": report.finalized_at,

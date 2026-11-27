@@ -25,6 +25,7 @@
         <ul class="cu-card overflow-hidden divide-y divide-navy-100/60">
             {% for report in items %}
             {% set _term = term_labels.get(report.id) %}
+            {% set _ti = term_info.get(report.id) if term_info is defined else none %}
             {% set _is_card = report.report_type in ('REPORT_CARD', 'PROGRESS_REPORT') %}
             <li class="flex items-stretch">
                 <a href="/reports/{{ report.id }}" class="flex-1 min-w-0 flex items-center gap-3 p-4 hover:bg-navy-50/40 transition-colors">
@@ -32,9 +33,17 @@
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
                     </span>
                     <span class="flex-1 min-w-0">
+                        {# N-07: the term leads the row ("Term 2 · 2026"); the
+                           template name drops to the second line. #}
+                        {% if _ti and _ti.is_term %}
+                        <span class="block text-sm font-semibold text-navy-900 truncate">{{ _ti.title }}</span>
+                        <span class="block text-xs text-navy-500 mt-0.5">
+                            <span class="font-medium text-navy-600">{{ report.template_name or 'Report' }}</span> &middot; {{ report.report_date.strftime('%d %b') }}
+                        {% else %}
                         <span class="block text-sm font-semibold text-navy-900 truncate">{{ report.template_name or 'Report' }}</span>
                         <span class="block text-xs text-navy-500 mt-0.5">
                             {% if _term %}{{ _term }} &middot; {{ report.report_date.strftime('%d %b') }}{% else %}{{ report.report_date.strftime('%d %b %Y') }}{% endif %}
+                        {% endif %}
                             {% if report.finalized_at and report.finalized_at.date() != report.report_date %}&middot; Published {{ report.finalized_at.strftime('%d %b') }}{% endif %}
                         </span>
                     </span>

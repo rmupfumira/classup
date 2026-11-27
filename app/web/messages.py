@@ -224,20 +224,28 @@ async def messages_compose(
     # for a teacher and "no teachers assigned to the class yet" for
     # a parent — using the wrong one is confusing and misdirects
     # the admin link.
+    school_contact = None
     if role == "PARENT":
         compose_copy = {
             "student_label": "About your child",
             "student_placeholder": "Select your child...",
             "recipient_label": "To the teacher",
             "recipient_placeholder": "Select a teacher...",
-            "empty_recipient_option": "No teachers assigned yet",
+            "empty_recipient_option": "No teacher for this class yet",
             "empty_hint": (
-                "Your child's class has no teachers assigned yet. "
-                "Ask the school to add a class teacher before messaging."
+                "There's no teacher on this class to message yet. "
+                "Contact the school office instead:"
             ),
             "empty_hint_link_url": None,
             "empty_hint_link_text": None,
         }
+        # N-02: with no teacher to message, the page offers the office
+        # (tenant phone / email) and Send stays disabled.
+        from app.models import Tenant
+        from app.utils.tenant_context import get_tenant_id
+        tenant = await db.get(Tenant, get_tenant_id())
+        if tenant is not None:
+            school_contact = {"name": tenant.name, "phone": tenant.phone, "email": tenant.email}
     elif role == "TEACHER":
         compose_copy = {
             "student_label": "About Student",
@@ -276,6 +284,7 @@ async def messages_compose(
         "preselected_student_id": str(student_id) if student_id else preselect_default,
         "permissions": permissions,
         "compose_copy": compose_copy,
+        "school_contact": school_contact,
     }
     context.update(class_ctx)
 

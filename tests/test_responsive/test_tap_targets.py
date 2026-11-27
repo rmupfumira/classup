@@ -44,7 +44,8 @@ PAGES = {
         "/reports/create", "/parents",
     ],
     "teacher": ["/students", "/students/{student}", "/classes/{class}", "/attendance", "/exams"],
-    "parent": ["/dashboard", "/billing/statement", "/billing/invoices/{invoice}", "/messages/compose"],
+    "parent": ["/dashboard", "/billing/statement", "/billing/invoices/{invoice}", "/messages/compose",
+               "/attendance/my-child", "/events", "/reports"],
 }
 
 _IDS = {
@@ -84,3 +85,29 @@ def test_toast_close_is_44px(open_page):
     close.wait_for()
     box = close.bounding_box()
     assert box["width"] >= 44 and box["height"] >= 44, box
+
+
+def test_parent_compose_for_each_child_is_44px(open_page):
+    """Covers the no-teacher fallback (office phone / email buttons)."""
+    page = open_page("parent", PHONE, "/dashboard")
+    kids = (page.request.get("/api/v1/students/my-children").json() or {}).get("data") or []
+    if not kids:
+        pytest.skip("parent has no children")
+    for kid in kids:
+        page.goto(f"/messages/compose?student_id={kid['id']}", wait_until="networkidle")
+        small = page.evaluate(SMALL_TARGETS_JS)
+        assert small == [], f"compose for {kid['id']} has controls under 44px: {small}"
+
+
+def test_parent_absence_modal_is_44px(open_page):
+    """N-04: the attendance page's Report-an-absence modal."""
+    page = open_page("parent", PHONE, "/attendance/my-child")
+    btn = page.locator("#report-absence-btn")
+    if not btn.count():
+        pytest.skip("parent attendance page not available")
+    btn.click()
+    page.locator("#absence-modal[open]").wait_for()
+    page.wait_for_timeout(600)  # let the open (scale-in) animation finish
+    small = page.evaluate(SMALL_TARGETS_JS.replace(
+        "document.querySelector('main') || document.body", "document.getElementById('absence-modal')"))
+    assert small == [], f"absence modal has controls under 44px: {small}"

@@ -12,7 +12,7 @@
 -#}
 {% if parent_children is defined and parent_children %}
 {% set _next = switch_next if switch_next is defined and switch_next else (request.url.path ~ ('?' ~ request.url.query if request.url.query else '')) %}
-<section class="cu-child-switcher" aria-label="Choose a child">
+<section class="cu-child-switcher{% if parent_children|length == 2 %} cu-child-switcher--pair{% endif %}" aria-label="Choose a child" data-child-switcher>
     {% if parent_children|length > 1 %}
     <p class="text-[11px] font-bold uppercase tracking-wider text-gold-600 mb-2">{{ switcher_label if switcher_label is defined and switcher_label else 'Showing' }}</p>
     {% endif %}
@@ -37,5 +37,18 @@
         {% if parent_children|length > 1 %}</a>{% else %}</span>{% endif %}
         {% endfor %}
     </div>
+    {% if parent_children|length > 1 %}
+    <script>
+    // N-11: fade the right edge while more chips are off-screen.
+    (function (sec) {
+        const row = sec && sec.querySelector('.cu-filter-row--scroll');
+        if (!row) return;
+        const update = () => sec.classList.toggle('has-more', row.scrollLeft + row.clientWidth < row.scrollWidth - 4);
+        row.addEventListener('scroll', update, {passive: true});
+        window.addEventListener('resize', update);
+        update();
+    })(document.currentScript.closest('[data-child-switcher]'));
+    </script>
+    {% endif %}
 </section>
 {% endif %}

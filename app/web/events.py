@@ -92,6 +92,10 @@ async def events_index(
             "user": user,
             "tenant": tenant,
             "classes": classes,
+            # N-10: parent empty-state only mentions WhatsApp when it's on.
+            "whatsapp_on": bool(
+                tenant and ((tenant.settings or {}).get("features") or {}).get("whatsapp_enabled")
+            ),
             "current_language": get_current_language(),
             "permissions": PermissionChecker(get_current_user_role()),
         },

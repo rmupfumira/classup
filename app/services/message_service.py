@@ -457,26 +457,33 @@ class MessageService:
 
             for child in children:
                 recipients = []
+                class_name = child.school_class.name if child.school_class else None
                 if child.class_id:
-                    # Get teachers of the child's class
+                    # Get teachers of the child's class (class teacher first)
                     teachers_q = (
-                        select(User)
+                        select(User, TeacherClass.is_primary)
                         .join(TeacherClass, TeacherClass.teacher_id == User.id)
                         .where(
                             TeacherClass.class_id == child.class_id,
                             User.is_active == True,
                             User.deleted_at.is_(None),
                         )
+                        .order_by(TeacherClass.is_primary.desc(), User.first_name, User.last_name)
                     )
-                    teachers = (await db.execute(teachers_q)).scalars().all()
-                    for t in teachers:
+                    for t, is_primary in (await db.execute(teachers_q)).all():
+                        name = f"{t.first_name} {t.last_name}"
+                        # "Patience Chimanimani · Form 3B class teacher"
+                        role_label = (
+                            f"{class_name} class teacher" if is_primary else f"{class_name} teacher"
+                        ) if class_name else ("Class teacher" if is_primary else "Teacher")
                         recipients.append({
                             "id": str(t.id),
-                            "name": f"{t.first_name} {t.last_name}",
+                            "name": name,
                             "role": t.role,
+                            "role_label": role_label,
+                            "label": f"{name} · {role_label}",
                         })
 
-                class_name = child.school_class.name if child.school_class else None
                 result.append({
                     "student_id": str(child.id),
                     "student_name": f"{child.first_name} {child.last_name}",

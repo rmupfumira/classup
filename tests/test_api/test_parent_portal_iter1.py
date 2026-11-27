@@ -259,10 +259,10 @@ class TestParentReportsList:
         assert fam["rep_other"].id not in ids
         assert fam["rep_amy"].id in ids          # own child's published report
         assert fam["rep_amy_draft"].id not in ids  # drafts never shown to parents
-        # D5: no calendar for this tenant's country/year → month label,
-        # never a guessed term.
+        # N-07: no calendar or school term matches, but the template is
+        # TERMLY → "Term n" by order within the year (rule 4).
         label = resp.context["term_labels"][fam["rep_amy"].id]
-        assert label == fam["rep_amy"].report_date.strftime("%B %Y")
+        assert label == f"Term 1 {fam['rep_amy'].report_date.year}"
 
 
 # ---------------------------------------------------------------------------

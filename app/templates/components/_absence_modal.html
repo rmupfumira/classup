@@ -1,0 +1,147 @@
+{#-
+    Report-an-absence modal (parents). Shared by the dashboard Quick
+    actions and the attendance page (N-04) so both open the same form.
+
+    Needs: today (date), timedelta. Open it with
+    reportAbsence(studentId, studentName) — e.g. from a button carrying
+    data-student-id / data-student-name.
+-#}
+{# Default the absence date to the next school day (Sat/Sun → Monday). #}
+{% set _wd = today.weekday() %}
+{% set _next_school_day = today + timedelta(days=(7 - _wd) if _wd >= 5 else 0) %}
+<dialog id="absence-modal" class="rounded-3xl shadow-2xl border-0 p-0 w-full max-w-md backdrop:bg-black/60 backdrop:backdrop-blur-sm" aria-labelledby="absence-modal-title">
+    <div class="p-6">
+        <div class="flex items-start justify-between mb-4">
+            <div class="flex items-center gap-3">
+                <div class="w-10 h-10 rounded-xl bg-amber-100 flex items-center justify-center" aria-hidden="true">
+                    <svg class="w-5 h-5 text-amber-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
+                    </svg>
+                </div>
+                <h3 id="absence-modal-title" class="text-lg font-semibold text-navy-900">Report Absence</h3>
+            </div>
+            <button type="button" onclick="document.getElementById('absence-modal').close()"
+                    aria-label="Close"
+                    class="-mr-2 -mt-2 inline-flex items-center justify-center w-11 h-11 rounded-full text-navy-400 hover:text-navy-500">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+                </svg>
+            </button>
+        </div>
+
+        <p class="text-sm text-navy-500 mb-4">
+            Reporting absence for <strong id="absence-student-name"></strong>
+        </p>
+
+        <form id="absence-form" class="space-y-4">
+            <input type="hidden" id="absence-student-id">
+
+            <div>
+                <label for="absence-date" class="block text-sm font-medium text-navy-800 mb-1">Date</label>
+                <input type="date" id="absence-date"
+                       min="{{ today.isoformat() }}"
+                       value="{{ _next_school_day.isoformat() }}"
+                       class="cu-input">
+                <div id="absence-weekend-warning" class="hidden mt-2 flex items-center gap-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z"></path>
+                    </svg>
+                    Weekends cannot be selected — please choose a weekday.
+                </div>
+            </div>
+
+            <div>
+                <label for="absence-reason" class="block text-sm font-medium text-navy-800 mb-1">Reason</label>
+                <div class="flex flex-wrap gap-2 mb-2" role="group" aria-label="Common reasons">
+                    {% for r in ['Sick', 'Medical appointment', 'Family matter', 'Travelling'] %}
+                    <button type="button" class="cu-btn-soft !py-1.5 !px-3 !text-xs" data-reason="{{ r }}"
+                            onclick="document.getElementById('absence-reason').value = this.dataset.reason; document.getElementById('absence-reason').focus();">{{ r }}</button>
+                    {% endfor %}
+                </div>
+                <textarea id="absence-reason" rows="3" required
+                          placeholder="e.g. Sick, family emergency, medical appointment..."
+                          class="cu-textarea"></textarea>
+            </div>
+
+            <div class="flex gap-3 pt-2 border-t border-navy-50">
+                <button type="button" onclick="document.getElementById('absence-modal').close()"
+                        class="cu-btn-soft flex-1">
+                    Cancel
+                </button>
+                <button type="button" id="absence-submit-btn" onclick="submitAbsence()"
+                        class="cu-btn-primary flex-1">
+                    <span id="absence-submit-text">Submit</span>
+                    <svg id="absence-submit-spinner" class="hidden w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                </button>
+            </div>
+        </form>
+    </div>
+</dialog>
+<script>
+function reportAbsence(studentId, studentName) {
+    document.getElementById('absence-student-id').value = studentId;
+    document.getElementById('absence-student-name').textContent = studentName;
+    document.getElementById('absence-reason').value = '';
+    document.getElementById('absence-date').value = '{{ _next_school_day.isoformat() }}';
+    document.getElementById('absence-weekend-warning').classList.add('hidden');
+    document.getElementById('absence-submit-text').textContent = 'Submit';
+    document.getElementById('absence-submit-spinner').classList.add('hidden');
+    document.getElementById('absence-submit-btn').disabled = false;
+    document.getElementById('absence-modal').showModal();
+}
+
+document.getElementById('absence-date').addEventListener('change', function() {
+    const d = new Date(this.value + 'T00:00:00');
+    const day = d.getDay();
+    const warning = document.getElementById('absence-weekend-warning');
+    if (day === 0 || day === 6) {
+        warning.classList.remove('hidden');
+        this.value = '{{ _next_school_day.isoformat() }}';
+        setTimeout(() => warning.classList.add('hidden'), 4000);
+    } else {
+        warning.classList.add('hidden');
+    }
+});
+
+async function submitAbsence() {
+    const studentId = document.getElementById('absence-student-id').value;
+    const absenceDate = document.getElementById('absence-date').value;
+    const reason = document.getElementById('absence-reason').value.trim();
+    const btn = document.getElementById('absence-submit-btn');
+    const btnText = document.getElementById('absence-submit-text');
+    const spinner = document.getElementById('absence-submit-spinner');
+
+    if (!reason) {
+        ClassUp.toast('Please provide a reason for the absence.', 'warning');
+        return;
+    }
+
+    btn.disabled = true;
+    btnText.textContent = 'Submitting...';
+    spinner.classList.remove('hidden');
+
+    try {
+        await ClassUp.fetch('/api/v1/attendance/report-absence', {
+            method: 'POST',
+            body: JSON.stringify({
+                student_id: studentId,
+                date: absenceDate,
+                reason: reason
+            })
+        });
+
+        document.getElementById('absence-modal').close();
+        ClassUp.toast('Absence reported successfully. The school has been notified.', 'success');
+        window.location.reload();
+    } catch (error) {
+        console.error('Error reporting absence:', error);
+        ClassUp.toast('Failed to report absence. Please try again.', 'error');
+        btn.disabled = false;
+        btnText.textContent = 'Submit';
+        spinner.classList.add('hidden');
+    }
+}
+</script>

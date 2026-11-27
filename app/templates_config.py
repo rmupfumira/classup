@@ -6,6 +6,7 @@ from starlette.templating import Jinja2Templates
 
 from app.config import settings
 from app.services.i18n_service import get_i18n_service
+from app.utils.attendance_wording import in_school_text
 from app.utils.static_assets import asset_url, tailwind_built
 
 # Initialize templates
@@ -28,3 +29,4 @@ templates.env.globals["t"] = t
 templates.env.globals["app_name"] = settings.app_name
 templates.env.globals["asset_url"] = asset_url
 templates.env.globals["tailwind_built"] = tailwind_built
+templates.env.globals["in_school_text"] = in_school_text

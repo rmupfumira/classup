@@ -316,7 +316,7 @@ class TestThisWeekAttendance:
         pd = await build_parent_dashboard(db, parent.id, test_tenant.id)
         att_items = [i for i in pd.this_week if i.kind == "attendance"]
         assert len(att_items) == 1
-        assert "present" in att_items[0].title.lower()
+        assert att_items[0].title.startswith("In school ")  # N-08 wording
 
 
 class TestAllCaughtUp:

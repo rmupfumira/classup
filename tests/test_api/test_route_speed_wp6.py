@@ -60,7 +60,7 @@ BUDGET = {
     ("admin", "/classes"): 12,
     ("teacher", "/classes"): 15,
     ("admin", "/dashboard"): 20,
-    ("parent", "/dashboard"): 17,
+    ("parent", "/dashboard"): 19,  # +2: term calendar + attendance concern (N-03)
     ("teacher", "/dashboard"): 19,
     ("admin", "/events"): 10,
     ("parent", "/events"): 7,
