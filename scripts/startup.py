@@ -81,5 +81,20 @@ def web_concurrency(default: int = 2) -> int:
     return max(1, value)
 
 
+def is_worker(argv: list[str], environ=os.environ) -> bool:
+    """Worker service: ``startup.py worker`` (railway.worker.toml) or WORKER_MODE=true."""
+    return (len(argv) > 1 and argv[1] == "worker") or environ.get("WORKER_MODE", "").strip().lower() == "true"
+
+
+def worker_main() -> None:
+    # Migrations are the web service's job; two services racing
+    # ``alembic upgrade`` on the same deploy can deadlock.
+    print("\n=== Starting background worker (arq app.worker.WorkerSettings) ===\n")
+    os.execvp("arq", ["arq", "app.worker.WorkerSettings"])
+
+
 if __name__ == "__main__":
-    main()
+    if is_worker(sys.argv):
+        worker_main()
+    else:
+        main()

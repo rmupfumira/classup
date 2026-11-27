@@ -443,7 +443,13 @@ Events: student.created/updated/deleted, attendance.marked/bulk, report.created/
 
 ## Background Tasks (arq)
 
-Functions: send_email, deliver_webhook, process_import, send_whatsapp. Worker config: max_jobs=10, job_timeout=300s. Separate Railway service with `WORKER_MODE=true`.
+Declared in one place: `app/jobs.py` (registry, `@scheduled` / `@background` decorators, `for_each_tenant`, `enqueue`) and `app/job_definitions.py` (the jobs). `app/worker.py` builds the arq worker from the registry, so adding a job needs no worker change.
+
+- **Scheduled (UTC)**: `year_end` 02:00 daily, `event_reminders` every 15 min, `billing_overdue` 04:00 daily (schools with the billing feature only).
+- Jobs run school by school via `for_each_tenant` (tenant context set, own transaction); a failing school is logged and the rest still run. Every job must be idempotent — the page-load safety nets (admin dashboard year end, `/events` reminders, `/billing` overdue) still run the same work.
+- `await enqueue(name, **kwargs)` queues a `@background` job for the worker, or runs it in-process when Redis is missing or down.
+- By hand: `python -m app.jobs list`, `python -m app.jobs run <name>`.
+- Railway: a separate worker service from this repo with config-as-code path `railway.worker.toml` (`python scripts/startup.py worker`; no healthcheck, no migrations) and the web service's `DATABASE_URL`, `REDIS_URL` and `APP_*` variables. Worker config: max_jobs=10, job_timeout=300s.
 
 ## Error Handling
 
@@ -455,7 +461,7 @@ pytest + pytest-asyncio + httpx AsyncClient. Fixtures: db_session (test DB), cli
 
 ## Deployment (Railway)
 
-Services: classup-web (Uvicorn, 2 workers), classup-worker (arq), PostgreSQL, Redis. Dockerfile: python:3.12-slim + libmagic1 + libpq-dev. Start script runs `alembic upgrade head` then uvicorn or arq based on `WORKER_MODE`.
+Services: classup-web (Uvicorn, 2 workers), classup-worker (arq), PostgreSQL, Redis. Dockerfile: python:3.12-slim + libmagic1 + libpq-dev. `scripts/startup.py` runs `alembic upgrade head` then uvicorn; `startup.py worker` (or `WORKER_MODE=true`) starts arq instead, without migrations.
 
 ## Code Style
 
@@ -501,7 +507,7 @@ Every URL we drop into a WhatsApp template button or email hyperlink must surviv
 
 Kept as a running log — most-recent first.
 
-- **Year end v2** (`app/services/year_end_service.py`) — the per-student outcome grid and teacher suggestions are gone. A run moves each class to the matching class one grade up (top grade leaves). Per-tenant settings in `tenant.settings.year_end` = `{students: auto|manual, class_teachers: stay|move_with_class, subject_teachers: stay|move_with_class (HIGH_SCHOOL/K12/COMBINED only; old saved "manual" reads as "stay"), stage_transition: auto_enrol|enrol_fresh, auto_from}`; defaults are students manual, teachers stay with their class (admins can always reassign teachers by hand), enrol_fresh. Auto runs come from the arq cron `app/worker.py:year_end_daily` (plus a safety net on the admin dashboard load); runs are idempotent per `to_year`, one transaction per tenant. Each run stores `year_rollovers.report` (moves + problems) and is undoable for 14 days; open problems show as a dashboard card. Class changes by hand carry a reason (`ClassChangeReason`) so enrolment history records REPEATED / PROMOTED / MOVED correctly; bulk move at `POST /api/v1/students/bulk-move` (class page).
+- **Year end v2** (`app/services/year_end_service.py`) — the per-student outcome grid and teacher suggestions are gone. A run moves each class to the matching class one grade up (top grade leaves). Per-tenant settings in `tenant.settings.year_end` = `{students: auto|manual, class_teachers: stay|move_with_class, subject_teachers: stay|move_with_class (HIGH_SCHOOL/K12/COMBINED only; old saved "manual" reads as "stay"), stage_transition: auto_enrol|enrol_fresh, auto_from}`; defaults are students manual, teachers stay with their class (admins can always reassign teachers by hand), enrol_fresh. Auto runs come from the `year_end` job in `app/job_definitions.py` (plus a safety net on the admin dashboard load); runs are idempotent per `to_year`, one transaction per tenant. Each run stores `year_rollovers.report` (moves + problems) and is undoable for 14 days; open problems show as a dashboard card. Class changes by hand carry a reason (`ClassChangeReason`) so enrolment history records REPEATED / PROMOTED / MOVED correctly; bulk move at `POST /api/v1/students/bulk-move` (class page).
 - **Prebuilt Tailwind (speed plan WP4)** — `python scripts/build_css.py` downloads the pinned Tailwind v3.4.17 standalone binary (SHA-256 checked, into gitignored `.tailwind/`) and builds `app/static/css/tailwind.css` (gitignored) from `tailwind.config.js` (content: templates, static JS, `app/**/*.py`). The Dockerfile runs the same script in a `css` build stage. `asset_url()` adds `?v=<sha256[:12]>`; only those URLs are served `Cache-Control: public, max-age=31536000, immutable`. `TAILWIND_MODE=cdn` — or a missing build, with a warning — falls back to the CDN. Class names must appear in full in source (no `bg-${color}-100`).
 
 - **Parent capture at student enrollment** (`StudentCreate.parents[]` + inline UI section in `students/create.html`) — admins now attach parent details (name, email, phone, primary flag, "send WhatsApp signup link" checkbox) as part of Add Student. Existing parents get linked + notified "new child added"; new parents get invited (email + optional WhatsApp signup nudge). Per-parent failures never roll back the student — response returns `{student, parent_results}`.

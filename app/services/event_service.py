@@ -530,9 +530,12 @@ def verify_rsvp_token(
 # ---------------------------------------------------------------------------
 
 
-async def send_due_reminders(db: AsyncSession) -> dict[str, int]:
+async def send_due_reminders(
+    db: AsyncSession, tenant_id: uuid.UUID | None = None,
+) -> dict[str, int]:
     """Scan every non-deleted, non-cancelled event and fire reminders
-    that are due but not yet sent.
+    that are due but not yet sent. ``tenant_id`` limits the scan to one
+    school (the worker runs it school by school).
 
     Two windows:
       - 24h: starts_at is between now+22h and now+26h (2h grace band)
@@ -561,6 +564,8 @@ async def send_due_reminders(db: AsyncSession) -> dict[str, int]:
             SchoolEvent.starts_at <= window_end,
             flag_col.is_(None),
         )
+        if tenant_id is not None:
+            stmt = stmt.where(SchoolEvent.tenant_id == tenant_id)
         events = list((await db.execute(stmt)).scalars().unique().all())
         if not events:
             return 0

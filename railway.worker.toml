@@ -1,0 +1,12 @@
+# Railway config for the background worker service (scheduled + queued jobs,
+# see app/jobs.py). Same image as the web service; no HTTP, so no healthcheck.
+# In the worker service's Settings, set "Config-as-code path" to
+# railway.worker.toml and give it the same DATABASE_URL, REDIS_URL and
+# APP_* variables as the web service.
+[build]
+builder = "dockerfile"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+startCommand = "python scripts/startup.py worker"
+restartPolicyType = "ALWAYS"
