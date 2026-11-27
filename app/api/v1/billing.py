@@ -321,7 +321,7 @@ async def get_invoice(
             from fastapi import HTTPException
             raise HTTPException(status_code=403, detail="Access denied")
 
-    invoice = await service.get_invoice(db, invoice_id)
+    invoice = await service.get_invoice(db, invoice_id, view=True)
     return APIResponse(data=_build_invoice_response(invoice))
 
 

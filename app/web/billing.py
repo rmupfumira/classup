@@ -259,7 +259,7 @@ async def arrears_report(
     class_service = get_class_service()
 
     arrears_data = await billing_service.get_arrears_report(db, class_id=class_id)
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
     tenant = await _get_tenant(db)
     currency = await billing_currency_code(db, tenant)
@@ -385,9 +385,10 @@ async def invoices_list(
     class_service = get_class_service()
 
     invoices, total = await billing_service.get_invoices(
-        db, class_id=parsed_class_id, status=normalised_status, page=page, page_size=20
+        db, class_id=parsed_class_id, status=normalised_status, page=page, page_size=20,
+        light=True,
     )
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
     total_pages = (total + 19) // 20
 
     tenant = await _get_tenant(db)
@@ -474,7 +475,7 @@ async def invoice_detail(
         if not has_access:
             raise ForbiddenException("Access denied")
 
-    invoice = await billing_service.get_invoice(db, invoice_id)
+    invoice = await billing_service.get_invoice(db, invoice_id, view=True)
 
     tenant = await _get_tenant(db)
     currency = await billing_currency_code(db, tenant)
@@ -786,15 +787,19 @@ async def statement_page(
     balances = {b.student_id: b for b in await billing_service.get_children_balances(db, user_id)}
     today = date.today()
 
+    child_ids = [c.id for c in children]
+    invoices_by_child = await billing_service.get_parent_invoices_by_child(
+        db, user_id, child_ids, per_child=200,
+    )
+    try:
+        statements = await billing_service.get_student_statements(db, child_ids)
+    except Exception:
+        statements = {}
+
     children_fees = []
     for child in children:
-        invoices, _ = await billing_service.get_parent_invoices(
-            db, user_id, page=1, page_size=200, student_id=child.id,
-        )
-        try:
-            statement = await billing_service.get_student_statement(db, child.id)
-        except Exception:
-            statement = None
+        invoices = invoices_by_child.get(child.id, [])
+        statement = statements.get(child.id)
         to_pay, paid = [], []
         overdue_amount = 0
         for inv in invoices:

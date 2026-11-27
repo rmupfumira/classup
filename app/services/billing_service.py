@@ -64,6 +64,79 @@ async def _ensure_parent_owns_student(db: AsyncSession, student_id: uuid.UUID) -
     return True
 
 
+def _student_with_class(rel):
+    """Load ``rel`` (a Student relationship) plus its class row only."""
+    return selectinload(rel).options(
+        lazyload("*"), selectinload(Student.school_class).lazyload("*"),
+    )
+
+
+def _payment_view_options():
+    """What payment rows render: payer, invoice (+ its student) and the
+    recorder's name — nothing else of their eager graphs."""
+    return (
+        lazyload("*"),
+        selectinload(BillingPayment.student).lazyload("*"),
+        selectinload(BillingPayment.invoice).options(
+            lazyload("*"), selectinload(BillingInvoice.student).lazyload("*"),
+        ),
+        selectinload(BillingPayment.recorded_by_user).lazyload("*"),
+    )
+
+
+def _invoice_view_options():
+    """Everything the invoice serializer / detail page reads: student and
+    class, creator, line items and payments (with their names)."""
+    return (
+        lazyload("*"),
+        _student_with_class(BillingInvoice.student),
+        selectinload(BillingInvoice.created_by_user).lazyload("*"),
+        selectinload(BillingInvoice.items).lazyload("*"),
+        selectinload(BillingInvoice.payments).options(
+            lazyload("*"),
+            selectinload(BillingPayment.student).lazyload("*"),
+            selectinload(BillingPayment.invoice).lazyload("*"),
+            selectinload(BillingPayment.recorded_by_user).lazyload("*"),
+        ),
+    )
+
+
+def _statement_rows(invoices, payments) -> list[StatementEntry]:
+    """Chronological statement entries with a running balance."""
+    entries: list[StatementEntry] = []
+    numbers = {inv.id: inv.invoice_number for inv in invoices}
+    for inv in invoices:
+        entries.append(
+            StatementEntry(
+                date=inv.created_at.date() if hasattr(inv.created_at, 'date') else inv.due_date,
+                type="INVOICE",
+                description=f"Invoice {inv.invoice_number}",
+                reference=inv.invoice_number,
+                debit=inv.total_amount,
+                credit=Decimal("0.00"),
+                entity_id=inv.id,
+            )
+        )
+    for pmt in payments:
+        entries.append(
+            StatementEntry(
+                date=pmt.payment_date,
+                type="PAYMENT",
+                description=f"Payment - {pmt.payment_method}",
+                reference=pmt.reference_number or numbers.get(pmt.invoice_id, ""),
+                debit=Decimal("0.00"),
+                credit=pmt.amount,
+                entity_id=pmt.id,
+            )
+        )
+    entries.sort(key=lambda e: (e.date, 0 if e.type == "INVOICE" else 1))
+    running = Decimal("0.00")
+    for entry in entries:
+        running += entry.debit - entry.credit
+        entry.running_balance = running
+    return entries
+
+
 class BillingService:
     """Service for all billing operations."""
 
@@ -234,14 +307,21 @@ class BillingService:
             query = query.options(
                 lazyload("*"), selectinload(BillingInvoice.student).lazyload("*"),
             )
+        else:
+            query = query.options(*_invoice_view_options())
 
         result = await db.execute(query)
         return list(result.scalars().unique().all()), total
 
     async def get_invoice(
-        self, db: AsyncSession, invoice_id: uuid.UUID
+        self, db: AsyncSession, invoice_id: uuid.UUID, view: bool = False,
     ) -> BillingInvoice:
-        """Get a single invoice with items and payments."""
+        """Get a single invoice with items and payments.
+
+        ``view=True`` loads only what the detail page and the API
+        serializer read; other callers (PDF, email, edits) keep the
+        model's default eager graph.
+        """
         tenant_id = get_tenant_id()
         query = select(BillingInvoice).where(
             BillingInvoice.id == invoice_id,
@@ -254,6 +334,8 @@ class BillingService:
                 BillingInvoice.student_id.in_(parent_student_ids(parent_id)),
                 BillingInvoice.status != InvoiceStatus.DRAFT.value,
             )
+        if view:
+            query = query.options(*_invoice_view_options())
         result = await db.execute(query)
         invoice = result.scalar_one_or_none()
         if not invoice:
@@ -617,6 +699,8 @@ class BillingService:
                 selectinload(BillingPayment.student).lazyload("*"),
                 selectinload(BillingPayment.invoice).lazyload("*"),
             )
+        else:
+            query = query.options(*_payment_view_options())
 
         result = await db.execute(query)
         return list(result.scalars().all()), total
@@ -925,95 +1009,76 @@ class BillingService:
         self, db: AsyncSession, student_id: uuid.UUID
     ) -> StudentStatement:
         """Build a chronological statement for a student."""
-        tenant_id = get_tenant_id()
         hide_drafts = await _ensure_parent_owns_student(db, student_id)
-
-        # Get student
-        student = (
-            await db.execute(
-                select(Student).where(
-                    Student.id == student_id,
-                    Student.tenant_id == tenant_id,
-                    Student.deleted_at.is_(None),
-                )
-            )
-        ).scalar_one_or_none()
-        if not student:
+        statements = await self._build_statements(db, [student_id], hide_drafts)
+        if student_id not in statements:
             raise NotFoundException("Student not found")
+        return statements[student_id]
 
-        # Get all non-cancelled invoices
+    async def get_student_statements(
+        self, db: AsyncSession, student_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, StudentStatement]:
+        """Statements for several students in three queries. A parent
+        viewer only gets their own children (others are left out) and
+        never sees drafts."""
+        parent_id = _parent_viewer_id()
+        if parent_id is not None:
+            owned = set((await db.execute(
+                parent_student_ids(parent_id).where(ParentStudent.student_id.in_(student_ids))
+            )).scalars().all())
+            student_ids = [sid for sid in student_ids if sid in owned]
+        return await self._build_statements(db, student_ids, parent_id is not None)
+
+    async def _build_statements(
+        self, db: AsyncSession, student_ids: list[uuid.UUID], hide_drafts: bool,
+    ) -> dict[uuid.UUID, StudentStatement]:
+        tenant_id = get_tenant_id()
+        if not student_ids:
+            return {}
+        students = (await db.execute(
+            select(Student).where(
+                Student.id.in_(student_ids),
+                Student.tenant_id == tenant_id,
+                Student.deleted_at.is_(None),
+            ).options(lazyload("*"))
+        )).scalars().all()
+
+        # All non-cancelled invoices
         invoices_q = select(BillingInvoice).where(
             BillingInvoice.tenant_id == tenant_id,
-            BillingInvoice.student_id == student_id,
+            BillingInvoice.student_id.in_(student_ids),
             BillingInvoice.deleted_at.is_(None),
             BillingInvoice.status != InvoiceStatus.CANCELLED.value,
-        )
+        ).options(lazyload("*"))
         if hide_drafts:
             invoices_q = invoices_q.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
         invoices = list((await db.execute(invoices_q)).scalars().unique().all())
 
-        # Get all payments
-        payments_q = select(BillingPayment).where(
-            BillingPayment.tenant_id == tenant_id,
-            BillingPayment.student_id == student_id,
-            BillingPayment.deleted_at.is_(None),
-        )
-        payments = list((await db.execute(payments_q)).scalars().all())
+        payments = list((await db.execute(
+            select(BillingPayment).where(
+                BillingPayment.tenant_id == tenant_id,
+                BillingPayment.student_id.in_(student_ids),
+                BillingPayment.deleted_at.is_(None),
+            ).options(lazyload("*"))
+        )).scalars().all())
 
-        # Build entries
-        entries: list[StatementEntry] = []
-
-        for inv in invoices:
-            entries.append(
-                StatementEntry(
-                    date=inv.created_at.date() if hasattr(inv.created_at, 'date') else inv.due_date,
-                    type="INVOICE",
-                    description=f"Invoice {inv.invoice_number}",
-                    reference=inv.invoice_number,
-                    debit=inv.total_amount,
-                    credit=Decimal("0.00"),
-                    entity_id=inv.id,
-                )
+        out: dict[uuid.UUID, StudentStatement] = {}
+        for student in students:
+            entries = _statement_rows(
+                [i for i in invoices if i.student_id == student.id],
+                [p for p in payments if p.student_id == student.id],
             )
-
-        for pmt in payments:
-            inv_number = ""
-            for inv in invoices:
-                if inv.id == pmt.invoice_id:
-                    inv_number = inv.invoice_number
-                    break
-            entries.append(
-                StatementEntry(
-                    date=pmt.payment_date,
-                    type="PAYMENT",
-                    description=f"Payment - {pmt.payment_method}",
-                    reference=pmt.reference_number or inv_number,
-                    debit=Decimal("0.00"),
-                    credit=pmt.amount,
-                    entity_id=pmt.id,
-                )
+            total_invoiced = sum(e.debit for e in entries)
+            total_paid = sum(e.credit for e in entries)
+            out[student.id] = StudentStatement(
+                student_id=student.id,
+                student_name=f"{student.first_name} {student.last_name}",
+                entries=entries,
+                total_invoiced=total_invoiced,
+                total_paid=total_paid,
+                balance=total_invoiced - total_paid,
             )
-
-        # Sort chronologically
-        entries.sort(key=lambda e: (e.date, 0 if e.type == "INVOICE" else 1))
-
-        # Calculate running balance
-        running = Decimal("0.00")
-        for entry in entries:
-            running += entry.debit - entry.credit
-            entry.running_balance = running
-
-        total_invoiced = sum(e.debit for e in entries)
-        total_paid = sum(e.credit for e in entries)
-
-        return StudentStatement(
-            student_id=student_id,
-            student_name=f"{student.first_name} {student.last_name}",
-            entries=entries,
-            total_invoiced=total_invoiced,
-            total_paid=total_paid,
-            balance=total_invoiced - total_paid,
-        )
+        return out
 
     async def get_student_balance(
         self, db: AsyncSession, student_id: uuid.UUID
@@ -1062,30 +1127,61 @@ class BillingService:
                 Student.deleted_at.is_(None),
             )
         )
-        children = list((await db.execute(children_q)).scalars().all())
+        children = list((await db.execute(children_q.options(lazyload("*")))).scalars().all())
+        if not children:
+            return []
+
+        # Same rules as get_student_balance: a parent viewer must own each
+        # child and never counts drafts. Totals for all children at once.
+        viewer = _parent_viewer_id()
+        if viewer is not None and viewer != parent_id:
+            for child in children:
+                await _ensure_parent_owns_student(db, child.id)
+        hide_drafts = viewer is not None
+        ids = [c.id for c in children]
+
+        invoiced_q = (
+            select(
+                BillingInvoice.student_id,
+                func.coalesce(func.sum(BillingInvoice.total_amount), 0),
+                func.count().filter(BillingInvoice.status == InvoiceStatus.OVERDUE.value),
+            )
+            .where(
+                BillingInvoice.tenant_id == tenant_id,
+                BillingInvoice.student_id.in_(ids),
+                BillingInvoice.deleted_at.is_(None),
+                BillingInvoice.status != InvoiceStatus.CANCELLED.value,
+            )
+            .group_by(BillingInvoice.student_id)
+        )
+        if hide_drafts:
+            invoiced_q = invoiced_q.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
+        invoiced = {sid: (total, overdue) for sid, total, overdue in (await db.execute(invoiced_q)).all()}
+
+        paid_q = (
+            select(BillingPayment.student_id, func.coalesce(func.sum(BillingPayment.amount), 0))
+            .where(
+                BillingPayment.tenant_id == tenant_id,
+                BillingPayment.student_id.in_(ids),
+                BillingPayment.deleted_at.is_(None),
+            )
+            .group_by(BillingPayment.student_id)
+        )
+        paid = dict((await db.execute(paid_q)).all())
 
         balances = []
         for child in children:
-            bal = await self.get_student_balance(db, child.id)
-
-            overdue_q = select(func.count()).select_from(
-                select(BillingInvoice).where(
-                    BillingInvoice.tenant_id == tenant_id,
-                    BillingInvoice.student_id == child.id,
-                    BillingInvoice.deleted_at.is_(None),
-                    BillingInvoice.status == InvoiceStatus.OVERDUE.value,
-                ).subquery()
-            )
-            overdue_count = (await db.execute(overdue_q)).scalar() or 0
-
+            total, overdue_count = invoiced.get(child.id, (0, 0))
+            total_invoiced = Decimal(str(total or 0))
+            total_paid = Decimal(str(paid.get(child.id) or 0))
             balances.append(
                 ChildBalance(
                     student_id=child.id,
                     student_name=f"{child.first_name} {child.last_name}",
-                    total_invoiced=bal["total_invoiced"],
-                    total_paid=bal["total_paid"],
-                    balance=bal["balance"],
-                    overdue_count=overdue_count,
+                    total_invoiced=total_invoiced,
+                    total_paid=total_paid,
+                    balance=total_invoiced - total_paid,
+                    overdue_count=overdue_count or 0,
                 )
             )
 
@@ -1225,7 +1321,9 @@ class BillingService:
         if class_id:
             query = query.where(Student.class_id == class_id)
 
-        query = query.order_by(Student.last_name, Student.first_name)
+        query = query.order_by(Student.last_name, Student.first_name).options(
+            lazyload("*"), _student_with_class(BillingInvoice.student),
+        )
         result = await db.execute(query)
         invoices = list(result.scalars().unique().all())
 
@@ -1489,21 +1587,77 @@ class BillingService:
 
         query = query.order_by(BillingInvoice.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
+        query = query.options(*_invoice_view_options())
 
         result = await db.execute(query)
         return list(result.scalars().unique().all()), total
 
+    async def get_parent_invoices_by_child(
+        self,
+        db: AsyncSession,
+        parent_id: uuid.UUID,
+        student_ids: list[uuid.UUID],
+        per_child: int = 200,
+    ) -> dict[uuid.UUID, list[BillingInvoice]]:
+        """``get_parent_invoices`` for several children in one query
+        (newest first, at most ``per_child`` each). Loads each invoice's
+        student and line items only — what the parent Fees page reads."""
+        tenant_id = get_tenant_id()
+        out: dict[uuid.UUID, list[BillingInvoice]] = {sid: [] for sid in student_ids}
+        if not student_ids:
+            return out
+        query = (
+            select(BillingInvoice)
+            .join(ParentStudent, BillingInvoice.student_id == ParentStudent.student_id)
+            .where(
+                BillingInvoice.tenant_id == tenant_id,
+                BillingInvoice.deleted_at.is_(None),
+                ParentStudent.parent_id == parent_id,
+                BillingInvoice.status != InvoiceStatus.DRAFT.value,
+                BillingInvoice.student_id.in_(student_ids),
+            )
+            .order_by(BillingInvoice.created_at.desc())
+            .options(
+                lazyload("*"),
+                selectinload(BillingInvoice.student).lazyload("*"),
+                selectinload(BillingInvoice.items).lazyload("*"),
+            )
+        )
+        for inv in (await db.execute(query)).scalars().unique().all():
+            rows = out.setdefault(inv.student_id, [])
+            if len(rows) < per_child:
+                rows.append(inv)
+        return out
+
     async def verify_parent_access(
         self, db: AsyncSession, parent_id: uuid.UUID, invoice_id: uuid.UUID
     ) -> bool:
-        """Check if parent has access to an invoice (owns the student)."""
-        invoice = await self.get_invoice(db, invoice_id)
-        q = select(ParentStudent).where(
+        """Check if parent has access to an invoice (owns the student).
+
+        Same visibility as ``get_invoice`` (404 when not visible), but
+        reads only the invoice's student id.
+        """
+        tenant_id = get_tenant_id()
+        query = select(BillingInvoice.student_id).where(
+            BillingInvoice.id == invoice_id,
+            BillingInvoice.tenant_id == tenant_id,
+            BillingInvoice.deleted_at.is_(None),
+        )
+        viewer = _parent_viewer_id()
+        if viewer is not None:
+            query = query.where(
+                BillingInvoice.student_id.in_(parent_student_ids(viewer)),
+                BillingInvoice.status != InvoiceStatus.DRAFT.value,
+            )
+        student_id = (await db.execute(query)).scalar_one_or_none()
+        if student_id is None:
+            raise NotFoundException("Invoice not found")
+        q = select(ParentStudent.id).where(
             ParentStudent.parent_id == parent_id,
-            ParentStudent.student_id == invoice.student_id,
+            ParentStudent.student_id == student_id,
         )
         result = await db.execute(q)
-        return result.scalar_one_or_none() is not None
+        return result.first() is not None
 
     # =========================================================================
     # Notification Helpers
