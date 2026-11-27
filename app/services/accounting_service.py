@@ -16,7 +16,7 @@ from typing import Any
 
 from sqlalchemy import and_, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, lazyload, selectinload
 
 from app.exceptions import NotFoundException, ValidationException
 from app.models import (
@@ -727,6 +727,20 @@ class AccountingService:
 
         stmt = stmt.order_by(desc(AccountingTransaction.date), desc(AccountingTransaction.created_at))
         stmt = stmt.offset((page - 1) * page_size).limit(page_size)
+        # The list and the CSV read only names off these six links. Without
+        # the options each row's student also pulled in its class, grade,
+        # grading system, teachers and parents, and each user their links.
+        stmt = stmt.options(
+            lazyload("*"),
+            *(selectinload(rel).lazyload("*") for rel in (
+                AccountingTransaction.account,
+                AccountingTransaction.bank_account,
+                AccountingTransaction.transfer_to_bank_account,
+                AccountingTransaction.vendor,
+                AccountingTransaction.student,
+                AccountingTransaction.created_by_user,
+            )),
+        )
         result = await db.execute(stmt)
         return list(result.scalars().all()), total
 
