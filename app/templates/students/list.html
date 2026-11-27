@@ -141,7 +141,7 @@
                                 </div>
                                 <div class="ml-3 min-w-0">
                                     <a href="/students/{{ student.id }}"
-                                       class="font-semibold text-navy-800 hover:text-navy-600">
+                                       class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600">
                                         {{ student.first_name }} {{ student.last_name }}
                                     </a>
                                 </div>
@@ -182,7 +182,7 @@
                             </a>
                             {% if permissions.can_manage_students() %}
                             <a href="/students/{{ student.id }}/edit"
-                               class="inline-flex items-center min-h-[2.75rem] md:min-h-0 px-2 text-navy-600 hover:text-navy-800 ml-1 text-xs font-medium"
+                               class="inline-flex items-center justify-center min-h-[2.75rem] min-w-[2.75rem] md:min-h-0 md:min-w-0 px-2 text-navy-600 hover:text-navy-800 ml-1 text-xs font-medium"
                                aria-label="Edit {{ student.first_name }} {{ student.last_name }}">Edit</a>
                             {% endif %}
                         </td>

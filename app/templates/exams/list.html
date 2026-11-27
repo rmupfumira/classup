@@ -14,7 +14,7 @@
 {%- endmacro %}
 
 <nav class="flex items-center gap-1.5 text-xs text-navy-500 mb-4" aria-label="Breadcrumb">
-    <a href="/dashboard" class="hover:text-navy-700">Home</a>
+    <a href="/dashboard" class="inline-flex items-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 hover:text-navy-700">Home</a>
     <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
     <span>Academic</span>
     <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
@@ -117,7 +117,7 @@
                     <div class="flex-1 min-w-0">
                         <div class="flex items-start justify-between gap-3">
                             <h3 class="font-bold text-navy-800 text-base leading-snug tracking-tight">
-                                <a href="/exams/{{ e.id }}" class="hover:text-navy-600">{{ e.name }}</a>
+                                <a href="/exams/{{ e.id }}" class="cu-tap inline-flex items-center hover:text-navy-600">{{ e.name }}</a>
                             </h3>
                             {% if e.status == 'FINALIZED' %}
                                 <span class="cu-status cu-status-finalized shrink-0"><span class="cu-status-dot"></span>Finalised</span>

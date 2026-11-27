@@ -1,0 +1,86 @@
+"""Every control in page content is at least 44x44 on a phone.
+
+test_mobile_shell covers the tab bar and header; this covers what is on
+the pages: buttons, links, fields, filter pills, icon buttons, toast
+close. Exempt, as in WCAG 2.5.8: links inside running text, disabled
+controls, field labels (the field is the target), checkboxes/radios
+(their label is), and links that stretch over a whole card.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+pytestmark = pytest.mark.e2e
+
+PHONE = (375, 812)
+
+SMALL_TARGETS_JS = r"""() => {
+  const root = document.querySelector('main') || document.body;
+  const out = [];
+  for (const el of root.querySelectorAll('a[href], button, input:not([type=hidden]), select, [role=button], summary')) {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) continue;
+    const cs = getComputedStyle(el);
+    if (cs.visibility === 'hidden' || el.closest('[hidden], dialog:not([open]), .hidden, .sr-only')) continue;
+    if (el.disabled || el.classList.contains('sr-only')) continue;
+    if (el.tagName === 'INPUT' && ['checkbox', 'radio', 'file'].includes(el.type)) continue;
+    if (el.tagName === 'A' && cs.display === 'inline' && el.closest('p')) continue;   // in a sentence
+    if (el.classList.contains('cu-stretched-link')) continue;                         // whole card is the target
+    if (r.height < 43.5 || r.width < 43.5) {
+      const name = (el.innerText || el.value || el.getAttribute('aria-label') || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+      out.push(`${el.tagName.toLowerCase()} ${JSON.stringify(name)} ${Math.round(r.width)}x${Math.round(r.height)}`);
+    }
+  }
+  return out;
+}"""
+
+PAGES = {
+    "admin": [
+        "/students", "/students/{student}", "/classes/{class}", "/announcements",
+        "/announcements/create", "/events", "/exams", "/timetable", "/billing",
+        "/billing/invoices", "/billing/invoices/{invoice}", "/reports/templates/manage",
+        "/imports/enrollment", "/messages/compose", "/documents/upload", "/photos/upload",
+        "/reports/create", "/parents",
+    ],
+    "teacher": ["/students", "/students/{student}", "/classes/{class}", "/attendance", "/exams"],
+    "parent": ["/dashboard", "/billing/statement", "/billing/invoices/{invoice}", "/messages/compose"],
+}
+
+_IDS = {
+    "student": "/api/v1/students?page_size=1",
+    "class": "/api/v1/classes?page_size=1",
+    "invoice": "/api/v1/billing/invoices?page_size=1",
+}
+
+
+def _fill(page, path: str) -> str | None:
+    for key, api in _IDS.items():
+        if "{" + key + "}" in path:
+            data = (page.request.get(api).json() or {}).get("data") or []
+            if not data:
+                return None
+            path = path.replace("{" + key + "}", str(data[0]["id"]))
+    return path
+
+
+@pytest.mark.parametrize("role,path", [(r, p) for r, ps in PAGES.items() for p in ps])
+def test_page_controls_are_44px(open_page, role, path):
+    page = open_page(role, PHONE, "/dashboard")
+    target = _fill(page, path)
+    if target is None:
+        pytest.skip(f"no {path} record for {role}")
+    resp = page.goto(target, wait_until="networkidle")
+    if resp is None or resp.status != 200:
+        pytest.skip(f"{role} {target}: HTTP {resp.status if resp else '?'}")
+    small = page.evaluate(SMALL_TARGETS_JS)
+    assert small == [], f"{role} {target} has controls under 44px: {small}"
+
+
+def test_toast_close_is_44px(open_page):
+    page = open_page("admin", PHONE, "/students")
+    page.evaluate("ClassUp.toast('Saved', 'success')")
+    close = page.locator('[aria-label="Dismiss"]').last
+    close.wait_for()
+    box = close.bounding_box()
+    assert box["width"] >= 44 and box["height"] >= 44, box

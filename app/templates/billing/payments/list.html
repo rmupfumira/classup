@@ -44,7 +44,7 @@
                         <td>
                             {% if payment.invoice %}
                             <a href="/billing/invoices/{{ payment.invoice.id }}"
-                               class="font-semibold text-navy-800 hover:text-navy-600">
+                               class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600">
                                 {{ payment.invoice.invoice_number }}
                             </a>
                             {% else %}

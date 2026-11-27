@@ -62,7 +62,7 @@
                 {% for parent in parents %}
                 <tr class="{% if not parent.is_active %}opacity-70{% endif %}">
                     <td>
-                        <a href="/parents/{{ parent.id }}" class="font-semibold text-navy-800 hover:text-navy-600">
+                        <a href="/parents/{{ parent.id }}" class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600">
                             {{ parent.first_name }} {{ parent.last_name }}
                         </a>
                         {% if not parent.is_active %}

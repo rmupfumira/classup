@@ -172,7 +172,7 @@
                         {% set st_cls, st_label = invoice_status_map.get(invoice.status, ('cu-status-draft', invoice.status)) %}
                         <tr>
                             <td>
-                                <a href="/billing/invoices/{{ invoice.id }}" class="font-semibold text-navy-800 hover:text-navy-600 whitespace-nowrap">
+                                <a href="/billing/invoices/{{ invoice.id }}" class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600 whitespace-nowrap">
                                     {{ invoice.invoice_number }}
                                 </a>
                             </td>
