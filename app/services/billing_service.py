@@ -4,6 +4,7 @@ import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import and_, func, select, update
 from sqlalchemy.orm import lazyload, selectinload
@@ -19,6 +20,7 @@ from app.models.billing import (
 )
 from app.models.parent_access import live_parent_ids
 from app.models.student import ParentStudent, Student
+from app.models.tenant import Tenant
 from app.models.user import Role, User
 from app.schemas.billing import (
     BillingSummary,
@@ -101,14 +103,64 @@ def _invoice_view_options():
     )
 
 
-def _statement_rows(invoices, payments) -> list[StatementEntry]:
-    """Chronological statement entries with a running balance."""
+DEFAULT_STATEMENT_TZ = "Africa/Johannesburg"
+
+
+def _statement_tz(tenant) -> ZoneInfo:
+    """The tenant's IANA zone (``settings.timezone``), falling back to
+    Africa/Johannesburg, then UTC for an unrecognised name."""
+    name = DEFAULT_STATEMENT_TZ
+    if tenant is not None:
+        name = (tenant.settings or {}).get("timezone") or name
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
+
+
+def _local_date(ts: datetime, tz: ZoneInfo) -> date:
+    if ts.tzinfo is None:  # stored as UTC
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(tz).date()
+
+
+def statement_charge_date(inv, tz: ZoneInfo) -> date:
+    """The date a fee charge carries on a statement: the invoice's issue
+    date (``sent_at``) in the tenant's timezone, else when it was
+    created (also tenant-local), else its due date."""
+    ts = inv.sent_at or inv.created_at
+    return _local_date(ts, tz) if ts else inv.due_date
+
+
+def _visible_to_parent(invoice_status_col):
+    """Invoices a parent may see: not drafts, not cancelled."""
+    return invoice_status_col.notin_(
+        (InvoiceStatus.DRAFT.value, InvoiceStatus.CANCELLED.value)
+    )
+
+
+def _parent_visible_payments(q):
+    """Restrict a payments query to payments on invoices the parent can
+    see (live, not draft, not cancelled) — so the parent's ledger and
+    balances never carry a credit with no matching charge."""
+    return q.join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id).where(
+        BillingInvoice.tenant_id == BillingPayment.tenant_id,
+        BillingInvoice.deleted_at.is_(None),
+        _visible_to_parent(BillingInvoice.status),
+    )
+
+
+def _statement_rows(invoices, payments, tz: ZoneInfo | None = None) -> list[StatementEntry]:
+    """Statement entries with a running balance. Charges are dated by
+    issue date (tenant-local), payments by ``payment_date``; on the same
+    day a charge comes before a payment."""
+    tz = tz or ZoneInfo(DEFAULT_STATEMENT_TZ)
     entries: list[StatementEntry] = []
     numbers = {inv.id: inv.invoice_number for inv in invoices}
     for inv in invoices:
         entries.append(
             StatementEntry(
-                date=inv.created_at.date() if hasattr(inv.created_at, 'date') else inv.due_date,
+                date=statement_charge_date(inv, tz),
                 type="INVOICE",
                 description=f"Invoice {inv.invoice_number}",
                 reference=inv.invoice_number,
@@ -1054,19 +1106,24 @@ class BillingService:
             invoices_q = invoices_q.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
         invoices = list((await db.execute(invoices_q)).scalars().unique().all())
 
-        payments = list((await db.execute(
-            select(BillingPayment).where(
-                BillingPayment.tenant_id == tenant_id,
-                BillingPayment.student_id.in_(student_ids),
-                BillingPayment.deleted_at.is_(None),
-            ).options(lazyload("*"))
-        )).scalars().all())
+        payments_q = select(BillingPayment).where(
+            BillingPayment.tenant_id == tenant_id,
+            BillingPayment.student_id.in_(student_ids),
+            BillingPayment.deleted_at.is_(None),
+        ).options(lazyload("*"))
+        if hide_drafts:
+            # A parent never sees a draft/cancelled invoice, so its
+            # payments would be a credit with no matching charge.
+            payments_q = _parent_visible_payments(payments_q)
+        payments = list((await db.execute(payments_q)).scalars().all())
 
+        tz = _statement_tz(await db.get(Tenant, tenant_id))
         out: dict[uuid.UUID, StudentStatement] = {}
         for student in students:
             entries = _statement_rows(
                 [i for i in invoices if i.student_id == student.id],
                 [p for p in payments if p.student_id == student.id],
+                tz,
             )
             total_invoiced = sum(e.debit for e in entries)
             total_paid = sum(e.credit for e in entries)
@@ -1102,6 +1159,8 @@ class BillingService:
             BillingPayment.student_id == student_id,
             BillingPayment.deleted_at.is_(None),
         )
+        if hide_drafts:
+            paid_q = _parent_visible_payments(paid_q)
         total_paid = Decimal(str((await db.execute(paid_q)).scalar() or 0))
 
         return {
@@ -1167,6 +1226,8 @@ class BillingService:
             )
             .group_by(BillingPayment.student_id)
         )
+        if hide_drafts:
+            paid_q = _parent_visible_payments(paid_q)
         paid = dict((await db.execute(paid_q)).all())
 
         balances = []

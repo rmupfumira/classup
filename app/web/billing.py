@@ -39,6 +39,7 @@ from app.utils.tenant_context import (
 from app.web._parent_context import (
     SELECTED_CHILD_COOKIE,
     get_parent_child_context,
+    balance_money,
     is_own_child,
     money,
     remember_child,
@@ -584,7 +585,7 @@ async def student_statement_pdf(
             what=what,
             charged=money(e.debit, currency) if e.debit else "",
             paid=money(e.credit, currency) if e.credit else "",
-            balance=money(e.running_balance, currency),
+            balance=balance_money(e.running_balance, currency),
         ))
     today = date.today()
     htp = _how_to_pay(tenant)

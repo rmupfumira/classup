@@ -5,9 +5,9 @@
 {#-
     Parent "Fees" page (Parent Portal iter 1, P-BILL-02). Presentation
     over existing data only: stored invoice balances/statuses, the
-    existing per-child balances and the existing statement entries (the
-    statement's dating/ordering is unchanged; it sits behind "Show full
-    statement"). Staff use /billing.
+    existing per-child balances and the existing statement entries (behind
+    "Show full statement": charges dated by issue date in the school's
+    timezone, a balance below zero reads "in credit"). Staff use /billing.
 -#}
 
 {% macro period_title(inv) -%}
@@ -251,14 +251,14 @@
                         </td>
                         <td data-label="Charged" style="text-align:right" class="{{ '' if entry.debit else 'cu-stack-hide' }}">{% if entry.debit %}{{ entry.debit|money(currency) }}{% endif %}</td>
                         <td data-label="Paid" style="text-align:right" class="text-emerald-700 {{ '' if entry.credit else 'cu-stack-hide' }}">{% if entry.credit %}{{ entry.credit|money(currency) }}{% endif %}</td>
-                        <td data-label="Balance" style="text-align:right" class="font-semibold">{{ entry.running_balance|money(currency) }}</td>
+                        <td data-label="Balance" style="text-align:right" class="font-semibold">{{ entry.running_balance|balance_money(currency) }}</td>
                     </tr>
                     {% endfor %}
                 </tbody>
             </table>
             <div class="px-4 py-3 bg-navy-50 flex flex-wrap justify-between gap-2 text-sm">
                 <span class="text-navy-600">Charged {{ sf.total_invoiced|money(currency) }} &middot; Paid {{ sf.total_paid|money(currency) }}</span>
-                <span class="font-bold text-navy-900">Balance {{ sf.balance|money(currency) }}</span>
+                <span class="font-bold text-navy-900">Balance {{ sf.balance|balance_money(currency) }}</span>
             </div>
         </div>
     </details>

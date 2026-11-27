@@ -256,5 +256,18 @@ def money(value: Any, currency: str | None = "USD") -> str:
     return f"{sign}{sym}{abs(amount):,.2f}"
 
 
+def balance_money(value: Any, currency: str | None = "USD") -> str:
+    """A running/closing balance for families: "$1,234.00" when owed,
+    "$500.00 in credit" below zero — never a minus sign."""
+    try:
+        amount = Decimal(str(value if value is not None else 0))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    if amount < 0:
+        return f"{money(-amount, currency)} in credit"
+    return money(amount, currency)
+
+
 templates.env.filters.setdefault("money", money)
+templates.env.filters.setdefault("balance_money", balance_money)
 templates.env.globals.setdefault("currency_symbol", currency_symbol)

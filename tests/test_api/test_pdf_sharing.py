@@ -262,10 +262,11 @@ class TestContent:
     async def test_statement_figures(self, db, world):
         with viewing_as(world["parent"]):
             text = _text((await fetch(db, world, "statement")).body)
-        # $1,100 charged (draft hidden) less payments of $400 and $50
-        for expected in ("Rudo Masuku", "$1,100.00", "$450.00", "$650.00"):
+        # $1,100 charged (draft hidden) less the $400 payment. The $50 paid
+        # against the draft is hidden with it (no unmatched credit, §5.5).
+        for expected in ("Rudo Masuku", "$1,100.00", "$400.00", "$700.00"):
             assert expected in text
-        assert "999" not in text
+        assert "999" not in text and "$450.00" not in text
 
     async def test_receipt_shows_stored_values(self, db, world):
         with viewing_as(world["parent"]):
@@ -676,7 +677,7 @@ class TestOneCurrency:
 
 
 class TestStatementCredit:
-    @pytest.mark.parametrize("total,phrase", [("300.00", "In credit by $150.00"), ("450.00", "Paid up")])
+    @pytest.mark.parametrize("total,phrase", [("300.00", "In credit by $100.00"), ("400.00", "Paid up")])
     async def test_wording(self, db, world, total, phrase):
         await set_invoice(db, world, total_amount=Decimal(total))
         with viewing_as(world["parent"]):
