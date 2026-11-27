@@ -598,18 +598,28 @@ class ReportService:
         self,
         db: AsyncSession,
         report_id: uuid.UUID,
+        light: bool = False,
     ) -> DailyReport | None:
-        """Get a specific report with all relationships."""
+        """Get a specific report with all relationships.
+
+        ``light=True`` (view / edit pages) loads the student, class,
+        template and author with their own columns only.
+        """
         tenant_id = get_tenant_id()
 
+        rels = (
+            DailyReport.student,
+            DailyReport.school_class,
+            DailyReport.template,
+            DailyReport.created_by_user,
+        )
+        opts = (
+            [lazyload("*"), *(selectinload(r).lazyload("*") for r in rels)]
+            if light else [selectinload(r) for r in rels]
+        )
         query = (
             select(DailyReport)
-            .options(
-                selectinload(DailyReport.student),
-                selectinload(DailyReport.school_class),
-                selectinload(DailyReport.template),
-                selectinload(DailyReport.created_by_user),
-            )
+            .options(*opts)
             .where(
                 DailyReport.id == report_id,
                 DailyReport.tenant_id == tenant_id,

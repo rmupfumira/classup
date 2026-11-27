@@ -115,10 +115,36 @@ class StudentService:
         self,
         db: AsyncSession,
         student_id: uuid.UUID,
+        light: bool = False,
+        with_class: bool = True,
+        with_parents: bool = True,
     ) -> Student:
-        """Get a single student by ID."""
+        """Get a single student by ID.
+
+        ``light=True`` (detail / edit pages) loads only the student's
+        columns plus, when asked, ``school_class`` -> ``grade_level_rel``
+        and ``parent_students`` -> ``parent`` — none of their own
+        relationships. Callers must not touch anything else.
+        """
         tenant_id = get_tenant_id()
 
+        if light:
+            opts = [lazyload("*")]
+            if with_class:
+                opts.append(selectinload(Student.school_class).options(
+                    lazyload("*"),
+                    selectinload(SchoolClass.grade_level_rel).lazyload("*"),
+                ))
+            if with_parents:
+                opts.append(selectinload(Student.parent_students).options(
+                    lazyload("*"),
+                    selectinload(ParentStudent.parent).lazyload("*"),
+                ))
+        else:
+            opts = [
+                selectinload(Student.school_class).selectinload(SchoolClass.grade_level_rel),
+                selectinload(Student.parent_students).selectinload(ParentStudent.parent),
+            ]
         query = (
             select(Student)
             .where(
@@ -126,10 +152,7 @@ class StudentService:
                 Student.tenant_id == tenant_id,
                 Student.deleted_at.is_(None),
             )
-            .options(
-                selectinload(Student.school_class).selectinload(SchoolClass.grade_level_rel),
-                selectinload(Student.parent_students).selectinload(ParentStudent.parent),
-            )
+            .options(*opts)
         )
         query = scope_to_viewer(query, student_col=Student.id, class_col=Student.class_id)
 

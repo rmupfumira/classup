@@ -144,67 +144,16 @@ async def class_detail(
         raise ForbiddenException("You don't have permission to view classes")
 
     class_service = get_class_service()
-    school_class = await class_service.get_class(db, class_id)
-    students, _ = await class_service.get_class_students(db, class_id)
-    teachers_data = await class_service.get_class_teachers(db, class_id)
-
-    # Class subjects + subject-teacher assignments. Only rendered on
-    # the template when subject_teacher_enabled is on — we still load
-    # them (cheap) so the admin can see the subject list regardless.
-    from app.models import Tenant
-    from app.services.academic_service import get_academic_service
-    tenant = await db.get(Tenant, get_tenant_id())
-    academic = get_academic_service()
-    class_subjects = await academic.get_class_subjects(db, class_id)
-    # Pre-compute teacher assignments per subject so the template
-    # doesn't trigger lazy loads inside the loop (N+1 at page render).
-    subject_teachers_by_subject: dict = {}
-    for cs in class_subjects:
-        subject_teachers_by_subject[str(cs.subject_id)] = (
-            await academic.get_teachers_for_class_subject(db, class_id, cs.subject_id)
-        )
-    # Full teacher list for the "Assign teacher" picker (keeps the
-    # modal self-contained; no second request needed).
-    from sqlalchemy import select
-    from app.models.user import User as _User
-    assignable_teachers = (await db.execute(
-        select(_User).where(
-            _User.tenant_id == get_tenant_id(),
-            _User.role == "TEACHER",
-            _User.is_active.is_(True),
-            _User.deleted_at.is_(None),
-        ).order_by(_User.first_name, _User.last_name)
-    )).scalars().all()
-
-    # Pending-invitation assignments that reference THIS class. The
-    # admin set them up at invite time but the teacher hasn't accepted
-    # yet — showing them inline (with a Pending badge) so admins see
-    # the full picture of who WILL own this class, not just who
-    # already does. Dropped as soon as the invitation is accepted (the
-    # apply hook creates the real TeacherClass / ClassSubjectTeacher
-    # rows and this query stops matching).
-    from app.models.teacher_invitation import TeacherInvitation
-    pending_invs = (await db.execute(
-        select(TeacherInvitation).where(
-            TeacherInvitation.tenant_id == get_tenant_id(),
-            TeacherInvitation.status == "PENDING",
-        )
-    )).scalars().all()
-    pending_general_teachers: list = []  # list[(invitation, is_primary)]
-    pending_subject_teachers_by_subject: dict = {}  # {subject_id_str: [invitation]}
-    class_id_str = str(class_id)
-    for inv in pending_invs:
-        for item in (inv.intended_assignments or []):
-            if str(item.get("class_id", "")) != class_id_str:
-                continue
-            subject_ids = item.get("subject_ids") or []
-            is_primary = bool(item.get("is_primary"))
-            # Subject-less items (homeroom role) → general-teacher list.
-            # Items with subjects AND is_primary → both (hybrid).
-            if not subject_ids or is_primary:
-                pending_general_teachers.append((inv, is_primary))
-            for sid in subject_ids:
-                pending_subject_teachers_by_subject.setdefault(str(sid), []).append(inv)
+    # Light load: the page reads the class columns + grade level; the
+    # student count and teacher list come from the two queries below,
+    # and the Students / Subjects tabs load over the API.
+    school_class = await class_service.get_class(db, class_id, light=True)
+    students, _ = await class_service.get_class_students(
+        db, class_id, school_class=school_class,
+    )
+    teachers_data = await class_service.get_class_teachers(
+        db, class_id, school_class=school_class,
+    )
 
     # The class's timetable id (active one first) so the Timetable tab can
     # load it directly; the timetable list API is admin-only.
@@ -230,12 +179,6 @@ async def class_detail(
         "class_timetable_id": str(class_timetable_id) if class_timetable_id else "",
         "students": students,
         "teachers": [(u, tc) for u, tc in teachers_data],
-        "tenant": tenant,
-        "class_subjects": class_subjects,
-        "subject_teachers_by_subject": subject_teachers_by_subject,
-        "assignable_teachers": assignable_teachers,
-        "pending_general_teachers": pending_general_teachers,
-        "pending_subject_teachers_by_subject": pending_subject_teachers_by_subject,
         "current_language": get_current_language(),
         "permissions": permissions,
     }

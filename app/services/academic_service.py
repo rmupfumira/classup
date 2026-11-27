@@ -5,7 +5,7 @@ from typing import List, Tuple
 
 from sqlalchemy import select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.models.academic import (
     Subject,
@@ -141,11 +141,20 @@ class AcademicService:
         self,
         db: AsyncSession,
         class_id: uuid.UUID,
+        light: bool = False,
     ) -> List[ClassSubject]:
-        """Get all subjects assigned to a class."""
+        """Get all subjects assigned to a class.
+
+        ``light=True`` loads only each row's ``subject`` (no other
+        relationships) for pages that read just the subject fields.
+        """
+        opts = (
+            (lazyload("*"), selectinload(ClassSubject.subject).lazyload("*"))
+            if light else (selectinload(ClassSubject.subject),)
+        )
         query = (
             select(ClassSubject)
-            .options(selectinload(ClassSubject.subject))
+            .options(*opts)
             .where(ClassSubject.class_id == class_id)
             .order_by(ClassSubject.display_order, ClassSubject.subject_id)
         )
@@ -1670,6 +1679,7 @@ class AcademicService:
             select(ClassSubject)
             .where(ClassSubject.class_id == student.class_id)
             .order_by(ClassSubject.display_order, ClassSubject.id)
+            .options(lazyload("*"))  # only id / subject_id are read
         )).scalars().all()
 
         overrides = (await db.execute(

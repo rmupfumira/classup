@@ -293,7 +293,8 @@ async def reports_view(
 
     # get_report is scoped to the viewer (teacher: own classes, parent:
     # own children's finalised reports), so out-of-scope ids land here.
-    report = await report_service.get_report(db, report_id)
+    # Light: the templates read only the related rows' own columns.
+    report = await report_service.get_report(db, report_id, light=True)
     if not report:
         return RedirectResponse(url="/reports", status_code=302)
 
@@ -347,7 +348,9 @@ async def reports_view(
 
         # Get class subjects for this class
         if report.class_id:
-            class_subjects = await academic_service.get_class_subjects(db, report.class_id)
+            class_subjects = await academic_service.get_class_subjects(
+                db, report.class_id, light=True,
+            )
 
         # Combined-curriculum tenants (ZIMSEC + Cambridge in one class)
         # need each subject to grade on its own body's scale. The
@@ -448,8 +451,9 @@ async def reports_edit(
     permissions = PermissionChecker(user.role)
     report_service = get_report_service()
 
-    # Get the report
-    report = await report_service.get_report(db, report_id)
+    # Get the report (light: the edit form reads only own columns of
+    # the student / class / template)
+    report = await report_service.get_report(db, report_id, light=True)
     if not report:
         return RedirectResponse(url="/reports", status_code=302)
 
@@ -463,7 +467,9 @@ async def reports_edit(
         try:
             from app.services.academic_service import get_academic_service
             academic_service = get_academic_service()
-            class_subjects = await academic_service.get_class_subjects(db, report.class_id)
+            class_subjects = await academic_service.get_class_subjects(
+                db, report.class_id, light=True,
+            )
         except Exception:
             pass
 

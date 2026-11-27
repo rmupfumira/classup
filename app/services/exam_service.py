@@ -24,6 +24,7 @@ from decimal import Decimal
 
 from sqlalchemy import exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import lazyload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.exceptions import ConflictException, NotFoundException, ValidationException
@@ -96,12 +97,22 @@ class ExamService:
         class_id: uuid.UUID | None = None,
         academic_year: str | None = None,
         term: int | None = None,
+        light: bool = False,
     ) -> list[Exam]:
+        """``light=True`` (the list page) loads each exam's class, grading
+        system and papers with their own columns only."""
         tenant_id = get_tenant_id()
         stmt = _scope_exams_to_teacher(select(Exam).where(
             Exam.tenant_id == tenant_id,
             Exam.deleted_at.is_(None),
         ))
+        if light:
+            stmt = stmt.options(
+                lazyload("*"),
+                selectinload(Exam.school_class).lazyload("*"),
+                selectinload(Exam.grading_system).lazyload("*"),
+                selectinload(Exam.exam_subjects).lazyload("*"),
+            )
         if class_id:
             stmt = stmt.where(Exam.class_id == class_id)
         if academic_year:

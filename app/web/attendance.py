@@ -303,12 +303,18 @@ async def attendance_history(
     class_service = get_class_service()
     attendance_service = get_attendance_service()
 
-    # Get classes for filter dropdown (teachers: classes they're class teacher of)
+    # Get classes for filter dropdown (teachers: classes they're class
+    # teacher of). The filter reads only id / name, and the teacher's
+    # class context is loaded once and reused for the navbar below.
+    teacher_ctx: dict = {}
     if user.role == Role.TEACHER.value:
-        general_ids = (await get_teacher_class_context(request, db)).get("general_class_ids") or set()
-        classes = [c for c in await class_service.get_my_classes(db) if c.id in general_ids]
+        teacher_ctx = await get_teacher_class_context(request, db)
+        general_ids = teacher_ctx.get("general_class_ids") or set()
+        classes = [c for c in (teacher_ctx.get("teacher_classes") or []) if c.id in general_ids]
     else:
-        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+        classes, _ = await class_service.get_classes(
+            db, is_active=True, page_size=100, light=True,
+        )
 
     # Get attendance records
     records, total = await attendance_service.get_attendance_records(
@@ -345,8 +351,7 @@ async def attendance_history(
         "current_language": get_current_language(),
         "permissions": permissions,
     }
-    if user.role == Role.TEACHER.value:
-        context.update(await get_teacher_class_context(request, db))
+    context.update(teacher_ctx)
     return templates.TemplateResponse("attendance/history.html", context)
 
 

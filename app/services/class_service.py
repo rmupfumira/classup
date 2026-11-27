@@ -33,6 +33,7 @@ class ClassService:
         page: int = 1,
         page_size: int = 20,
         light: bool = False,
+        with_grade_level: bool = False,
     ) -> tuple[list[SchoolClass], int]:
         """Get list of classes with optional filters.
 
@@ -51,6 +52,10 @@ class ClassService:
         )
         if light:
             query = query.options(lazyload("*"))
+            if with_grade_level:
+                query = query.options(
+                    selectinload(SchoolClass.grade_level_rel).lazyload("*"),
+                )
         else:
             query = query.options(
                 selectinload(SchoolClass.students),
@@ -122,10 +127,25 @@ class ClassService:
         self,
         db: AsyncSession,
         class_id: uuid.UUID,
+        light: bool = False,
     ) -> SchoolClass:
-        """Get a single class by ID."""
+        """Get a single class by ID.
+
+        ``light=True`` loads only the class and its grade level (what
+        the detail page header reads); students / teachers are not
+        loaded, so callers must not touch those relationships.
+        """
         tenant_id = get_tenant_id()
 
+        opts = (
+            (lazyload("*"), selectinload(SchoolClass.grade_level_rel).lazyload("*"))
+            if light
+            else (
+                selectinload(SchoolClass.students),
+                selectinload(SchoolClass.teacher_classes).selectinload(TeacherClass.teacher),
+                selectinload(SchoolClass.grade_level_rel),
+            )
+        )
         query = (
             select(SchoolClass)
             .where(
@@ -133,11 +153,7 @@ class ClassService:
                 SchoolClass.tenant_id == tenant_id,
                 SchoolClass.deleted_at.is_(None),
             )
-            .options(
-                selectinload(SchoolClass.students),
-                selectinload(SchoolClass.teacher_classes).selectinload(TeacherClass.teacher),
-                selectinload(SchoolClass.grade_level_rel),
-            )
+            .options(*opts)
         )
         if get_current_user_role() == Role.TEACHER.value:
             query = query.where(SchoolClass.id.in_(teacher_class_ids(get_current_user_id())))
@@ -395,12 +411,19 @@ class ClassService:
         is_active: bool | None = True,
         page: int = 1,
         page_size: int = 50,
+        school_class: SchoolClass | None = None,
     ) -> tuple[list[Student], int]:
-        """Get students in a class with pagination."""
+        """Get students in a class with pagination.
+
+        Students come back with no relationships loaded (only their own
+        columns). Pass ``school_class`` when the caller already loaded
+        it through ``get_class`` (same access check) to skip re-checking.
+        """
         tenant_id = get_tenant_id()
 
-        # Verify class exists and belongs to tenant
-        await self.get_class(db, class_id)
+        # Verify class exists, belongs to tenant and the viewer may see it
+        if school_class is None or school_class.id != class_id:
+            await self.get_class(db, class_id, light=True)
 
         base = select(Student).where(
             Student.tenant_id == tenant_id,
@@ -414,7 +437,7 @@ class ClassService:
         count_query = select(func.count()).select_from(base.subquery())
         total = (await db.execute(count_query)).scalar() or 0
 
-        query = base.order_by(Student.first_name, Student.last_name)
+        query = base.order_by(Student.first_name, Student.last_name).options(lazyload("*"))
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await db.execute(query)
@@ -424,9 +447,12 @@ class ClassService:
         self,
         db: AsyncSession,
         class_id: uuid.UUID,
+        school_class: SchoolClass | None = None,
     ) -> list[tuple[User, TeacherClass]]:
-        """Get all teachers assigned to a class."""
-        await self.get_class(db, class_id)
+        """Get all teachers assigned to a class (users and links come
+        back with no relationships loaded)."""
+        if school_class is None or school_class.id != class_id:
+            await self.get_class(db, class_id, light=True)
 
         query = (
             select(User, TeacherClass)
@@ -436,6 +462,7 @@ class ClassService:
                 User.deleted_at.is_(None),
             )
             .order_by(TeacherClass.is_primary.desc(), User.first_name)
+            .options(lazyload("*"))
         )
 
         result = await db.execute(query)

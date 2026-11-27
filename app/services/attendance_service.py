@@ -49,10 +49,13 @@ class AttendanceService:
         query = (
             select(AttendanceRecord)
             .where(AttendanceRecord.tenant_id == tenant_id)
+            # Every caller reads only the student / class / recorder's own
+            # columns (names, photo); skip their eager graphs.
             .options(
-                selectinload(AttendanceRecord.student),
-                selectinload(AttendanceRecord.school_class),
-                selectinload(AttendanceRecord.recorded_by_user),
+                lazyload("*"),
+                selectinload(AttendanceRecord.student).lazyload("*"),
+                selectinload(AttendanceRecord.school_class).lazyload("*"),
+                selectinload(AttendanceRecord.recorded_by_user).lazyload("*"),
             )
         )
 
@@ -477,8 +480,8 @@ class AttendanceService:
         """Get attendance history for a specific student."""
         tenant_id = get_tenant_id()
 
-        # Verify student exists
-        student = await self._get_student(db, student_id)
+        # Verify student exists (only the name is read below)
+        student = await self._get_student(db, student_id, light=True)
 
         # Default to last 30 days if no date range specified
         if not date_from:
@@ -887,8 +890,10 @@ class AttendanceService:
                     f"Failed to create pickup notifications for student {student.id}: {e}"
                 )
 
-    async def _get_student(self, db: AsyncSession, student_id: uuid.UUID) -> Student:
-        """Get and verify a student exists."""
+    async def _get_student(
+        self, db: AsyncSession, student_id: uuid.UUID, *, light: bool = False,
+    ) -> Student:
+        """Get and verify a student exists (``light``: own columns only)."""
         tenant_id = get_tenant_id()
 
         query = select(Student).where(
@@ -896,6 +901,8 @@ class AttendanceService:
             Student.tenant_id == tenant_id,
             Student.deleted_at.is_(None),
         )
+        if light:
+            query = query.options(lazyload("*"))
         query = scope_to_viewer(query, student_col=Student.id, class_col=Student.class_id)
         result = await db.execute(query)
         student = result.scalar_one_or_none()

@@ -443,7 +443,9 @@ async def student_detail(
     permissions = PermissionChecker(user.role)
 
     student_service = get_student_service()
-    student = await student_service.get_student(db, student_id)
+    # Light: the page reads the student's columns, class -> grade level
+    # and parent links -> parent (name / email / phone) only.
+    student = await student_service.get_student(db, student_id, light=True)
 
     # Parents can only view their own children
     if user.role == Role.PARENT.value:
@@ -481,7 +483,7 @@ async def student_detail(
             db, student_id,
         )
         class_subjects_list = await academic.get_class_subjects(
-            db, student.class_id,
+            db, student.class_id, light=True,
         )
         for cs, eff in zip(class_subjects_list, effective_subjects):
             subject_rows.append({
@@ -604,8 +606,14 @@ async def student_edit_form(
     student_service = get_student_service()
     class_service = get_class_service()
 
-    student = await student_service.get_student(db, student_id)
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    # The form reads only the student's own columns and each class's
+    # id / name / grade level.
+    student = await student_service.get_student(
+        db, student_id, light=True, with_class=False, with_parents=False,
+    )
+    classes, _ = await class_service.get_classes(
+        db, is_active=True, page_size=100, light=True, with_grade_level=True,
+    )
 
     context = {
         "request": request,

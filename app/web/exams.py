@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import lazyload
 
 from app.database import get_db
 from app.exceptions import ForbiddenException
@@ -73,14 +74,15 @@ async def exams_list(request: Request, db: AsyncSession = Depends(get_db)):
         return redirect
     user, tenant = ctx
     svc = get_exam_service()
-    exams = await svc.list_exams(db)
+    exams = await svc.list_exams(db, light=True)
 
+    # Pick-lists: only id / name are read.
     classes = (await db.execute(
         select(SchoolClass).where(
             SchoolClass.tenant_id == get_tenant_id(),
             SchoolClass.deleted_at.is_(None),
             SchoolClass.is_active.is_(True),
-        ).order_by(SchoolClass.name)
+        ).order_by(SchoolClass.name).options(lazyload("*"))
     )).scalars().all()
     templates_list = (await db.execute(
         select(ReportTemplate).where(
@@ -88,7 +90,7 @@ async def exams_list(request: Request, db: AsyncSession = Depends(get_db)):
             ReportTemplate.report_type == "REPORT_CARD",
             ReportTemplate.is_active.is_(True),
             ReportTemplate.deleted_at.is_(None),
-        )
+        ).options(lazyload("*"))
     )).scalars().all()
 
     # Marking progress per exam: captured results vs papers x class size.
