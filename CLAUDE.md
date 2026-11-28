@@ -294,7 +294,7 @@ Two entry paths — the admin picks one when adding a student.
 
 **Subscriptions** `/api/v1/subscriptions`: GET / (current tenant's plan + status), GET /plans (public catalogue), POST /initialize-payment (Paystack/PayNow — returns hosted-checkout URL), POST /webhook/paystack, POST /webhook/paynow
 
-**WhatsApp** `/api/v1/whatsapp`: GET/POST /webhook (Meta); POST /send
+**WhatsApp** `/api/v1/whatsapp`: GET /webhook (Meta verify handshake, constant-time token compare); POST /webhook (Meta inbound — `X-Hub-Signature-256` required)
 
 **WebSocket**: `/api/v1/ws/{token}` — JWT in URL path
 
@@ -392,7 +392,9 @@ School events with per-parent RSVP. Staff create events with a scope (SCHOOL / C
 
 ## WhatsApp Integration
 
-Meta Cloud API. Config lives in `system_settings.whatsapp_config` (managed via `/admin/whatsapp-settings`) — env vars are fallback only. Outbound via httpx POST to `graph.facebook.com`. Inbound webhook is HMAC-verified, persisted to `whatsapp_inbound_messages`, deduped by `meta_message_id`, and dispatched to the bot.
+Meta Cloud API. Config lives in `system_settings.whatsapp_config` (managed via `/admin/whatsapp-settings`) — env vars (`WHATSAPP_*`, incl. `WHATSAPP_APP_SECRET`) are fallback only. Outbound via httpx POST to `graph.facebook.com`. Inbound webhook is persisted to `whatsapp_inbound_messages`, deduped by `meta_message_id`, and dispatched to the bot.
+
+**Webhook signature (fail closed)** — every `POST /api/v1/whatsapp/webhook` must carry `X-Hub-Signature-256: sha256=<HMAC-SHA256(raw body, Meta app secret)>`. Missing header, bad signature, or no app secret configured → 403 before anything is parsed or stored. The Meta app secret never falls back to `APP_SECRET_KEY`. The verify token is shown masked (last 4 chars) in the super-admin API; saving the masked value back keeps the real one. Tests sign their payloads (see `tests/test_api/test_whatsapp_security.py`).
 
 **Meta-approved templates (11)**:
 - Utility: `attendance_alert`, `welcome`, `report_ready`, `event_invited`, `event_rsvp_confirmed`, `invoice_sent`, `payment_received`, `invoice_overdue`
@@ -401,14 +403,19 @@ Meta Cloud API. Config lives in `system_settings.whatsapp_config` (managed via `
 
 **Outbound flow** — `WhatsAppService.send_template_message` accepts `parameters` (body vars), `button_url_variables` (dynamic URL button suffixes, one per button), and `header_document_media_id` (for a doc-header template — upload via `upload_media()` first). Media sends: `send_document_from_bytes` / `send_image_from_bytes` are the one-call helpers.
 
-**Parent notification gate** — every parent-facing WhatsApp send goes through `parent_notifier._can_notify_whatsapp(db, user)`. Requires (all of): user active + `whatsapp_phone` set + `whatsapp_opted_in=True`, tenant `settings.features.whatsapp_enabled`, plan `features.whatsapp_enabled`, service configured. Any missing piece is a silent skip — logged at INFO with the specific reason so operators can grep. Sends never raise; a failure logs and returns False.
+**Parent notification gate** — every parent-facing WhatsApp send goes through `parent_notifier._can_notify_whatsapp(db, user)`. Requires (all of): user active + `whatsapp_phone` set + `whatsapp_opted_in=True`, tenant `settings.features.whatsapp_enabled`, tenant active and not soft-deleted, subscription passing the `SubscriptionMiddleware` rule (TRIALING with trial_end >= today, ACTIVE, or PAST_DUE within grace — `subscription_service.tenant_access_block_reason`), plan `features.whatsapp_enabled`, service configured. Any missing piece is a silent skip — logged at INFO with the specific reason (user id, never the phone) so operators can grep. Sends never raise; a failure logs and returns False.
+
+**Subscription gate for the bot** — the inbound bot applies the same tenant + subscription rule: an inactive / soft-deleted tenant or a SUSPENDED / CANCELLED / expired-trial / past-grace subscription resolves to mode OFF (no reply). STOP / START still work.
+
+**Logging** — log lines carry a masked phone (`***1234`, `whatsapp_service.mask_phone`) or the user id, never a full number or email.
 
 **Inbound bot modes** — resolved by `resolve_bot_mode(tenant, plan)`:
 - **MENU** (default) — `whatsapp_menu_bot.py` state machine with interactive buttons + lists, backed by 6 read-only tool functions (attendance, reports, balance, invoices, events, children).
 - **AI** (opt-in per tenant + plan feature `whatsapp_ai_enabled`) — `whatsapp_ai_bot.py` runs a Claude tool-use loop against the same tools, session cached in Redis with 24h TTL. Falls back to MENU if `ai_config` isn't set.
-- **STOP / START** replies are handled first: STOP flips `whatsapp_opted_in=False`, START flips it back on.
+- **STOP / START** replies are handled first: STOP flips `whatsapp_opted_in=False`, START flips it back on. They fire only when the WHOLE message (trimmed, case-insensitive, punctuation stripped) is a keyword or fixed phrase (`stop`, `unsubscribe`, `opt out`, `staak`, `start`, `opt in`, …) — "When does school start?" or "cancel my lunch order" do nothing.
+- **AI cost caps fail closed** — per-user and per-tenant daily caps (tenant default 2000/day) are Redis counters; if Redis is unavailable the AI bot drops to MENU instead of running uncapped. Inbound rate limits (30/min) are keyed on the phone's digits and on the matched user id.
 
-**Onboarding for unknown-but-recognized numbers** — an inbound from an E.164 phone that matches `users.phone` (but not `whatsapp_phone`) offers the parent a one-tap "Yes, opt me in" flow that copies the phone to `whatsapp_phone` and sets `whatsapp_opted_in=True`.
+**Onboarding for unknown-but-recognized numbers** — an inbound from a phone that matches `users.phone` (but no user's `whatsapp_phone`) gets a one-time (24h Redis dedupe) neutral text with log-in instructions: sign in at classup.co.za → Profile → add the number as WhatsApp Number and tick "Receive WhatsApp notifications". The bot never binds the number or opts anyone in itself, and the greeting does not include the account holder's name. The inbound row is still recorded against that user for the admin view.
 
 **Media in the bot** — the AI bot can attach PDFs (invoice, report card via WeasyPrint) and images (photos) as native WhatsApp media, uploaded via Meta's Media API so no public URLs leak.
 
@@ -507,6 +514,7 @@ Every URL we drop into a WhatsApp template button or email hyperlink must surviv
 
 Kept as a running log — most-recent first.
 
+- **WhatsApp security quick wins** (assessment 2026-11-27) — webhook requires a valid `X-Hub-Signature-256` (fails closed, no `APP_SECRET_KEY` fallback; set the Meta app secret at `/admin/whatsapp-settings` or `WHATSAPP_APP_SECRET`); whole-message STOP/START; bot + notifier honour tenant active state and the subscription rule; soft-deleted photos never sent by the bot; phones/emails out of logs; masked verify token; AI caps fail closed without Redis. `/unsubscribe` now needs a signed `?u=<user_id>&sig=<hmac>` link (`app.utils.security.build_unsubscribe_url`); old `?email=` links show a neutral "link expired, sign in" page.
 - **Year end v2** (`app/services/year_end_service.py`) — the per-student outcome grid and teacher suggestions are gone. A run moves each class to the matching class one grade up (top grade leaves). Per-tenant settings in `tenant.settings.year_end` = `{students: auto|manual, class_teachers: stay|move_with_class, subject_teachers: stay|move_with_class (HIGH_SCHOOL/K12/COMBINED only; old saved "manual" reads as "stay"), stage_transition: auto_enrol|enrol_fresh, auto_from}`; defaults are students manual, teachers stay with their class (admins can always reassign teachers by hand), enrol_fresh. Auto runs come from the `year_end` job in `app/job_definitions.py` (plus a safety net on the admin dashboard load); runs are idempotent per `to_year`, one transaction per tenant. Each run stores `year_rollovers.report` (moves + problems) and is undoable for 14 days; open problems show as a dashboard card. Class changes by hand carry a reason (`ClassChangeReason`) so enrolment history records REPEATED / PROMOTED / MOVED correctly; bulk move at `POST /api/v1/students/bulk-move` (class page).
 - **Prebuilt Tailwind (speed plan WP4)** — `python scripts/build_css.py` downloads the pinned Tailwind v3.4.17 standalone binary (SHA-256 checked, into gitignored `.tailwind/`) and builds `app/static/css/tailwind.css` (gitignored) from `tailwind.config.js` (content: templates, static JS, `app/**/*.py`). The Dockerfile runs the same script in a `css` build stage. `asset_url()` adds `?v=<sha256[:12]>`; only those URLs are served `Cache-Control: public, max-age=31536000, immutable`. `TAILWIND_MODE=cdn` — or a missing build, with a warning — falls back to the CDN. Class names must appear in full in source (no `bg-${color}-100`).
 

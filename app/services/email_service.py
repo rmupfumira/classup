@@ -135,30 +135,58 @@ def _html_to_plain(html: str) -> str:
 
 def _list_unsubscribe_headers(
     recipient: str, from_email: str, app_base_url: str,
+    user_id: "_uuid.UUID | str | None" = None,
 ) -> dict[str, str]:
     """Return the ``List-Unsubscribe`` + ``List-Unsubscribe-Post`` pair.
 
     - ``List-Unsubscribe`` uses a ``mailto:`` so a reply with
-      "unsubscribe" in the subject lands at a mailbox we own. Also
-      includes an ``https://`` form for Gmail's one-click button when
-      the deployment has an app_base_url set.
+      "unsubscribe" in the subject lands at a mailbox we own.
+    - When the deployment has an app_base_url AND we know which user the
+      mail is for, it also carries a signed ``https://`` link
+      (``/unsubscribe?u=<user_id>&sig=<hmac>``) for Gmail's one-click
+      button. The signature scopes the link to that one user; the email
+      address is never in the URL.
     - ``List-Unsubscribe-Post: List-Unsubscribe=One-Click`` is the
-      RFC 8058 signal Gmail's one-click uses; without it the button
-      falls back to opening the URL in a browser.
-
-    ``recipient`` is URL-encoded into the mailto subject so the
-    unsubscribe handler can match the right user without any extra
-    lookups.
+      RFC 8058 signal Gmail's one-click uses; it is only sent alongside
+      the https link.
     """
     base = (app_base_url or "").rstrip("/")
     mailto = f"mailto:unsubscribe@{from_email.split('@', 1)[-1]}?subject=unsubscribe-{recipient}"
     headers: dict[str, str] = {"List-Unsubscribe": f"<{mailto}>"}
-    if base:
-        from urllib.parse import quote as _quote
-        unsubscribe_url = f"{base}/unsubscribe?email={_quote(recipient)}"
+    if base and user_id:
+        from app.utils.security import build_unsubscribe_url
+        unsubscribe_url = build_unsubscribe_url(base, user_id)
         headers["List-Unsubscribe"] = f"<{unsubscribe_url}>, <{mailto}>"
         headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
     return headers
+
+
+async def _resolve_unsubscribe_user_id(email: str) -> "_uuid.UUID | None":
+    """Best-effort: the user an outgoing mail is addressed to.
+
+    Prefers the user in the current tenant context (one email can belong
+    to users at several schools); otherwise the oldest live account with
+    that email. None when the address isn't a user (no https link then).
+    """
+    normalised = (email or "").strip().lower()
+    if not normalised or "@" not in normalised:
+        return None
+    try:
+        from app.models.user import User
+        from app.utils.tenant_context import get_tenant_id_or_none
+
+        tenant_id = get_tenant_id_or_none()
+        async with get_db_context() as db:
+            stmt = select(User.id).where(
+                User.email == normalised, User.deleted_at.is_(None),
+            )
+            if tenant_id is not None:
+                stmt = stmt.where(User.tenant_id == tenant_id)
+            stmt = stmt.order_by(User.created_at.asc()).limit(1)
+            return (await db.execute(stmt)).scalar_one_or_none()
+    except Exception:
+        logger.exception("Could not resolve unsubscribe user for outgoing mail")
+        return None
 
 
 _FROM_WARNED_FOR: set[str] = set()
@@ -434,6 +462,10 @@ class EmailService:
             app_base_url = getattr(settings, "app_base_url", "") or ""
             extra_headers = _list_unsubscribe_headers(
                 recipients[0], from_email, app_base_url,
+                user_id=(
+                    await _resolve_unsubscribe_user_id(recipients[0])
+                    if app_base_url else None
+                ),
             )
 
             final_reply_to = reply_to
@@ -961,6 +993,10 @@ class EmailService:
             app_base_url = getattr(settings, "app_base_url", "") or ""
             extra_headers = _list_unsubscribe_headers(
                 recipients[0], from_email, app_base_url,
+                user_id=(
+                    await _resolve_unsubscribe_user_id(recipients[0])
+                    if app_base_url else None
+                ),
             )
 
             if provider == "resend":

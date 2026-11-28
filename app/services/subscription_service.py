@@ -975,6 +975,45 @@ class SubscriptionService:
         }
 
 
+
+# ── Service gate for channels outside SubscriptionMiddleware ──────────
+#
+# The WhatsApp bot and parent notifications run without a web request,
+# so the middleware never sees them. These pure helpers apply the same
+# rule so a suspended / lapsed / deactivated school stops getting
+# WhatsApp service too.
+
+
+def tenant_block_reason(tenant) -> str | None:
+    """Reason a tenant row itself must not be served, or None."""
+    if tenant is None:
+        return "no-tenant"
+    if not getattr(tenant, "is_active", True):
+        return "tenant-inactive"
+    if getattr(tenant, "deleted_at", None) is not None:
+        return "tenant-deleted"
+    return None
+
+
+def subscription_block_reason(sub) -> str | None:
+    """Reason a subscription does not grant access, or None.
+
+    Same predicate as ``SubscriptionMiddleware``: TRIALING with
+    trial_end >= today, ACTIVE, or PAST_DUE within grace.
+    """
+    if sub is None:
+        return "no-subscription"
+    if not SubscriptionService.subscription_grants_access(sub):
+        status = str(getattr(sub, "status", None) or "unknown").lower()
+        return f"subscription-{status}"
+    return None
+
+
+def tenant_access_block_reason(tenant, sub) -> str | None:
+    """Combined tenant + subscription gate. None means "may be served"."""
+    return tenant_block_reason(tenant) or subscription_block_reason(sub)
+
+
 def get_subscription_service() -> SubscriptionService:
     """Get subscription service instance."""
     return SubscriptionService()

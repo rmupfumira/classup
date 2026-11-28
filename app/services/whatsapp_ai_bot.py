@@ -710,8 +710,10 @@ async def handle_ai_message(
     # a breach downgrades to MENU for the rest of the day.
     from app.services import ai_telemetry
 
+    # fail_closed: if Redis is down the caps can't be enforced, so the
+    # parent gets the MENU bot rather than an uncapped Claude loop.
     user_quota = await ai_telemetry.check_and_increment_user_quota(
-        user.id, cfg.daily_message_cap_per_user,
+        user.id, cfg.daily_message_cap_per_user, fail_closed=True,
     )
     if not user_quota.allowed:
         logger.info(
@@ -722,7 +724,7 @@ async def handle_ai_message(
 
     if user.tenant_id is not None and cfg.daily_message_cap_per_tenant > 0:
         tenant_quota = await ai_telemetry.check_and_increment_tenant_quota(
-            user.tenant_id, cfg.daily_message_cap_per_tenant,
+            user.tenant_id, cfg.daily_message_cap_per_tenant, fail_closed=True,
         )
         if not tenant_quota.allowed:
             logger.info(

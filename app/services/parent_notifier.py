@@ -34,7 +34,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Tenant, User
-from app.services.whatsapp_service import get_whatsapp_service_from_db
+from app.services.whatsapp_service import get_whatsapp_service_from_db, mask_phone
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +51,11 @@ async def _can_notify_whatsapp(
     Requires (all of):
       1. User is set + active + has a phone + has opted in
       2. Tenant has the whatsapp_enabled feature ON
-      3. The tenant's subscription plan includes whatsapp
-      4. The WhatsApp service is fully configured (Meta credentials in DB)
+      3. Tenant is active / not soft-deleted, and its subscription passes
+         the SubscriptionMiddleware rule (TRIALING in trial, ACTIVE,
+         PAST_DUE within grace)
+      4. The tenant's subscription plan includes whatsapp
+      5. The WhatsApp service is fully configured (Meta credentials in DB)
 
     Any missing piece → silent skip. All gate failures log at INFO with a
     short reason so operators can grep the logs to see WHY a notification
@@ -80,6 +83,18 @@ async def _can_notify_whatsapp(
         logger.info("whatsapp gate: tenant %s not found — skipping", user.tenant_id)
         return False
 
+    from app.services.subscription_service import (
+        subscription_block_reason, tenant_block_reason,
+    )
+
+    tenant_reason = tenant_block_reason(tenant)
+    if tenant_reason:
+        logger.info(
+            "whatsapp gate: tenant %s %s — skipping user %s",
+            user.tenant_id, tenant_reason, user.id,
+        )
+        return False
+
     tenant_features = (tenant.settings or {}).get("features") or {}
     if not tenant_features.get("whatsapp_enabled", False):
         logger.info(
@@ -98,6 +113,16 @@ async def _can_notify_whatsapp(
         plan_features = (sub.plan.features if sub and sub.plan else None) or {}
     except Exception:
         logger.exception("Failed to load subscription for tenant %s", user.tenant_id)
+        return False
+
+    # Same rule as SubscriptionMiddleware — a suspended / cancelled /
+    # expired-trial / past-grace school sends nothing on WhatsApp.
+    sub_reason = subscription_block_reason(sub)
+    if sub_reason:
+        logger.info(
+            "whatsapp gate: tenant %s %s — skipping user %s",
+            user.tenant_id, sub_reason, user.id,
+        )
         return False
 
     if not plan_features.get("whatsapp_enabled", False):
@@ -218,8 +243,8 @@ async def _send_template(
     except Exception as e:
         err_msg = str(e)[:500]
         logger.exception(
-            "WhatsApp notification via %s failed for user %s (%s)",
-            template_method, user.id, user.whatsapp_phone,
+            "WhatsApp notification via %s failed for user %s",
+            template_method, user.id,
         )
         return False
     finally:
@@ -387,7 +412,8 @@ async def notify_parent_invite(
         return result is not None
     except Exception:
         logger.exception(
-            "WhatsApp parent-invite notification failed for %s", to_phone,
+            "WhatsApp parent-invite notification failed for %s",
+            mask_phone(to_phone),
         )
         return False
 

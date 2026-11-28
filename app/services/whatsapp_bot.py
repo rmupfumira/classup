@@ -111,15 +111,27 @@ def resolve_bot_mode(
 async def _load_plan_features(
     db: AsyncSession, tenant_id: uuid.UUID | None
 ) -> dict | None:
-    """Fetch the tenant's plan features, or None if no active subscription."""
+    """Fetch the tenant's plan features, or None if the subscription
+    doesn't grant access (same rule as ``SubscriptionMiddleware``: a
+    SUSPENDED / CANCELLED / expired-trial / past-grace tenant gets no
+    bot service)."""
     if tenant_id is None:
         return None
     try:
-        from app.services.subscription_service import get_subscription_service
+        from app.services.subscription_service import (
+            get_subscription_service, subscription_block_reason,
+        )
 
         sub = await get_subscription_service().get_tenant_subscription(db, tenant_id)
     except Exception:
         logger.exception("Failed to load subscription for tenant %s", tenant_id)
+        return None
+    reason = subscription_block_reason(sub)
+    if reason:
+        logger.info(
+            "whatsapp bot gate: tenant %s %s — no bot service",
+            tenant_id, reason,
+        )
         return None
     if sub and sub.plan and sub.plan.features:
         return sub.plan.features
@@ -128,43 +140,40 @@ async def _load_plan_features(
 
 import re
 
-# STOP / START are matched as whole words anywhere in the message, not
-# just exact-equal to the full text (Principal AI review 2026-10-08).
-# Exact-set membership missed "stop please", "please stop", "please
-# unsubscribe me", "staak" and so on — all of which a parent would
-# reasonably expect to opt them out.
-STOP_WORDS = (
-    "stop", "stopall", "unsubscribe", "unsub",
-    "cancel", "end", "quit", "optout",
+# STOP / START fire only when the WHOLE message (trimmed, lower-cased,
+# punctuation stripped) is a keyword or one of a few fixed phrases
+# (security review 2026-11-27, F-06). Matching anywhere in a sentence
+# re-subscribed parents who asked "When does school start?" and
+# unsubscribed parents who wrote "please cancel my lunch order" —
+# consent has to reflect what the parent meant.
+STOP_PHRASES: frozenset[str] = frozenset({
+    "stop", "stopall", "stop all", "stop please", "please stop",
+    "unsubscribe", "unsubscribe me", "please unsubscribe",
+    "please unsubscribe me", "unsub", "cancel", "end", "quit",
+    "optout", "opt out", "opt me out",
     "staak",   # Afrikaans
-)
-START_WORDS = (
-    "start", "resubscribe", "resub", "optin",
-    "subscribe",
-)
-_STOP_RE = re.compile(
-    r"\b(" + "|".join(re.escape(w) for w in STOP_WORDS) + r")\b",
-    re.IGNORECASE,
-)
-_START_RE = re.compile(
-    r"\b(" + "|".join(re.escape(w) for w in START_WORDS) + r")\b",
-    re.IGNORECASE,
-)
+})
+START_PHRASES: frozenset[str] = frozenset({
+    "start", "start please", "please start", "resubscribe", "resub",
+    "subscribe", "optin", "opt in", "opt me in",
+})
+
+
+def _normalise_keyword(text: str | None) -> str:
+    """Lower-case, turn punctuation (incl. hyphens) into spaces, collapse
+    whitespace. ``"Opt-Out!"`` -> ``"opt out"``, ``"STOP."`` -> ``"stop"``."""
+    cleaned = re.sub(r"[^\w\s]|_", " ", (text or "").lower())
+    return " ".join(cleaned.split())
 
 
 def _is_stop(text: str) -> bool:
-    """Match any STOP word as a whole word in the message.
-
-    Also treats "opt out" / "opt-out" (two tokens / hyphenated) as STOP
-    by first collapsing those forms to a single ``optout`` token.
-    """
-    normalised = re.sub(r"opt[\s\-]?out", "optout", text, flags=re.IGNORECASE)
-    return bool(_STOP_RE.search(normalised))
+    """True only when the whole message is a STOP keyword / phrase."""
+    return _normalise_keyword(text) in STOP_PHRASES
 
 
 def _is_start(text: str) -> bool:
-    normalised = re.sub(r"opt[\s\-]?in", "optin", text, flags=re.IGNORECASE)
-    return bool(_START_RE.search(normalised))
+    """True only when the whole message is a START keyword / phrase."""
+    return _normalise_keyword(text) in START_PHRASES
 
 
 async def _handle_opt_out(
@@ -247,8 +256,18 @@ async def handle_inbound_message(
     returns a placeholder text reply.
     """
     tenant_id = tenant.id if tenant else None
-    plan_features = await _load_plan_features(db, tenant_id)
-    mode = resolve_bot_mode(tenant, plan_features)
+    # Inactive / soft-deleted tenants get no bot service at all; a lapsed
+    # subscription is caught in _load_plan_features (F-05). STOP and
+    # START are still honoured below.
+    from app.services.subscription_service import tenant_block_reason
+
+    block_reason = tenant_block_reason(tenant) if tenant is not None else None
+    if block_reason:
+        plan_features = None
+        mode = BotMode.OFF
+    else:
+        plan_features = await _load_plan_features(db, tenant_id)
+        mode = resolve_bot_mode(tenant, plan_features)
 
     # Explain exactly WHY mode is OFF on each dispatch log line.
     # Without this, "mode=OFF" alone makes diagnosis a Slack ping. The
@@ -261,6 +280,8 @@ async def handle_inbound_message(
     if mode is BotMode.OFF:
         if tenant is None:
             off_reason = " off_reason=no-tenant-match"
+        elif block_reason:
+            off_reason = f" off_reason={block_reason}"
         elif plan_features is None:
             off_reason = " off_reason=no-active-subscription"
         else:
@@ -281,7 +302,8 @@ async def handle_inbound_message(
 
     logger.info(
         "WhatsApp bot dispatch: tenant=%s user=%s mode=%s interactive=%s%s",
-        tenant_id, from_phone, mode.value, interactive_id, off_reason,
+        tenant_id, (user.id if user is not None else "-"), mode.value,
+        interactive_id, off_reason,
     )
 
     # STOP / START are honoured BEFORE mode resolution and BEFORE the

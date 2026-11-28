@@ -40,6 +40,11 @@ MASKED = "********"
 # tool-use pattern, sub-second responses feel snappy on WhatsApp.
 DEFAULT_MODEL = "claude-haiku-4-5"
 
+# Default per-tenant AI ceiling (messages / day). Used when the setting is
+# missing or 0 — a cap of 0 used to mean "no cap", which left the AI spend
+# unbounded by default.
+DEFAULT_TENANT_DAILY_CAP = 2000
+
 
 @dataclass(frozen=True)
 class AIConfig:
@@ -50,9 +55,9 @@ class AIConfig:
     daily_message_cap_per_user: int  # sanity limit; keeps a broken loop cheap
     max_conversation_turns: int      # last N turns kept in Redis (rolling)
     # Added 2026-10-08: platform-wide ceiling on AI messages per tenant
-    # per day. 0 disables. Enforced in ``handle_ai_message`` — breach
-    # downgrades to MENU for the rest of the day.
-    daily_message_cap_per_tenant: int = 0
+    # per day. Enforced in ``handle_ai_message`` — breach downgrades to
+    # MENU for the rest of the day.
+    daily_message_cap_per_tenant: int = DEFAULT_TENANT_DAILY_CAP
 
     @property
     def configured(self) -> bool:
@@ -91,7 +96,9 @@ async def get_config(db: AsyncSession) -> AIConfig:
         api_key=str(v.get("api_key") or env_key or "").strip(),
         model=str(v.get("model") or DEFAULT_MODEL).strip(),
         daily_message_cap_per_user=int(v.get("daily_message_cap_per_user") or 200),
-        daily_message_cap_per_tenant=int(v.get("daily_message_cap_per_tenant") or 0),
+        daily_message_cap_per_tenant=int(
+            v.get("daily_message_cap_per_tenant") or DEFAULT_TENANT_DAILY_CAP
+        ),
         max_conversation_turns=int(v.get("max_conversation_turns") or 10),
     )
 

@@ -137,21 +137,28 @@ def _today_utc() -> str:
 
 
 async def _incr_and_check(
-    key: str, cap: int, scope: str,
+    key: str, cap: int, scope: str, *, fail_closed: bool = False,
 ) -> _QuotaResult:
     """INCR a Redis counter and compare against cap.
 
     - ``cap <= 0``: cap disabled → always allow.
-    - Redis unavailable → always allow (fail-open to the operator's
-      stance — a dead cache shouldn't silently cut parents off).
-    - On any Redis error → log + allow.
+    - Redis unavailable or erroring → allow, unless ``fail_closed``.
+      The AI bot passes ``fail_closed=True``: without Redis there is no
+      way to enforce its cost caps, so it drops to MENU mode instead of
+      running Claude uncapped.
     """
     if cap is None or cap <= 0:
         return _QuotaResult(allowed=True, current=0, cap=cap or 0, scope=scope)
 
     client = await _redis_client()
     if client is None:
-        return _QuotaResult(allowed=True, current=0, cap=cap, scope=scope)
+        if fail_closed:
+            logger.warning(
+                "AI quota (%s): Redis unavailable — failing closed", scope,
+            )
+        return _QuotaResult(
+            allowed=not fail_closed, current=0, cap=cap, scope=scope,
+        )
 
     try:
         current = int(await client.incr(key))
@@ -167,23 +174,25 @@ async def _incr_and_check(
         )
     except Exception:
         logger.exception("Redis quota check failed for key=%s", key)
-        return _QuotaResult(allowed=True, current=0, cap=cap, scope=scope)
+        return _QuotaResult(
+            allowed=not fail_closed, current=0, cap=cap, scope=scope,
+        )
 
 
 async def check_and_increment_user_quota(
-    user_id: uuid.UUID, cap: int,
+    user_id: uuid.UUID, cap: int, *, fail_closed: bool = False,
 ) -> _QuotaResult:
     """Allow or deny one more AI message for this user today."""
     key = f"ai:cap:user:{user_id}:{_today_utc()}"
-    return await _incr_and_check(key, cap, scope="user")
+    return await _incr_and_check(key, cap, scope="user", fail_closed=fail_closed)
 
 
 async def check_and_increment_tenant_quota(
-    tenant_id: uuid.UUID, cap: int,
+    tenant_id: uuid.UUID, cap: int, *, fail_closed: bool = False,
 ) -> _QuotaResult:
     """Allow or deny one more AI message on this tenant today."""
     key = f"ai:cap:tenant:{tenant_id}:{_today_utc()}"
-    return await _incr_and_check(key, cap, scope="tenant")
+    return await _incr_and_check(key, cap, scope="tenant", fail_closed=fail_closed)
 
 
 # ---------------------------------------------------------------------------
@@ -199,29 +208,57 @@ _PHONE_RATE_WINDOW_SECONDS = 60
 _PHONE_RATE_KEY_TTL = 90   # window + grace
 
 
-async def check_phone_rate_limit(
-    from_phone: str, max_per_minute: int = 30,
-) -> bool:
-    """Return True if this phone is UNDER the per-minute cap.
+def phone_rate_key(from_phone: str, window: int) -> str:
+    """Rate-limit key on the digits only, so ``27…`` and ``+27…`` (or a
+    number with spaces) share one bucket."""
+    digits = "".join(ch for ch in str(from_phone or "") if ch.isdigit())
+    return f"wa:rate:{digits}:{window}"
 
-    - Redis unavailable → fail-open (True).
-    - Any Redis error → fail-open and log.
-    - ``max_per_minute <= 0`` → allow (feature disabled).
-    """
-    if not from_phone or max_per_minute <= 0:
-        return True
+
+def user_rate_key(user_id: uuid.UUID, window: int) -> str:
+    return f"wa:rate:user:{user_id}:{window}"
+
+
+async def _check_rate(key: str, max_per_minute: int) -> bool:
     client = await _redis_client()
     if client is None:
         return True
-
-    import time as _time
-    window = int(_time.time()) // _PHONE_RATE_WINDOW_SECONDS
-    key = f"wa:rate:{from_phone}:{window}"
     try:
         current = int(await client.incr(key))
         if current == 1:
             await client.expire(key, _PHONE_RATE_KEY_TTL)
         return current <= max_per_minute
     except Exception:
-        logger.exception("Phone rate-limit check failed for %s", from_phone)
+        logger.exception("Inbound rate-limit check failed")
         return True
+
+
+def _current_window() -> int:
+    import time as _time
+    return int(_time.time()) // _PHONE_RATE_WINDOW_SECONDS
+
+
+async def check_phone_rate_limit(
+    from_phone: str, max_per_minute: int = 30,
+) -> bool:
+    """Return True if this phone is UNDER the per-minute cap.
+
+    - Redis unavailable → fail-open (True). The AI caps fail closed on
+      their own, so this only bounds MENU traffic.
+    - Any Redis error → fail-open and log.
+    - ``max_per_minute <= 0`` → allow (feature disabled).
+    """
+    if not from_phone or max_per_minute <= 0:
+        return True
+    if not any(ch.isdigit() for ch in str(from_phone)):
+        return True
+    return await _check_rate(phone_rate_key(from_phone, _current_window()), max_per_minute)
+
+
+async def check_user_rate_limit(
+    user_id: uuid.UUID | None, max_per_minute: int = 30,
+) -> bool:
+    """Per matched-user twin of :func:`check_phone_rate_limit`."""
+    if user_id is None or max_per_minute <= 0:
+        return True
+    return await _check_rate(user_rate_key(user_id, _current_window()), max_per_minute)

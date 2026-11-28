@@ -2,7 +2,7 @@
 
 Covers the three code-level pieces of the Gmail-spam fix:
   - _html_to_plain renders a usable plaintext fallback
-  - _list_unsubscribe_headers returns both mailto and https forms
+  - _list_unsubscribe_headers returns mailto + a signed https form
   - send() builds a multipart/alternative body with both parts and
     attaches List-Unsubscribe headers before invoking the provider
 
@@ -67,28 +67,39 @@ class TestListUnsubscribeHeaders:
         assert "List-Unsubscribe-Post" not in headers
 
     def test_returns_https_plus_mailto_with_base_url(self):
+        import uuid
+        from app.utils.security import sign_unsubscribe_token
+
+        uid = uuid.uuid4()
         headers = _list_unsubscribe_headers(
             "parent@example.com",
             "notifications@classup.co.za",
             "https://app.classup.co.za/",
+            user_id=uid,
         )
         assert "List-Unsubscribe-Post" in headers
         assert headers["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
         # Must contain BOTH https and mailto, so Gmail/Yahoo prefer
-        # the one-click and legacy clients still work.
+        # the one-click and legacy clients still work. The https link is
+        # signed for one user and carries no email address.
         value = headers["List-Unsubscribe"]
-        assert "https://app.classup.co.za/unsubscribe?email=parent%40example.com" in value
+        assert (
+            f"https://app.classup.co.za/unsubscribe?u={uid}&sig={sign_unsubscribe_token(uid)}"
+            in value
+        )
+        assert "email=" not in value
         assert "mailto:unsubscribe@classup.co.za" in value
 
-    def test_url_encodes_plus_sign_in_email(self):
-        # Addresses with a `+` tag have to be URL-encoded or Gmail
-        # drops the tag and we unsubscribe the wrong parent.
+    def test_no_https_link_without_a_user(self):
+        # An address we can't tie to a user only gets the mailto form —
+        # never an unsigned link.
         headers = _list_unsubscribe_headers(
             "parent+tag@example.com",
             "notifications@classup.co.za",
             "https://app.classup.co.za",
         )
-        assert "parent%2Btag%40example.com" in headers["List-Unsubscribe"]
+        assert "https://" not in headers["List-Unsubscribe"]
+        assert "List-Unsubscribe-Post" not in headers
 
 
 class TestSendBuildsPlaintextAndHeaders:

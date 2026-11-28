@@ -48,6 +48,34 @@ from app.utils.tenant_context import _tenant_id
 # Fixtures
 # ---------------------------------------------------------------------------
 
+class _FakeRedis:
+    """In-memory INCR/EXPIRE — the AI quota checks fail closed without
+    Redis (F-10), so the loop tests need a working counter store."""
+
+    def __init__(self):
+        self.counts: dict[str, int] = {}
+
+    async def incr(self, key):
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return self.counts[key]
+
+    async def expire(self, key, ttl):
+        return True
+
+
+@pytest.fixture(autouse=True)
+def _fake_quota_redis(monkeypatch):
+    from app.services import ai_telemetry
+
+    fake = _FakeRedis()
+
+    async def _client():
+        return fake
+
+    monkeypatch.setattr(ai_telemetry, "_redis_client", _client)
+    return fake
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def _reset_ai_config(db: AsyncSession):
     """Ensure the ai_config system_settings row is clean for every test."""

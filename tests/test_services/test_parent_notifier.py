@@ -79,7 +79,7 @@ def _plan_features(**flags):
     """Build a subscription-service mock that returns a plan with the
     given feature flags."""
     plan = SimpleNamespace(features=flags, name="Test Plan")
-    sub = SimpleNamespace(plan=plan)
+    sub = SimpleNamespace(plan=plan, status="ACTIVE")
     svc = SimpleNamespace(get_tenant_subscription=AsyncMock(return_value=sub))
     return svc
 

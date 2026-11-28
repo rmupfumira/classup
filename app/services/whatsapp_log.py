@@ -27,6 +27,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import WhatsAppOutboundMessage
+from app.services.whatsapp_service import mask_phone
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ async def record_outbound(
         # Best-effort — this hook must not disturb the send flow.
         logger.exception(
             "Failed to persist outbound WhatsApp log for %s (type=%s, template=%s)",
-            to_phone, message_type, template_name,
+            mask_phone(to_phone), message_type, template_name,
         )
 
 

@@ -46,8 +46,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         "/api/v1/plans",
         "/api/v1/auth/trial-signup",
         # Public List-Unsubscribe endpoint — Gmail / Yahoo POST here
-        # on one-click unsubscribe. The ``?email=`` query string is
-        # the identifier; there is no cookie or JWT to work with.
+        # on one-click unsubscribe. Authorised by the signed
+        # ``?u=<user_id>&sig=<hmac>`` query string; no cookie or JWT.
         "/unsubscribe",
     }
 

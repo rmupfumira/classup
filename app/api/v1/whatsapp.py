@@ -1,8 +1,10 @@
 """WhatsApp webhook API endpoints.
 
 Inbound flow — every message:
-  1. Verified via HMAC (using the app_secret configured in
-     /admin/whatsapp-settings, falling back to APP_SECRET_KEY env var).
+  1. Verified via HMAC-SHA256 of the raw body (X-Hub-Signature-256)
+     using the Meta app secret configured in /admin/whatsapp-settings
+     (or the WHATSAPP_APP_SECRET env var). Fails closed: no secret, no
+     header or a bad signature is a 403.
   2. Deduplicated on Meta's message id (UNIQUE index).
   3. Persisted to whatsapp_inbound_messages so the admin page can show it.
   4. Sender matched against users.whatsapp_phone (across all tenants).
@@ -13,6 +15,8 @@ The bot handlers themselves live in app.services.whatsapp_bot. This file
 just owns the webhook plumbing.
 """
 
+import hmac
+import json
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -28,6 +32,7 @@ from app.services.whatsapp_menu_bot import (
 from app.services.whatsapp_service import (
     get_config,
     get_whatsapp_service_from_db,
+    mask_phone,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,14 +55,17 @@ async def verify_webhook(
     echo the `hub.challenge` back verbatim.
     """
     cfg = await get_config(db)
-    if hub_mode == "subscribe" and hub_verify_token == cfg.verify_token and cfg.verify_token:
+    token_matches = bool(cfg.verify_token) and hmac.compare_digest(
+        (hub_verify_token or "").encode(), cfg.verify_token.encode(),
+    )
+    if hub_mode == "subscribe" and token_matches:
         logger.info("WhatsApp webhook verified successfully")
         return Response(content=hub_challenge or "", media_type="text/plain")
 
     logger.warning(
-        f"WhatsApp webhook verification failed: mode={hub_mode}, "
-        f"token_matches={hub_verify_token == cfg.verify_token}, "
-        f"token_configured={bool(cfg.verify_token)}"
+        "WhatsApp webhook verification failed: mode=%s token_matches=%s "
+        "token_configured=%s",
+        hub_mode, token_matches, bool(cfg.verify_token),
     )
     raise HTTPException(status_code=403, detail="Verification failed")
 
@@ -74,17 +82,32 @@ async def receive_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     # Get raw body for signature verification
     body_bytes = await request.body()
 
-    # Verify HMAC signature (Meta sets X-Hub-Signature-256)
-    signature = request.headers.get("X-Hub-Signature-256", "")
-    if signature and not service.verify_webhook_signature(body_bytes, signature):
-        logger.warning("Invalid WhatsApp webhook signature")
+    # Verify the HMAC signature Meta puts in X-Hub-Signature-256. This is
+    # the ONLY thing proving the request came from Meta (the route is
+    # exempt from auth), so it fails closed: no app secret configured,
+    # no header, or a wrong signature all get a 403 before anything is
+    # parsed or stored.
+    if not service.app_secret:
+        logger.warning(
+            "WhatsApp webhook rejected: no Meta app secret configured "
+            "(set it at /admin/whatsapp-settings)"
+        )
+        raise HTTPException(status_code=403, detail="Webhook not configured")
+    signature = request.headers.get("X-Hub-Signature-256") or ""
+    if not signature or not service.verify_webhook_signature(body_bytes, signature):
+        logger.warning(
+            "WhatsApp webhook rejected: %s signature",
+            "missing" if not signature else "invalid",
+        )
         raise HTTPException(status_code=403, detail="Invalid signature")
 
-    # Parse the webhook payload
+    # Parse the exact bytes we verified (not a second read of the request).
     try:
-        body = await request.json()
+        body = json.loads(body_bytes)
     except Exception as e:
         logger.error(f"Failed to parse WhatsApp webhook body: {e}")
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
     # Meta also fires webhooks for delivery / read receipts — those don't
@@ -136,7 +159,8 @@ async def process_inbound_message(msg: dict, raw_body: dict) -> None:
 
     if not await ai_telemetry.check_phone_rate_limit(from_phone, max_per_minute=30):
         logger.warning(
-            "Dropping inbound from %s — over 30/min rate limit", from_phone,
+            "Dropping inbound from %s — over 30/min rate limit",
+            mask_phone(from_phone),
         )
         return
 
@@ -154,8 +178,8 @@ async def process_inbound_message(msg: dict, raw_body: dict) -> None:
             )
             if existing.scalar_one_or_none():
                 logger.info(
-                    f"Skipping duplicate WhatsApp message {meta_message_id} "
-                    f"from {from_phone}"
+                    "Skipping duplicate WhatsApp message %s from %s",
+                    meta_message_id, mask_phone(from_phone),
                 )
                 return
 
@@ -170,6 +194,17 @@ async def process_inbound_message(msg: dict, raw_body: dict) -> None:
         onboarding_user = None
         if matched_user is None:
             onboarding_user = await _find_user_by_regular_phone(db, from_phone)
+
+        # Second rate bucket keyed on the matched user, so a sender can't
+        # dodge the per-phone cap by varying how the number is spelt.
+        if matched_user is not None and not await ai_telemetry.check_user_rate_limit(
+            matched_user.id, max_per_minute=30,
+        ):
+            logger.warning(
+                "Dropping inbound for user %s — over 30/min rate limit",
+                matched_user.id,
+            )
+            return
 
         tenant = None
         if matched_user and matched_user.tenant_id:
@@ -205,7 +240,7 @@ async def process_inbound_message(msg: dict, raw_body: dict) -> None:
             except Exception as e:
                 logger.exception(
                     "Onboarding prompt failed for %s (message %s)",
-                    from_phone, meta_message_id,
+                    mask_phone(from_phone), meta_message_id,
                 )
                 record.auto_reply_error = str(e)[:500]
             await db.commit()
@@ -236,7 +271,7 @@ async def process_inbound_message(msg: dict, raw_body: dict) -> None:
         except Exception as e:
             logger.exception(
                 "Bot dispatch failed for %s (message %s)",
-                from_phone, meta_message_id,
+                mask_phone(from_phone), meta_message_id,
             )
             record.auto_reply_error = str(e)[:500]
 
@@ -357,7 +392,8 @@ async def _send_reply(
                 )
             except Exception:
                 logger.exception(
-                    "MultiReply part failed to send to %s", from_phone,
+                    "MultiReply part failed to send to %s",
+                    mask_phone(from_phone),
                 )
     else:
         logger.warning(
@@ -548,7 +584,7 @@ async def _send_onboarding_if_new(
             if already:
                 logger.info(
                     "Onboarding prompt already sent to %s in the last 24h",
-                    from_phone,
+                    mask_phone(from_phone),
                 )
                 return False
     except Exception:
@@ -556,10 +592,12 @@ async def _send_onboarding_if_new(
 
     # Send the prompt via the WhatsApp service.
     svc = await get_whatsapp_service_from_db(db)
+    # Neutral greeting: no name. Whoever holds this number (it may be a
+    # recycled SIM) must not learn who the account belongs to.
     body = (
-        f"Hi {user.first_name} 👋\n\n"
-        "It looks like this WhatsApp number is registered to your ClassUp "
-        "account, but you haven't turned on WhatsApp chat yet.\n\n"
+        "Hi 👋\n\n"
+        "This WhatsApp number is linked to a ClassUp account, but "
+        "WhatsApp chat isn't turned on for it yet.\n\n"
         "To use ClassUp on WhatsApp:\n"
         "1. Log in at https://classup.co.za\n"
         "2. Go to *Profile*\n"
@@ -577,7 +615,7 @@ async def _send_onboarding_if_new(
             logger.exception("Redis write failed for onboarding dedupe")
 
     logger.info(
-        "Sent onboarding prompt to %s (user %s / %s)",
-        from_phone, user.id, user.email,
+        "Sent onboarding prompt to %s (user %s)",
+        mask_phone(from_phone), user.id,
     )
     return True

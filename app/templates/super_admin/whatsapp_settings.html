@@ -69,6 +69,7 @@
                            class="cu-input font-mono">
                     <p class="text-xs text-navy-500 mt-1">
                         Set this to whatever you want — you'll paste the same value into Meta's webhook config.
+                        After saving only the last 4 characters are shown, so copy it into Meta before you save.
                     </p>
                 </div>
                 <div>
@@ -76,7 +77,7 @@
                     <input type="password" id="app_secret" required maxlength="120"
                            placeholder="From Meta App → Settings → Basic"
                            class="cu-input font-mono">
-                    <p class="text-xs text-navy-500 mt-1">Used to verify incoming webhook signatures.</p>
+                    <p class="text-xs text-navy-500 mt-1">Required. Every incoming webhook must carry a valid signature made with this secret; without it all webhooks are rejected.</p>
                 </div>
             </div>
 

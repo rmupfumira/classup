@@ -409,7 +409,7 @@ class TestAdminFeaturesEndpoint:
     def _mock_plan(self, plan_features: dict):
         """Patch subscription lookup to return a plan with the given features."""
         plan = SimpleNamespace(features=plan_features, name="Test Plan")
-        sub = SimpleNamespace(plan=plan)
+        sub = SimpleNamespace(plan=plan, status="ACTIVE")
         svc = SimpleNamespace(get_tenant_subscription=AsyncMock(return_value=sub))
         return patch(
             "app.services.subscription_service.get_subscription_service",

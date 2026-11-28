@@ -95,7 +95,7 @@ class TestConfigStorage:
         # Non-secret changed
         assert cfg.verify_token == "verify_updated"
 
-    async def test_with_masked_secrets_hides_only_secrets(self, db: AsyncSession):
+    async def test_with_masked_secrets_hides_secrets(self, db: AsyncSession):
         await save_config(db, {
             "phone_number_id": "1555",
             "access_token": "EAAG_token",
@@ -108,10 +108,9 @@ class TestConfigStorage:
         masked = cfg.with_masked_secrets()
         assert masked["access_token"] == MASKED
         assert masked["app_secret"] == MASKED
-        # verify_token isn't a real secret — it's what Meta hands us in
-        # the handshake, and the admin needs to see the current value to
-        # confirm it matches Meta's copy
-        assert masked["verify_token"] == "public_verify"
+        # verify_token is masked to its last 4 chars (security review
+        # F-15) — enough for the admin to recognise which token is set.
+        assert masked["verify_token"] == "****rify"
         assert masked["phone_number_id"] == "1555"
         assert masked["configured"] is True
 

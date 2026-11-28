@@ -882,7 +882,13 @@ async def get_recent_photos(
             if len(payloads) >= limit:
                 break
             fe = psf.file_entity
-            if fe is None or fe.content_type not in ("image/jpeg", "image/png"):
+            # Skip soft-deleted files: a teacher may remove one photo from
+            # a share (e.g. a child without photo consent). The R2 object
+            # survives the soft delete, so this check is what keeps the
+            # bot in line with the web gallery.
+            if fe is None or fe.deleted_at is not None:
+                continue
+            if fe.content_type not in ("image/jpeg", "image/png"):
                 continue
             try:
                 url = file_service.generate_presigned_url(fe, expires_in=300)

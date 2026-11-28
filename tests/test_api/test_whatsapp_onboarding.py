@@ -144,9 +144,11 @@ class TestOnboardingSendGate:
             )
         assert sent is True
         mock_svc.send_text_message.assert_awaited_once()
-        # The prompt should name the parent and mention Profile.
+        # The prompt mentions Profile but must NOT reveal the account
+        # holder's name to whoever holds the number (F-13).
         call_body = mock_svc.send_text_message.call_args.kwargs["body"]
-        assert "Refilwe" in call_body
+        assert "Refilwe" not in call_body
+        assert "Sithole" not in call_body
         assert "Profile" in call_body
         # And the dedupe key was set with 24h TTL.
         mock_redis.set.assert_awaited_once()

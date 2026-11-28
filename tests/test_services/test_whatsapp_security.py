@@ -375,15 +375,21 @@ class TestOptOutGate:
 # ---------------------------------------------------------------------------
 
 class TestStopMatching:
+    """Whole-message matching only (security review 2026-11-27, F-06)."""
+
     def test_stop_matches_exact_word(self):
         assert whatsapp_bot._is_stop("STOP")
         assert whatsapp_bot._is_stop("stop")
+        assert whatsapp_bot._is_stop("  Stop.  ")
 
-    def test_stop_matches_in_sentence(self):
-        """The core 2026-10-08 fix — exact-set matching missed these."""
+    def test_stop_matches_fixed_phrases(self):
         assert whatsapp_bot._is_stop("stop please")
-        assert whatsapp_bot._is_stop("please stop sending me messages")
         assert whatsapp_bot._is_stop("Please unsubscribe me")
+
+    def test_stop_does_not_match_inside_a_sentence(self):
+        assert not whatsapp_bot._is_stop("please stop sending me messages")
+        assert not whatsapp_bot._is_stop("please cancel my lunch order")
+        assert not whatsapp_bot._is_stop("when is the end of term?")
 
     def test_stop_matches_opt_out_variants(self):
         assert whatsapp_bot._is_stop("opt out")
@@ -392,17 +398,21 @@ class TestStopMatching:
 
     def test_stop_matches_afrikaans(self):
         assert whatsapp_bot._is_stop("staak")
-        assert whatsapp_bot._is_stop("Staak asb")
+        assert whatsapp_bot._is_stop("Staak!")
 
     def test_stop_does_not_match_substring(self):
-        # "stop" inside "stopover" should NOT match — \b boundaries.
         assert not whatsapp_bot._is_stop("stopover")
         assert not whatsapp_bot._is_stop("nonstop")
 
     def test_start_matches_variants(self):
         assert whatsapp_bot._is_start("START")
-        assert whatsapp_bot._is_start("resubscribe me please")
+        assert whatsapp_bot._is_start("resubscribe")
         assert whatsapp_bot._is_start("opt in")
+        assert whatsapp_bot._is_start("Opt-In!")
+
+    def test_start_does_not_match_inside_a_sentence(self):
+        assert not whatsapp_bot._is_start("When does school start?")
+        assert not whatsapp_bot._is_start("resubscribe me please to the newsletter")
 
 
 # ---------------------------------------------------------------------------

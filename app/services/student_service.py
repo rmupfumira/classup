@@ -444,9 +444,10 @@ class StudentService:
                         tenant_id=tenant_id,
                     )
                 except Exception:
+                    from app.services.whatsapp_service import mask_phone
                     logger.exception(
                         "WhatsApp signup nudge failed for %s (student %s)",
-                        info.phone, student.id,
+                        mask_phone(info.phone), student.id,
                     )
 
             channels = []

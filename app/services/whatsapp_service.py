@@ -30,12 +30,40 @@ WHATSAPP_SETTINGS_KEY = "whatsapp_config"
 MASKED = "********"
 
 
+def mask_tail(value: str | None, keep: int = 4) -> str:
+    """Mask all but the last ``keep`` chars: ``"****abcd"``. Empty stays empty."""
+    v = value or ""
+    if not v:
+        return ""
+    if len(v) <= keep:
+        return "*" * len(v)
+    return "****" + v[-keep:]
+
+
+def is_masked_tail(value: str | None) -> bool:
+    """True for a value produced by :func:`mask_tail` (or the MASKED marker)."""
+    v = value or ""
+    if not v:
+        return False
+    if set(v) == {"*"}:
+        return True
+    return v.startswith("****") and len(v) == 8 and "*" not in v[4:]
+
+
+def mask_phone(phone: str | None) -> str:
+    """Log-safe phone: ``"***5678"``. Never log a full number (POPIA PII)."""
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    if not digits:
+        return "-"
+    return "***" + digits[-4:]
+
+
 def _describe_payload(payload: dict) -> str:
     """Compact one-word summary of a Meta send payload for log lines.
 
     ``template:<name>`` for template sends, otherwise the top-level
     ``type`` (``text`` / ``image`` / ``document`` / ``interactive``).
-    Used by the temporary diagnostic logging in ``_send_request``.
+    Used by the send log lines in ``_send_request``.
     """
     kind = payload.get("type")
     if kind == "template":
@@ -70,7 +98,8 @@ class WhatsAppConfig:
             "phone_number_id": self.phone_number_id,
             "business_account_id": self.business_account_id,
             "access_token": MASKED if self.access_token else "",
-            "verify_token": self.verify_token,  # not a secret — Meta echoes it
+            # Only the last 4 chars — enough to tell which token is set.
+            "verify_token": mask_tail(self.verify_token),
             "app_secret": MASKED if self.app_secret else "",
             "configured": self.configured,
         }
@@ -93,10 +122,11 @@ async def get_config(db: AsyncSession) -> WhatsAppConfig:
         business_account_id=str(v.get("business_account_id") or settings.whatsapp_business_account_id or "").strip(),
         access_token=str(v.get("access_token") or settings.whatsapp_access_token or "").strip(),
         verify_token=str(v.get("verify_token") or settings.whatsapp_verify_token or "").strip(),
-        # Historical fallback: `app_secret_key` was reused for HMAC verification
-        # before this refactor. Keep that fallback so existing deployments
-        # don't break if the admin hasn't set app_secret via the UI yet.
-        app_secret=str(v.get("app_secret") or settings.app_secret_key or "").strip(),
+        # No fallback to APP_SECRET_KEY: that key also signs JWTs and RSVP
+        # links, and reusing the Meta app secret there would let anyone
+        # with Meta console access mint ClassUp tokens. With no app
+        # secret the webhook rejects every request (fails closed).
+        app_secret=str(v.get("app_secret") or settings.whatsapp_app_secret or "").strip(),
     )
 
 
@@ -113,6 +143,10 @@ async def save_config(db: AsyncSession, updates: dict[str, Any]) -> WhatsAppConf
     for secret_key in ("access_token", "app_secret"):
         if clean.get(secret_key) == MASKED:
             clean[secret_key] = getattr(existing, secret_key)
+    # The verify token comes back as "****abcd" (see mask_tail). Saving
+    # that masked value back must keep the real token.
+    if "verify_token" in clean and is_masked_tail(clean["verify_token"]):
+        clean["verify_token"] = existing.verify_token
 
     row_result = await db.execute(
         select(SystemSettings).where(SystemSettings.key == WHATSAPP_SETTINGS_KEY)
@@ -151,7 +185,7 @@ class WhatsAppService:
             self.business_account_id = settings.whatsapp_business_account_id
             self.access_token = settings.whatsapp_access_token
             self.verify_token = settings.whatsapp_verify_token
-            self.app_secret = settings.app_secret_key
+            self.app_secret = settings.whatsapp_app_secret
 
     def _apply_config(self, cfg: WhatsAppConfig) -> None:
         self.phone_number_id = cfg.phone_number_id
@@ -183,9 +217,9 @@ class WhatsAppService:
         """
         Verify the HMAC signature from Meta webhook request.
 
-        Uses the app_secret configured via /admin/whatsapp-settings (not the
-        generic app_secret_key). Falls back to app_secret_key only if the
-        admin hasn't set app_secret yet — preserves the pre-refactor default.
+        Uses the app_secret configured via /admin/whatsapp-settings (or the
+        WHATSAPP_APP_SECRET env var). There is no fallback: with no secret
+        every signature is rejected.
 
         Args:
             payload: Raw request body bytes
@@ -194,11 +228,11 @@ class WhatsAppService:
         Returns:
             True if signature is valid
         """
-        if not signature.startswith("sha256="):
+        secret = self.app_secret or ""
+        if not secret or not signature or not signature.startswith("sha256="):
             return False
 
         expected_signature = signature[7:]  # Remove "sha256=" prefix
-        secret = self.app_secret or settings.app_secret_key
 
         computed_signature = hmac.new(
             secret.encode(),
@@ -281,8 +315,8 @@ class WhatsAppService:
         """
         if not self.is_configured:
             logger.warning(
-                "WhatsApp not configured, skipping message to +%s",
-                str(to_phone or "").lstrip("+"),
+                "WhatsApp not configured, skipping message to %s",
+                mask_phone(to_phone),
             )
             return None
 
@@ -365,8 +399,8 @@ class WhatsAppService:
         """
         if not self.is_configured:
             logger.warning(
-                "WhatsApp not configured, skipping message to +%s",
-                str(to_phone or "").lstrip("+"),
+                "WhatsApp not configured, skipping message to %s",
+                mask_phone(to_phone),
             )
             return None
 
@@ -522,8 +556,8 @@ class WhatsAppService:
         """
         if not self.is_configured:
             logger.warning(
-                "WhatsApp not configured, skipping message to +%s",
-                str(to_phone or "").lstrip("+"),
+                "WhatsApp not configured, skipping message to %s",
+                mask_phone(to_phone),
             )
             return None
         payload = {
@@ -552,8 +586,8 @@ class WhatsAppService:
         """
         if not self.is_configured:
             logger.warning(
-                "WhatsApp not configured, skipping message to +%s",
-                str(to_phone or "").lstrip("+"),
+                "WhatsApp not configured, skipping message to %s",
+                mask_phone(to_phone),
             )
             return None
         payload = {
@@ -625,8 +659,8 @@ class WhatsAppService:
         """
         if not self.is_configured:
             logger.warning(
-                "WhatsApp not configured, skipping message to +%s",
-                str(to_phone or "").lstrip("+"),
+                "WhatsApp not configured, skipping message to %s",
+                mask_phone(to_phone),
             )
             return None
 
@@ -692,8 +726,8 @@ class WhatsAppService:
         """
         if not self.is_configured:
             logger.warning(
-                "WhatsApp not configured, skipping message to +%s",
-                str(to_phone or "").lstrip("+"),
+                "WhatsApp not configured, skipping message to %s",
+                mask_phone(to_phone),
             )
             return None
 
@@ -740,12 +774,9 @@ class WhatsAppService:
     async def _send_request(self, payload: dict) -> dict | None:
         """Send a request to the WhatsApp API.
 
-        DIAGNOSTIC LOGGING (temporary): every send now logs the target
-        phone + payload type on both success and failure paths, at INFO,
-        so we can watch messages flow in the tail during testing. Remove
-        the phone-number fields from these log lines once send failures
-        are diagnosed — WhatsApp numbers count as PII under POPIA and
-        shouldn't sit in long-term application logs unnecessarily.
+        Log lines carry only a masked phone (last 4 digits) — WhatsApp
+        numbers are PII under POPIA. The full conversation is in
+        ``whatsapp_outbound_messages`` for super admins.
         """
         url = f"{self.api_url}/{self.phone_number_id}/messages"
 
@@ -769,22 +800,22 @@ class WhatsAppService:
                     result = response.json()
                     meta_id = (result.get("messages") or [{}])[0].get("id")
                     logger.info(
-                        "WhatsApp SEND OK  to=+%s kind=%s meta_id=%s",
-                        to_phone, msg_kind, meta_id,
+                        "WhatsApp SEND OK  to=%s kind=%s meta_id=%s",
+                        mask_phone(to_phone), msg_kind, meta_id,
                     )
                     return result
                 else:
                     logger.error(
-                        "WhatsApp SEND FAIL  to=+%s kind=%s status=%s body=%s",
-                        to_phone, msg_kind, response.status_code,
+                        "WhatsApp SEND FAIL  to=%s kind=%s status=%s body=%s",
+                        mask_phone(to_phone), msg_kind, response.status_code,
                         response.text[:500],
                     )
                     return None
 
         except Exception as e:
             logger.error(
-                "WhatsApp SEND EXC  to=+%s kind=%s error=%s",
-                to_phone, msg_kind, e,
+                "WhatsApp SEND EXC  to=%s kind=%s error=%s",
+                mask_phone(to_phone), msg_kind, e,
             )
             return None
 

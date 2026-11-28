@@ -1,5 +1,7 @@
 """Security utilities for authentication and authorization."""
 
+import hashlib
+import hmac
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -287,3 +289,40 @@ def get_tenant_id_from_token(token: str) -> uuid.UUID | None:
         except (ValueError, TypeError):
             return None
     return None
+
+
+# ---------------------------------------------------------------------------
+# Signed unsubscribe links (List-Unsubscribe)
+# ---------------------------------------------------------------------------
+
+_UNSUBSCRIBE_PURPOSE = "unsubscribe"
+
+
+def sign_unsubscribe_token(user_id: uuid.UUID | str) -> str:
+    """HMAC-SHA256 of ``unsubscribe:<user_id>`` with the app secret.
+
+    The signature is the only authorisation on ``/unsubscribe`` (it is a
+    public, no-login endpoint), so a link only ever acts on the one user
+    it was issued for. Truncated to 32 hex chars (128 bits) for URL size.
+    """
+    msg = f"{_UNSUBSCRIBE_PURPOSE}:{user_id}".encode("utf-8")
+    key = settings.app_secret_key.encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()[:32]
+
+
+def verify_unsubscribe_token(user_id: uuid.UUID | str | None, sig: str | None) -> bool:
+    """Constant-time check of an unsubscribe signature. False on any
+    missing or malformed input."""
+    if not user_id or not sig:
+        return False
+    try:
+        expected = sign_unsubscribe_token(user_id)
+    except Exception:
+        return False
+    return hmac.compare_digest(expected, str(sig).strip().lower())
+
+
+def build_unsubscribe_url(base_url: str, user_id: uuid.UUID | str) -> str:
+    """Signed one-click unsubscribe URL for one user. No email in the URL."""
+    base = (base_url or "").rstrip("/")
+    return f"{base}/unsubscribe?u={user_id}&sig={sign_unsubscribe_token(user_id)}"

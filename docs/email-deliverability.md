@@ -21,9 +21,13 @@ Fixed in `app/services/email_service.py`:
 4. **Message-ID + Date headers** — mail without these looks like
    a bot handoff.
 5. **Public `/unsubscribe` endpoint** — handles both GET (human
-   browser click) and POST (Gmail one-click). Flips
-   `email_opted_in=False` + `whatsapp_opted_in=False` for every
-   row with that email. Exempt from Auth + Subscription middleware.
+   browser click) and POST (Gmail one-click). The link is signed
+   (`/unsubscribe?u=<user_id>&sig=<hmac>`, built by
+   `app.utils.security.build_unsubscribe_url`) and flips
+   `email_opted_in=False` + `whatsapp_opted_in=False` for that one
+   user only. A bad or missing signature (including old `?email=`
+   links) changes nothing and shows a neutral "link expired, sign in"
+   page. Exempt from Auth + Subscription middleware.
 6. **Low-reputation local-part warning** — if the configured
    `from_email` is `test@`, `demo@`, `temp@` or `admin@`, the
    service logs a warning on startup so operators notice.
