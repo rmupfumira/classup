@@ -12,6 +12,7 @@ skip. Safe to re-run.
 Run once per instance:
 
     WORKER_MODE=false python -m scripts.submit_whatsapp_templates
+    WORKER_MODE=false python -m scripts.submit_whatsapp_templates --only school_reply
 
 Templates land as "Pending review" in Meta Business Manager. Utility
 templates usually approve in 5-30 minutes. Once green, ClassUp's
@@ -349,6 +350,41 @@ TEMPLATES: list[dict[str, Any]] = [
             },
         ],
     },
+    # Staff replied to a parent's "Contact the school" message and the
+    # parent's last WhatsApp is older than 24h (outside the free-form
+    # window). Utility: it answers a conversation the parent started.
+    # {{1}} school name, {{2}} child's full name; the button opens the
+    # thread (login keeps ?next=).
+    {
+        "name": "school_reply",
+        "language": "en_US",
+        "category": "UTILITY",
+        "components": [
+            {
+                "type": "BODY",
+                "text": (
+                    "{{1}} has replied to your message about {{2}}. "
+                    "Tap below to read the reply."
+                ),
+                "example": {
+                    "body_text": [["Kingsway Primary", "Sarah Moyo"]]
+                },
+            },
+            {
+                "type": "BUTTONS",
+                "buttons": [
+                    {
+                        "type": "URL",
+                        "text": "Read reply",
+                        "url": "https://app.classup.co.za/messages/thread/{{1}}",
+                        "example": [
+                            "https://app.classup.co.za/messages/thread/abc-123"
+                        ],
+                    }
+                ],
+            },
+        ],
+    },
 ]
 
 
@@ -427,13 +463,19 @@ async def main() -> int:
         print(f"✗ Config error: {e}", file=sys.stderr)
         return 2
 
+    only = set(sys.argv[sys.argv.index("--only") + 1].split(",")) if "--only" in sys.argv else None
+    templates = [t for t in TEMPLATES if only is None or t["name"] in only]
+    if only and len(templates) != len(only):
+        print(f"✗ Unknown template(s): {sorted(only - {t['name'] for t in templates})}", file=sys.stderr)
+        return 2
+
     print(f"WABA: {waba_id}")
-    print(f"Submitting {len(TEMPLATES)} templates to Meta…\n")
+    print(f"Submitting {len(templates)} templates to Meta…\n")
 
     ok_count = 0
     fail_count = 0
     async with httpx.AsyncClient() as client:
-        for tpl in TEMPLATES:
+        for tpl in templates:
             name, ok, msg = await _submit_one(client, waba_id, token, tpl)
             marker = "✓" if ok else "✗"
             print(f"  {marker} {name:20s}  {msg}")
