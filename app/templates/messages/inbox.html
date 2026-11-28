@@ -10,10 +10,10 @@
             <div class="max-w-xl">
                 <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Communication</span>
                 <h1 class="cu-page-title text-white">Messages</h1>
-                <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">{% if user.role == 'PARENT' and parent_children is defined and parent_children %}Messages with {{ parent_children|map(attribute='first_name')|join(' and ') }}'s teachers{% else %}Conversations about students{% endif %}</p>
+                <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">{% if user.role == 'PARENT' and parent_children is defined and parent_children %}Messages with {{ parent_children|map(attribute='first_name')|join(' and ') }}'s school{% elif tab == 'school' %}Parents' messages to the school{% else %}Conversations about students{% endif %}</p>
             </div>
             {% if permissions.can_create_message() or permissions.can_reply_to_message() %}
-            <a href="/messages/compose" class="cu-btn-gold">
+            <a href="/messages/compose" class="cu-btn-gold min-h-[44px]">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4" />
                 </svg>
@@ -23,8 +23,57 @@
         </div>
     </section>
 
+    {% if is_staff %}
+    <nav class="flex flex-wrap gap-2" aria-label="Message folders">
+        <a href="/messages" class="cu-pill {{ 'cu-pill-active' if tab != 'school' }}" {% if tab != 'school' %}aria-current="page"{% endif %}>All</a>
+        <a href="/messages?tab=school" id="tab-school-contact" class="cu-pill {{ 'cu-pill-active' if tab == 'school' }}" {% if tab == 'school' %}aria-current="page"{% endif %}>School contact</a>
+    </nav>
+    {% endif %}
+
+    {% if tab == 'school' %}
+    {# ------ Staff contact inbox ------ #}
+    {% if contact_rows %}
+    <div id="contact-inbox" class="cu-card divide-y divide-navy-100/60 overflow-hidden">
+        {% for row in contact_rows %}
+        <a href="/messages/thread/{{ row.thread_id }}" data-contact-row data-urgent="{{ 'true' if row.is_urgent else 'false' }}"
+           class="flex items-start gap-3 px-4 py-3 min-h-[72px] transition-colors {{ 'bg-rose-50/70 hover:bg-rose-50' if row.is_urgent else ('bg-navy-50/40 hover:bg-navy-50/60' if row.unread_count > 0 else 'hover:bg-navy-50/50') }}">
+            <div class="flex-shrink-0 pt-0.5">
+                <span class="cu-avatar cu-avatar-sm">{{ row.student_name[0] }}</span>
+            </div>
+            <div class="flex-1 min-w-0">
+                <div class="flex items-center justify-between gap-2">
+                    <h3 class="text-sm truncate {{ 'font-bold text-navy-900' if row.unread_count > 0 else 'font-semibold text-navy-800' }}">
+                        {{ row.student_name }}{% if row.class_name %} <span class="font-normal text-navy-500">· {{ row.class_name }}</span>{% endif %}
+                    </h3>
+                    <span class="text-xs text-navy-400 flex-shrink-0 whitespace-nowrap">{{ row.last_message_at.strftime('%b %d') }}</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 mt-1">
+                    {% if row.is_urgent %}<span class="cu-chip-rose">Urgent</span>{% endif %}
+                    <span class="cu-chip-navy">{{ row.topic_label }}</span>
+                    {% if row.source == 'WHATSAPP' %}<span class="cu-chip-emerald">WhatsApp</span>{% endif %}
+                    {% if row.reference %}<span class="text-xs text-navy-400">{{ row.reference }}</span>{% endif %}
+                    <span class="text-xs text-navy-400">· from {{ row.parent_name }}</span>
+                </div>
+                <p class="text-xs mt-1 truncate {{ 'text-navy-700 font-medium' if row.unread_count > 0 else 'text-navy-500' }}">{{ row.last_sender_name }}: {{ row.last_message_body[:80] }}</p>
+                <p class="text-xs mt-0.5 {{ 'text-amber-700' if row.status.state == 'waiting' else 'text-emerald-700' }}" data-status="{{ row.status.state }}">{{ row.status.label }}</p>
+            </div>
+            {% if row.unread_count > 0 %}
+            <div class="flex-shrink-0 pt-0.5">
+                <span class="inline-flex items-center justify-center w-5 h-5 text-xs font-bold text-white bg-gold-500 rounded-full">{{ row.unread_count if row.unread_count < 10 else '9+' }}</span>
+            </div>
+            {% endif %}
+        </a>
+        {% endfor %}
+    </div>
+    {% else %}
+    <div class="cu-card cu-empty">
+        <p class="cu-empty-title">No messages from parents yet</p>
+        <p class="cu-empty-text">When a parent contacts the school, from the app or WhatsApp, it appears here.</p>
+    </div>
+    {% endif %}
+
+    {% elif conversations %}
     <!-- Conversation List -->
-    {% if conversations %}
     <div class="cu-card divide-y divide-navy-100/60 overflow-hidden">
         {% for conv in conversations %}
         <a href="/messages/thread/{{ conv.thread_id }}"
@@ -48,15 +97,20 @@
                         {{ conv.last_message_at.strftime('%b %d') if conv.last_message_at else '' }}
                     </span>
                 </div>
-                <div class="flex items-center gap-1 mt-0.5">
-                    <span class="text-xs text-navy-500">{{ conv.student_name }}</span>
+                <div class="flex flex-wrap items-center gap-1 mt-0.5">
+                    <span class="text-xs text-navy-500">{{ 'Family' if conv.contact and conv.contact.is_family else conv.student_name }}</span>
                     <span class="text-xs text-navy-300">&middot;</span>
                     <span class="text-xs text-navy-500">{{ conv.other_user_name }}
                         {% if conv.other_user_role %}({{ conv.other_user_role|lower }}){% endif %}
                     </span>
-                    {% if conv.class_name %}
+                    {% if conv.class_name and not (conv.contact and conv.contact.is_family) %}
                     <span class="text-xs text-navy-300">&middot;</span>
                     <span class="text-xs text-navy-500">{{ conv.class_name }}</span>
+                    {% endif %}
+                    {% if conv.contact %}
+                    {% if conv.contact.is_urgent and user.role != 'PARENT' %}<span class="cu-chip-rose">Urgent</span>{% endif %}
+                    {% if conv.contact.source == 'WHATSAPP' and user.role != 'PARENT' %}<span class="cu-chip-emerald">WhatsApp</span>{% endif %}
+                    {% if conv.contact.reference %}<span class="text-xs text-navy-400">{{ conv.contact.reference }}</span>{% endif %}
                     {% endif %}
                 </div>
                 <p class="text-xs mt-0.5 truncate {{ 'text-navy-700 font-medium' if conv.unread_count > 0 else 'text-navy-400' }}">
@@ -65,6 +119,9 @@
                     {% endif %}
                     {{ conv.last_message_body[:80] }}{{ '...' if conv.last_message_body|length > 80 }}
                 </p>
+                {% if conv.contact and user.role != 'PARENT' %}
+                <p class="text-xs mt-0.5 {{ 'text-amber-700' if conv.contact.status.state == 'waiting' else 'text-emerald-700' }}">{{ conv.contact.status.label }}</p>
+                {% endif %}
             </div>
 
             <!-- Unread badge -->
@@ -79,19 +136,6 @@
         {% endfor %}
     </div>
 
-    <!-- Pagination -->
-    {% if total_pages > 1 %}
-    <div class="flex items-center justify-center gap-2">
-        {% if page > 1 %}
-        <a href="/messages?page={{ page - 1 }}" class="cu-btn-soft !py-1.5 !px-3 !text-xs">Previous</a>
-        {% endif %}
-        <span class="px-3 py-2 text-sm text-navy-500">Page {{ page }} of {{ total_pages }}</span>
-        {% if page < total_pages %}
-        <a href="/messages?page={{ page + 1 }}" class="cu-btn-primary !py-1.5 !px-3 !text-xs">Next</a>
-        {% endif %}
-    </div>
-    {% endif %}
-
     {% else %}
     <!-- Empty State -->
     <div class="cu-card cu-empty">
@@ -104,17 +148,30 @@
         <p class="cu-empty-title">No messages yet</p>
         <p class="cu-empty-text">
             {% if permissions.can_create_message() %}Start a conversation about a student.
-            {% else %}Messages from teachers will appear here.{% endif %}
+            {% else %}Messages from the school will appear here.{% endif %}
         </p>
         {% if permissions.can_create_message() or permissions.can_reply_to_message() %}
         <div class="mt-5">
-            <a href="/messages/compose" class="cu-btn-gold">
+            <a href="/messages/compose" class="cu-btn-gold min-h-[44px]">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4" />
                 </svg>
                 New message
             </a>
         </div>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- Pagination -->
+    {% if total_pages > 1 %}
+    <div class="flex items-center justify-center gap-2">
+        {% if page > 1 %}
+        <a href="/messages?page={{ page - 1 }}{{ '&tab=school' if tab == 'school' }}" class="cu-btn-soft min-h-[44px] !px-3 !text-xs">Previous</a>
+        {% endif %}
+        <span class="px-3 py-2 text-sm text-navy-500">Page {{ page }} of {{ total_pages }}</span>
+        {% if page < total_pages %}
+        <a href="/messages?page={{ page + 1 }}{{ '&tab=school' if tab == 'school' }}" class="cu-btn-primary min-h-[44px] !px-3 !text-xs">Next</a>
         {% endif %}
     </div>
     {% endif %}

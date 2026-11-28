@@ -870,6 +870,17 @@ class WhatsAppService:
                                 reply = interactive.get("list_reply", {})
                                 parsed["text"] = reply.get("title", "")
                                 parsed["interactive_id"] = reply.get("id")
+                        elif msg.get("type") in ("image", "document"):
+                            # Media: keep Meta's media id so the server can
+                            # fetch the bytes itself (never a public URL).
+                            media = msg.get(msg.get("type"), {}) or {}
+                            parsed["text"] = media.get("caption", "") or ""
+                            parsed["media"] = {
+                                "id": media.get("id"),
+                                "kind": msg.get("type"),
+                                "mime_type": media.get("mime_type"),
+                                "filename": media.get("filename"),
+                            }
                         else:
                             parsed["text"] = f"[{msg.get('type')} message]"
 
@@ -1126,6 +1137,64 @@ class WhatsAppService:
             parameters=[school_name],
             button_url_variables=[code],
         )
+
+    async def send_school_reply(
+        self,
+        to_phone: str,
+        school_name: str,
+        child_name: str,
+        thread_id: str,
+        language: str = "en_US",
+    ) -> dict | None:
+        """Staff replied to a parent's "Contact the school" thread and the
+        24-hour window has closed (or the school sends replies as a link).
+
+        Template body (school_reply, Utility): "{{1}} has replied to your
+        message about {{2}}. Tap below to read the reply." URL button
+        suffix = thread id → /messages/thread/{id} (login preserves next=).
+        """
+        return await self.send_template_message(
+            to_phone=to_phone,
+            template_name="school_reply",
+            language_code=language,
+            parameters=[school_name, child_name],
+            button_url_variables=[thread_id],
+        )
+
+    MAX_INBOUND_MEDIA_BYTES = 10 * 1024 * 1024
+
+    async def download_media(self, media_id: str) -> "tuple[bytes | None, str | None, int] | None":
+        """Fetch an inbound media file from Meta's Media API.
+
+        Two calls: ``GET /{media_id}`` returns a short-lived URL, then a
+        bearer-authenticated GET on that URL returns the bytes. Anything
+        over 10 MB is refused before the body is read (bytes = None).
+        Returns ``(bytes, declared_mime, size)`` or None on failure.
+        """
+        if not self.is_configured or not media_id:
+            return None
+        headers = {"Authorization": f"Bearer {self.access_token}"}
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                meta = await client.get(f"{self.api_url}/{media_id}", headers=headers)
+                if meta.status_code != 200:
+                    logger.error("WhatsApp media lookup failed: %s", meta.status_code)
+                    return None
+                info = meta.json()
+                size = int(info.get("file_size") or 0)
+                if size and size > self.MAX_INBOUND_MEDIA_BYTES:
+                    return None, info.get("mime_type"), size
+                url = info.get("url")
+                if not url:
+                    return None
+                resp = await client.get(url, headers=headers)
+                if resp.status_code != 200:
+                    logger.error("WhatsApp media download failed: %s", resp.status_code)
+                    return None
+                return resp.content, info.get("mime_type"), len(resp.content)
+        except Exception as e:
+            logger.error("WhatsApp media download error: %s", e)
+            return None
 
     async def send_welcome(
         self,

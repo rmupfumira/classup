@@ -13,7 +13,7 @@
 <div class="flex flex-col h-[calc(100vh-48px-3.5rem)] md:h-[calc(100vh-48px)]">
     <!-- Thread Header -->
     <div class="flex items-center gap-3 px-4 py-3 bg-white border-b border-navy-100 flex-shrink-0">
-        <a href="/messages" class="p-1.5 -ml-1 rounded-lg hover:bg-navy-50 transition-colors text-navy-500">
+        <a href="/messages{{ '?tab=school' if contact and user.role != 'PARENT' }}" class="inline-flex items-center justify-center w-11 h-11 -ml-2 rounded-lg hover:bg-navy-50 transition-colors text-navy-500" aria-label="Back to messages">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
             </svg>
@@ -27,6 +27,17 @@
                 {% if other_user_role %}({{ other_user_role }}){% endif %}
                 {% if class_name %} &middot; {{ class_name }}{% endif %}
             </p>
+            {% if contact %}
+            <div class="flex flex-wrap items-center gap-1.5 mt-1" id="contact-meta">
+                {% if contact.is_urgent and user.role != 'PARENT' %}<span class="cu-chip-rose">Urgent</span>{% endif %}
+                <span class="cu-chip-navy">{{ contact.topic_label }}</span>
+                {% if contact.source == 'WHATSAPP' and user.role != 'PARENT' %}<span class="cu-chip-emerald">WhatsApp</span>{% endif %}
+                {% if contact.reference %}<span class="text-xs text-navy-400">Ref {{ contact.reference }}</span>{% endif %}
+                {% if user.role != 'PARENT' %}
+                <span id="contact-status" class="text-xs {{ 'text-amber-700' if contact.status.state == 'waiting' else 'text-emerald-700' }}">{{ contact.status.label }}</span>
+                {% endif %}
+            </div>
+            {% endif %}
         </div>
     </div>
 
@@ -41,11 +52,19 @@
         {% for msg in messages %}
         <div class="flex {{ 'justify-end' if msg.sender_id == user.id else 'justify-start' }}">
             <div class="max-w-[80%] sm:max-w-[70%]">
-                {% if msg.sender_id != user.id %}
-                <p class="text-xs text-navy-400 mb-1 ml-1">{{ msg.sender.first_name if msg.sender else 'Unknown' }}</p>
+                {% if contact and msg.sender_id in contact.staff_labels %}
+                <p class="text-xs text-navy-400 mb-1 ml-1 {{ 'text-right mr-1' if msg.sender_id == user.id }}">{{ contact.staff_labels[msg.sender_id] }}{% if msg.source == 'WHATSAPP' %} · via WhatsApp{% endif %}</p>
+                {% elif msg.sender_id != user.id %}
+                <p class="text-xs text-navy-400 mb-1 ml-1">{{ (msg.sender.first_name ~ ' ' ~ msg.sender.last_name) if (contact and msg.sender) else (msg.sender.first_name if msg.sender else 'Unknown') }}{% if contact and msg.source == 'WHATSAPP' %} · via WhatsApp{% endif %}</p>
                 {% endif %}
                 <div class="{{ 'bg-navy-600 text-white' if msg.sender_id == user.id else 'bg-white border border-navy-100 text-navy-800' }} px-3.5 py-2.5 rounded-2xl shadow-soft">
                     <p class="text-sm whitespace-pre-wrap break-words">{{ msg.body }}</p>
+                    {% for a in attachments.get(msg.id, []) %}
+                    <button type="button" data-file-id="{{ a.id }}" class="cu-attachment mt-2 inline-flex items-center gap-2 min-h-[44px] rounded-xl px-3 text-xs font-semibold {{ 'bg-white/15 text-white' if msg.sender_id == user.id else 'bg-navy-50 text-navy-700' }}">
+                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="{{ 'M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z' if a.is_image else 'M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z' }}"/></svg>
+                        <span class="truncate max-w-[12rem]">{{ a.name }}</span>
+                    </button>
+                    {% endfor %}
                 </div>
                 <p class="text-[10px] mt-1 {{ 'text-right mr-1' if msg.sender_id == user.id else 'ml-1' }} text-navy-400">
                     {{ msg.created_at.strftime('%b %d, %H:%M') }}
@@ -57,7 +76,19 @@
 
     <!-- Compose Bar -->
     <div class="flex-shrink-0 bg-white border-t border-navy-100 px-3 py-2 pb-safe">
+        {% if not can_reply %}
+        <p class="py-2 text-sm text-navy-500 text-center" role="status">{{ closed_reason }}</p>
+        {% else %}
+        {% if contact %}
+        <p id="reply-file-name" class="text-xs text-navy-500 px-1 pb-1 hidden"></p>
+        {% endif %}
         <form id="reply-form" class="flex items-end gap-2">
+            {% if contact %}
+            <label for="reply-file" class="flex-shrink-0 w-11 h-11 rounded-full bg-navy-50 text-navy-600 flex items-center justify-center cursor-pointer hover:bg-navy-100" aria-label="Add a photo or PDF">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"/></svg>
+            </label>
+            <input id="reply-file" type="file" accept="image/jpeg,image/png,application/pdf" class="sr-only">
+            {% endif %}
             <textarea id="reply-body"
                       rows="1"
                       placeholder="Type a message..."
@@ -70,6 +101,7 @@
                 </svg>
             </button>
         </form>
+        {% endif %}
     </div>
 </div>
 {% endblock %}
@@ -84,6 +116,25 @@
     const replyForm = document.getElementById('reply-form');
     const replyBody = document.getElementById('reply-body');
     const sendBtn = document.getElementById('send-btn');
+    const replyFile = document.getElementById('reply-file');
+    const replyFileName = document.getElementById('reply-file-name');
+
+    if (replyFile) replyFile.addEventListener('change', function() {
+        const f = replyFile.files && replyFile.files[0];
+        replyFileName.textContent = f ? ('Attached: ' + f.name) : '';
+        replyFileName.classList.toggle('hidden', !f);
+    });
+
+    // Attachments open through a short-lived signed URL.
+    document.querySelectorAll('.cu-attachment').forEach(function(btn) {
+        btn.addEventListener('click', async function() {
+            try {
+                const res = await ClassUp.fetch('/api/v1/files/' + btn.dataset.fileId + '/url');
+                const url = res && res.data && (res.data.url || res.data.download_url);
+                if (url) window.open(url, '_blank', 'noopener');
+            } catch (e) { /* toast shown by ClassUp.fetch */ }
+        });
+    });
 
     // Auto-scroll to bottom
     if (chatContainer) {
@@ -141,15 +192,26 @@
 
             sendBtn.disabled = true;
             try {
+                let files = [];
+                if (replyFile && replyFile.files && replyFile.files[0]) {
+                    const fd = new FormData();
+                    fd.append('file', replyFile.files[0]);
+                    const up = await ClassUp.fetch('/api/v1/messages/contact-attachments', {
+                        method: 'POST', body: fd, rawBody: true,
+                    });
+                    if (up && up.data) files = [up.data.id];
+                }
                 const result = await ClassUp.fetch(
                     '/api/v1/messages/thread/' + threadId + '/reply',
-                    { method: 'POST', body: { body: body } }
+                    { method: 'POST', body: { body: body, attachment_file_ids: files } }
                 );
 
                 if (result && result.data) {
                     appendMessage(result.data);
                     replyBody.value = '';
                     autoResize(replyBody);
+                    if (replyFile) { replyFile.value = ''; replyFileName.classList.add('hidden'); }
+                    if (files.length) window.location.reload();
 
                     // Mark as read (fire-and-forget)
                     ClassUp.fetch(

@@ -291,7 +291,7 @@ def _body_preview_from_args(args: tuple, kwargs: dict) -> str:
     for k, v in kwargs.items():
         # Drop noise + secrets — invoice_id / event_id are UUIDs the
         # admin doesn't care to eyeball in the log.
-        if k in {"invoice_id", "event_id", "language", "code", "pdf_media_id"}:
+        if k in {"invoice_id", "event_id", "thread_id", "language", "code", "pdf_media_id"}:
             continue
         if v is None:
             continue

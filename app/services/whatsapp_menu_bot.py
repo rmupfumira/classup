@@ -15,6 +15,7 @@ Menu-ID vocabulary:
     menu:reports         Main menu → parent picked "Latest report"
     menu:teacher         Main menu → parent picked "Teacher contact"
     menu:announcements   Main menu → parent picked "Announcements"
+    menu:contact         Main menu → "Contact the school" (whatsapp_contact_flow)
     menu:help            Main menu → parent picked "Help"
     menu:main            Special: send the main menu again (e.g. from Back)
 
@@ -208,12 +209,24 @@ async def _main_menu(db: AsyncSession, user: User) -> MenuResponse:
             {
                 "title": "School",
                 "rows": [
+                    *([{"id": "menu:contact", "title": "✉️ Contact the school",
+                         "description": "Message the head & class teacher"}]
+                      if await _contact_available(db, user) else []),
                     {"id": "menu:announcements", "title": "Announcements", "description": "Recent school news"},
                     {"id": "menu:help",          "title": "Help",          "description": "What this bot can do"},
                 ],
             },
         ],
     )
+
+
+async def _contact_available(db: AsyncSession, user: User) -> bool:
+    """Show "Contact the school" to parents of schools that have it on."""
+    if user.role != "PARENT" or not user.tenant_id:
+        return False
+    from app.models import Tenant
+    from app.services.contact_service import whatsapp_contact_enabled
+    return whatsapp_contact_enabled(await db.get(Tenant, user.tenant_id))
 
 
 def _help() -> MenuResponse:
@@ -226,7 +239,8 @@ def _help() -> MenuResponse:
             "• Show recent *attendance*\n"
             "• Link you to the latest *report*\n"
             "• Show your child's *teacher* contact\n"
-            "• List recent *school announcements*\n\n"
+            "• List recent *school announcements*\n"
+            "• *Contact the school* — message the office and class teacher\n\n"
             "Send *menu* (or any message) to see the options.\n"
             f"For anything else, log in at {base_url}\n\n"
             "Reply *STOP* to stop these messages, *START* to resume."

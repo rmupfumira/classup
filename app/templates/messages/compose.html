@@ -3,11 +3,11 @@
 {% block title %}New Message - {{ app_name }}{% endblock %}
 
 {% block content %}
-<div class="max-w-3xl mx-auto space-y-6">
+<div class="max-w-3xl mx-auto space-y-6 pb-24 md:pb-0">
     {# ------ Hero banner ------ #}
     <section class="cu-hero">
         <div class="relative flex items-center gap-4">
-            <a href="/messages" class="inline-flex items-center justify-center w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0">
+            <a href="/messages" class="inline-flex items-center justify-center w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0" aria-label="Back to messages">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
                 </svg>
@@ -20,13 +20,13 @@
     </section>
 
     <!-- Compose Form -->
-    <div class="cu-card p-6">
-        <form id="compose-form" class="space-y-4">
+    <div class="cu-card p-4 sm:p-6">
+        <form id="compose-form" class="space-y-4" novalidate>
             <!-- Student / child selector — label depends on role -->
             <div>
                 <label for="student-select" class="block text-sm font-medium text-navy-800 mb-1">{{ compose_copy.student_label }}</label>
                 <select id="student-select" name="student_id" required
-                        class="w-full px-3 py-2.5 border border-navy-200 rounded-lg text-sm focus:ring-primary-500 focus:border-primary-500">
+                        class="w-full min-h-[44px] px-3 py-2.5 border border-navy-200 rounded-lg text-sm focus:ring-primary-500 focus:border-primary-500">
                     <option value="">{{ compose_copy.student_placeholder }}</option>
                     {% for item in compose_data %}
                     <option value="{{ item.student_id }}"
@@ -34,22 +34,43 @@
                         {{ item.student_name }}{% if item.class_name %} ({{ item.class_name }}){% endif %}
                     </option>
                     {% endfor %}
+                    {% if contact_ctx and compose_data|length > 1 %}
+                    <option value="family" data-school-only hidden disabled>Whole family</option>
+                    {% endif %}
                 </select>
             </div>
 
-            <!-- Recipient selector — label + empty-state text swap by role.
-                 Teachers message parents; parents message teachers. -->
-            <div>
+            {% if contact_ctx %}
+            {# P-DASH-06: who the parent writes to. The class-teacher option
+               only shows when the child has one; the office always shows. #}
+            <fieldset id="to-group" class="hidden">
+                <legend class="block text-sm font-medium text-navy-800 mb-1">To</legend>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Who to message">
+                    <button type="button" id="to-teacher" data-to="teacher" role="radio" aria-checked="false"
+                            class="cu-to-option min-h-[44px] w-full rounded-xl border border-navy-200 bg-white px-3 py-2 text-left text-sm font-semibold text-navy-800 hover:border-primary-400">
+                        <span id="to-teacher-label">Class teacher</span>
+                    </button>
+                    <button type="button" id="to-school" data-to="school" role="radio" aria-checked="false"
+                            class="cu-to-option min-h-[44px] w-full rounded-xl border border-navy-200 bg-white px-3 py-2 text-left text-sm font-semibold text-navy-800 hover:border-primary-400">
+                        School office
+                    </button>
+                </div>
+                <p id="no-teacher-note" class="mt-2 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3 hidden" role="status"></p>
+            </fieldset>
+            {% endif %}
+
+            <!-- Recipient selector (to a teacher) — label + empty-state text swap by role. -->
+            <div id="recipient-block">
                 <label for="recipient-select" class="block text-sm font-medium text-navy-800 mb-1">{{ compose_copy.recipient_label }}</label>
                 <select id="recipient-select" name="recipient_id" required
                         data-empty-option="{{ compose_copy.empty_recipient_option }}"
                         data-placeholder="{{ compose_copy.recipient_placeholder }}"
-                        class="w-full px-3 py-2.5 border border-navy-200 rounded-lg text-sm focus:ring-primary-500 focus:border-primary-500"
+                        class="w-full min-h-[44px] px-3 py-2.5 border border-navy-200 rounded-lg text-sm focus:ring-primary-500 focus:border-primary-500"
                         disabled>
                     <option value="">{{ compose_copy.student_placeholder }}</option>
                 </select>
-                {% if school_contact %}
-                {# Parents (N-02): no teacher → the office's phone / email inline. #}
+                {% if school_contact and not contact_ctx %}
+                {# Parents (N-02): no teacher and the school office inbox is off → phone / email inline. #}
                 <div id="recipient-empty-hint" class="mt-2 hidden rounded-xl bg-amber-50 border border-amber-200 p-3" role="status">
                     <p class="text-sm text-amber-800">{{ compose_copy.empty_hint }}</p>
                     <div class="mt-2 flex flex-wrap gap-2">
@@ -80,27 +101,57 @@
                 {% endif %}
             </div>
 
+            {% if contact_ctx %}
+            <!-- Topic chips (school office only) -->
+            <fieldset id="topic-block" class="hidden">
+                <legend class="block text-sm font-medium text-navy-800 mb-1">Topic</legend>
+                <div class="flex flex-wrap gap-2" role="radiogroup" aria-label="Topic">
+                    {% for t in contact_ctx.topics %}
+                    <button type="button" class="cu-topic-chip min-h-[44px] rounded-full border border-navy-200 bg-white px-4 text-sm font-medium text-navy-700 hover:border-primary-400"
+                            role="radio" aria-checked="false" data-topic="{{ t.code }}" data-to-teacher="{{ 'true' if t.to_class_teacher else 'false' }}">{{ t.label }}</button>
+                    {% endfor %}
+                </div>
+                <p id="topic-route" class="mt-2 text-xs text-navy-500" aria-live="polite"></p>
+            </fieldset>
+            {% endif %}
+
             <!-- Subject -->
             <div>
-                <label for="message-subject" class="block text-sm font-medium text-navy-800 mb-1">Subject</label>
-                <input id="message-subject" name="subject" type="text" required maxlength="255"
+                <label for="message-subject" class="block text-sm font-medium text-navy-800 mb-1">Subject <span id="subject-optional" class="hidden text-navy-400 font-normal">(optional)</span></label>
+                <input id="message-subject" name="subject" type="text" maxlength="200"
                        placeholder="e.g. Absence note, Homework question..."
-                       class="w-full px-3 py-2.5 border border-navy-200 rounded-lg text-sm focus:ring-primary-500 focus:border-primary-500">
+                       class="w-full min-h-[44px] px-3 py-2.5 border border-navy-200 rounded-lg text-sm focus:ring-primary-500 focus:border-primary-500">
             </div>
 
             <!-- Message Body -->
             <div>
                 <label for="message-body" class="block text-sm font-medium text-navy-800 mb-1">Message</label>
-                <textarea id="message-body" name="body" rows="4" required
+                <textarea id="message-body" name="body" rows="5" required
+                          {% if contact_ctx %}maxlength="{{ contact_ctx.max_chars }}"{% endif %}
                           placeholder="Write your message..."
                           class="w-full px-3 py-2.5 border border-navy-200 rounded-lg text-sm focus:ring-primary-500 focus:border-primary-500 resize-none"></textarea>
+                {% if contact_ctx %}
+                <p id="body-count" class="mt-1 text-xs text-navy-400 hidden" aria-live="polite"></p>
+                {% endif %}
             </div>
 
-            <!-- Submit -->
-            <div class="flex justify-end gap-3">
-                <a href="/messages" class="cu-btn-soft">Cancel</a>
-                <button type="submit" id="send-btn" class="cu-btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
-                        {% if school_contact %}data-disable-when-no-recipient{% endif %}>Send message</button>
+            {% if contact_ctx %}
+            <!-- One photo or PDF (school office only) -->
+            <div id="attach-block" class="hidden">
+                <label for="contact-file" class="cu-btn-soft min-h-[44px] !text-sm cursor-pointer">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"/></svg>
+                    Add a photo or PDF
+                </label>
+                <input id="contact-file" type="file" accept="image/jpeg,image/png,application/pdf" class="sr-only">
+                <span id="contact-file-name" class="ml-2 text-xs text-navy-500"></span>
+            </div>
+            {% endif %}
+
+            <!-- Submit: sticky above the mobile bottom nav -->
+            <div class="sticky bottom-16 md:bottom-0 md:static z-10 -mx-4 sm:mx-0 px-4 sm:px-0 py-3 sm:py-0 bg-white/95 sm:bg-transparent border-t border-navy-100 sm:border-0 flex justify-end gap-3">
+                <a href="/messages" class="cu-btn-soft min-h-[44px]">Cancel</a>
+                <button type="submit" id="send-btn" class="cu-btn-primary min-h-[44px] disabled:opacity-50 disabled:cursor-not-allowed"
+                        {% if school_contact and not contact_ctx %}data-disable-when-no-recipient{% endif %}>Send message</button>
             </div>
         </form>
     </div>
@@ -111,6 +162,7 @@
 <script>
 (function() {
     const recipientData = {{ compose_data_json | safe }};
+    const contactCtx = {{ contact_ctx_json | safe }};
     const studentSelect = document.getElementById('student-select');
     const recipientSelect = document.getElementById('recipient-select');
     const composeForm = document.getElementById('compose-form');
@@ -118,39 +170,136 @@
 
     if (!studentSelect || !recipientSelect) return;
 
-    // Build lookup: student_id -> recipients[]
+    // Build lookup: student_id -> recipients[] / first name
     const recipientMap = {};
+    const nameMap = {};
     for (const item of recipientData) {
         recipientMap[item.student_id] = item.recipients || [];
+        nameMap[item.student_id] = (item.student_name || '').split(' ')[0];
     }
 
-    // Update recipients when student changes
     const emptyHint = document.getElementById('recipient-empty-hint');
-    // Parents: nobody to send to → Send is disabled (N-02).
     const gateSend = sendBtn && sendBtn.hasAttribute('data-disable-when-no-recipient');
-    studentSelect.addEventListener('change', function() {
+
+    // ----- Contact the school (parents) -----
+    const toGroup = document.getElementById('to-group');
+    const toTeacher = document.getElementById('to-teacher');
+    const toSchool = document.getElementById('to-school');
+    const toTeacherLabel = document.getElementById('to-teacher-label');
+    const noTeacherNote = document.getElementById('no-teacher-note');
+    const recipientBlock = document.getElementById('recipient-block');
+    const topicBlock = document.getElementById('topic-block');
+    const topicRoute = document.getElementById('topic-route');
+    const subjectOptional = document.getElementById('subject-optional');
+    const attachBlock = document.getElementById('attach-block');
+    const fileInput = document.getElementById('contact-file');
+    const fileName = document.getElementById('contact-file-name');
+    const bodyEl = document.getElementById('message-body');
+    const bodyCount = document.getElementById('body-count');
+    const familyOpt = studentSelect.querySelector('option[value="family"]');
+    let mode = 'teacher';
+    let topic = null;
+
+    function pressed(el, on) {
+        if (!el) return;
+        el.setAttribute('aria-checked', on ? 'true' : 'false');
+        el.classList.toggle('border-primary-500', on);
+        el.classList.toggle('bg-primary-50', on);
+        el.classList.toggle('ring-2', on);
+        el.classList.toggle('ring-primary-200', on);
+    }
+
+    function routeText() {
+        if (!topicRoute) return;
+        const sid = studentSelect.value;
+        const first = sid === 'family' ? 'your family' : (nameMap[sid] || 'your child');
+        const chip = topic ? document.querySelector('.cu-topic-chip[data-topic="' + topic + '"]') : null;
+        if (!chip) { topicRoute.textContent = ''; return; }
+        const toTeacher = chip.dataset.toTeacher === 'true' && sid !== 'family' && (recipientMap[sid] || []).length > 0;
+        topicRoute.textContent = toTeacher
+            ? 'Goes to the school office and ' + first + "'s class teacher."
+            : 'Goes to the school office.';
+    }
+
+    function setMode(next) {
+        mode = next;
+        pressed(toTeacher, mode === 'teacher');
+        pressed(toSchool, mode === 'school');
+        const school = mode === 'school';
+        if (recipientBlock) recipientBlock.classList.toggle('hidden', school);
+        if (topicBlock) topicBlock.classList.toggle('hidden', !school);
+        if (attachBlock) attachBlock.classList.toggle('hidden', !school);
+        if (subjectOptional) subjectOptional.classList.toggle('hidden', !school);
+        if (bodyCount) bodyCount.classList.toggle('hidden', !school);
+        if (familyOpt) { familyOpt.hidden = !school; familyOpt.disabled = !school; }
+        if (!school && studentSelect.value === 'family') { studentSelect.value = ''; onStudentChange(); }
+        routeText();
+    }
+
+    function updateToGroup() {
+        if (!contactCtx || !toGroup) return;
+        const sid = studentSelect.value;
+        if (!sid) { toGroup.classList.add('hidden'); return; }
+        toGroup.classList.remove('hidden');
+        const teachers = sid === 'family' ? [] : (recipientMap[sid] || []);
+        const first = nameMap[sid] || 'your child';
+        if (teachers.length && sid !== 'family') {
+            toTeacher.classList.remove('hidden');
+            toTeacherLabel.textContent = first + "'s class teacher (" + teachers[0].name + ')';
+            noTeacherNote.classList.add('hidden');
+            setMode(contactCtx.default_to === 'school' ? 'school' : 'teacher');
+        } else {
+            toTeacher.classList.add('hidden');
+            if (sid !== 'family') {
+                noTeacherNote.textContent = first + "'s class has no class teacher yet, so the school office will reply.";
+                noTeacherNote.classList.remove('hidden');
+            } else {
+                noTeacherNote.classList.add('hidden');
+            }
+            setMode('school');
+        }
+    }
+
+    if (toTeacher) toTeacher.addEventListener('click', function() { contactCtx.default_to = 'teacher'; setMode('teacher'); });
+    if (toSchool) toSchool.addEventListener('click', function() { contactCtx.default_to = 'school'; setMode('school'); });
+    document.querySelectorAll('.cu-topic-chip').forEach(function(chip) {
+        chip.addEventListener('click', function() {
+            topic = chip.dataset.topic;
+            document.querySelectorAll('.cu-topic-chip').forEach(function(c) { pressed(c, c === chip); });
+            routeText();
+        });
+    });
+    if (fileInput) fileInput.addEventListener('change', function() {
+        fileName.textContent = fileInput.files && fileInput.files[0] ? fileInput.files[0].name : '';
+    });
+    if (bodyEl && bodyCount && contactCtx) bodyEl.addEventListener('input', function() {
+        bodyCount.textContent = bodyEl.value.length + ' / ' + contactCtx.max_chars;
+    });
+
+    // Update recipients when student changes
+    function onStudentChange() {
         const sid = studentSelect.value;
         recipientSelect.innerHTML = '';
         if (emptyHint) emptyHint.classList.add('hidden');
         if (gateSend) sendBtn.disabled = false;
 
-        if (!sid) {
+        if (!sid || sid === 'family') {
             recipientSelect.innerHTML = '<option value="">Select a student first...</option>';
             recipientSelect.disabled = true;
+            updateToGroup();
             return;
         }
 
         const recipients = recipientMap[sid] || [];
-        // Empty-state and placeholder text come from server-rendered
-        // data-attributes so wording matches the current viewer's role.
         const emptyOption = recipientSelect.dataset.emptyOption || 'No recipients yet';
         const placeholder = recipientSelect.dataset.placeholder || 'Select recipient...';
 
         if (recipients.length === 0) {
             recipientSelect.innerHTML = '<option value="">' + emptyOption + '</option>';
             recipientSelect.disabled = true;
-            if (emptyHint) emptyHint.classList.remove('hidden');
+            if (emptyHint && !contactCtx) emptyHint.classList.remove('hidden');
             if (gateSend) sendBtn.disabled = true;
+            updateToGroup();
             return;
         }
 
@@ -159,63 +308,85 @@
         for (const r of recipients) {
             const opt = document.createElement('option');
             opt.value = r.id;
-            // Drop the "(role)" suffix — the recipient label already
-            // says what role the dropdown contains, so "Thandi Teacher
-            // (teacher)" is just noise. Admins viewing both parent +
-            // teacher mixes still see role when it isn't redundant.
-            // Parents see the teacher's role too ("… · Form 3B class teacher").
             opt.textContent = r.label || r.name;
             recipientSelect.appendChild(opt);
         }
-
-        // Auto-select if only one recipient
         if (recipients.length === 1) {
             recipientSelect.value = recipients[0].id;
         }
-    });
+        updateToGroup();
+    }
+    studentSelect.addEventListener('change', onStudentChange);
 
-    // Trigger change if pre-selected
     if (studentSelect.value) {
-        studentSelect.dispatchEvent(new Event('change'));
+        onStudentChange();
     }
 
-    // Handle form submission
+    async function uploadAttachment() {
+        if (!fileInput || !fileInput.files || !fileInput.files[0]) return [];
+        const fd = new FormData();
+        fd.append('file', fileInput.files[0]);
+        const res = await ClassUp.fetch('/api/v1/messages/contact-attachments', {
+            method: 'POST', body: fd, rawBody: true,
+        });
+        return res && res.data ? [res.data.id] : [];
+    }
+
     if (composeForm) {
         composeForm.addEventListener('submit', async function(e) {
             e.preventDefault();
 
             const studentId = studentSelect.value;
-            const recipientId = recipientSelect.value;
             const subject = document.getElementById('message-subject').value.trim();
-            const body = document.getElementById('message-body').value.trim();
+            const body = bodyEl.value.trim();
+            const label = sendBtn.textContent;
 
-            if (!studentId || !recipientId || !subject || !body) {
-                ClassUp.toast('Please fill in all fields', 'warning');
-                return;
+            if (mode === 'school') {
+                if (!studentId || !topic || !body) {
+                    ClassUp.toast('Please choose your child, a topic and write a message', 'warning');
+                    return;
+                }
+            } else {
+                const recipientId = recipientSelect.value;
+                if (!studentId || !recipientId || !subject || !body) {
+                    ClassUp.toast('Please fill in all fields', 'warning');
+                    return;
+                }
             }
 
             sendBtn.disabled = true;
             sendBtn.textContent = 'Sending...';
 
             try {
-                const result = await ClassUp.fetch('/api/v1/messages', {
-                    method: 'POST',
-                    body: {
+                let payload;
+                if (mode === 'school') {
+                    const files = await uploadAttachment();
+                    payload = {
+                        to: 'school',
+                        student_id: studentId === 'family' ? null : studentId,
+                        family: studentId === 'family',
+                        topic: topic,
+                        subject: subject || null,
+                        body: body,
+                        attachment_file_ids: files,
+                    };
+                } else {
+                    payload = {
                         student_id: studentId,
-                        recipient_id: recipientId,
+                        recipient_id: recipientSelect.value,
                         subject: subject,
                         body: body,
-                    }
-                });
+                    };
+                }
+                const result = await ClassUp.fetch('/api/v1/messages', { method: 'POST', body: payload });
 
                 if (result && result.data) {
-                    ClassUp.toast('Message sent', 'success');
-                    // Redirect to the new thread using the message ID as thread_id
+                    ClassUp.toast(result.message || 'Message sent', 'success');
                     window.location.href = '/messages/thread/' + result.data.id;
                 }
             } catch (error) {
                 sendBtn.disabled = false;
-                sendBtn.textContent = 'Send Message';
+                sendBtn.textContent = label;
             }
         });
     }

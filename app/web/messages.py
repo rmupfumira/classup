@@ -40,9 +40,15 @@ async def _get_current_user(db: AsyncSession):
 async def messages_inbox(
     request: Request,
     page: int = Query(1, ge=1),
+    tab: str = Query("all", pattern="^(all|school)$"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Render the messages inbox page."""
+    """Render the messages inbox page.
+
+    Staff get a second tab, "School contact": parents' messages to the
+    school. The office team and admins see every one (urgent first);
+    a class teacher sees the ones routed to them.
+    """
     user_id = get_current_user_id_or_none()
     if not user_id:
         return login_redirect(request)
@@ -55,7 +61,23 @@ async def messages_inbox(
     permissions = PermissionChecker(role)
 
     service = get_message_service()
-    conversations, total = await service.get_conversations(db, page=page, page_size=20)
+    contact_rows: list = []
+    contact_scope = None
+    is_staff = role in ("SCHOOL_ADMIN", "SUPER_ADMIN", "TEACHER")
+    if tab == "school" and is_staff:
+        from app.models import Tenant
+        from app.services import contact_service
+        from app.utils.tenant_context import get_tenant_id
+
+        tenant = await db.get(Tenant, get_tenant_id())
+        contact_scope = "all" if await contact_service.can_see_all_threads(db, tenant, user) else "mine"
+        contact_rows, total = await contact_service.list_threads(
+            db, tenant=tenant, viewer=user, scope=contact_scope, page=page, page_size=20,
+        )
+        conversations = []
+    else:
+        tab = "all"
+        conversations, total = await service.get_conversations(db, page=page, page_size=20)
 
     total_pages = (total + 20 - 1) // 20 if total > 0 else 0
 
@@ -69,6 +91,10 @@ async def messages_inbox(
         "user": user,
         "current_language": get_current_language(),
         "conversations": conversations,
+        "contact_rows": contact_rows,
+        "contact_scope": contact_scope,
+        "tab": tab,
+        "is_staff": is_staff,
         "total": total,
         "page": page,
         "total_pages": total_pages,
@@ -153,6 +179,45 @@ async def messages_thread(
 
     thread_subject = root_msg.subject
 
+    # Contact the school: staff labels for the parent, status for staff,
+    # and attachments (photos / PDFs) on any message in the thread.
+    contact = None
+    can_reply = True
+    closed_reason = None
+    from app.models.message import MessageAttachment, MessageType
+    if root_msg.message_type == MessageType.SCHOOL_CONTACT.value:
+        from app.services import contact_service
+
+        contact = await contact_service.thread_meta(db, root_msg, messages_list)
+        if root_msg.sender_id == user.id:
+            other_user_name = "School office"
+            other_user_role = ""
+            try:
+                await contact_service.child_for_parent(db, user, root_msg.student_id)
+            except Exception:
+                can_reply = False
+                closed_reason = (
+                    "This conversation is closed because your child is no longer at the school."
+                )
+        if contact["is_family"]:
+            student_name = "Family"
+            class_name = None
+    attachments: dict = {}
+    if messages_list:
+        att_rows = (await db.execute(
+            select(MessageAttachment)
+            .where(MessageAttachment.message_id.in_([m.id for m in messages_list]))
+            .order_by(MessageAttachment.display_order)
+        )).scalars().all()
+        for a in att_rows:
+            f = a.file_entity
+            if f is None or f.deleted_at is not None:
+                continue
+            attachments.setdefault(a.message_id, []).append({
+                "id": str(f.id), "name": f.original_name,
+                "is_image": f.content_type.startswith("image/"),
+            })
+
     # Teacher class context for nav
     class_ctx = {}
     if role == "TEACHER":
@@ -170,6 +235,10 @@ async def messages_thread(
         "class_name": class_name,
         "thread_subject": thread_subject,
         "permissions": permissions,
+        "contact": contact,
+        "attachments": attachments,
+        "can_reply": can_reply,
+        "closed_reason": closed_reason,
     }
     context.update(class_ctx)
 
@@ -180,6 +249,7 @@ async def messages_thread(
 async def messages_compose(
     request: Request,
     student_id: uuid.UUID | None = None,
+    to: str | None = Query(None, pattern="^(teacher|school)$"),
     db: AsyncSession = Depends(get_db),
 ):
     """Render the compose message page."""
@@ -225,6 +295,7 @@ async def messages_compose(
     # a parent — using the wrong one is confusing and misdirects
     # the admin link.
     school_contact = None
+    contact_ctx = None
     if role == "PARENT":
         compose_copy = {
             "student_label": "About your child",
@@ -246,6 +317,17 @@ async def messages_compose(
         tenant = await db.get(Tenant, get_tenant_id())
         if tenant is not None:
             school_contact = {"name": tenant.name, "phone": tenant.phone, "email": tenant.email}
+        from app.services import contact_service
+        if contact_service.contact_enabled(tenant):
+            contact_ctx = {
+                "topics": [
+                    {"code": c, "label": contact_service.TOPICS[c].label,
+                     "to_class_teacher": contact_service.TOPICS[c].to_class_teacher}
+                    for c in contact_service.TOPIC_ORDER
+                ],
+                "default_to": to or "",
+                "max_chars": contact_service.MAX_BODY_CHARS,
+            }
     elif role == "TEACHER":
         compose_copy = {
             "student_label": "About Student",
@@ -285,6 +367,8 @@ async def messages_compose(
         "permissions": permissions,
         "compose_copy": compose_copy,
         "school_contact": school_contact,
+        "contact_ctx": contact_ctx,
+        "contact_ctx_json": json.dumps(contact_ctx) if contact_ctx else "null",
     }
     context.update(class_ctx)
 

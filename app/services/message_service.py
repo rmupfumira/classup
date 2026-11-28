@@ -32,9 +32,12 @@ class MessageService:
         role = get_current_user_role()
 
         student_id = data["student_id"]
-        recipient_id = data["recipient_id"]
+        recipient_id = data.get("recipient_id")
         body = data["body"]
         subject = data.get("subject")
+        if not student_id or not recipient_id or not (subject or "").strip():
+            from app.exceptions import ValidationException
+            raise ValidationException("Choose a child, a recipient and a subject.")
 
         await self._validate_can_message(db, sender_id, role, student_id, recipient_id)
 
@@ -73,11 +76,34 @@ class MessageService:
 
         return message
 
+    async def send_school_contact(self, db: AsyncSession, data: dict):
+        """Parent -> school office (+ class teacher by topic). Recipients are
+        resolved on the server; any client ``recipient_id`` is ignored."""
+        from app.exceptions import ForbiddenException
+        from app.services import contact_service
+
+        if get_current_user_role() != "PARENT":
+            raise ForbiddenException("Only parents can message the school office this way.")
+        parent = await db.get(User, get_current_user_id())
+        if parent is None or parent.tenant_id != get_tenant_id():
+            raise ForbiddenException()
+        return await contact_service.start_thread(
+            db,
+            parent=parent,
+            student_id=data.get("student_id"),
+            topic=data.get("topic") or "",
+            body=data.get("body") or "",
+            subject=data.get("subject"),
+            family=bool(data.get("family")),
+            file_entity_ids=data.get("attachment_file_ids") or [],
+        )
+
     async def reply_to_thread(
         self,
         db: AsyncSession,
         thread_id: uuid.UUID,
         body: str,
+        attachment_file_ids: list[uuid.UUID] | None = None,
     ) -> Message:
         """Reply to an existing thread (identified by root message ID)."""
         tenant_id = get_tenant_id()
@@ -98,6 +124,25 @@ class MessageService:
         root = root_msg.scalar_one_or_none()
         if not root:
             raise ValueError("Thread not found")
+        if root.message_type == MessageType.SCHOOL_CONTACT.value:
+            from app.services import contact_service
+
+            me = await db.get(User, sender_id)
+            if me is None or me.tenant_id != tenant_id:
+                from app.exceptions import NotFoundException
+                raise NotFoundException("Thread")
+            if role == "PARENT":
+                return await contact_service.parent_follow_up(
+                    db, parent=me, root=root, body=body,
+                    file_entity_ids=attachment_file_ids or [],
+                )
+            return await contact_service.staff_reply(
+                db, staff=me, root=root, body=body,
+                file_entity_ids=attachment_file_ids or [],
+            )
+        if attachment_file_ids:
+            from app.exceptions import ValidationException
+            raise ValidationException("Attachments can only be added to school conversations.")
         if role not in ("SUPER_ADMIN", "SCHOOL_ADMIN") and not await self._is_thread_participant(
             db, thread_id, sender_id,
         ):
@@ -216,7 +261,11 @@ class MessageService:
                 continue
             if root.student_id:
                 student_ids_set.add(root.student_id)
-            if root.sender_id == user_id:
+            if root.message_type == MessageType.SCHOOL_CONTACT.value and root.sender_id == user_id:
+                # The parent's own school thread: the other side is "the
+                # school", never one named staff member.
+                other_user_map[tid] = None
+            elif root.sender_id == user_id:
                 other_user_map[tid] = root.recipients[0].user_id if root.recipients else None
             else:
                 other_user_map[tid] = root.sender_id
@@ -290,10 +339,28 @@ class MessageService:
 
             student = students_map.get(s_id)
             other_user = users_map.get(o_id) if o_id else None
-            if not student or not other_user:
+            is_contact = root.message_type == MessageType.SCHOOL_CONTACT.value
+            if not student or (not other_user and not (is_contact and root.sender_id == user_id)):
                 continue
 
             last_msg = last_msg_map.get(tid)
+            contact = None
+            if is_contact:
+                from app.services import contact_service as _cs
+                last_name = ""
+                if last_msg is not None and last_msg.sender is not None:
+                    last_name = f"{last_msg.sender.first_name} {last_msg.sender.last_name}"
+                contact = {
+                    "reference": root.reference,
+                    "topic_label": _cs.topic_label(root.topic),
+                    "is_urgent": root.is_urgent,
+                    "is_family": _cs.is_family_thread(root),
+                    "source": root.source,
+                    "status": _cs.thread_status(
+                        root.sender_id, last_msg.sender_id if last_msg else None,
+                        last_name, row.last_message_at,
+                    ),
+                }
 
             class_name = None
             if student.school_class:
@@ -306,8 +373,13 @@ class MessageService:
                 "student_photo_path": student.photo_path if hasattr(student, "photo_path") else None,
                 "class_name": class_name,
                 "other_user_id": o_id,
-                "other_user_name": f"{other_user.first_name} {other_user.last_name}",
-                "other_user_role": other_user.role,
+                "other_user_name": (
+                    f"{other_user.first_name} {other_user.last_name}" if other_user
+                    else "School office"
+                ),
+                "other_user_role": other_user.role if other_user else None,
+                "is_contact": is_contact,
+                "contact": contact,
                 "subject": root.subject,
                 "last_message_body": last_msg.body[:100] if last_msg else "",
                 "last_message_at": row.last_message_at,
@@ -672,7 +744,19 @@ class MessageService:
             raise NotFoundException("Thread")
         if get_current_user_role() not in ("SUPER_ADMIN", "SCHOOL_ADMIN"):
             if not await self._is_thread_participant(db, thread_id, get_current_user_id()):
-                raise NotFoundException("Thread")
+                allowed = False
+                if (
+                    root.message_type == MessageType.SCHOOL_CONTACT.value
+                    and get_current_user_role() == "TEACHER"
+                ):
+                    from app.models.tenant import Tenant
+                    from app.services import contact_service
+                    tenant = await db.get(Tenant, root.tenant_id)
+                    me = await db.get(User, get_current_user_id())
+                    allowed = bool(tenant and me and await contact_service.staff_can_access(
+                        db, tenant, me, root))
+                if not allowed:
+                    raise NotFoundException("Thread")
         return root
 
     async def _get_student(

@@ -1,0 +1,137 @@
+{% extends "base.html" %}
+
+{% block title %}Messaging Settings - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <section class="cu-hero">
+        <div>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Configuration</span>
+            <h1 class="cu-page-title leading-tight text-white">Settings</h1>
+            <p class="mt-2 text-sm text-white/80">Who answers parents' messages to the school, and what parents are told.</p>
+        </div>
+    </section>
+
+    <div class="border-b border-navy-100">
+        <nav class="-mb-px flex space-x-6 overflow-x-auto">
+            {% set inactive = 'border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold' %}
+            <a href="/settings/general" class="{{ inactive }}">General</a>
+            <a href="/settings/features" class="{{ inactive }}">Features</a>
+            <a href="/settings/grade-levels" class="{{ inactive }}">Grade Levels</a>
+            <a href="/settings/terminology" class="{{ inactive }}">Terminology</a>
+            <a href="/settings/billing" class="{{ inactive }}">Billing</a>
+            <a href="/settings/year-end" class="{{ inactive }}">Year End</a>
+            <a href="/settings/messaging" class="border-gold-500 text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold" aria-current="page">Messaging</a>
+            <a href="/settings/webhooks" class="{{ inactive }}">Webhooks</a>
+        </nav>
+    </div>
+
+    {% macro toggle(id, checked, title, hint) %}
+    <label for="{{ id }}" class="flex items-start gap-3 rounded-xl border border-navy-100 p-3 min-h-[44px] cursor-pointer has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+        <input type="checkbox" id="{{ id }}" name="{{ id }}" class="mt-1 h-5 w-5" {% if checked %}checked{% endif %}>
+        <span>
+            <span class="block text-sm font-semibold text-navy-900">{{ title }}</span>
+            <span class="block text-sm text-navy-600">{{ hint }}</span>
+        </span>
+    </label>
+    {% endmacro %}
+
+    <form id="messaging-settings" class="space-y-6">
+        <div class="cu-card p-4 sm:p-6 space-y-3">
+            <h3 class="text-lg font-medium text-navy-900">Contact the school</h3>
+            <p class="text-sm text-navy-500">Parents can message the school from ClassUp and from WhatsApp. Fees and Transport go to the office team only; every other topic also goes to the child's class teacher. Class teachers only see messages about children in their own classes.</p>
+            {{ toggle('enabled', cfg.enabled, 'Parents can message the school', 'Shows "School office" on the parent compose page and the dashboard.') }}
+            {{ toggle('whatsapp_enabled', cfg.whatsapp_enabled, 'Also on WhatsApp', 'Adds "Contact the school" to the WhatsApp menu (when WhatsApp is on for your school).') }}
+        </div>
+
+        <div class="cu-card p-4 sm:p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-1">Office team</h3>
+            <p class="text-sm text-navy-500 mb-4">Who answers parent messages to the office. Leave everyone unticked to use all school admins.</p>
+            <fieldset class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <legend class="sr-only">Office team</legend>
+                {% for s in staff %}
+                <label class="flex items-center gap-3 rounded-xl border border-navy-100 p-3 min-h-[44px] cursor-pointer has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+                    <input type="checkbox" name="office_member" value="{{ s.id }}" class="h-5 w-5" {% if s.id|string in cfg.office_inbox_user_ids %}checked{% endif %}>
+                    <span class="text-sm text-navy-900">{{ s.first_name }} {{ s.last_name }} <span class="text-navy-500">· {{ 'Admin' if s.role == 'SCHOOL_ADMIN' else 'Teacher' }}</span></span>
+                </label>
+                {% endfor %}
+            </fieldset>
+        </div>
+
+        <div class="cu-card p-4 sm:p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-1">Office hours</h3>
+            <p class="text-sm text-navy-500 mb-4">Outside these hours parents are told the school is closed and you will reply on the next school day. Messages are still delivered.</p>
+            <fieldset class="flex flex-wrap gap-2 mb-4">
+                <legend class="sr-only">Open days</legend>
+                {% for d in ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] %}
+                <label class="inline-flex items-center gap-2 rounded-full border border-navy-100 px-4 min-h-[44px] cursor-pointer has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+                    <input type="checkbox" name="office_day" value="{{ loop.index0 }}" class="h-5 w-5" {% if loop.index0 in cfg.office_days %}checked{% endif %}>
+                    <span class="text-sm text-navy-900">{{ d }}</span>
+                </label>
+                {% endfor %}
+            </fieldset>
+            <div class="grid grid-cols-2 gap-3 sm:max-w-sm">
+                <div>
+                    <label for="office_start" class="block text-sm font-medium text-navy-700 mb-1">Opens</label>
+                    <input type="time" id="office_start" value="{{ cfg.office_start }}" class="cu-input min-h-[44px]">
+                </div>
+                <div>
+                    <label for="office_end" class="block text-sm font-medium text-navy-700 mb-1">Closes</label>
+                    <input type="time" id="office_end" value="{{ cfg.office_end }}" class="cu-input min-h-[44px]">
+                </div>
+            </div>
+        </div>
+
+        <div class="cu-card p-4 sm:p-6 space-y-4">
+            <h3 class="text-lg font-medium text-navy-900">What parents are told</h3>
+            <div>
+                <label for="reply_expectation_text" class="block text-sm font-medium text-navy-700 mb-1">Reply expectation</label>
+                <input type="text" id="reply_expectation_text" maxlength="200" value="{{ cfg.reply_expectation_text }}" placeholder="We usually reply within 1 school day." class="cu-input min-h-[44px]">
+            </div>
+            <div>
+                <label for="emergency_phone" class="block text-sm font-medium text-navy-700 mb-1">Emergency phone</label>
+                <input type="tel" id="emergency_phone" maxlength="40" value="{{ cfg.emergency_phone }}" placeholder="{{ tenant.phone or 'e.g. 024 2123 456' }}" class="cu-input min-h-[44px] sm:max-w-xs">
+                <p class="mt-1 text-xs text-navy-500">Shown in every acknowledgement. Empty uses the school phone{% if tenant.phone %} ({{ tenant.phone }}){% endif %}.</p>
+            </div>
+        </div>
+
+        <div class="cu-card p-4 sm:p-6 space-y-3">
+            <h3 class="text-lg font-medium text-navy-900">Replies on WhatsApp</h3>
+            <p class="text-sm text-navy-500">Within 24 hours of the parent's last WhatsApp message, your reply is sent in full. After that, parents get a "You have a reply" message with a link.</p>
+            {{ toggle('replies_as_link_only', cfg.replies_as_link_only, 'Send replies as a link only', 'Parents always tap a link and sign in to read the reply. Safer if a parent may have changed their number.') }}
+        </div>
+
+        <div class="flex justify-end">
+            <button type="submit" class="cu-btn-primary min-h-[44px]">Save</button>
+        </div>
+    </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function() {
+    const form = document.getElementById('messaging-settings');
+    if (!form) return;
+    form.addEventListener('submit', async function(e) {
+        e.preventDefault();
+        const checked = (name) => Array.from(form.querySelectorAll('input[name="' + name + '"]:checked')).map((el) => el.value);
+        const body = {
+            enabled: document.getElementById('enabled').checked,
+            whatsapp_enabled: document.getElementById('whatsapp_enabled').checked,
+            office_inbox_user_ids: checked('office_member'),
+            office_days: checked('office_day').map(Number),
+            office_start: document.getElementById('office_start').value || '07:30',
+            office_end: document.getElementById('office_end').value || '16:00',
+            reply_expectation_text: document.getElementById('reply_expectation_text').value,
+            emergency_phone: document.getElementById('emergency_phone').value,
+            replies_as_link_only: document.getElementById('replies_as_link_only').checked,
+        };
+        try {
+            await ClassUp.fetch('/api/v1/messages/contact-settings', { method: 'PUT', body });
+            ClassUp.toast('Messaging settings saved', 'success');
+        } catch { /* ClassUp.fetch has shown the reason */ }
+    });
+})();
+</script>
+{% endblock %}

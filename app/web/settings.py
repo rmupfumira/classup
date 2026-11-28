@@ -667,3 +667,47 @@ async def settings_year_end(
             "active_tab": "year_end",
         },
     )
+
+
+# ============================================================================
+# Messaging (Contact the school). Saved through PUT /api/v1/messages/contact-settings
+# ============================================================================
+
+@router.get("/messaging", response_class=HTMLResponse)
+async def settings_messaging(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Office team, office hours, what parents are told, link-only replies."""
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login?next=/settings/messaging", status_code=302)
+    if get_current_user_role() != "SCHOOL_ADMIN":
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    from sqlalchemy import select
+
+    from app.api.v1.messages import _settings_payload
+    from app.models import User
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    staff = (await db.execute(
+        select(User).where(
+            User.tenant_id == tenant.id,
+            User.is_active.is_(True),
+            User.deleted_at.is_(None),
+            User.role.in_(("SCHOOL_ADMIN", "TEACHER")),
+        ).order_by(User.role.asc(), User.first_name, User.last_name)
+    )).scalars().all()
+    current_user = await get_auth_service().get_current_user(db, user_id)
+    return templates.TemplateResponse(
+        "settings/messaging.html",
+        {
+            "request": request,
+            "user": current_user,
+            "tenant": tenant,
+            "staff": staff,
+            "cfg": _settings_payload(tenant),
+            "active_tab": "messaging",
+        },
+    )

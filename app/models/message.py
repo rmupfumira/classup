@@ -22,6 +22,17 @@ class MessageType(str, Enum):
     CLASS_DOCUMENT = "CLASS_DOCUMENT"
     STUDENT_DOCUMENT = "STUDENT_DOCUMENT"
     SCHOOL_DOCUMENT = "SCHOOL_DOCUMENT"
+    # A parent's message to the school (office team + class teachers),
+    # started on the web or from the WhatsApp bot. Root only; replies
+    # stay REPLY.
+    SCHOOL_CONTACT = "SCHOOL_CONTACT"
+
+
+class MessageSource(str, Enum):
+    """Where a message was written."""
+
+    WEB = "WEB"
+    WHATSAPP = "WHATSAPP"
 
 
 class MessageStatus(str, Enum):
@@ -48,6 +59,19 @@ class Message(TenantScopedModel):
             "tenant_id",
             "sender_id",
             postgresql_where=text("deleted_at IS NULL"),
+        ),
+        Index(
+            "uq_messages_tenant_reference",
+            "tenant_id",
+            "reference",
+            unique=True,
+            postgresql_where=text("reference IS NOT NULL"),
+        ),
+        Index(
+            "idx_messages_tenant_type_root",
+            "tenant_id",
+            "message_type",
+            postgresql_where=text("parent_message_id IS NULL AND deleted_at IS NULL"),
         ),
     )
 
@@ -76,6 +100,16 @@ class Message(TenantScopedModel):
     )
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="SENT", nullable=False)
+    # Contact-the-school fields. ``source`` is set on every message;
+    # topic / reference / is_urgent live on SCHOOL_CONTACT roots.
+    source: Mapped[str] = mapped_column(
+        String(10), default=MessageSource.WEB.value, server_default="WEB", nullable=False,
+    )
+    topic: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    is_urgent: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False,
+    )
+    reference: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # Relationships
     sender = relationship("User", foreign_keys=[sender_id], lazy="selectin")

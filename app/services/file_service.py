@@ -439,6 +439,15 @@ class FileService:
 
         return documents, total
 
+    async def put_object(self, storage_path: str, content: bytes, content_type: str) -> None:
+        """Store raw bytes at ``storage_path`` in R2 (callers validate first)."""
+        def put() -> None:
+            self.s3_client.put_object(
+                Bucket=settings.r2_bucket_name, Key=storage_path,
+                Body=content, ContentType=content_type,
+            )
+        await asyncio.to_thread(put)
+
     async def read_bytes(self, file_entity: FileEntity) -> bytes:
         """The stored file itself (callers authorise via ``get_file``)."""
         key = file_entity.storage_path

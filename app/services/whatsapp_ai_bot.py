@@ -46,7 +46,7 @@ from app.services import whatsapp_bot_tools as tools
 from app.services.ai_config import AIConfig
 from app.services.bot_session_store import get_bot_session_store
 from app.services.whatsapp_menu_bot import (
-    DocumentReply, ImageReply, MultiReply, TextReply,
+    ButtonReply, DocumentReply, ImageReply, MultiReply, TextReply,
 )
 
 logger = logging.getLogger(__name__)
@@ -278,6 +278,35 @@ def _tool_schemas() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "contact_school",
+            "description": (
+                "Draft a message from the parent to the school about one "
+                "child (it goes to the school office and, except for Fees "
+                "and Transport, the child's class teacher). This does NOT "
+                "send anything: the parent is shown Send / Edit / Cancel "
+                "buttons and must tap Send. Use it when the parent wants "
+                "to tell or ask the school something (absence, homework, a "
+                "concern, fees, transport). Write the message in the "
+                "parent's own words, first person, without inventing facts."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "child_id": {"type": "string"},
+                    "topic": {
+                        "type": "string",
+                        "enum": ["ABSENCE", "LEARNING", "WELLBEING", "FEES",
+                                 "TRANSPORT", "OTHER"],
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "The message text, max 2000 characters.",
+                    },
+                },
+                "required": ["child_id", "topic", "message"],
+            },
+        },
+        {
             "name": "send_recent_photos",
             "description": (
                 "Attach up to 3 recent photos shared with the parent's "
@@ -332,6 +361,7 @@ async def _run_tool(
         AnnouncementsInput,
         AttendanceInput,
         ChildIdInput,
+        ContactSchoolInput,
         EmptyToolInput,
         InvoicePdfInput,
         PhotosInput,
@@ -534,6 +564,29 @@ async def _run_tool(
                 "note": "Photos will be sent alongside your text reply.",
             }
 
+        if name == "contact_school":
+            args = _validate(ContactSchoolInput)
+            if args is None:
+                return tool_error(ToolErrorCode.BAD_INPUT)
+            from app.services import whatsapp_contact_flow
+
+            parent = await db.get(User, parent_id)
+            if parent is None:
+                return tool_error(ToolErrorCode.NOT_ALLOWED)
+            confirm, result = await whatsapp_contact_flow.draft_from_ai(
+                db, parent, child_id=args.child_id, topic=args.topic,
+                message=args.message,
+            )
+            if confirm is not None:
+                # Replace any earlier draft's buttons from this turn.
+                pending[:] = [
+                    p for p in pending
+                    if not (isinstance(p, ButtonReply)
+                            and any(b.get("id") == "contact:send" for b in p.buttons))
+                ]
+                pending.append(confirm)
+            return result
+
         logger.warning("Model asked for unknown tool: %s", name)
         return tool_error(ToolErrorCode.BAD_INPUT)
 
@@ -666,7 +719,10 @@ def _build_system_prompt(
         "get_child_teacher) directly with those IDs. Do NOT call get_my_children "
         "unless the parent specifically asks 'who are my children'.\n"
         "• Batch tool calls in parallel when the parent asks about multiple "
-        "children or multiple facts (e.g. balance for both kids)."
+        "children or multiple facts (e.g. balance for both kids).\n"
+        "• To message the school, call contact_school. It only drafts: say "
+        "'Please check the message below and tap Send' — never claim it was "
+        "sent. The parent can also tap Contact the school in the menu."
     )
 
 

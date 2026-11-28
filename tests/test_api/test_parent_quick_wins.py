@@ -207,22 +207,47 @@ class TestContactTheSchool:
         school["tenant"].email = "office@wp6.test"
         await db.commit()
 
+    async def _office_inbox_off(self, db, school):
+        """N-02's call/email fallback is what parents see when the school
+        has switched the office inbox (Contact the school) off."""
+        tenant = school["tenant"]
+        tenant.settings = {**(tenant.settings or {}), "contact_school": {"enabled": False}}
+        await db.commit()
+
     async def test_dashboard_tile_message_when_teacher(self, school):
         html = (await _html(school, "parent", "/dashboard", child=school["leo"])).text
         assert f"/messages/compose?student_id={school['leo'].id}" in html
+        assert "Message the teacher" in html
         assert "Talk to the teacher" in html
+
+    async def test_dashboard_tile_message_school_without_teacher(self, db: AsyncSession, school):
+        """P-DASH-06 acceptance 6: no class teacher → "Message the school"."""
+        await self._no_teacher_for_tia(db, school)
+        html = (await _html(school, "parent", "/dashboard", child=school["tia"])).text
+        assert "Talk to the teacher" not in html
+        assert "Message the school" in html
+        assert f"/messages/compose?student_id={school['tia'].id}&amp;to=school" in html
 
     async def test_dashboard_tile_contact_school_without_teacher(self, db: AsyncSession, school):
         await self._no_teacher_for_tia(db, school)
+        await self._office_inbox_off(db, school)
         html = (await _html(school, "parent", "/dashboard", child=school["tia"])).text
         assert "Talk to the teacher" not in html
         assert 'href="tel:+263 77 123 4567"' in html
         assert "Contact the school" in html
         assert f"/messages/compose?student_id={school['tia'].id}" not in html
 
-    async def test_compose_without_teacher_disables_send_and_shows_office(self, db: AsyncSession, school):
+    async def test_compose_without_teacher_offers_school_office(self, db: AsyncSession, school):
         await self._no_teacher_for_tia(db, school)
         html = (await _html(school, "parent", f"/messages/compose?student_id={school['tia'].id}")).text
+        assert 'id="to-school"' in html and 'id="topic-block"' in html
+        assert "data-disable-when-no-recipient>Send" not in html
+
+    async def test_compose_without_teacher_disables_send_and_shows_office(self, db: AsyncSession, school):
+        await self._no_teacher_for_tia(db, school)
+        await self._office_inbox_off(db, school)
+        html = (await _html(school, "parent", f"/messages/compose?student_id={school['tia'].id}")).text
+        assert 'id="to-school"' not in html
         assert "data-disable-when-no-recipient>Send" in html
         assert 'href="tel:+263 77 123 4567"' in html
         assert 'href="mailto:office@wp6.test"' in html

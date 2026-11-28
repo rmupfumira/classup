@@ -244,6 +244,7 @@ async def handle_inbound_message(
     from_phone: str,
     text: str | None,
     interactive_id: str | None,
+    media: dict | None = None,
 ) -> "tuple[BotMode, MenuResponse | None]":
     """Dispatch an inbound WhatsApp message to the right mode handler.
 
@@ -314,6 +315,17 @@ async def handle_inbound_message(
     # AI bot's system prompt already tells parents "Reply STOP to opt
     # out" — that promise has to work).
     message_text = (text or "").strip()
+    # "cancel" is a STOP phrase, but inside the Contact-the-school flow
+    # the bot tells the parent "Send *cancel* to stop" — there it only
+    # leaves the flow and never unsubscribes.
+    if (
+        user is not None
+        and _normalise_keyword(message_text) == "cancel"
+        and not interactive_id
+    ):
+        from app.services import whatsapp_contact_flow as contact_flow
+        if await contact_flow.has_session(user.id):
+            return mode, await contact_flow.cancel(db, user)
     if user is not None and message_text:
         if _is_stop(message_text):
             return mode, await _handle_opt_out(db, user)
@@ -348,6 +360,18 @@ async def handle_inbound_message(
                 "manage this from your profile."
             )
         )
+
+    # Contact the school: its buttons, its 30-minute states and the Reply
+    # button on a staff reply are handled before MENU / AI so a typed
+    # message mid-flow is captured, not answered by the bot.
+    from app.services import whatsapp_contact_flow as contact_flow
+    contact_reply = await contact_flow.handle(
+        db, tenant, user, text, interactive_id, media,
+    )
+    if contact_reply is not None:
+        return mode, contact_reply
+    if media and not (text or "").strip():
+        text = f"[{media.get('kind') or 'media'} message]"
 
     if mode is BotMode.MENU:
         # Lazy import — whatsapp_menu_bot imports whatsapp_bot_tools which

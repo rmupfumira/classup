@@ -1,0 +1,41 @@
+{% extends "base_email.html" %}
+
+{% block title %}{% if is_new %}New message{% else %}New reply{% endif %} from {{ who }} ({{ topic_label }}){% endblock %}
+
+{% block preheader %}{{ reference }} · {{ topic_label }}{% if is_urgent %} · Urgent{% endif %}. Reply in ClassUp.{% endblock %}
+
+{% block content %}
+<div style="font-size: 11px; font-weight: 800; color: {% if is_urgent %}#9f1239{% else %}#a07420{% endif %}; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 12px 0; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    {% if is_urgent %}Urgent · {% endif %}{% if is_new %}New message{% else %}New reply{% endif %} · {{ reference }}
+</div>
+
+<h1 class="h1-mobile" style="margin: 0 0 16px 0; font-size: 24px; font-weight: 800; color: #0e1b34; line-height: 1.25; letter-spacing: -0.02em; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    {% if is_new %}New message{% else %}New reply{% endif %} from {{ who }} ({{ topic_label }})
+</h1>
+
+<p style="margin: 0 0 20px 0; font-size: 14px; color: #3a5f96; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    Sent {% if source == 'WHATSAPP' %}on WhatsApp{% else %}in ClassUp{% endif %} to {{ tenant_name }}.
+</p>
+
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 12px 0;">
+    <tr>
+        <td style="background-color: #f4f7fb; border: 1px solid #e3ebf5; border-radius: 16px; padding: 20px; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+            <p style="margin: 0; font-size: 15px; color: #162f57; line-height: 1.65; white-space: pre-wrap;">{{ preview }}{% if truncated %}&hellip;{% endif %}</p>
+        </td>
+    </tr>
+</table>
+
+<p style="margin: 0 0 28px 0; font-size: 12px; color: #6b7f99; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    This is a preview. Read the whole conversation and reply in ClassUp; replies to this email are not delivered to the parent.
+</p>
+
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 0 auto;">
+    <tr>
+        <td class="cta-full" align="center" bgcolor="#C9962A" style="border-radius: 12px; background-color: #C9962A; background-image: linear-gradient(135deg, #dcae31 0%, #C9962A 60%, #a07420 100%); box-shadow: 0 10px 30px -10px rgba(201, 150, 42, 0.45);">
+            <a href="{{ thread_url }}" target="_blank" style="display: inline-block; padding: 14px 32px; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 16px; font-weight: 700; color: #0e1b34; text-decoration: none; line-height: 1;">
+                Reply in ClassUp &rarr;
+            </a>
+        </td>
+    </tr>
+</table>
+{% endblock %}

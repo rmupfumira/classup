@@ -257,6 +257,7 @@ async def process_inbound_message(msg: dict, raw_body: dict) -> None:
                 from_phone=from_phone,
                 text=text,
                 interactive_id=interactive_id,
+                media=msg.get("media"),
             )
             if reply is not None and mode is not BotMode.OFF:
                 svc = await get_whatsapp_service_from_db(db)

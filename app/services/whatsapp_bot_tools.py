@@ -122,6 +122,13 @@ class PhotosInput(BaseModel):
     limit: int = Field(default=3, ge=1, le=3)
 
 
+class ContactSchoolInput(BaseModel):
+    """contact_school: the AI drafts, the parent confirms with a button."""
+    child_id: uuid.UUID
+    topic: str = Field(min_length=3, max_length=20)
+    message: str = Field(min_length=1, max_length=2000)
+
+
 # ---------------------------------------------------------------------------
 # Untrusted-content labelling for free text that reaches the LLM.
 # ---------------------------------------------------------------------------
