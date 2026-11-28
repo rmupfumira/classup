@@ -117,7 +117,7 @@ Email provider config stored in `system_settings` DB table (not env vars), switc
 
 **teacher_invitations**: id, tenant_id, email, first_name, last_name, invitation_code (8-char unique), status (PENDING|ACCEPTED|EXPIRED|CANCELLED), created_by FK, expires_at, accepted_at, created_at
 
-**notifications**: id, tenant_id, user_id FK, title, body, notification_type, reference_type, reference_id, is_read, read_at, created_at. Types: ATTENDANCE_MARKED, ATTENDANCE_LATE, REPORT_FINALIZED, REPORT_READY, MESSAGE_RECEIVED, ANNOUNCEMENT, PHOTO_SHARED, DOCUMENT_SHARED, INVITATION_SENT, TEACHER_ADDED, STUDENT_ADDED, CLASS_CREATED, SETTINGS_CHANGED, IMPORT_COMPLETED, WHATSAPP_MESSAGE, INVOICE_SENT, INVOICE_OVERDUE, PAYMENT_RECEIVED, EVENT_INVITED, EVENT_REMINDER, EVENT_RSVP_CONFIRMED, EVENT_CANCELLED, CHILD_LINKED
+**notifications**: id, tenant_id, user_id FK, student_id FK (nullable, SET NULL — which child it's about), title, body, notification_type, reference_type, reference_id, is_read, read_at, archived_at (12-month auto-archive), created_at. Index (tenant_id, user_id, is_read, created_at). Quiet types (`QUIET_TYPES` in notification_service: present/checked out, photos, documents, info announcements, child linked) are listed but never count toward the unread badge. Types: ATTENDANCE_MARKED, ATTENDANCE_ABSENT, ATTENDANCE_EXCUSED, ATTENDANCE_LATE, ANNOUNCEMENT_URGENT, EVENT_UPDATED, REPORT_FINALIZED, REPORT_READY, MESSAGE_RECEIVED, ANNOUNCEMENT, PHOTO_SHARED, DOCUMENT_SHARED, INVITATION_SENT, TEACHER_ADDED, STUDENT_ADDED, CLASS_CREATED, SETTINGS_CHANGED, IMPORT_COMPLETED, WHATSAPP_MESSAGE, INVOICE_SENT, INVOICE_OVERDUE, PAYMENT_RECEIVED, EVENT_INVITED, EVENT_REMINDER, EVENT_RSVP_CONFIRMED, EVENT_CANCELLED, CHILD_LINKED
 
 **webhook_endpoints**: id, tenant_id, url, secret (HMAC), events (JSONB []), is_active, timestamps
 
@@ -269,6 +269,8 @@ Two entry paths — the admin picks one when adding a student.
 **Classes** `/api/v1/classes`: CRUD; GET /{id}/students, /{id}/teachers; POST /{id}/teachers; DELETE /{id}/teachers/{tid}; PUT /{id}/set-primary; GET /my-classes
 
 **Attendance** `/api/v1/attendance`: GET /; POST / (single), /bulk; PUT /{id}; GET /class/{cid}/date/{d}, /student/{sid}, /stats
+
+**Notifications** `/api/v1/notifications` (all tenant roles): GET / (`page`, `unread_only`, `child_id`=<id>|school, `category`); GET /unread-count (total + per child); PUT /{id}/read; PUT /read-all?child_id=. Web: `/notifications` full page, `/notifications/{id}/open` marks read + redirects to a server-built path. In-app rows are written regardless of email/WhatsApp preferences — the inbox is the record of truth.
 
 **Messages** `/api/v1/messages`: GET / (inbox), /{id}, /unread-count, /announcements; POST /, /{id}/reply; PUT /{id}/read
 
@@ -452,7 +454,7 @@ Events: student.created/updated/deleted, attendance.marked/bulk, report.created/
 
 Declared in one place: `app/jobs.py` (registry, `@scheduled` / `@background` decorators, `for_each_tenant`, `enqueue`) and `app/job_definitions.py` (the jobs). `app/worker.py` builds the arq worker from the registry, so adding a job needs no worker change.
 
-- **Scheduled (UTC)**: `year_end` 02:00 daily, `event_reminders` every 15 min, `billing_overdue` 04:00 daily (schools with the billing feature only).
+- **Scheduled (UTC)**: `year_end` 02:00 daily, `event_reminders` every 15 min, `billing_overdue` 04:00 daily (schools with the billing feature only), `notifications_archive` 03:30 daily (sets `archived_at` on rows older than 12 months; never deletes).
 - Jobs run school by school via `for_each_tenant` (tenant context set, own transaction); a failing school is logged and the rest still run. Every job must be idempotent — the page-load safety nets (admin dashboard year end, `/events` reminders, `/billing` overdue) still run the same work.
 - `await enqueue(name, **kwargs)` queues a `@background` job for the worker, or runs it in-process when Redis is missing or down.
 - By hand: `python -m app.jobs list`, `python -m app.jobs run <name>`.
