@@ -1,39 +1,58 @@
 {# ============================================================
-   Notifications sheet — reusable modal/bottom-sheet for the
-   push state machine, opened from:
-     - the dashboard soft-prompt card
+   Notifications sheet (P-COMM-01) — the inbox, opened from:
+     - the navbar bell
      - the mobile More menu "Notifications" entry
-     - the desktop sidebar (future)
      - anywhere via `ClassUp.openNotificationsSheet()`
+       (`{view: 'alerts'}` opens the phone-alerts panel, used by the
+       dashboard soft-prompt card)
 
-   Renders exactly ONE state panel at a time — no fallback,
-   no overlapping content. The same logic as the dedicated
-   /settings/notifications page but in a transient modal.
+   Phone: a full-height bottom sheet. md+: a 400px popover under the
+   bell. Rows, chips and counts are rendered by static/js/notifications.js
+   from /api/v1/notifications; the badge is refreshed on page load and
+   when the tab becomes visible again (no WebSocket needed).
+
+   The push state machine below the list ("Phone alerts") renders
+   exactly ONE state panel at a time — the same logic as the dedicated
+   /settings/notifications page.
    ============================================================ #}
-<dialog id="notifications-sheet"
-        class="rounded-t-2xl md:rounded-2xl border border-neutral-200 shadow-2xl p-0 w-full max-w-md backdrop:bg-black/40 mb-0 md:mb-auto md:mt-auto">
-    <div class="p-5 space-y-4">
+<dialog id="notifications-sheet" aria-labelledby="ns-title"
+        class="cu-nsheet p-0 rounded-t-3xl md:rounded-3xl border border-navy-100 bg-white shadow-2xl backdrop:bg-black/40">
+    <div class="cu-nsheet-body flex flex-col">
         <!-- Header -->
-        <div class="flex items-start justify-between gap-3">
-            <div class="flex items-center gap-3">
-                <div class="w-9 h-9 rounded-lg bg-primary-50 flex items-center justify-center flex-shrink-0">
-                    <svg class="w-5 h-5 text-primary-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.6">
-                        <path stroke-linecap="round" stroke-linejoin="round"
-                              d="M14.857 17.082a23.848 23.848 0 005.454-1.31A8.967 8.967 0 0118 9.75v-.7V9A6 6 0 006 9v.75a8.967 8.967 0 01-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 01-5.714 0m5.714 0a3 3 0 11-5.714 0"/>
-                    </svg>
-                </div>
-                <div>
-                    <h2 class="text-base font-semibold text-neutral-800">Notifications</h2>
-                    <p class="text-xs text-neutral-500" id="ns-state-subtitle">Checking…</p>
-                </div>
+        <div class="flex items-center justify-between gap-2 pl-5 pr-2 pt-3 pb-2 border-b border-navy-50">
+            <div class="min-w-0">
+                <h2 id="ns-title" class="text-base font-bold text-navy-900">Notifications</h2>
+                <p class="text-xs text-navy-500" id="ns-inbox-subtitle" aria-live="polite">&nbsp;</p>
             </div>
-            <button type="button" onclick="document.getElementById('notifications-sheet').close()"
-                    class="text-neutral-400 hover:text-neutral-600 -m-1.5 p-1.5" aria-label="Close">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
-                </svg>
-            </button>
+            <div class="flex items-center gap-1 shrink-0">
+                <button type="button" id="ns-mark-all"
+                        class="min-h-[44px] px-3 rounded-full text-sm font-semibold text-navy-700 hover:bg-navy-50 disabled:text-navy-300 disabled:hover:bg-transparent">
+                    Mark all read
+                </button>
+                <button type="button" onclick="document.getElementById('notifications-sheet').close()"
+                        class="w-11 h-11 inline-flex items-center justify-center rounded-full text-navy-400 hover:text-navy-700 hover:bg-navy-50" aria-label="Close">
+                    <svg class="w-5 h-5" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/>
+                    </svg>
+                </button>
+            </div>
         </div>
+
+        {# Child filter chips — filled by notifications.js when the parent has more than one child. #}
+        <div id="ns-chips" role="group" aria-label="Filter notifications"
+             class="hidden flex gap-2 px-4 py-2 overflow-x-auto border-b border-navy-50"></div>
+
+        {# Rows #}
+        <div id="ns-list" class="flex-1 min-h-0 overflow-y-auto" aria-busy="true">
+            <div class="px-4 py-3 space-y-3" aria-hidden="true">
+                <div class="h-12 rounded-xl bg-navy-50 animate-pulse"></div>
+                <div class="h-12 rounded-xl bg-navy-50 animate-pulse"></div>
+                <div class="h-12 rounded-xl bg-navy-50 animate-pulse"></div>
+            </div>
+        </div>
+
+    {# Phone alerts (push) — replaces the list while open. #}
+    <div id="ns-alerts" class="hidden flex-1 min-h-0 p-5 space-y-4 overflow-y-auto">
 
         <!-- ====================================================
              State panels — exactly ONE visible at a time.
@@ -87,7 +106,7 @@
                 attendance update for your child, or a finalised report — even when {{ app_name }} isn't open.
             </p>
             <button id="ns-btn-enable" type="button"
-                    class="w-full inline-flex items-center justify-center px-4 py-2.5 bg-accent-500 text-white text-sm font-semibold rounded-lg hover:bg-accent-600 transition-colors disabled:opacity-50">
+                    class="w-full inline-flex items-center justify-center min-h-[44px] px-4 py-2.5 bg-accent-500 text-white text-sm font-semibold rounded-lg hover:bg-accent-600 transition-colors disabled:opacity-50">
                 Enable notifications
             </button>
         </div>
@@ -104,11 +123,11 @@
             </div>
             <div class="flex flex-wrap gap-2">
                 <button id="ns-btn-test" type="button"
-                        class="flex-1 inline-flex items-center justify-center px-3 py-2 bg-white text-primary-700 text-xs font-medium rounded-md border border-primary-300 hover:bg-primary-50 disabled:opacity-50">
+                        class="flex-1 inline-flex items-center justify-center min-h-[44px] px-3 py-2 bg-white text-primary-700 text-xs font-medium rounded-md border border-primary-300 hover:bg-primary-50 disabled:opacity-50">
                     Send test
                 </button>
                 <button id="ns-btn-disable" type="button"
-                        class="flex-1 inline-flex items-center justify-center px-3 py-2 bg-white text-neutral-700 text-xs font-medium rounded-md border border-neutral-300 hover:bg-neutral-50 disabled:opacity-50">
+                        class="flex-1 inline-flex items-center justify-center min-h-[44px] px-3 py-2 bg-white text-neutral-700 text-xs font-medium rounded-md border border-neutral-300 hover:bg-neutral-50 disabled:opacity-50">
                     Turn off on this device
                 </button>
             </div>
@@ -126,7 +145,7 @@
            Surfaces every signal the state machine looks at so we can
            debug without a console. #}
         <details class="border-t border-neutral-100 pt-2">
-            <summary class="text-xs text-neutral-400 hover:text-neutral-600 cursor-pointer select-none">
+            <summary class="flex items-center min-h-[44px] text-xs text-neutral-400 hover:text-neutral-600 cursor-pointer select-none">
                 Diagnostics
             </summary>
             <dl id="ns-diagnostics" class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono">
@@ -145,9 +164,22 @@
 
         <!-- "Manage all devices" link — only relevant for school admins -->
         <a href="/settings/notifications"
-           class="block text-center text-xs text-neutral-500 hover:text-neutral-700 pt-2 border-t border-neutral-100">
+           class="flex items-center justify-center min-h-[44px] text-xs text-neutral-500 hover:text-neutral-700 border-t border-neutral-100">
             Manage all enrolled devices →
         </a>
+    </div>
+
+        <!-- Footer -->
+        <div class="shrink-0 border-t border-navy-50 pb-safe">
+            <a href="/notifications" id="ns-see-all" class="flex items-center justify-center min-h-[44px] text-sm font-semibold text-navy-700 hover:bg-navy-50">
+                See all notifications
+            </a>
+            <button type="button" id="ns-alerts-toggle" aria-expanded="false" aria-controls="ns-alerts"
+                    class="w-full flex items-center justify-between gap-3 min-h-[48px] px-5 text-left border-t border-navy-50 hover:bg-navy-50">
+                <span class="text-sm text-navy-700 min-w-0 truncate">Phone alerts · <span id="ns-state-subtitle" class="text-navy-500">Checking…</span></span>
+                <span class="text-sm font-semibold text-navy-700 shrink-0" id="ns-alerts-toggle-label">Set up</span>
+            </button>
+        </div>
     </div>
 </dialog>
 
@@ -161,12 +193,12 @@
     // ====================================================================
 
     const STATE_PANELS = {
-        unsupported: { panel: 'ns-state-unsupported', subtitle: 'Not available on this browser' },
-        'ios-need-install': { panel: 'ns-state-ios-need-install', subtitle: 'Install to home screen first' },
-        'server-not-configured': { panel: 'ns-state-server-not-configured', subtitle: 'Not yet configured' },
-        denied: { panel: 'ns-state-denied', subtitle: 'Blocked — open settings to allow' },
-        ready: { panel: 'ns-state-ready', subtitle: 'Off — tap Enable below' },
-        subscribed: { panel: 'ns-state-subscribed', subtitle: 'On for this device' },
+        unsupported: { panel: 'ns-state-unsupported', subtitle: 'Not available here' },
+        'ios-need-install': { panel: 'ns-state-ios-need-install', subtitle: 'Install the app first' },
+        'server-not-configured': { panel: 'ns-state-server-not-configured', subtitle: 'Not available yet' },
+        denied: { panel: 'ns-state-denied', subtitle: 'Blocked' },
+        ready: { panel: 'ns-state-ready', subtitle: 'Off' },
+        subscribed: { panel: 'ns-state-subscribed', subtitle: 'On' },
     };
 
     async function refreshState() {
@@ -184,6 +216,8 @@
 
         const sub = document.getElementById('ns-state-subtitle');
         if (sub) sub.textContent = meta.subtitle;
+        const toggleLabel = document.getElementById('ns-alerts-toggle-label');
+        if (toggleLabel && !alertsOpen()) toggleLabel.textContent = state === 'subscribed' ? 'Manage' : 'Set up';
 
         // Update diagnostics panel — runs whenever state is re-evaluated so
         // the user sees fresh values even if nothing else changes on screen
@@ -276,12 +310,46 @@
     // Open / close (exposed on ClassUp global)
     // ====================================================================
 
-    async function openSheet() {
+    function alertsOpen() {
+        const el = document.getElementById('ns-alerts');
+        return !!el && !el.classList.contains('hidden');
+    }
+
+    // Swap the inbox list for the phone-alerts panel (and back).
+    function showAlerts(open) {
+        const alerts = document.getElementById('ns-alerts');
+        const toggle = document.getElementById('ns-alerts-toggle');
+        const label = document.getElementById('ns-alerts-toggle-label');
+        if (!alerts || !toggle) return;
+        alerts.classList.toggle('hidden', !open);
+        for (const id of ['ns-list', 'ns-see-all', 'ns-mark-all']) {
+            const el = document.getElementById(id);
+            if (el) el.classList.toggle('hidden', open);
+        }
+        const chips = document.getElementById('ns-chips');
+        if (chips) chips.classList.toggle('hidden', open || !chips.childElementCount);
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (label) label.textContent = open ? 'Back to notifications' : 'Set up';
+    }
+
+    // opts.view: 'inbox' (default) or 'alerts' (phone alerts panel).
+    async function openSheet(opts) {
         const sheet = document.getElementById('notifications-sheet');
         if (!sheet) return;
-        await refreshState();  // re-evaluate before showing — they may have installed in another tab
-        try { sheet.showModal(); } catch (e) { sheet.setAttribute('open', ''); }
+        const view = (opts && opts.view) || 'inbox';
+        showAlerts(view === 'alerts');
+        if (!sheet.open) {
+            try { sheet.showModal(); } catch (e) { sheet.setAttribute('open', ''); }
+        }
+        if (view !== 'alerts' && window.ClassUpInbox) window.ClassUpInbox.load();
+        refreshState();  // re-evaluate — they may have installed in another tab
     }
+
+    on('ns-alerts-toggle', () => {
+        const open = !alertsOpen();
+        showAlerts(open);
+        if (!open) refreshState();  // restores the "Set up" / "Manage" label
+    });
 
     function closeSheet() {
         const sheet = document.getElementById('notifications-sheet');

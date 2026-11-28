@@ -1601,6 +1601,7 @@ class BillingService:
                     notification_type="INVOICE_OVERDUE",
                     reference_type="invoice",
                     reference_id=invoice.id,
+                    student_id=invoice.student_id,
                 )
             except Exception:
                 logger.exception(
@@ -1871,6 +1872,7 @@ class BillingService:
             notification_type="INVOICE_SENT",
             reference_type="invoice",
             reference_id=invoice.id,
+            student_id=invoice.student_id,
         )
 
     async def _notify_parents_payment(
@@ -1907,6 +1909,7 @@ class BillingService:
             notification_type="PAYMENT_RECEIVED",
             reference_type="invoice",
             reference_id=invoice.id,
+            student_id=invoice.student_id,
         )
 
         # Fetch tenant + parents for email/WhatsApp addressing.
@@ -2044,6 +2047,7 @@ class BillingService:
             notification_type="INVOICE_OVERDUE",
             reference_type="invoice",
             reference_id=invoice.id,
+            student_id=invoice.student_id,
         )
 
 

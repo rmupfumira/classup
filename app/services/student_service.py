@@ -372,6 +372,7 @@ class StudentService:
                     db, existing_parent, tenant_name,
                     f"{student.first_name} {student.last_name}",
                     email_service, settings,
+                    student_id=student.id,
                 )
                 return {
                     "email": email,
@@ -491,8 +492,9 @@ class StudentService:
         student_name: str,
         email_service,
         settings,
+        student_id: uuid.UUID | None = None,
     ) -> None:
-        """Email + WhatsApp: 'a new child has been linked to your account'.
+        """In-app + email + WhatsApp: 'a new child has been linked to your account'.
 
         Used both when a sibling is picked at create time and when the
         admin manually links a parent from the student detail page.
@@ -500,6 +502,26 @@ class StudentService:
         parent link still lands.
         """
         from app.services import parent_notifier
+        from app.services.notification_service import get_notification_service
+
+        # In-app row (quiet: it doesn't raise the badge). Flush only —
+        # the caller's transaction commits the link and the row together.
+        try:
+            async with db.begin_nested():
+                await get_notification_service().create_notification(
+                    db=db,
+                    user_id=parent.id,
+                    title=f"{student_name} added to your account",
+                    body=f"{tenant_name} linked {student_name} to your account.",
+                    notification_type="CHILD_LINKED",
+                    reference_type="student" if student_id else None,
+                    reference_id=student_id,
+                    tenant_id=parent.tenant_id,
+                    student_id=student_id,
+                    commit=False,
+                )
+        except Exception:
+            logger.exception("child-linked in-app row failed for parent %s", parent.id)
 
         try:
             await email_service.send(
@@ -1147,6 +1169,7 @@ class StudentService:
             f"{student.first_name} {student.last_name}",
             get_email_service(),
             get_settings(),
+            student_id=student.id,
         )
 
         return link

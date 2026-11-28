@@ -45,3 +45,20 @@ async def billing_overdue(ctx) -> dict:
         return {"marked": marked, "reminded": reminded} if marked or reminded else None
 
     return await for_each_tenant("billing_overdue", one, feature="billing")
+
+
+@scheduled("notifications_archive", hour={3}, minute={30},
+           description="Archive in-app notifications older than 12 months")
+async def notifications_archive(ctx) -> dict:
+    # Owner ruling Q-C3: the inbox keeps 12 months. Older rows are
+    # archived (archived_at set), never deleted. Idempotent: archived
+    # rows are skipped, so a re-run or a missed day changes nothing.
+    from app.services.notification_service import get_notification_service
+
+    svc = get_notification_service()
+
+    async def one(db: AsyncSession, tenant_id: uuid.UUID):
+        archived = await svc.archive_old(db, tenant_id)
+        return {"archived": archived} if archived else None
+
+    return await for_each_tenant("notifications_archive", one)

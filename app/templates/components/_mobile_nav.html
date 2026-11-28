@@ -133,8 +133,11 @@
                 </span>
                 <span class="flex-1 min-w-0">
                     <span class="block text-sm font-medium">Notifications</span>
-                    <span class="block text-[11px] text-navy-500" id="menu-notifications-subtitle">Checking…</span>
+                    <span class="block text-[11px] text-navy-500" id="menu-notifications-subtitle" aria-live="polite">&nbsp;</span>
                 </span>
+                {# Same unread count as the bell (static/js/notifications.js). #}
+                <span id="menu-notifications-count" aria-hidden="true"
+                      class="hidden min-w-[20px] h-5 px-1.5 rounded-full bg-accent-500 text-white text-[11px] font-bold leading-5 text-center"></span>
             </button>
             <button id="pwa-install-trigger" type="button"
                     onclick="ClassUp.installApp && ClassUp.installApp()"
@@ -328,20 +331,7 @@
         ov.classList.toggle('hidden', !opening);
         document.documentElement.classList.toggle('cu-scroll-lock', opening);
     };
-
-    // Keep the Notifications subtitle in sync with push state.
-    const STATUS_LABELS = {
-        loading: 'Checking…',
-        unsupported: 'Not available on this browser',
-        'ios-need-install': 'Install to home screen first',
-        'server-not-configured': 'Not yet configured',
-        denied: 'Blocked — open settings to allow',
-        ready: 'Off — tap to enable',
-        subscribed: 'On for this device',
-    };
-    document.addEventListener('classup:push-state-changed', (e) => {
-        const el = document.getElementById('menu-notifications-subtitle');
-        if (el) el.textContent = STATUS_LABELS[e.detail && e.detail.state] || STATUS_LABELS.loading;
-    });
+    // The Notifications row's subtitle + count are kept in sync with the
+    // inbox by static/js/notifications.js ("3 unread" / "All caught up").
 })();
 </script>

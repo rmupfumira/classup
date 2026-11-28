@@ -396,6 +396,11 @@ class PhotoService:
             notification_type="PHOTO_SHARED",
             reference_type="photo_share",
             reference_id=photo_share.id,
+            # One tagged child → the row is about that child; else school.
+            student_id=(
+                photo_share.tags[0].student_id
+                if photo_share.tags and len(photo_share.tags) == 1 else None
+            ),
         )
 
         # Send emails to parent recipients

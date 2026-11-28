@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+
+{% block title %}Notifications - {{ app_name }}{% endblock %}
+
+{# Category icons — keep in step with static/js/notifications.js. #}
+{% set _icons = {
+    'attendance': 'M9 12h3.75M9 15h3.75M9 18h3.75m3 .75H18a2.25 2.25 0 002.25-2.25V6.108c0-1.135-.845-2.098-1.976-2.192a48.424 48.424 0 00-1.123-.08m-5.801 0c-.065.21-.1.433-.1.664 0 .414.336.75.75.75h4.5a.75.75 0 00.75-.75 2.25 2.25 0 00-.1-.664m-5.8 0A2.251 2.251 0 0113.5 2.25H15c1.012 0 1.867.668 2.15 1.586m-5.8 0c-.376.023-.75.05-1.124.08C9.095 4.01 8.25 4.973 8.25 6.108V8.25m0 0H4.875c-.621 0-1.125.504-1.125 1.125v11.25c0 .621.504 1.125 1.125 1.125h9.75c.621 0 1.125-.504 1.125-1.125V9.375c0-.621-.504-1.125-1.125-1.125H8.25zM6.75 12h.008v.008H6.75V12zm0 3h.008v.008H6.75V15zm0 3h.008v.008H6.75V18z',
+    'report': 'M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5a3.375 3.375 0 00-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 00-9-9z',
+    'fees': 'M2.25 18.75a60.07 60.07 0 0115.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 013 6h-.75m0 0v-.375c0-.621.504-1.125 1.125-1.125H20.25M2.25 6v9m18-10.5v.75c0 .414.336.75.75.75h.75m-1.5-1.5h.375c.621 0 1.125.504 1.125 1.125v9.75c0 .621-.504 1.125-1.125 1.125h-.375m1.5-1.5H21a.75.75 0 00-.75.75v.75m0 0H3.75m0 0h-.375a1.125 1.125 0 01-1.125-1.125V15m1.5 1.5v-.75A.75.75 0 003 15h-.75M15 10.5a3 3 0 11-6 0 3 3 0 016 0zm3 0h.008v.008H18V10.5zm-12 0h.008v.008H6V10.5z',
+    'event': 'M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5',
+    'message': 'M8.625 12a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H8.25m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0H12m4.125 0a.375.375 0 11-.75 0 .375.375 0 01.75 0zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 01-2.555-.337A5.972 5.972 0 015.41 20.97a5.969 5.969 0 01-.474-.065 4.48 4.48 0 00.978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25z',
+    'announcement': 'M10.34 15.84c-.688-.06-1.386-.09-2.09-.09H7.5a4.5 4.5 0 110-9h.75c.704 0 1.402-.03 2.09-.09m0 9.18c.253.962.584 1.892.985 2.783.247.55.06 1.21-.463 1.511l-.657.38c-.551.318-1.26.117-1.527-.461a20.845 20.845 0 01-1.44-4.282m3.102.069a18.03 18.03 0 01-.59-4.59c0-1.586.205-3.124.59-4.59m0 9.18a23.848 23.848 0 018.835 2.535M10.34 6.66a23.847 23.847 0 008.835-2.535m0 0A23.74 23.74 0 0018.795 3m.38 1.125a23.91 23.91 0 011.014 5.395m-1.014 8.855c-.118.38-.245.754-.38 1.125m.38-1.125a23.91 23.91 0 001.014-5.395m0-3.46c.495.413.811 1.035.811 1.73 0 .695-.316 1.317-.811 1.73m0-3.46a24.347 24.347 0 010 3.46',
+    'photo': 'M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z',
+    'document': 'M18.375 12.739l-7.693 7.693a4.5 4.5 0 01-6.364-6.364l10.94-10.94A3 3 0 1119.5 7.372L8.552 18.32m.009-.01l-.01.01m5.699-9.941l-7.81 7.81a1.5 1.5 0 002.112 2.13',
+    'other': 'M14.857 17.082a23.848 23.848 0 005.454-1.31A8.967 8.967 0 0118 9.75v-.7V9A6 6 0 006 9v.75a8.967 8.967 0 01-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 01-5.714 0m5.714 0a3 3 0 11-5.714 0',
+} %}
+{% set _tiles = {
+    'attendance': 'bg-emerald-50 text-emerald-700',
+    'report': 'bg-sky-50 text-sky-700',
+    'fees': 'bg-gold-50 text-gold-700',
+    'event': 'bg-violet-50 text-violet-700',
+    'message': 'bg-navy-50 text-navy-700',
+    'announcement': 'bg-rose-50 text-rose-700',
+} %}
+{% set _labels = {
+    'attendance': 'Attendance', 'report': 'Report', 'fees': 'Fees', 'event': 'Event',
+    'message': 'Message', 'announcement': 'Announcement', 'photo': 'Photos', 'document': 'Document',
+} %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto space-y-4">
+    <div class="flex items-end justify-between gap-3">
+        <div class="min-w-0">
+            <span class="cu-eyebrow mb-2">Communication</span>
+            <h1 class="cu-page-title">Notifications</h1>
+            <p class="mt-1 text-sm text-navy-500" id="np-subtitle">
+                {% if unread_total %}{{ unread_total }} unread{% else %}All caught up{% endif %}
+            </p>
+        </div>
+        <button type="button" id="np-mark-all" data-child="{{ active_child }}"
+                {% if not active_unread %}disabled{% endif %}
+                class="shrink-0 min-h-[44px] px-4 rounded-full text-sm font-semibold text-navy-700 bg-white shadow-sm ring-1 ring-navy-100 hover:bg-navy-50 disabled:text-navy-300 disabled:hover:bg-white">
+            Mark all read
+        </button>
+    </div>
+
+    {% if chips %}
+    <nav aria-label="Filter notifications" class="flex gap-2 overflow-x-auto pb-1">
+        {% for chip in chips %}
+        {% set is_active = chip.key == active_child %}
+        <a href="/notifications{% if chip.key %}?child={{ chip.key }}{% endif %}"
+           class="cu-pill shrink-0 min-h-[44px] {% if is_active %}cu-pill-active{% endif %}"
+           {% if is_active %}aria-current="page"{% endif %}>
+            <span>{{ chip.label }}</span>
+            {% if chip.count %}<span class="cu-pill-count" aria-label="{{ chip.count }} unread">{{ chip.count if chip.count < 10 else '9+' }}</span>{% endif %}
+        </a>
+        {% endfor %}
+    </nav>
+    {% endif %}
+
+    <div class="cu-card overflow-hidden" id="np-list">
+        {% if not groups %}
+        <div class="px-6 py-14 text-center">
+            <p class="text-sm font-semibold text-navy-800">You're all caught up.</p>
+            <p class="mt-1 text-sm text-navy-500">We'll put school updates here.</p>
+        </div>
+        {% else %}
+        {% for group in groups %}
+        <h2 class="px-4 sm:px-5 pt-4 pb-1 text-[11px] font-bold uppercase tracking-wider text-navy-400">{{ group.label }}</h2>
+        <ul class="divide-y divide-navy-50">
+            {% for n in group.rows %}
+            <li>
+                <a href="/notifications/{{ n.id }}/open" data-no-prefetch data-notification-id="{{ n.id }}"
+                   aria-label="{% if n.loud %}Unread. {% endif %}{{ _labels.get(n.category, 'Notification') }}. {% if n.child_name %}{{ n.child_name }}: {% endif %}{{ n.title }}. {{ n.when }}"
+                   class="flex items-start gap-3 px-4 sm:px-5 py-3 min-h-[64px] hover:bg-navy-50">
+                    <span class="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 {{ _tiles.get(n.category, 'bg-navy-50 text-navy-600') }}">
+                        <svg class="w-5 h-5" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="{{ _icons.get(n.category, _icons['other']) }}"/>
+                        </svg>
+                    </span>
+                    <span class="flex-1 min-w-0">
+                        {% if n.child_name %}<span class="block text-[10px] font-bold uppercase tracking-wider text-navy-500">{{ n.child_name }}</span>{% endif %}
+                        <span class="block text-sm truncate {% if n.loud %}font-semibold text-navy-900{% else %}font-medium text-navy-700{% endif %}">{{ n.title }}</span>
+                        {% if n.body %}<span class="block text-xs text-navy-500 line-clamp-2">{{ n.body }}</span>{% endif %}
+                    </span>
+                    <span class="flex flex-col items-end gap-1.5 shrink-0 pt-0.5">
+                        <time class="text-[11px] text-navy-400" datetime="{{ n.when_iso }}">{{ n.when }}</time>
+                        {% if n.loud %}<span class="w-2.5 h-2.5 rounded-full bg-navy-700"></span>{% endif %}
+                    </span>
+                </a>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endfor %}
+        {% endif %}
+    </div>
+
+    {% if total_pages > 1 %}
+    <nav aria-label="Pages" class="flex items-center justify-between gap-3">
+        {% set _q = ('&child=' ~ active_child) if active_child else '' %}
+        {% if page > 1 %}
+        <a href="/notifications?page={{ page - 1 }}{{ _q }}" class="cu-pill min-h-[44px]">Newer</a>
+        {% else %}<span></span>{% endif %}
+        <span class="text-xs text-navy-500">Page {{ page }} of {{ total_pages }}</span>
+        {% if page < total_pages %}
+        <a href="/notifications?page={{ page + 1 }}{{ _q }}" class="cu-pill min-h-[44px]">Older</a>
+        {% else %}<span></span>{% endif %}
+    </nav>
+    {% endif %}
+</div>
+
+<script>
+(function () {
+    const btn = document.getElementById('np-mark-all');
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        const child = btn.dataset.child;
+        try {
+            await ClassUp.fetch('/api/v1/notifications/read-all' + (child ? '?child_id=' + encodeURIComponent(child) : ''), { method: 'PUT' });
+            ClassUp.toast('All caught up.', 'success');
+            window.location.reload();
+        } catch (_) {
+            btn.disabled = false;
+        }
+    });
+})();
+</script>
+{% endblock %}

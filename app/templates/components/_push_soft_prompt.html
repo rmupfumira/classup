@@ -100,7 +100,7 @@
         // the menu entry if they change their mind.
         recordSnooze();
         if (window.ClassUp && ClassUp.openNotificationsSheet) {
-            ClassUp.openNotificationsSheet();
+            ClassUp.openNotificationsSheet({ view: 'alerts' });
         }
         refresh();  // hide the card behind the sheet
     });

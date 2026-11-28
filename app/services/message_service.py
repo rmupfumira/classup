@@ -407,10 +407,12 @@ class MessageService:
     async def get_unread_count(
         self,
         db: AsyncSession,
+        user_id: uuid.UUID | None = None,
     ) -> int:
-        """Get total unread message count for the current user."""
+        """Unread message count for ``user_id`` (default: the current user)."""
         tenant_id = get_tenant_id()
-        user_id = get_current_user_id()
+        if user_id is None:
+            user_id = get_current_user_id()
 
         query = (
             select(func.count(MessageRecipient.id))
@@ -842,8 +844,10 @@ class MessageService:
             title=f"New message from {sender_name}",
             body=f"About {student_name}: {message.body[:100]}{'...' if len(message.body) > 100 else ''}",
             notification_type="MESSAGE_RECEIVED",
-            reference_type="message",
-            reference_id=message.id,
+            # Thread id = the root message, so the row opens the conversation.
+            reference_type="message_thread",
+            reference_id=message.parent_message_id or message.id,
+            student_id=message.student_id,
         )
 
         # Email notification
@@ -908,13 +912,17 @@ class MessageService:
                 },
             )
 
-            # Update unread count
-            unread = await self.get_unread_count(db)
+            # Update the RECIPIENT's unread counts (this used to count the
+            # sender's messages and send 0 notifications).
+            unread = await self.get_unread_count(db, user_id=recipient_id)
+            unread_notifications = await notification_service.get_unread_count(
+                db, recipient_id,
+            )
             await manager.send_unread_count(
                 user_id=str(recipient_id),
                 tenant_id=tenant_id,
                 messages=unread,
-                notifications=0,
+                notifications=unread_notifications,
             )
         except Exception as e:
             logger.error(f"Failed to send WebSocket notification: {e}")

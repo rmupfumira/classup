@@ -902,6 +902,7 @@ class ReportService:
                     student_name=student_name,
                     report_type=report_type,
                     report_id=report.id,
+                    student_id=report.student_id,
                 )
             except Exception as e:
                 logger.error(f"Failed to create notifications for report {report.id}: {e}")

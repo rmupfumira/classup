@@ -21,6 +21,7 @@ from app.api.v1 import (
     invitations,
     messages,
     mis,
+    notifications,
     payment_webhooks,
     photos,
     push,
@@ -50,6 +51,7 @@ api_router.include_router(files.router, prefix="/files", tags=["Files"])
 api_router.include_router(reports.router, prefix="/reports", tags=["Reports"])
 api_router.include_router(invitations.router, prefix="/invitations", tags=["Invitations"])
 api_router.include_router(messages.router, prefix="/messages", tags=["Messages"])
+api_router.include_router(notifications.router, prefix="/notifications", tags=["Notifications"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["Webhooks"])
 api_router.include_router(imports.router, prefix="/imports", tags=["Imports"])
 api_router.include_router(grade_levels.router, prefix="/grade-levels", tags=["Grade Levels"])

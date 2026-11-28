@@ -454,6 +454,11 @@ class DocumentService:
             notification_type="DOCUMENT_SHARED",
             reference_type="document_share",
             reference_id=doc_share.id,
+            # One tagged child → the row is about that child; else school.
+            student_id=(
+                doc_share.tags[0].student_id
+                if doc_share.tags and len(doc_share.tags) == 1 else None
+            ),
         )
 
         # Send emails

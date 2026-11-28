@@ -20,6 +20,7 @@ from app.web import (
     invitations,
     messages,
     mis,
+    notifications,
     onboarding,
     parents,
     photos,
@@ -53,6 +54,7 @@ web_router.include_router(settings.router)
 web_router.include_router(imports.router)
 web_router.include_router(invitations.router)
 web_router.include_router(messages.router)
+web_router.include_router(notifications.router)  # Inbox page + mark-read redirect
 web_router.include_router(teachers.router)
 web_router.include_router(parents.router)
 web_router.include_router(subscription.router)

@@ -148,6 +148,79 @@ def _event_to_dict(
     return out
 
 
+_EVENT_ROW = {
+    # kind -> (notification type, title prefix)
+    "invited": ("EVENT_INVITED", "New event"),
+    "updated": ("EVENT_UPDATED", "Event updated"),
+    "cancelled": ("EVENT_CANCELLED", "Event cancelled"),
+    "reminder_24h": ("EVENT_REMINDER", "Tomorrow"),
+    "reminder_1h": ("EVENT_REMINDER", "In an hour"),
+}
+
+
+async def _audience_children(
+    db: AsyncSession, event: SchoolEvent, parent_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, uuid.UUID | None]:
+    """Which child each parent's event row is about.
+
+    STUDENT scope → that student. CLASS scope → the parent's child in the
+    class (one query). SCHOOL scope → none (a school-wide row).
+    """
+    if event.scope == EventScope.STUDENT.value and event.student_id:
+        return {pid: event.student_id for pid in parent_ids}
+    if event.scope == EventScope.CLASS.value and event.class_id and parent_ids:
+        from sqlalchemy import select
+
+        from app.models import ParentStudent, Student
+
+        rows = (await db.execute(
+            select(ParentStudent.parent_id, Student.id)
+            .join(Student, Student.id == ParentStudent.student_id)
+            .where(
+                ParentStudent.parent_id.in_(parent_ids),
+                Student.class_id == event.class_id,
+                Student.tenant_id == event.tenant_id,
+                Student.deleted_at.is_(None),
+            )
+            .order_by(Student.first_name, Student.id)
+        )).all()
+        out: dict[uuid.UUID, uuid.UUID | None] = {}
+        for parent_id, student_id in rows:
+            out.setdefault(parent_id, student_id)
+        return out
+    return {}
+
+
+async def _write_event_rows(
+    db: AsyncSession, event: SchoolEvent, audience: list[User], *,
+    kind: str, when_display: str, commit: bool,
+) -> None:
+    """One in-app row per audience parent, whatever their email /
+    WhatsApp preferences (the inbox is the record of truth)."""
+    from app.services.notification_service import get_notification_service
+
+    if not audience or kind not in _EVENT_ROW:
+        return
+    ntype, prefix = _EVENT_ROW[kind]
+    parent_ids = [p.id for p in audience]
+    body = when_display + (f" · {event.location}" if event.location else "")
+    try:
+        await get_notification_service().create_bulk_notifications(
+            db=db,
+            user_ids=parent_ids,
+            title=f"{prefix}: {event.title}"[:255],
+            body=body,
+            notification_type=ntype,
+            reference_type="event",
+            reference_id=event.id,
+            tenant_id=event.tenant_id,
+            student_ids=await _audience_children(db, event, parent_ids),
+            commit=commit,
+        )
+    except Exception:
+        logger.exception("Failed to write %s in-app rows for event %s", kind, event.id)
+
+
 async def _send_reminders(
     db: AsyncSession, event: SchoolEvent, *, label: str,
 ) -> None:
@@ -174,6 +247,12 @@ async def _send_reminders(
 
     subject_prefix = "Reminder — tomorrow" if label == "24h" else "Reminder — in an hour"
     subject = f"{subject_prefix}: {event.title}"
+
+    # In-app rows first; the caller (scan) commits with the sent-at flag.
+    await _write_event_rows(
+        db, event, audience, kind=f"reminder_{label}",
+        when_display=when_display, commit=False,
+    )
 
     for parent in audience:
         try:
@@ -217,11 +296,14 @@ async def _send_reminders(
 
 async def _send_invitations(
     db: AsyncSession, event: SchoolEvent, *, method: str = "REQUEST",
+    kind: str | None = None,
 ) -> None:
     """Fire the ICS email invite to every parent in the audience.
 
     Best-effort per parent — one failing send doesn't stop the rest.
     Runs after the create commit; nothing here can roll back the event.
+    ``kind`` (invited / updated / cancelled) also writes one in-app row
+    per parent; it defaults from ``method``.
     """
     from app.services import event_service as es
     from app.services.email_service import EmailService
@@ -250,6 +332,12 @@ async def _send_invitations(
     deadline_display = (
         event.rsvp_deadline.strftime("%a %d %b %Y, %H:%M")
         if event.rsvp_deadline else None
+    )
+
+    await _write_event_rows(
+        db, event, audience,
+        kind=kind or ("cancelled" if method == "CANCEL" else "invited"),
+        when_display=when_display, commit=True,
     )
 
     for parent in audience:
@@ -476,7 +564,7 @@ async def update_event(
 
     # Re-send with the same UID so calendar clients update in place.
     try:
-        await _send_invitations(db, event, method="REQUEST")
+        await _send_invitations(db, event, method="REQUEST", kind="updated")
     except Exception:
         logger.exception("Event %s updated but re-invite failed", event.id)
 

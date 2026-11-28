@@ -396,17 +396,26 @@ class AnnouncementService:
 
         notification_service = get_notification_service()
 
-        # In-app notifications — fire for every severity.
+        # In-app notifications — fire for every severity and regardless
+        # of the recipient's email / WhatsApp preferences (owner ruling
+        # Q-C4: preferences govern external channels only). URGENT /
+        # EMERGENCY rows count toward the unread badge; INFO / IMPORTANT
+        # rows are quiet (Q-C2).
         severity_label = announcement.severity
         title = f"[{severity_label}] {announcement.title}"
         body = announcement.body[:200] + ("..." if len(announcement.body) > 200 else "")
+        notification_type = (
+            "ANNOUNCEMENT_URGENT"
+            if str(severity_label).upper() in self.EXTERNAL_SEVERITIES
+            else "ANNOUNCEMENT"
+        )
 
         await notification_service.create_bulk_notifications(
             db=db,
             user_ids=recipient_ids,
             title=title,
             body=body,
-            notification_type="ANNOUNCEMENT",
+            notification_type=notification_type,
             reference_type="announcement",
             reference_id=announcement.id,
         )

@@ -438,6 +438,11 @@
     {# app.js is loaded in <head> (above) so ClassUp is defined before any
        content-block inline scripts run. pwa.js can be deferred — it doesn't
        need to be available during initial parse. #}
+    {% if user %}
+    {# Notifications inbox: bell badge + sheet rows (before pwa.js so the
+       sheet is wired by the time any deferred script runs). #}
+    <script src="{{ static_url('js/notifications.js', 1) }}" defer></script>
+    {% endif %}
     <script src="{{ static_url('js/pwa.js', 3) }}" defer></script>
     {# push.js depends on ClassUp.fetch (defined in head-loaded app.js) so
        it can defer-load alongside pwa.js. Loaded everywhere because:

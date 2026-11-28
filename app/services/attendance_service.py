@@ -851,6 +851,7 @@ class AttendanceService:
                     parent_ids=parent_ids,
                     student_name=student_name,
                     status=status,
+                    student_id=student.id,
                 )
             except Exception as e:
                 logger.error(
@@ -917,6 +918,7 @@ class AttendanceService:
                     parent_ids=parent_ids,
                     student_name=student_name,
                     checkout_time=time_str,
+                    student_id=student.id,
                 )
             except Exception as e:
                 logger.error(

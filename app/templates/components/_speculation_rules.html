@@ -18,6 +18,7 @@
     /logout                 ends the session
     /dashboard/select-child sets the selected-child cookie
     /messages/thread/{id}   marks messages read
+    /notifications/{id}/open marks the notification read
     /events/{id}/rsvp       records an RSVP
     .../pdf, *.pdf          PDF downloads
     .../export, *.csv       exports
@@ -39,6 +40,7 @@
           { "not": { "href_matches": { "pathname": "/logout*" } } },
           { "not": { "href_matches": { "pathname": "/*select-child*" } } },
           { "not": { "href_matches": { "pathname": "/messages/thread/*" } } },
+          { "not": { "href_matches": { "pathname": "/notifications/*/open*" } } },
           { "not": { "href_matches": { "pathname": "/*/rsvp*" } } },
           { "not": { "href_matches": { "pathname": "/pdf*" } } },
           { "not": { "href_matches": { "pathname": "/*/pdf*" } } },

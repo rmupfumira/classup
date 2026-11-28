@@ -229,9 +229,12 @@ async def attendance_daily(
     weekend_blocked = False
     if class_id and target_date.weekday() >= 5:
         from sqlalchemy import select as _select
+        from sqlalchemy.orm import lazyload as _lazyload
         from app.models import Student
+        # Own columns only (effective_residence reads no relationships):
+        # the eager graph cost 5 extra queries on every weekend load.
         students = (await db.execute(
-            _select(Student).where(
+            _select(Student).options(_lazyload("*")).where(
                 Student.tenant_id == get_tenant_id(),
                 Student.class_id == class_id,
                 Student.deleted_at.is_(None),

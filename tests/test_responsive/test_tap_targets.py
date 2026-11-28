@@ -41,11 +41,12 @@ PAGES = {
         "/announcements/create", "/events", "/exams", "/timetable", "/billing",
         "/billing/invoices", "/billing/invoices/{invoice}", "/reports/templates/manage",
         "/imports/enrollment", "/messages/compose", "/documents/upload", "/photos/upload",
-        "/reports/create", "/parents",
+        "/reports/create", "/parents", "/notifications",
     ],
-    "teacher": ["/students", "/students/{student}", "/classes/{class}", "/attendance", "/exams"],
+    "teacher": ["/students", "/students/{student}", "/classes/{class}", "/attendance", "/exams",
+                "/notifications"],
     "parent": ["/dashboard", "/billing/statement", "/billing/invoices/{invoice}", "/messages/compose",
-               "/attendance/my-child", "/events", "/reports"],
+               "/attendance/my-child", "/events", "/reports", "/notifications"],
 }
 
 _IDS = {
@@ -97,6 +98,19 @@ def test_parent_compose_for_each_child_is_44px(open_page):
         page.goto(f"/messages/compose?student_id={kid['id']}", wait_until="networkidle")
         small = page.evaluate(SMALL_TARGETS_JS)
         assert small == [], f"compose for {kid['id']} has controls under 44px: {small}"
+
+
+@pytest.mark.parametrize("role", ["parent", "admin"])
+def test_notifications_sheet_is_44px(open_page, role):
+    """P-COMM-01: the bell's inbox sheet (header, chips, rows, footer)."""
+    page = open_page(role, PHONE, "/dashboard")
+    page.locator("header [data-notifications-bell]:visible").first.click()
+    page.locator("#notifications-sheet[open]").wait_for()
+    page.locator('#ns-list[aria-busy="false"]').wait_for()
+    page.wait_for_timeout(600)  # let the open animation finish
+    small = page.evaluate(SMALL_TARGETS_JS.replace(
+        "document.querySelector('main') || document.body", "document.getElementById('notifications-sheet')"))
+    assert small == [], f"notifications sheet has controls under 44px: {small}"
 
 
 def test_parent_absence_modal_is_44px(open_page):

@@ -1472,6 +1472,33 @@ dialog[open] {
     overscroll-behavior: contain;
 }
 
+/* Notifications inbox (P-COMM-01): full-height bottom sheet on phones,
+   a 400px popover under the bell from md up. The list scrolls inside. */
+dialog.cu-nsheet[open] {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.cu-nsheet-body { flex: 1 1 auto; min-height: 0; }
+@media (max-width: 767px) {
+    dialog.cu-nsheet[open] {
+        width: 100vw;
+        max-width: 100vw;
+        height: 92dvh;
+        max-height: 92dvh;
+        margin: auto 0 0 0;
+        border-bottom-width: 0;
+    }
+}
+@media (min-width: 768px) {
+    dialog.cu-nsheet[open] {
+        width: 400px;
+        max-width: 400px;
+        max-height: min(640px, calc(100dvh - 6rem));
+        margin: 5rem 1.5rem auto auto;
+    }
+}
+
 /* ---------- Focus + motion ---------- */
 
 :where(a, button, summary, [role="button"], [tabindex]:not([tabindex="-1"]),
