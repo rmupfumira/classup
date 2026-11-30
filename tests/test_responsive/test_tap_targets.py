@@ -46,9 +46,16 @@ PAGES = {
     "teacher": ["/students", "/students/{student}", "/classes/{class}", "/attendance", "/exams", "/messages?tab=school",
                 "/notifications"],
     "parent": ["/dashboard", "/billing/statement", "/billing/invoices/{invoice}", "/messages/compose",
-               "/attendance/my-child", "/events", "/reports", "/notifications",
+               "/attendance/my-child", "/events", "/reports", "/reports/{report}", "/notifications",
                "/profile"],  # includes the WhatsApp connect section
 }
+
+# Parents can't list reports through the API: take the first report the
+# reports page links to (the latest, a term report card on the demo).
+FIRST_REPORT_JS = r"""() => {
+  const a = document.querySelector("main ul a[href^='/reports/']:not([href$='/pdf'])");
+  return a ? a.getAttribute('href') : null;
+}"""
 
 _IDS = {
     "student": "/api/v1/students?page_size=1",
@@ -58,6 +65,9 @@ _IDS = {
 
 
 def _fill(page, path: str) -> str | None:
+    if path == "/reports/{report}":
+        page.goto("/reports", wait_until="domcontentloaded")
+        return page.evaluate(FIRST_REPORT_JS)
     for key, api in _IDS.items():
         if "{" + key + "}" in path:
             data = (page.request.get(api).json() or {}).get("data") or []

@@ -1,5 +1,6 @@
 """Reports web routes for HTML pages."""
 
+import logging
 import uuid
 from datetime import date
 
@@ -26,6 +27,7 @@ from app.web._parent_context import (
     require_login,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/reports")
 
 
@@ -64,6 +66,36 @@ async def _resolve_grading_system(
     if not gs:
         gs = await academic_service.get_default_grading_system(db)
     return gs
+
+
+async def _card_trend(db: AsyncSession, report, tenant, class_subjects) -> tuple[dict, dict]:
+    """({trend_* template vars}, {report_id: TermLabel}) for the parent
+    report card. Additive: any failure → no trend line."""
+    from app.services import report_summary as rs
+    from app.services.report_trends import load_card_points
+
+    try:
+        known = (
+            {report.class_id: rs.class_subject_rows(class_subjects)}
+            if report.class_id and class_subjects else None
+        )
+        cards, labels = await load_card_points(
+            db, report.student_id, tenant=tenant, known_class_subjects=known,
+        )
+        this = next((c for c in cards if c.report_id == report.id), None)
+        if this is None:
+            return {}, labels
+        series = rs.build_series(cards)
+        ctx = {
+            "trend_change": rs.change_for(series, this),
+            "trend_counted": len(this.counted),
+            "trend_superseded": this.is_point and not any(p is this for p in series),
+            "trend_term_title": this.term_title,
+        }
+        return ctx, labels
+    except Exception:
+        logger.exception("report %s: trend line failed", report.id)
+        return {}, {}
 
 
 def _require_auth(request: Request):
@@ -148,6 +180,7 @@ async def reports_list(
         status=status,
         page=page,
         page_size=page_size,
+        include_data=bool(child_ctx),
     )
 
     total_pages = (total + page_size - 1) // page_size
@@ -156,6 +189,7 @@ async def reports_list(
     report_years: list = []
     term_labels: dict = {}
     term_info: dict = {}
+    trend = None
     if child_ctx:
         # N-07: one rule (report_terms) for the list, card and PDF.
         from app.services.report_terms import term_label_info
@@ -167,7 +201,18 @@ async def reports_list(
                 report_years.append((y, []))
             report_years[-1][1].append(r)
 
+        # P-ACAD-05 Progress card. When every report fits on this page
+        # the list rows already carry the cards' data (no extra query).
+        from app.services.report_trends import load_trend
+        card_rows = (
+            [r for r in reports
+             if r["report_type"] == "REPORT_CARD" and r["status"] == "FINALIZED"]
+            if total <= len(reports) else None
+        )
+        trend = await load_trend(db, student_id, rows=card_rows, term_info=term_info)
+
     context = {
+        "trend": trend,
         "request": request,
         "user": user,
         "reports": reports,
@@ -323,16 +368,9 @@ async def reports_view(
     report_type = (
         report.template.report_type if report.template else None
     )
-    if report_type in ("REPORT_CARD", "PROGRESS_REPORT") and report.report_date:
-        # Same N-07 rule as the parent reports list (report_terms).
-        from app.services.report_terms import report_term_label
-        try:
-            label = await report_term_label(db, report, tenant)
-        except Exception:
-            label = None  # additive — never block rendering
-        if label is not None and label.is_term:
-            auto_term_label = label.name
-            auto_academic_year = str(label.year)
+    academic_summaries: dict = {}
+    trend_ctx: dict = {}
+    series_labels: dict = {}
 
     if report.template and report.template.report_type == "REPORT_CARD":
         template_name = "reports/view_report_card.html"
@@ -365,7 +403,40 @@ async def reports_view(
             # Stringify keys so Jinja's `in` test matches `subject.id | string`.
             subject_grading_map = {str(k): v for k, v in raw_map.items()}
 
+        # P-ACAD-05: the card's marks maths, done once in Python.
+        from app.services import report_summary as rs
+        academic_summaries = rs.summarise_academic(
+            report.report_data, report.template.sections, class_subjects,
+            grading_system.grades if grading_system else None, subject_grading_map,
+        )
+
+        # Parents: "vs last term" from the child's other published term
+        # cards (fixed number of queries; also yields this card's term
+        # label so report_term_label isn't needed).
+        if (
+            user.role == Role.PARENT.value and academic_summaries
+            and report.status == "FINALIZED"
+        ):
+            trend_ctx, series_labels = await _card_trend(
+                db, report, tenant, class_subjects,
+            )
+
+    if report_type in ("REPORT_CARD", "PROGRESS_REPORT") and report.report_date:
+        # Same N-07 rule as the parent reports list (report_terms).
+        label = series_labels.get(report.id)
+        if label is None:
+            from app.services.report_terms import report_term_label
+            try:
+                label = await report_term_label(db, report, tenant)
+            except Exception:
+                label = None  # additive — never block rendering
+        if label is not None and label.is_term:
+            auto_term_label = label.name
+            auto_academic_year = str(label.year)
+
     context = {
+        "academic_summaries": academic_summaries,
+        **trend_ctx,
         "request": request,
         "user": user,
         "report": report,

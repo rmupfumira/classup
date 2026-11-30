@@ -133,8 +133,8 @@ def resolve_term_labels(
 
 
 async def term_label_info(db: AsyncSession, reports: list[dict], tenant=None) -> dict:
-    """{report_id: TermLabel}: loads the calendar per year (one read per
-    distinct year) and the tenant's own terms, then applies the rules."""
+    """{report_id: TermLabel}: loads the calendars for every year involved
+    (one read) and the tenant's own terms, then applies the rules."""
     try:
         from app.models import Tenant
         from app.services import calendar_service
@@ -149,11 +149,10 @@ async def term_label_info(db: AsyncSession, reports: list[dict], tenant=None) ->
             tenant = await db.get(Tenant, get_tenant_id())
         settings = (tenant.settings if tenant else None) or {}
         country = str(settings.get("country") or "ZA").upper()
-        calendars: dict[int, Any] = {}
-        for r in wanted:
-            y = r["report_date"].year
-            if y not in calendars:
-                calendars[y] = await calendar_service.get_calendar(db, country, y)
+        # One read for every year in play (a trend spans several years).
+        calendars: dict[int, Any] = await calendar_service.get_calendars(
+            db, country, {r["report_date"].year for r in wanted},
+        )
         school_terms = [
             AcademicTerm.from_dict(t) for t in (settings.get("academic_terms") or [])
             if isinstance(t, dict)

@@ -98,26 +98,19 @@
             {% endif %}
         </div>
 
-        <!-- Academic Grades Section -->
+        <!-- Academic Grades Section.
+             All the maths (subjects, totals, missing marks, grades, overall %)
+             is done once in app/services/report_summary.py (P-ACAD-05) so
+             this card and the parent trend can never disagree. -->
         {% for section in report.template.sections %}
         {% if section.type == 'ACADEMIC_GRADES' %}
-        {% set section_data = report.report_data.sections.get(section.id, {}) if report.report_data and report.report_data.sections else {} %}
-        {# Use class_subjects if available, otherwise fall back to template subjects #}
-        {% set subjects_list = class_subjects if class_subjects else section.subjects %}
-        {# Grading scale resolution:
-             - Class-level (``grades_config``) is the DEFAULT every row
-               uses + the overall-grade calculation.
-             - ``subject_grading_map`` injects a per-row override for
-               subjects whose curriculum_pack_code points at a different
-               scale (Combined ZIMSEC+Cambridge: ZIMSEC subjects grade
-               on A-U, Cambridge on A*-U, side-by-side on one report).
-               Empty on single-curriculum tenants — no behaviour change.
-        #}
-        {% set grades_config = grading_system.grades if grading_system else section.grading_system %}
-        {% set subject_grading_map = subject_grading_map or {} %}
+        {% set summ = academic_summaries.get(section.id | string) if academic_summaries else none %}
+        {% if summ %}
+        {% set grades_config = summ.grades %}
+        {% set _tc = trend_change if trend_change is defined else none %}
+        {% set _since = _tc.previous.term_title if _tc else '' %}
         <div class="p-4 sm:p-6">
             <h2 class="text-lg font-bold text-navy-900 mb-4">{{ section.title }}</h2>
-            {% set mark_rows = [] %}
 
             <!-- Grades Table (tablet / desktop / print) -->
             <div class="overflow-x-auto cu-marks-table-wrap">
@@ -129,52 +122,19 @@
                             <th class="border border-navy-600 px-4 py-2.5 text-center text-xs uppercase tracking-wider font-bold text-white print:text-navy-900 print:border-navy-200">Total Marks</th>
                             <th class="border border-navy-600 px-4 py-2.5 text-center text-xs uppercase tracking-wider font-bold text-white print:text-navy-900 print:border-navy-200">Marks Obtained</th>
                             <th class="border border-navy-600 px-4 py-2.5 text-center text-xs uppercase tracking-wider font-bold text-white print:text-navy-900 print:border-navy-200">Grade</th>
+                            {% if _tc %}<th class="border border-navy-600 px-4 py-2.5 text-center text-xs uppercase tracking-wider font-bold text-white print:text-navy-900 print:border-navy-200">Since {{ _since }}</th>{% endif %}
                             <th class="border border-navy-600 px-4 py-2.5 text-left text-xs uppercase tracking-wider font-bold text-white print:text-navy-900 print:border-navy-200">Remarks</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {% set total_marks = {'value': 0} %}
-                        {% set total_obtained = {'value': 0} %}
-                        {% for item in subjects_list %}
-                        {# Handle both ClassSubject objects and dict subjects from template #}
-                        {% if item.subject is defined %}
-                            {# ClassSubject object #}
-                            {% set subject_id = item.subject.id | string %}
-                            {% set subject_name = item.subject.name %}
-                            {% set total_for_subject = item.effective_total_marks %}
-                        {% else %}
-                            {# Dict from template #}
-                            {% set subject_id = item.id %}
-                            {% set subject_name = item.name %}
-                            {% set total_for_subject = item.total_marks %}
-                        {% endif %}
-                        {% set subject_data = section_data.get(subject_id, {}) %}
-                        {% set marks_obtained = subject_data.get('marks_obtained', '') %}
-
-                        {# Calculate grade using configured grading system.
-                           Per-subject override wins when the resolver
-                           injected one for this subject (Combined
-                           ZIMSEC+Cambridge). #}
-                        {% set row_grading = subject_grading_map.get(subject_id, grades_config) %}
-                        {% set ns = namespace(grade='') %}
-                        {% if marks_obtained != '' and marks_obtained is not none %}
-                            {% set percentage = (marks_obtained | float / total_for_subject * 100) | round(0) | int %}
-                            {% for g in row_grading %}
-                                {% if percentage >= g.min and percentage <= g.max %}
-                                    {% set ns.grade = g.grade %}
-                                {% endif %}
-                            {% endfor %}
-                            {% if total_marks.update({'value': total_marks.value + total_for_subject}) %}{% endif %}
-                            {% if total_obtained.update({'value': total_obtained.value + (marks_obtained | float)}) %}{% endif %}
-                        {% endif %}
-                        {% set grade = ns.grade %}
-                        {% if mark_rows.append({'name': subject_name, 'total': total_for_subject, 'marks': marks_obtained, 'grade': grade, 'remarks': subject_data.get('remarks', ''), 'papers': (subject_data.get('papers') if subject_data else none)}) %}{% endif %}
-
+                        {% for s in summ.subjects %}
+                        {% set grade = s.grade %}
+                        {% set _sc = _tc.subjects.get(s.key) if _tc else none %}
                         <tr class="{% if loop.index is odd %}bg-white{% else %}bg-navy-50{% endif %}">
                             <td class="border border-navy-100 px-4 py-2 text-sm text-navy-600">{{ loop.index }}</td>
-                            <td class="border border-navy-100 px-4 py-2 text-sm font-medium text-navy-900">{{ subject_name }}</td>
-                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-600 text-center">{{ total_for_subject }}</td>
-                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-900 text-center font-semibold">{{ marks_obtained if marks_obtained != '' else '-' }}</td>
+                            <td class="border border-navy-100 px-4 py-2 text-sm font-medium text-navy-900">{{ s.name }}</td>
+                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-600 text-center">{{ s.total_display }}</td>
+                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-900 text-center font-semibold">{{ s.marks_display if s.marks_display != '' else '-' }}</td>
                             <td class="border border-navy-100 px-4 py-2 text-sm text-center font-bold
                                 {% if grade == 'A+' or grade == 'A' %}text-green-600
                                 {% elif grade == 'B+' or grade == 'B' %}text-blue-600
@@ -184,7 +144,12 @@
                                 {% else %}text-navy-600{% endif %}">
                                 {{ grade if grade else '-' }}
                             </td>
-                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-600">{{ subject_data.get('remarks', '') }}</td>
+                            {% if _tc %}
+                            <td class="border border-navy-100 px-4 py-2 text-sm text-center whitespace-nowrap" data-subject-change="{{ _sc.direction if _sc else '' }}">
+                                {% if _sc %}<span aria-hidden="true" class="font-semibold {% if _sc.direction == 'up' %}text-green-700{% elif _sc.direction == 'down' %}text-orange-700{% else %}text-navy-500{% endif %}">{{ _sc.text }}</span><span class="sr-only">{{ _sc.sr(_since) }}</span>{% else %}<span class="text-navy-400" aria-hidden="true">–</span><span class="sr-only">no mark last term to compare</span>{% endif %}
+                            </td>
+                            {% endif %}
+                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-600">{{ s.remarks }}</td>
                         </tr>
                         {# Per-paper breakdown (shipped by the exam finalise step).
                            Shown directly under the subject row so parents and teachers
@@ -192,11 +157,11 @@
                            Silently hides for subjects that were marked manually and
                            never had an exam behind them, and for single-paper subjects
                            where the sub-row would just duplicate the subject row. #}
-                        {% set paper_rows = subject_data.get('papers') if subject_data else none %}
+                        {% set paper_rows = s.papers %}
                         {% if paper_rows and paper_rows|length > 1 %}
                         <tr class="{% if loop.index is odd %}bg-white{% else %}bg-navy-50{% endif %}">
                             <td class="border border-navy-100 border-t-0 px-4 pt-0 pb-2 text-xs text-navy-400"></td>
-                            <td class="border border-navy-100 border-t-0 px-4 pt-0 pb-2" colspan="5">
+                            <td class="border border-navy-100 border-t-0 px-4 pt-0 pb-2" colspan="{{ 6 if _tc else 5 }}">
                                 <table class="w-full text-xs text-navy-600">
                                     <thead class="text-navy-500">
                                         <tr>
@@ -229,9 +194,9 @@
                         <!-- Total Row -->
                         <tr class="bg-navy-50 font-bold">
                             <td colspan="2" class="border border-navy-100 px-4 py-2 text-sm text-navy-900 text-right">Total</td>
-                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-900 text-center">{{ total_marks.value }}</td>
-                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-900 text-center">{{ total_obtained.value | round(0) | int }}</td>
-                            <td colspan="2" class="border border-navy-100 px-4 py-2"></td>
+                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-900 text-center">{{ summ.total_marks_display }}</td>
+                            <td class="border border-navy-100 px-4 py-2 text-sm text-navy-900 text-center">{{ summ.total_obtained | round(0) | int }}</td>
+                            <td colspan="{{ 3 if _tc else 2 }}" class="border border-navy-100 px-4 py-2"></td>
                         </tr>
                     </tbody>
                 </table>
@@ -239,12 +204,13 @@
 
             <!-- Marks as rows on phones (same values as the table above) -->
             <ul class="cu-marks-rows divide-y divide-navy-100 rounded-2xl border border-navy-100 overflow-hidden">
-                {% for r in mark_rows %}
+                {% for r in summ.subjects %}
+                {% set _sc = _tc.subjects.get(r.key) if _tc else none %}
                 <li class="px-4 py-3 bg-white">
                     <div class="flex items-center justify-between gap-3">
                         <span class="text-sm font-semibold text-navy-900 min-w-0 break-words">{{ r.name }}</span>
                         <span class="flex items-center gap-2 flex-shrink-0">
-                            <span class="text-sm text-navy-800"><strong>{{ r.marks if r.marks != '' and r.marks is not none else '–' }}</strong> / {{ r.total }}</span>
+                            <span class="text-sm text-navy-800"><strong>{{ r.marks_display if r.marks_display != '' else '–' }}</strong> / {{ r.total_display }}</span>
                             <span class="inline-flex items-center justify-center min-w-[2rem] h-7 px-2 rounded-lg text-xs font-bold
                                 {% if r.grade in ['A+', 'A', 'A*'] %}bg-green-50 text-green-700
                                 {% elif r.grade in ['B+', 'B'] %}bg-blue-50 text-blue-700
@@ -254,6 +220,9 @@
                                 {% else %}bg-navy-50 text-navy-600{% endif %}">{{ r.grade or '–' }}</span>
                         </span>
                     </div>
+                    {% if _sc %}
+                    <p class="mt-1 text-xs font-semibold {% if _sc.direction == 'up' %}text-green-700{% elif _sc.direction == 'down' %}text-orange-700{% else %}text-navy-500{% endif %}" data-subject-change="{{ _sc.direction }}"><span aria-hidden="true">{{ _sc.text }} <span class="font-normal text-navy-500">since {{ _since }}</span></span><span class="sr-only">{{ _sc.sr(_since) }}</span></p>
+                    {% endif %}
                     {% if r.remarks %}<p class="mt-1 text-xs text-navy-500">{{ r.remarks }}</p>{% endif %}
                     {% if r.papers and r.papers|length > 1 %}
                     <ul class="mt-2 space-y-0.5 text-xs text-navy-600">
@@ -266,20 +235,14 @@
                 {% endfor %}
                 <li class="px-4 py-3 bg-navy-50 flex items-center justify-between text-sm font-bold text-navy-900">
                     <span>Total</span>
-                    <span>{{ total_obtained.value | round(0) | int }} / {{ total_marks.value }}</span>
+                    <span>{{ summ.total_obtained | round(0) | int }} / {{ summ.total_marks_display }}</span>
                 </li>
             </ul>
 
             <!-- Summary Row -->
             {% set summary_data = report.report_data.sections.get('summary', {}) if report.report_data and report.report_data.sections else {} %}
-            {% set overall_percentage = (total_obtained.value / total_marks.value * 100) if total_marks.value > 0 else 0 %}
-            {% set ns_overall = namespace(grade='') %}
-            {% for g in grades_config %}
-                {% if overall_percentage >= g.min and overall_percentage <= g.max %}
-                    {% set ns_overall.grade = g.grade %}
-                {% endif %}
-            {% endfor %}
-            {% set overall_grade = ns_overall.grade %}
+            {% set overall_percentage = summ.overall_pct %}
+            {% set overall_grade = summ.overall_grade %}
 
             <div class="mt-6 flex flex-wrap items-center gap-x-8 gap-y-2 text-sm">
                 {% if summary_data.get('rank') %}
@@ -303,9 +266,23 @@
                 </div>
                 <div class="flex items-center gap-2">
                     <span class="text-navy-600">Overall Percentage:</span>
-                    <span class="font-bold text-navy-900">{{ overall_percentage | round(2) }}%</span>
+                    <span class="font-bold text-navy-900">{% if overall_percentage is not none %}{{ overall_percentage | round(1) }}%{% else %}–{% endif %}</span>
                 </div>
             </div>
+
+            {# P-ACAD-05: "vs last term" (parents, from the 2nd term card). #}
+            {% if _tc %}
+            <p class="mt-3 text-sm text-navy-700" data-trend-line="{{ _tc.direction or 'none' }}">
+                Overall {{ overall_percentage | round(1) }}%{% if overall_grade %} ({{ overall_grade }}){% endif %}
+                &middot; <strong class="font-semibold text-navy-900">{{ _tc.text }}</strong>{% if _tc.delta is none %} ({{ _since }}){% elif _tc.direction == 'steady' %} since {{ _since }}{% else %} on {{ _since }}{% endif %}
+            </p>
+            {% if _tc.delta is not none and trend_counted is defined and _tc.shared < trend_counted %}
+            <p class="mt-1 text-xs text-navy-500">Compared on the {{ _tc.shared }} subjects marked in both terms.</p>
+            {% endif %}
+            {% endif %}
+            {% if trend_superseded is defined and trend_superseded %}
+            <p class="mt-1 text-xs text-navy-500">There's a later {{ trend_term_title }} report card; the term trend uses that one.</p>
+            {% endif %}
 
             <!-- Grading System Legend -->
             <div class="mt-6 pt-4 border-t border-navy-100">
@@ -337,6 +314,7 @@
                 </div>
             </div>
         </div>
+        {% endif %}
         {% endif %}
 
         <!-- Checklist Sections (Class Position, Conduct, etc.) -->

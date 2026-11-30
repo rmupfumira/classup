@@ -504,8 +504,13 @@ class ReportService:
         status: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        include_data: bool = False,
     ) -> tuple[list[dict], int]:
-        """Get reports with optional filters."""
+        """Get reports with optional filters.
+
+        ``include_data`` adds ``report_data``, the template ``sections``
+        and the template / class grading ids to each row (already loaded,
+        no extra query) so the parent trend can reuse the list."""
         tenant_id = get_tenant_id()
 
         # Build query with joins. The result is flattened to dicts below,
@@ -577,7 +582,16 @@ class ReportService:
         # Format response
         report_list = []
         for report in reports:
+            extra = {}
+            if include_data:
+                extra = {
+                    "report_data": report.report_data or {},
+                    "sections": (report.template.sections if report.template else None) or [],
+                    "template_gs": report.template.grading_system_id if report.template else None,
+                    "class_gs": report.school_class.grading_system_id if report.school_class else None,
+                }
             report_list.append({
+                **extra,
                 "id": report.id,
                 "student_id": report.student_id,
                 "student_name": f"{report.student.first_name} {report.student.last_name}" if report.student else None,
@@ -800,6 +814,7 @@ class ReportService:
 
         report.status = ReportStatus.FINALIZED.value
         report.finalized_at = datetime.now(timezone.utc)
+        await self._snapshot_academic_totals(db, report)
         await db.commit()
 
         # Send notifications to parents
@@ -811,6 +826,36 @@ class ReportService:
 
         # Re-fetch with all relationships loaded (db.refresh doesn't reload selectin relationships)
         return await self.get_report(db, report_id)
+
+    async def _snapshot_academic_totals(self, db: AsyncSession, report: DailyReport) -> None:
+        """Q-T3: store each subject's total marks (and name) in
+        ``report_data["_academic_snapshot"]`` so a later change to the
+        class's subjects or totals doesn't re-score a published card.
+        Best effort: a failure never blocks finalising."""
+        from app.services import report_summary as rs
+
+        template = report.template
+        sections = (template.sections if template else None) or []
+        data = dict(report.report_data or {})
+        if data.get(rs.SNAPSHOT_KEY) or not any(
+            isinstance(s, dict) and s.get("type") == "ACADEMIC_GRADES" for s in sections
+        ):
+            return
+        try:
+            class_rows: list[dict] = []
+            if report.class_id:
+                from app.services.academic_service import get_academic_service
+                class_rows = rs.class_subject_rows(
+                    await get_academic_service().get_class_subjects(
+                        db, report.class_id, light=True,
+                    )
+                )
+            snapshot = rs.build_academic_snapshot(sections, class_rows, report.finalized_at)
+            if snapshot:
+                data[rs.SNAPSHOT_KEY] = snapshot
+                report.report_data = data  # new dict → JSONB change is tracked
+        except Exception:
+            logger.exception("report %s: totals snapshot failed; finalising without it", report.id)
 
     async def _notify_parents_report_ready(
         self, db: AsyncSession, report: DailyReport

@@ -38,7 +38,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -160,6 +160,25 @@ async def get_calendar(
     if row is None or not isinstance(row.value, dict):
         return None
     return _calendar_from_row(country_code, year, row.value)
+
+
+async def get_calendars(
+    db: AsyncSession, country_code: str, years: Iterable[int]
+) -> dict[int, Calendar | None]:
+    """{year: Calendar or None} for several years in one read."""
+    wanted = sorted({int(y) for y in years})
+    if not wanted:
+        return {}
+    keys = {_key(country_code, y): y for y in wanted}
+    result = await db.execute(
+        select(SystemSettings).where(SystemSettings.key.in_(list(keys)))
+    )
+    out: dict[int, Calendar | None] = {y: None for y in wanted}
+    for row in result.scalars():
+        y = keys.get(row.key)
+        if y is not None and isinstance(row.value, dict):
+            out[y] = _calendar_from_row(country_code, y, row.value)
+    return out
 
 
 async def list_calendars(db: AsyncSession) -> list[Calendar]:

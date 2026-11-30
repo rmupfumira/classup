@@ -292,7 +292,16 @@ async def _enrich_sections(
         )
         return sorted_sections
 
-    if not class_subjects:
+    # Q-T3: a published card keeps the subjects + totals it was marked
+    # against (report_data._academic_snapshot), like the web view.
+    from app.services.report_summary import snapshot_subjects
+    scale_by_id = {str(k): v for k, v in (per_subject_scales or {}).items()}
+    snapshots = {
+        str(s.get("id")): snapshot_subjects(report.report_data, str(s.get("id")))
+        for s in sorted_sections if s.get("type") == "ACADEMIC_GRADES"
+    }
+
+    if not class_subjects and not any(snapshots.values()):
         return sorted_sections
 
     class_grading_grades = list(class_grading.grades or []) if class_grading else []
@@ -316,7 +325,15 @@ async def _enrich_sections(
     for section in sorted_sections:
         if section.get("type") != "ACADEMIC_GRADES":
             continue
-        section["subjects"] = enriched_subjects
+        snap = snapshots.get(str(section.get("id")))
+        if snap:
+            section["subjects"] = [
+                {"id": r["id"], "name": r["name"], "total_marks": r["total_marks"],
+                 **({"grading_system": scale_by_id[r["id"]]} if r["id"] in scale_by_id else {})}
+                for r in snap
+            ]
+        elif enriched_subjects:
+            section["subjects"] = enriched_subjects
         if class_grading_grades:
             section["grading_system"] = class_grading_grades
 

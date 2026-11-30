@@ -1,0 +1,47 @@
+{# P-ACAD-05 Progress card (parent reports list). Context: ``trend``
+   (report_summary.Trend), ``_c`` (selected child). Built only from the
+   child's own published term report cards: no rank, class figures or
+   other children. Change from the 2nd term, chart from the 3rd. #}
+{% set _latest = trend.latest %}
+{% set _chg = trend.latest_change %}
+<section class="cu-card p-4 sm:p-5 space-y-3" aria-labelledby="report-progress-title" data-report-progress>
+    <div>
+        <span class="text-[11px] font-bold uppercase tracking-wider text-gold-600">Progress</span>
+        <h2 id="report-progress-title" class="text-base font-bold text-navy-900">Term report cards</h2>
+    </div>
+    <p class="text-sm text-navy-700" data-trend-latest>
+        Latest: <span class="font-semibold text-navy-900">{{ _latest.term_title }}</span>
+        &middot; {{ _latest.pct_1dp }}%{% if _latest.grade %} &middot; {{ _latest.grade }}{% endif %}
+    </p>
+    {% if _chg %}
+    <p class="text-sm" data-trend-change="{{ _chg.direction or 'none' }}">
+        <span class="inline-flex items-center gap-1 font-semibold {% if _chg.direction == 'up' %}text-green-700{% elif _chg.direction == 'down' %}text-orange-700{% else %}text-navy-700{% endif %}">
+            {% if _chg.direction == 'up' %}<span aria-hidden="true">▲</span>{% elif _chg.direction == 'down' %}<span aria-hidden="true">▼</span>{% endif %}{{ _chg.text }}
+        </span>
+        <span class="text-navy-600">{% if _chg.delta is none %}({{ _chg.previous.term_title }}){% elif _chg.direction == 'steady' %}since {{ _chg.previous.term_title }}{% else %}on {{ _chg.previous.term_title }}{% endif %}</span>
+    </p>
+    {% endif %}
+
+    {% if trend.show_chart %}
+    {% set _pts = trend.chart.points %}
+    <figure class="space-y-2">
+        <div class="relative h-[200px] w-full">
+            <canvas id="report-trend-chart" role="img"
+                    aria-label="Line chart of {{ _c.first_name if _c else 'your child' }}'s overall percentage over the last {{ _pts|length }} terms, from {{ _pts[0].pct }}% in {{ _pts[0].label }} to {{ _pts[-1].pct }}% in {{ _pts[-1].label }}. The same figures are in the table that follows."></canvas>
+        </div>
+        <figcaption class="text-xs text-navy-500">Overall percentage per term, out of 100{% if trend.chart.bands %}; shaded bands show the grades{% endif %}.</figcaption>
+        <table class="sr-only">
+            <caption>Overall percentage by term</caption>
+            <thead><tr><th scope="col">Term</th><th scope="col">Overall</th><th scope="col">Grade</th></tr></thead>
+            <tbody>
+                {% for p in _pts %}
+                <tr><th scope="row">{{ p.label }}</th><td>{{ p.pct }}%</td><td>{{ p.grade or '-' }}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </figure>
+    <script type="application/json" id="report-trend-data">{{ trend.chart | tojson }}</script>
+    {% else %}
+    <p class="text-xs text-navy-500">A chart appears here once there are three terms of report cards.</p>
+    {% endif %}
+</section>

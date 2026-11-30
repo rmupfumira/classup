@@ -18,6 +18,11 @@
 
     {% include "components/_child_switcher.html" %}
 
+    {# P-ACAD-05: term-to-term trend (2+ term report cards). #}
+    {% if trend is defined and trend and trend.latest and trend.points|length >= 2 %}
+    {% include "reports/_progress_card.html" %}
+    {% endif %}
+
     {% if reports %}
     {% for year, items in report_years %}
     <section class="space-y-2" aria-labelledby="reports-year-{{ year }}">
@@ -224,6 +229,11 @@
 {% endblock %}
 
 {% block scripts %}
+{% if trend is defined and trend and trend.show_chart %}
+{# Chart.js only on a page that has a chart (3+ terms). #}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js" defer></script>
+<script src="{{ asset_url('js/report-trend.js') if asset_url is defined else url_for('static', path='js/report-trend.js') }}" defer></script>
+{% endif %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
     const params = new URLSearchParams(window.location.search);
