@@ -44,6 +44,36 @@
         </div>
     </section>
 
+    {# ------ Connect WhatsApp prompt (F-02). Shown once per browser until
+         dismissed; hidden until the script confirms it wasn't. ------ #}
+    {% if wa_connect_prompt %}
+    <section id="wa-connect-prompt" class="cu-card p-4 sm:p-5 hidden" aria-labelledby="wa-prompt-h">
+        <div class="flex items-start gap-3">
+            <div class="flex-1 min-w-0">
+                <h2 id="wa-prompt-h" class="text-sm font-semibold text-navy-900">Use ClassUp on WhatsApp</h2>
+                <p class="mt-1 text-sm text-navy-600">Connect your number to check attendance, fees and reports, and message the school, from WhatsApp.</p>
+                <div class="mt-3 flex flex-wrap gap-2">
+                    <a href="/profile#whatsapp-section" class="cu-btn-primary min-h-[44px]">Connect WhatsApp</a>
+                    <button type="button" id="wa-prompt-dismiss" class="cu-btn-soft min-h-[44px]">Not now</button>
+                </div>
+            </div>
+        </div>
+    </section>
+    <script>
+    (() => {
+        const KEY = 'classup.waPromptDismissed';
+        const card = document.getElementById('wa-connect-prompt');
+        let dismissed = false;
+        try { dismissed = localStorage.getItem(KEY) === '1'; } catch (e) { dismissed = false; }
+        if (!dismissed) card.classList.remove('hidden');
+        document.getElementById('wa-prompt-dismiss').addEventListener('click', () => {
+            try { localStorage.setItem(KEY, '1'); } catch (e) { /* private mode: hide for now */ }
+            card.classList.add('hidden');
+        });
+    })();
+    </script>
+    {% endif %}
+
     {% if not pd.children %}
     <div class="cu-card cu-empty">
         <div class="cu-empty-icon">

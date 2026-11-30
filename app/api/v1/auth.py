@@ -362,6 +362,11 @@ async def update_profile(
 
     # Update fields
     update_data = request.model_dump(exclude_unset=True)
+    if "whatsapp_phone" in update_data:
+        # A new number isn't proven until the user connects it again
+        # (Profile → WhatsApp, F-02); the same number keeps the proof.
+        from app.services.whatsapp_verification import self_set_whatsapp_phone
+        self_set_whatsapp_phone(user, update_data.pop("whatsapp_phone"))
     for field, value in update_data.items():
         setattr(user, field, value)
 

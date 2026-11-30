@@ -76,6 +76,22 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
     language: Mapped[str] = mapped_column(String(5), nullable=False, default="en")
     whatsapp_phone: Mapped[str | None] = mapped_column(String(50), nullable=True)
     whatsapp_opted_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Proof the parent holds ``whatsapp_phone`` (F-02): set when they send
+    # "LINK CLASSUP <code>" from it. Cleared whenever the number changes
+    # (admin edit, profile edit, Meta number-change event). The bot's data
+    # replies, PDFs, photos and Contact the school need it (and treat a
+    # verification older than 12 months as missing) — see
+    # app/services/whatsapp_verification.py.
+    whatsapp_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+    )
+    # Consent record: when and how the number was given to us.
+    # PARENT_VERIFIED | ADMIN_ENTERED | LEGACY (see ConsentSource).
+    whatsapp_consent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+    )
+    whatsapp_consent_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    whatsapp_consent_version: Mapped[str | None] = mapped_column(String(20), nullable=True)
     # Per-channel email opt-out. Default True (email is the baseline
     # channel). A parent can turn this off from Profile; the Principal
     # AI review flagged notifications sent through disabled channels

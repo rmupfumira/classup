@@ -18,6 +18,7 @@ are replaced with in-memory fakes.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from unittest.mock import patch
 
@@ -171,14 +172,20 @@ async def cschool(db: AsyncSession, school, fakes):  # noqa: F811
                          grade_level="Grade 3")
     abe = user_row(tid, "Abe", "Second", Role.SCHOOL_ADMIN.value)
     sam = user_row(tid, "Sam", "Subject", Role.TEACHER.value)
+    # Pam, Nia and Cara have connected their numbers (F-02 verification);
+    # tests of the unverified path clear whatsapp_verified_at themselves.
+    verified = datetime.now(timezone.utc)
     cara = user_row(tid, "Cara", "Coparent", Role.PARENT.value,
-                    whatsapp_phone=wa_phone(), whatsapp_opted_in=True)
+                    whatsapp_phone=wa_phone(), whatsapp_opted_in=True,
+                    whatsapp_verified_at=verified)
     nia = user_row(tid, "Nia", "Single", Role.PARENT.value,
-                   whatsapp_phone=wa_phone(), whatsapp_opted_in=True)
+                   whatsapp_phone=wa_phone(), whatsapp_opted_in=True,
+                   whatsapp_verified_at=verified)
     db.add_all([zebras, abe, sam, cara, nia])
     pam = school["parent"]
     pam.whatsapp_phone = wa_phone()
     pam.whatsapp_opted_in = True
+    pam.whatsapp_verified_at = verified
     await db.flush()
     zoe = Student(id=uuid.uuid4(), tenant_id=tid, first_name="Zoe", last_name="Zebra",
                   class_id=zebras.id, is_active=True)

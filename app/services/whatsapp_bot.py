@@ -361,6 +361,19 @@ async def handle_inbound_message(
             )
         )
 
+    # Step-up (F-02): everything below returns children's data, PDFs,
+    # photos or reaches staff, so the sender must have proved they hold
+    # this exact number in the last 12 months. The prompt names nobody
+    # and shows no data — a recycled SIM learns nothing.
+    from app.services import whatsapp_verification as wa_verify
+    if not wa_verify.is_verified_for(user, from_phone):
+        from app.services.whatsapp_menu_bot import TextReply
+        logger.info(
+            "Unverified WhatsApp sender for user %s (%s) — connect prompt",
+            user.id, wa_verify.verification_status(user).value,
+        )
+        return mode, TextReply(body=wa_verify.CONNECT_PROMPT_TEXT)
+
     # Contact the school: its buttons, its 30-minute states and the Reply
     # button on a staff reply are handled before MENU / AI so a typed
     # message mid-flow is captured, not answered by the bot.

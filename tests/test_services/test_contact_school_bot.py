@@ -80,6 +80,7 @@ class TestMenuEntry:
     async def test_teacher_cannot_start(self, db, cschool):
         tess = await db.get(User, cschool["teacher"].id)
         tess.whatsapp_phone, tess.whatsapp_opted_in = "27719990001", True
+        tess.whatsapp_verified_at = datetime.now(timezone.utc)
         await db.commit()
         _, reply = await _say(db, cschool, tess, button="menu:contact")
         assert isinstance(reply, TextReply) and "isn't available" in reply.body

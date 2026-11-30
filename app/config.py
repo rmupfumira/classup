@@ -93,6 +93,10 @@ class Settings(BaseSettings):
     whatsapp_access_token: str = ""
     whatsapp_verify_token: str = ""
     whatsapp_business_account_id: str = ""
+    # The business number parents message (e.g. +27 21 555 0100). Used for
+    # the wa.me "Connect WhatsApp" button. Env fallback only; the DB value
+    # from /admin/whatsapp-settings (or the webhook metadata) wins.
+    whatsapp_display_phone_number: str = ""
     # Meta app secret used to verify X-Hub-Signature-256 on the inbound
     # webhook. Env fallback only; the DB value from /admin/whatsapp-settings
     # wins. Deliberately NOT shared with APP_SECRET_KEY.

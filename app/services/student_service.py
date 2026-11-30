@@ -364,7 +364,9 @@ class StudentService:
                 # Sibling case: the parent already has an account —
                 # tell them a new child has been added.
                 if info.phone and info.send_whatsapp_invite and not existing_parent.whatsapp_phone:
-                    existing_parent.whatsapp_phone = info.phone
+                    # Admin-entered: unverified until the parent connects it.
+                    from app.services.whatsapp_verification import admin_set_whatsapp_phone
+                    admin_set_whatsapp_phone(existing_parent, info.phone)
                 if info.send_whatsapp_invite and not existing_parent.whatsapp_opted_in:
                     existing_parent.whatsapp_opted_in = True
 

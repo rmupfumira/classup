@@ -52,6 +52,14 @@
             </div>
 
             <div>
+                <label class="block text-sm font-medium text-navy-700 mb-1" for="display_phone_number">Business WhatsApp number</label>
+                <input type="tel" id="display_phone_number" maxlength="32"
+                       placeholder="+27 21 555 0100"
+                       class="cu-input font-mono">
+                <p class="text-xs text-navy-500 mt-1">The number parents message. Powers the "Open WhatsApp" button when a parent connects their number. Filled in automatically from Meta's webhook if left blank.</p>
+            </div>
+
+            <div>
                 <label class="block text-sm font-medium text-navy-700 mb-1">Access token</label>
                 <input type="password" id="access_token" required maxlength="600"
                        placeholder="EAAG..."
@@ -207,6 +215,7 @@ function renderConfig() {
     const d = _state || {};
     document.getElementById('phone_number_id').value = d.phone_number_id || '';
     document.getElementById('business_account_id').value = d.business_account_id || '';
+    document.getElementById('display_phone_number').value = d.display_phone_number || '';
     document.getElementById('access_token').value = d.access_token || '';
     document.getElementById('verify_token').value = d.verify_token || '';
     document.getElementById('app_secret').value = d.app_secret || '';
@@ -237,6 +246,7 @@ document.getElementById('creds-form').addEventListener('submit', async (e) => {
         const body = {
             phone_number_id: document.getElementById('phone_number_id').value.trim(),
             business_account_id: document.getElementById('business_account_id').value.trim(),
+            display_phone_number: document.getElementById('display_phone_number').value.trim(),
             access_token: document.getElementById('access_token').value.trim(),
             verify_token: document.getElementById('verify_token').value.trim(),
             app_secret: document.getElementById('app_secret').value.trim(),

@@ -46,7 +46,8 @@ PAGES = {
     "teacher": ["/students", "/students/{student}", "/classes/{class}", "/attendance", "/exams", "/messages?tab=school",
                 "/notifications"],
     "parent": ["/dashboard", "/billing/statement", "/billing/invoices/{invoice}", "/messages/compose",
-               "/attendance/my-child", "/events", "/reports", "/notifications"],
+               "/attendance/my-child", "/events", "/reports", "/notifications",
+               "/profile"],  # includes the WhatsApp connect section
 }
 
 _IDS = {

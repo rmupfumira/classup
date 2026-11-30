@@ -101,13 +101,17 @@ class TestResolveBotMode:
 
 
 def _user(first_name: str = "Alice", tenant_id: uuid.UUID | None = None) -> User:
-    """Lightweight User stand-in — dispatch only reads first_name + id + role."""
+    """Lightweight User stand-in — dispatch reads first_name + id + role
+    and the WhatsApp verification (F-02): this one connected 27821234567."""
+    from datetime import datetime, timezone
     return SimpleNamespace(
         id=uuid.uuid4(),
         tenant_id=tenant_id or uuid.uuid4(),
         first_name=first_name,
         last_name="Parent",
         role="PARENT",
+        whatsapp_phone="+27821234567",
+        whatsapp_verified_at=datetime.now(timezone.utc),
     )  # type: ignore[return-value]
 
 

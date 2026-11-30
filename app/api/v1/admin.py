@@ -931,6 +931,7 @@ class WhatsAppSettingsRequest(BaseModel):
     """Any subset of the 5 fields. MASKED preserves existing secrets."""
     phone_number_id: str | None = None
     business_account_id: str | None = None
+    display_phone_number: str | None = Field(None, max_length=32)
     access_token: str | None = None
     verify_token: str | None = None
     app_secret: str | None = None

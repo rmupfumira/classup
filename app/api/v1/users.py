@@ -4,7 +4,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -15,6 +15,7 @@ from app.schemas.common import APIResponse
 from app.services.class_service import get_class_service
 from app.services.email_service import get_email_service
 from app.services.teacher_invitation_service import get_teacher_invitation_service
+from app.services import whatsapp_verification as wa_verify
 from app.services.user_service import get_user_service
 from app.utils.permissions import require_role
 from app.utils.security import create_password_reset_token
@@ -95,6 +96,14 @@ class UpdateParentRequest(BaseModel):
     whatsapp_phone: str | None = None
     whatsapp_opted_in: bool | None = None
     language: str | None = None
+
+    # E.164 only (F-03): a local "0712345678" is ambiguous between ZA and
+    # ZW. "" still clears the field (normalised to None).
+    @field_validator("phone", "whatsapp_phone")
+    @classmethod
+    def _phones_e164(cls, v: str | None) -> str | None:
+        from app.schemas.auth import _phone_e164_optional
+        return _phone_e164_optional(v)
 
 
 @router.get("/parents/search")
@@ -702,6 +711,9 @@ def _parent_summary(parent, include_children: bool = True) -> dict:
         "phone": parent.phone,
         "whatsapp_phone": parent.whatsapp_phone,
         "whatsapp_opted_in": bool(parent.whatsapp_opted_in),
+        # Read-only: only the parent can verify (Profile → WhatsApp).
+        "whatsapp_verified": wa_verify.is_verified_for(parent),
+        "whatsapp_status": wa_verify.verification_status(parent).value,
         "language": parent.language,
         "is_active": parent.is_active,
         "last_login_at": parent.last_login_at.isoformat() if parent.last_login_at else None,

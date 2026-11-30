@@ -56,6 +56,11 @@
                 </label>
                 <input type="tel" name="whatsapp_phone" value="{{ parent.whatsapp_phone or '' }}" placeholder="+27821234567"
                        class="w-full h-10 px-3 border border-neutral-300 rounded-lg focus:ring-primary-500 focus:border-primary-500">
+                {# Read-only: only the parent can verify, from their profile. #}
+                <p id="wa-verified-status" class="mt-1 text-xs {% if wa_verified(parent) %}text-success-800{% else %}text-neutral-500{% endif %}">
+                    WhatsApp: {% if wa_verified(parent) %}verified{% else %}not verified{% endif %}
+                    <span class="text-neutral-500">· the parent connects it in Profile → WhatsApp. Changing the number clears this.</span>
+                </p>
             </div>
             <div>
                 <label class="block text-sm font-medium text-neutral-700 mb-1">Language</label>

@@ -1228,7 +1228,11 @@ async def deliver_whatsapp(
     last = await last_inbound_at(db, parent)
     inside = last is not None and datetime.now(timezone.utc) - last < WINDOW
 
-    if inside and not cfg.get("replies_as_link_only"):
+    # Full text (and files) only to a number the parent proved they hold
+    # (F-02); otherwise the link-only school_reply template.
+    from app.services.whatsapp_verification import is_verified_for
+    verified = is_verified_for(parent)
+    if inside and verified and not cfg.get("replies_as_link_only"):
         svc = await get_whatsapp_service_from_db(db)
         text_body = f"*{label}* about {child_first}:\n\n{reply.body}\n\nRef {root.reference}"
         buttons = [{"id": reply_button_id(root.id), "title": "Reply"}]

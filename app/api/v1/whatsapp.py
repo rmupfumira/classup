@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_context
 from app.models import Tenant, User, WhatsAppInboundMessage
+from app.services import whatsapp_verification as wa_verify
 from app.services.whatsapp_bot import BotMode, handle_inbound_message
 from app.services.whatsapp_menu_bot import (
     ButtonReply, DocumentReply, ImageReply, ListReply, MultiReply, TextReply,
@@ -225,6 +226,49 @@ async def process_inbound_message(msg: dict, raw_body: dict) -> None:
         )
         db.add(record)
         await db.flush()
+
+        # Learn the business number from Meta's metadata so the profile's
+        # "Connect WhatsApp" button can open a chat with it.
+        await _remember_business_number(db, msg.get("business_display_phone"))
+
+        # Meta system events (number / identity changed): end the link
+        # for every user on the old number. Never dispatched to the bot.
+        if message_type == "system":
+            system = msg.get("system") or {}
+            if system.get("type") in wa_verify.NUMBER_CHANGE_TYPES:
+                users = await _find_all_users_by_phone(db, from_phone)
+                await wa_verify.handle_number_change(
+                    db, from_phone, system.get("type"), users,
+                )
+            await db.commit()
+            return
+
+        # "LINK CLASSUP <code>" — the parent proving they hold this number
+        # (F-02). Handled before anything else; the reply is neutral and
+        # names nobody. The code is redacted from the stored text.
+        link_code = wa_verify.parse_link_message(text)
+        if link_code is not None:
+            record.text = "LINK CLASSUP ******"
+            linked = await wa_verify.redeem(db, from_phone, link_code)
+            if linked is not None:
+                record.matched_user_id = linked.id
+                record.tenant_id = linked.tenant_id
+            body = wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT
+            await db.commit()
+            try:
+                svc = await get_whatsapp_service_from_db(db)
+                await _send_reply(
+                    svc, from_phone, TextReply(body=body), db=db,
+                    tenant_id=(linked.tenant_id if linked else None),
+                    target_user_id=(linked.id if linked else None),
+                    inbound_message_id=record.id,
+                )
+                record.auto_replied = True
+            except Exception as e:
+                logger.exception("Link reply failed for %s", mask_phone(from_phone))
+                record.auto_reply_error = str(e)[:500]
+            await db.commit()
+            return
 
         # Onboarding branch — short-circuits the bot dispatch. Guarded
         # by a 24h Redis dedupe so we don't spam every message.
@@ -448,6 +492,9 @@ async def _find_user_by_phone(
             User.is_active.is_(True),
             User.deleted_at.is_(None),
         )
+        # A user who proved they hold this number wins over an
+        # admin-entered copy of it on another row (F-02 / F-04).
+        .order_by(User.whatsapp_verified_at.desc().nulls_last(), User.created_at)
         .limit(1)
     )
     hit = result.scalar_one_or_none()
@@ -494,6 +541,39 @@ async def _find_user_by_phone(
 
 def _digits(s: str | None) -> str:
     return "".join(ch for ch in (s or "") if ch.isdigit())
+
+
+async def _find_all_users_by_phone(db: AsyncSession, from_phone: str) -> list[User]:
+    """Every active user whose WhatsApp number matches ``from_phone``
+    (same loose rule as the bot's matcher). Used to END links, so
+    over-matching is the safe side."""
+    incoming = _digits(from_phone)
+    if not incoming:
+        return []
+    suffix = incoming[-9:] if len(incoming) >= 9 else incoming[-7:]
+    result = await db.execute(
+        select(User).where(
+            User.whatsapp_phone.is_not(None),
+            User.whatsapp_phone.like(f"%{suffix}%"),
+            User.deleted_at.is_(None),
+        )
+    )
+    return [u for u in result.scalars().all() if _same_number(u.whatsapp_phone, from_phone)]
+
+
+async def _remember_business_number(db: AsyncSession, display: str | None) -> None:
+    """Store Meta's display number for the business line the first time
+    we see it (or when it changes). Best-effort."""
+    if not display or not _digits(display):
+        return
+    try:
+        from app.services.whatsapp_service import save_config
+
+        cfg = await get_config(db)
+        if _digits(cfg.display_phone_number) != _digits(display):
+            await save_config(db, {"display_phone_number": display})
+    except Exception:
+        logger.exception("Could not store the WhatsApp business display number")
 
 
 def _same_number(a: str | None, b: str | None) -> bool:
@@ -601,9 +681,8 @@ async def _send_onboarding_if_new(
         "WhatsApp chat isn't turned on for it yet.\n\n"
         "To use ClassUp on WhatsApp:\n"
         "1. Log in at https://classup.co.za\n"
-        "2. Go to *Profile*\n"
-        "3. Add this number as your *WhatsApp Number* and tick "
-        "*Receive WhatsApp notifications*\n"
+        "2. Go to *Profile → WhatsApp → Connect*\n"
+        "3. Send the code it gives you from this number\n"
         "4. Message us again — I'll be ready to help!"
     )
     await svc.send_text_message(to_phone=from_phone, body=body)

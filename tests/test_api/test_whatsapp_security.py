@@ -386,9 +386,12 @@ def _tenant_ns(**overrides):
 
 
 def _user_ns(opted_in: bool):
+    # Connected 27820000000 (F-02 verification), the number these tests
+    # message from, so the bot serves them.
     return SimpleNamespace(
         id=uuid.uuid4(), tenant_id=uuid.uuid4(), first_name="A", last_name="B",
         role="PARENT", whatsapp_opted_in=opted_in,
+        whatsapp_phone="+27820000000", whatsapp_verified_at=datetime.now(timezone.utc),
     )
 
 

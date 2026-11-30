@@ -76,6 +76,7 @@
                         <span class="cu-status cu-status-finalized" title="{{ parent.whatsapp_phone }}">
                             <span class="cu-status-dot"></span>Opted in
                         </span>
+                        <span class="block mt-1 text-[11px] {% if wa_verified(parent) %}text-success-800{% else %}text-navy-400{% endif %}">{% if wa_verified(parent) %}Verified{% else %}Not verified{% endif %}</span>
                         {% elif parent.whatsapp_phone %}
                         <span class="cu-chip-neutral">Phone only</span>
                         {% else %}
@@ -123,7 +124,7 @@
                 </p>
                 {% if parent.whatsapp_opted_in and parent.whatsapp_phone %}
                 <span class="cu-status cu-status-finalized">
-                    <span class="cu-status-dot"></span>WhatsApp
+                    <span class="cu-status-dot"></span>WhatsApp{% if wa_verified(parent) %} ✓{% endif %}
                 </span>
                 {% endif %}
             </div>

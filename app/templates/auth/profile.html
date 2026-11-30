@@ -55,6 +55,9 @@
                 </div>
             </div>
 
+            {# Parents connect WhatsApp in the card below (proves they hold
+               the number, F-02); staff keep the plain fields. #}
+            {% if user.role != 'PARENT' %}
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                     <label class="block text-sm font-medium text-navy-800 mb-1">WhatsApp Number</label>
@@ -84,6 +87,7 @@
                     </label>
                 </div>
             </div>
+            {% endif %}
 
             <!-- Email channel preference — added 2026-10-09. Default
                  True (opted in). A parent who turns this off still
@@ -168,6 +172,71 @@
         </form>
     </div>
 
+    {% if user.role == 'PARENT' %}
+    <!-- WhatsApp: prove you hold the number (F-02) -->
+    <section class="cu-card p-6" id="whatsapp-section" data-status="{{ wa_status }}"
+             aria-labelledby="wa-heading">
+        <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+                <h2 id="wa-heading" class="text-base font-semibold text-navy-800">WhatsApp</h2>
+                <p class="mt-1 text-sm text-navy-500">Ask about attendance, fees, reports and events, and message the school, on WhatsApp.</p>
+            </div>
+            {% if wa_status == 'connected' %}
+            <span id="wa-badge" class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-success-100 text-success-800">Connected ✓</span>
+            {% elif wa_status == 'needs_reconnect' %}
+            <span id="wa-badge" class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-warning-100 text-warning-800">Needs reconnecting</span>
+            {% else %}
+            <span id="wa-badge" class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-navy-100 text-navy-600">Not connected</span>
+            {% endif %}
+        </div>
+
+        {% if wa_status == 'connected' %}
+        <div id="wa-connected" class="mt-4 space-y-3">
+            <p class="text-sm text-navy-800">
+                Connected to <strong class="font-semibold">{{ user.whatsapp_phone }}</strong>
+                since {{ user.whatsapp_verified_at.strftime('%d %b %Y') }}.
+            </p>
+            <div class="flex flex-wrap gap-2">
+                <button type="button" id="wa-change-btn" class="cu-btn-soft min-h-[44px]">Use a different number</button>
+                <button type="button" id="wa-disconnect-btn" class="cu-btn-soft min-h-[44px] text-danger-700">Disconnect</button>
+            </div>
+        </div>
+        {% elif wa_status == 'needs_reconnect' %}
+        <p class="mt-4 text-sm text-navy-800">It's been over a year since you connected {{ user.whatsapp_phone }}. Connect it again to keep using ClassUp on WhatsApp.</p>
+        {% elif user.whatsapp_phone and user.whatsapp_opted_in %}
+        <p class="mt-4 text-sm text-navy-800">Your school can send notifications to {{ user.whatsapp_phone }}. Connect it to chat with ClassUp on WhatsApp.</p>
+        {% endif %}
+
+        {% if not wa_available %}
+        <p id="wa-unavailable" class="mt-4 text-sm text-navy-500">WhatsApp isn't turned on for your school yet.</p>
+        {% else %}
+        <form id="wa-connect" class="mt-4 space-y-3 {% if wa_status == 'connected' %}hidden{% endif %}" novalidate>
+            <div>
+                <label for="wa-phone" class="block text-sm font-medium text-navy-800 mb-1">Your WhatsApp number</label>
+                <input type="tel" id="wa-phone" name="phone" inputmode="tel" autocomplete="tel"
+                       value="{{ user.whatsapp_phone or user.phone or '' }}" placeholder="+27821234567"
+                       class="cu-input" required>
+                <p class="mt-1 text-xs text-navy-400">With the + and country code, e.g. +27821234567 or +263771234567</p>
+            </div>
+            <p class="text-xs text-navy-500">{{ wa_consent_wording }}</p>
+            <button type="submit" id="wa-get-code" class="cu-btn-primary min-h-[44px] w-full sm:w-auto">Connect WhatsApp</button>
+        </form>
+
+        <div id="wa-code-panel" class="mt-4 space-y-3 hidden" aria-live="polite">
+            <p class="text-sm text-navy-800">Send this message on WhatsApp from <strong id="wa-code-phone" class="font-semibold"></strong>:</p>
+            <p id="wa-code-text" class="font-mono text-lg font-semibold text-navy-900 bg-navy-50 rounded-md px-3 py-2 break-all"></p>
+            <div class="flex flex-wrap gap-2">
+                <a id="wa-open-link" href="#" target="_blank" rel="noopener" class="cu-btn-primary min-h-[44px] hidden">Open WhatsApp</a>
+                <button type="button" id="wa-copy-btn" class="cu-btn-soft min-h-[44px]">Copy message</button>
+                <button type="button" id="wa-cancel-btn" class="cu-btn-soft min-h-[44px]">Cancel</button>
+            </div>
+            <p id="wa-no-number" class="text-xs text-navy-500 hidden">Send it to your school's ClassUp WhatsApp number.</p>
+            <p class="text-xs text-navy-500">The code works once, for 15 minutes. <span id="wa-waiting">Waiting for your message…</span></p>
+        </div>
+        {% endif %}
+    </section>
+    {% endif %}
+
     <!-- Two-factor authentication entry -->
     <div class="cu-card p-6">
         <div class="flex items-start justify-between gap-4">
@@ -227,10 +296,14 @@ document.getElementById('profile-form').addEventListener('submit', async (e) => 
         last_name: document.getElementById('last_name').value.trim(),
         phone: document.getElementById('phone').value.trim() || null,
         language: document.getElementById('language').value,
-        whatsapp_phone: document.getElementById('whatsapp_phone').value.trim() || null,
-        whatsapp_opted_in: document.getElementById('whatsapp_opted_in').checked,
         email_opted_in: document.getElementById('email_opted_in').checked,
     };
+    // Staff only — parents connect WhatsApp in the WhatsApp card.
+    const waPhoneEl = document.getElementById('whatsapp_phone');
+    if (waPhoneEl) {
+        body.whatsapp_phone = waPhoneEl.value.trim() || null;
+        body.whatsapp_opted_in = document.getElementById('whatsapp_opted_in').checked;
+    }
     // Collect granular per-event preferences into a nested object
     // shape matching parent_notifier._event_channel_on's reader.
     const prefCbs = document.querySelectorAll('.pref-cb');
@@ -266,6 +339,113 @@ if (copyBtn) {
         copyBtn.disabled = true;
     });
 }
+
+// WhatsApp connect (parents): get a code, send it from WhatsApp, the
+// page polls until the webhook links the number.
+(() => {
+    const section = document.getElementById('whatsapp-section');
+    const form = document.getElementById('wa-connect');
+    if (!section || !form) return;
+    const panel = document.getElementById('wa-code-panel');
+    let pollTimer = null;
+    let pollUntil = 0;
+
+    const stopPolling = () => { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } };
+
+    const poll = async () => {
+        if (Date.now() > pollUntil) {
+            stopPolling();
+            document.getElementById('wa-waiting').textContent = 'This code has expired. Get a new one.';
+            return;
+        }
+        try {
+            const res = await ClassUp.fetch('/api/v1/profile/whatsapp');
+            if (res.data && res.data.connected) {
+                stopPolling();
+                ClassUp.toast('WhatsApp connected', 'success');
+                window.location.reload();
+            }
+        } catch (err) { /* keep polling; fetch already toasted */ }
+    };
+
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById('wa-get-code');
+        const phone = document.getElementById('wa-phone').value.trim();
+        if (!phone) {
+            ClassUp.toast('Enter your WhatsApp number', 'error');
+            return;
+        }
+        btn.disabled = true;
+        try {
+            const res = await ClassUp.fetch('/api/v1/profile/whatsapp/code', {
+                method: 'POST', body: JSON.stringify({phone}),
+            });
+            const d = res.data || {};
+            document.getElementById('wa-code-phone').textContent = d.phone || phone;
+            document.getElementById('wa-code-text').textContent = d.message || '';
+            const open = document.getElementById('wa-open-link');
+            if (d.wa_link) {
+                open.href = d.wa_link;
+                open.classList.remove('hidden');
+                document.getElementById('wa-no-number').classList.add('hidden');
+            } else {
+                open.classList.add('hidden');
+                document.getElementById('wa-no-number').classList.remove('hidden');
+            }
+            document.getElementById('wa-waiting').textContent = 'Waiting for your message…';
+            form.classList.add('hidden');
+            panel.classList.remove('hidden');
+            pollUntil = d.expires_at ? Date.parse(d.expires_at) : Date.now() + 15 * 60 * 1000;
+            stopPolling();
+            pollTimer = setInterval(poll, 4000);
+        } catch (err) {
+            // ClassUp.fetch already showed the reason.
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
+    document.getElementById('wa-copy-btn').addEventListener('click', async () => {
+        const text = document.getElementById('wa-code-text').textContent;
+        try {
+            await navigator.clipboard.writeText(text);
+            ClassUp.toast('Message copied', 'success');
+        } catch (err) {
+            ClassUp.toast('Copy it by hand: ' + text, 'info');
+        }
+    });
+
+    document.getElementById('wa-cancel-btn').addEventListener('click', () => {
+        stopPolling();
+        panel.classList.add('hidden');
+        form.classList.remove('hidden');
+    });
+
+    const changeBtn = document.getElementById('wa-change-btn');
+    if (changeBtn) {
+        changeBtn.addEventListener('click', () => {
+            form.classList.remove('hidden');
+            document.getElementById('wa-phone').focus();
+        });
+    }
+
+    const disconnectBtn = document.getElementById('wa-disconnect-btn');
+    if (disconnectBtn) {
+        disconnectBtn.addEventListener('click', async () => {
+            const ok = await ClassUp.confirm(
+                'Disconnect WhatsApp? You will stop getting WhatsApp messages from ClassUp until you connect again.',
+                {confirmText: 'Disconnect', danger: true},
+            );
+            if (!ok) return;
+            try {
+                await ClassUp.fetch('/api/v1/profile/whatsapp/disconnect', {method: 'POST'});
+                ClassUp.toast('WhatsApp disconnected', 'success');
+                window.location.reload();
+            } catch (err) { /* already toasted */ }
+        });
+    }
+})();
 
 document.getElementById('password-form').addEventListener('submit', async (e) => {
     e.preventDefault();

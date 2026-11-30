@@ -513,14 +513,18 @@ class UserService:
                 parent.email = email
         if phone is not ...:
             parent.phone = phone.strip() if phone else None
+        # An admin-entered number is never "verified": a change clears the
+        # parent's proof of possession until they connect it themselves
+        # (Profile → WhatsApp, F-02). Notification templates still go to it.
+        from app.services.whatsapp_verification import admin_set_whatsapp_phone
         if whatsapp_phone is not ...:
-            parent.whatsapp_phone = whatsapp_phone.strip() if whatsapp_phone else None
+            admin_set_whatsapp_phone(parent, whatsapp_phone)
         if whatsapp_opted_in is not None:
             # If the admin flips opt-in ON but there's no whatsapp_phone,
             # fall back to the regular phone so the flag actually means
             # something. Silent on the outbound gate side.
             if whatsapp_opted_in and not parent.whatsapp_phone and parent.phone:
-                parent.whatsapp_phone = parent.phone
+                admin_set_whatsapp_phone(parent, parent.phone)
             parent.whatsapp_opted_in = whatsapp_opted_in
         if language is not None:
             parent.language = language.strip()

@@ -482,35 +482,60 @@ async def _render_tenant_landing(
 
 @router.get("/profile", response_class=HTMLResponse)
 async def profile_page(request: Request, db: AsyncSession = Depends(get_db)):
-    """Render the current user's profile page (edit details + change password)."""
-    from app.utils.security import decode_access_token
+    """Render the current user's profile page (edit details, WhatsApp
+    connect, password)."""
     from app.utils.tenant_context import get_current_user_id_or_none
 
-    token = request.cookies.get("access_token")
-    payload = decode_access_token(token) if token else None
-    if not payload:
-        response = RedirectResponse(url="/login", status_code=302)
-        response.delete_cookie("access_token")
-        return response
-
+    redirect = _require_auth(request)
+    if redirect is not None:
+        return redirect
     user_id = get_current_user_id_or_none()
-    if not user_id:
-        return RedirectResponse(url="/login", status_code=302)
 
     auth_service = get_auth_service()
     try:
         user = await auth_service.get_current_user(db, user_id)
     except Exception:
-        return RedirectResponse(url="/login", status_code=302)
+        return RedirectResponse(url="/login?next=/profile", status_code=302)
 
+    from app.services import whatsapp_verification as wa_verify
+
+    wa_status = wa_verify.verification_status(user)
+    wa_available = (
+        await wa_verify.whatsapp_available(db, user) if user.tenant_id else False
+    )
     return templates.TemplateResponse(
         "auth/profile.html",
         {
             "request": request,
             "user": user,
             "current_language": get_current_language(),
+            "wa_status": wa_status.value,
+            "wa_available": wa_available,
+            "wa_consent_wording": wa_verify.CONSENT_WORDING,
         },
     )
+
+
+def _require_auth(request: Request):
+    """Login redirect that keeps ``?next=`` so a deep link (e.g. "connect
+    this number" from WhatsApp) lands back here after sign-in. Returns
+    None when the request is authenticated."""
+    from urllib.parse import quote
+
+    from app.utils.security import decode_access_token
+    from app.utils.tenant_context import get_current_user_id_or_none
+
+    token = request.cookies.get("access_token")
+    payload = decode_access_token(token) if token else None
+    if payload and get_current_user_id_or_none():
+        return None
+    next_url = request.url.path
+    if request.url.query:
+        next_url += "?" + request.url.query
+    response = RedirectResponse(url=f"/login?next={quote(next_url, safe='/?&=')}", status_code=302)
+    if token and not payload:
+        response.delete_cookie("access_token")
+    return response
 
 
 @router.get("/settings/two-factor", response_class=HTMLResponse)

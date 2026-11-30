@@ -30,3 +30,13 @@ templates.env.globals["app_name"] = settings.app_name
 templates.env.globals["asset_url"] = asset_url
 templates.env.globals["tailwind_built"] = tailwind_built
 templates.env.globals["in_school_text"] = in_school_text
+
+
+def wa_verified(user) -> bool:
+    """True when the user proved their WhatsApp number in the last 12
+    months (read-only badge on admin parent views)."""
+    from app.services.whatsapp_verification import is_verified_for
+    return is_verified_for(user)
+
+
+templates.env.globals["wa_verified"] = wa_verified

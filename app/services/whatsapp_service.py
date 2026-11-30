@@ -83,6 +83,9 @@ class WhatsAppConfig:
     access_token: str
     verify_token: str
     app_secret: str
+    # The business number parents message (display form, e.g. "+27 21 555
+    # 0100"). Only used to build the wa.me "Connect WhatsApp" link.
+    display_phone_number: str = ""
 
     @property
     def configured(self) -> bool:
@@ -101,6 +104,7 @@ class WhatsAppConfig:
             # Only the last 4 chars — enough to tell which token is set.
             "verify_token": mask_tail(self.verify_token),
             "app_secret": MASKED if self.app_secret else "",
+            "display_phone_number": self.display_phone_number,
             "configured": self.configured,
         }
 
@@ -127,6 +131,9 @@ async def get_config(db: AsyncSession) -> WhatsAppConfig:
         # with Meta console access mint ClassUp tokens. With no app
         # secret the webhook rejects every request (fails closed).
         app_secret=str(v.get("app_secret") or settings.whatsapp_app_secret or "").strip(),
+        display_phone_number=str(
+            v.get("display_phone_number") or settings.whatsapp_display_phone_number or ""
+        ).strip(),
     )
 
 
@@ -136,7 +143,7 @@ async def save_config(db: AsyncSession, updates: dict[str, Any]) -> WhatsAppConf
     existing = await get_config(db)
 
     allowed = {"phone_number_id", "business_account_id", "access_token",
-               "verify_token", "app_secret"}
+               "verify_token", "app_secret", "display_phone_number"}
     clean = {k: str(v or "").strip() for k, v in (updates or {}).items() if k in allowed}
 
     # Preserve secrets when the admin sent MASKED (means "don't change")
@@ -881,9 +888,22 @@ class WhatsAppService:
                                 "mime_type": media.get("mime_type"),
                                 "filename": media.get("filename"),
                             }
+                        elif msg.get("type") == "system":
+                            # Meta tells us the holder changed number or
+                            # WhatsApp identity (F-02). Surfaced so the
+                            # webhook can end the link; never sent to the bot.
+                            system = msg.get("system", {}) or {}
+                            parsed["text"] = "[system message]"
+                            parsed["system"] = {
+                                "type": system.get("type"),
+                                "new_wa_id": system.get("new_wa_id") or system.get("wa_id"),
+                            }
                         else:
                             parsed["text"] = f"[{msg.get('type')} message]"
 
+                        parsed["business_display_phone"] = (
+                            (value.get("metadata") or {}).get("display_phone_number")
+                        )
                         messages.append(parsed)
 
         except Exception as e:

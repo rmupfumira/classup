@@ -244,6 +244,7 @@ class UserProfile(BaseModel):
     language: str
     whatsapp_phone: str | None
     whatsapp_opted_in: bool
+    whatsapp_verified_at: datetime | None = None
     email_opted_in: bool = True
     notification_prefs: dict = Field(default_factory=dict)
     totp_enabled: bool = False
