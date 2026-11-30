@@ -652,6 +652,36 @@ class EmailService:
             from_name=tenant_name,
         )
 
+    async def send_absence_receipt(
+        self,
+        to: str,
+        parent_name: str,
+        student_name: str,
+        range_text: str,
+        school_days: list[str],
+        reason: str,
+        recipient: str,
+        tenant_name: str,
+    ) -> str | None:
+        """The parent's receipt for an absence report (P-ATT-03)."""
+        return await self.send(
+            to=to,
+            subject=f"Absence reported: {student_name}, {range_text}",
+            template_name="absence_receipt.html",
+            context={
+                "parent_name": parent_name,
+                "student_name": student_name,
+                "range_text": range_text,
+                "school_days": school_days,
+                "reason": reason,
+                "recipient": recipient,
+                "tenant_name": tenant_name,
+                "app_name": settings.app_name,
+                "app_base_url": getattr(settings, "app_base_url", "") or "",
+            },
+            from_name=tenant_name,
+        )
+
     async def send_pickup_alert(
         self,
         to: str,

@@ -666,20 +666,44 @@ async def _attendance_week(
     """
     monday = today - timedelta(days=today.weekday())
     week_end = monday + timedelta(days=6)
-    rows = (await db.execute(
-        select(AttendanceRecord.date, AttendanceRecord.status, AttendanceRecord.check_in_time)
-        .where(
-            AttendanceRecord.tenant_id == tenant_id,
-            AttendanceRecord.student_id == student_id,
-            AttendanceRecord.date >= monday,
-            AttendanceRecord.date <= week_end,
-        )
-    )).all()
-    by_day = {r[0]: (str(r[1]).upper(), r[2]) for r in rows}
+    # The week's register rows plus, in the same statement, an ACTIVE
+    # parent absence report covering today (P-ATT-03) — tagged
+    # "REPORTED:<reason>" so no extra query is needed.
+    from sqlalchemy import Date as _Date, DateTime as _DateTime, cast, literal, null, union_all
+    from app.models.absence_report import AbsenceReport, AbsenceReportStatus, reason_label
+    records_q = select(
+        AttendanceRecord.date.label("d"),
+        AttendanceRecord.status.label("s"),
+        AttendanceRecord.check_in_time.label("t"),
+    ).where(
+        AttendanceRecord.tenant_id == tenant_id,
+        AttendanceRecord.student_id == student_id,
+        AttendanceRecord.date >= monday,
+        AttendanceRecord.date <= week_end,
+    )
+    reports_q = select(
+        cast(literal(today), _Date).label("d"),
+        (literal("REPORTED:") + AbsenceReport.reason_code).label("s"),
+        cast(null(), _DateTime(timezone=True)).label("t"),
+    ).where(
+        AbsenceReport.tenant_id == tenant_id,
+        AbsenceReport.student_id == student_id,
+        AbsenceReport.status == AbsenceReportStatus.ACTIVE.value,
+        AbsenceReport.deleted_at.is_(None),
+        AbsenceReport.start_date <= today,
+        AbsenceReport.end_date >= today,
+    )
+    rows = (await db.execute(union_all(records_q, reports_q))).all()
+    reported_today = next(
+        (str(r[1]).split(":", 1)[1] for r in rows if str(r[1]).startswith("REPORTED:")), None)
+    by_day = {r[0]: (str(r[1]).upper(), r[2]) for r in rows if not str(r[1]).startswith("REPORTED:")}
 
     # Today
     rec = by_day.get(today)
-    if rec is not None:
+    if rec is None and reported_today is not None and today.weekday() < 5:
+        # Q-A1: "Reported", not "Excused", until the teacher's register.
+        today_status = TodayStatus("reported", f"Reported absent ({reason_label(reported_today)})")
+    elif rec is not None:
         status, check_in = rec
         if status == AttendanceStatus.LATE.value:
             t = _fmt_time(check_in, tz)
@@ -813,6 +837,9 @@ async def build_parent_dashboard(
             currency_symbol = CURRENCY_SYMBOLS.get(currency_code, currency_code)
     except Exception:
         logger.exception("tenant lookup failed for parent dashboard (parent %s)", parent_id)
+    # "Today" is the school's date, not the server's (N-12).
+    from app.utils.tenant_dates import tenant_today
+    today = tenant_today(tenant)
     tz = _tenant_tz(tenant)
 
     # Children + selection

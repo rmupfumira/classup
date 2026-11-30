@@ -1,0 +1,52 @@
+{% extends "base_email.html" %}
+
+{% block title %}Absence reported for {{ student_name }}{% endblock %}
+
+{% block preheader %}We've told {{ tenant_name }} that {{ student_name }} will be away {{ range_text }}.{% endblock %}
+
+{% block content %}
+<div style="font-size: 11px; font-weight: 800; color: #a07420; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 12px 0; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    Absence reported
+</div>
+
+<h1 class="h1-mobile" style="margin: 0 0 16px 0; font-size: 26px; font-weight: 800; color: #0e1b34; line-height: 1.25; letter-spacing: -0.02em; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    The school has been told.
+</h1>
+
+<p style="margin: 0 0 16px 0; font-size: 16px; color: #162f57; line-height: 1.6;">
+    Hi {{ parent_name }},
+</p>
+
+<p style="margin: 0 0 24px 0; font-size: 16px; color: #162f57; line-height: 1.6;">
+    {{ recipient }} will see on the register that <strong style="color: #0e1b34;">{{ student_name }}</strong> will be away <strong style="color: #0e1b34;">{{ range_text }}</strong>.
+</p>
+
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 24px 0;">
+    <tr>
+        <td style="background-color: #f4f7fb; border: 1px solid #e3ebf5; border-radius: 16px; padding: 20px; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
+                <tr>
+                    <td style="padding: 0 0 10px 0;">
+                        <strong style="font-size: 12px; color: #3a5f96; letter-spacing: 0.04em; text-transform: uppercase;">School days</strong><br>
+                        <span style="font-size: 15px; color: #0e1b34; font-weight: 600;">{{ school_days | join(', ') }}</span>
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <strong style="font-size: 12px; color: #3a5f96; letter-spacing: 0.04em; text-transform: uppercase;">Reason</strong><br>
+                        <span style="font-size: 15px; color: #0e1b34; font-weight: 600;">{{ reason }}</span>
+                    </td>
+                </tr>
+            </table>
+        </td>
+    </tr>
+</table>
+
+<p style="margin: 0; font-size: 14px; color: #3a5f96; line-height: 1.6;">
+    The teacher confirms each day when they take the register. Plans changed? You can withdraw the report from {{ student_name.split(' ')[0] }}'s attendance page until the register is taken.
+</p>
+{% endblock %}
+
+{% block footer_text %}
+This is a receipt for an absence you reported to {{ tenant_name }}.
+{% endblock %}

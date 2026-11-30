@@ -216,7 +216,6 @@ async def _get_parent_dashboard_data(db: AsyncSession, user_id, request: Request
     from app.services.parent_dashboard_service import build_parent_dashboard
 
     tenant_id = get_tenant_id()
-    today = date.today()
 
     # Which child is selected: ?child_id → selected_child_id cookie →
     # first child, each validated against the parent's own links.
@@ -226,6 +225,11 @@ async def _get_parent_dashboard_data(db: AsyncSession, user_id, request: Request
     dashboard = await build_parent_dashboard(
         db, user_id, tenant_id, selected_child_id,
     )
+    # The school's date (N-12) — the absence modal's Today / Tomorrow.
+    # The tenant is already in the session, so this is no extra query.
+    from app.models import Tenant
+    from app.utils.tenant_dates import tenant_today
+    today = tenant_today(await db.get(Tenant, tenant_id))
 
     return {
         "parent_dashboard": dashboard,

@@ -1840,29 +1840,29 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
 
     "parent-report-absence": {
         "title": "Reporting an absence",
-        "short": "Let the school know your child won't be in today or tomorrow.",
+        "short": "Let the school know your child will be away — today, tomorrow or for several days.",
         "icon": "chat",
         "roles": ["parent"],
         "category": "For parents",
         "overview": (
-            "The 'Report an absence' card on your dashboard sends a note straight to the class teacher and the school office. "
-            "It also marks the day as EXCUSED on your child's attendance record so nobody has to chase it up."
+            "'Report an absence' (on your dashboard and your child's Attendance page) tells the class teacher and the school office. "
+            "The day shows as 'Reported' until the teacher takes the register — the teacher's register is the final word."
         ),
         "steps": [
             {
-                "title": "Open the dashboard",
-                "body": "Tap 'Report an absence' under Quick actions.",
+                "title": "Open the form",
+                "body": "Tap 'Report an absence' under Quick actions, or on your child's Attendance page.",
                 "tip": None,
             },
             {
-                "title": "Pick the date and a short reason",
-                "body": "A few words is enough — 'fever at home', 'family funeral', 'dentist appointment'. The teacher sees exactly what you wrote.",
-                "tip": None,
+                "title": "Choose the days and a reason",
+                "body": "Today, Tomorrow, or Several days (up to 15 school days; weekends and school holidays are left out). You can also report up to 5 school days back. Add a note if the teacher should know something — only the class teacher and the office see it.",
+                "tip": "For longer absences, message the school office instead.",
             },
             {
-                "title": "Submit",
-                "body": "The teacher gets an immediate email + WhatsApp (if they're opted in). The attendance record updates automatically.",
-                "tip": "If you need to cancel after submitting, message the teacher — only they can revert the attendance mark.",
+                "title": "Tell the school",
+                "body": "You get a receipt, and the report appears under 'Reported absences' on the Attendance page.",
+                "tip": "Plans changed? Tap Withdraw on the Attendance page — any day the teacher hasn't registered yet is dropped.",
             },
         ],
         "examples": [],

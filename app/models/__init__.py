@@ -6,6 +6,7 @@ from app.models.user import User, Role
 from app.models.student import Student, ParentStudent, Gender, AgeGroup
 from app.models.school_class import SchoolClass, TeacherClass
 from app.models.attendance import AttendanceRecord, AttendanceStatus
+from app.models.absence_report import AbsenceReport, AbsenceReportStatus, AbsenceReason
 from app.models.report import (
     DailyReport,
     ReportTemplate,
@@ -126,6 +127,9 @@ __all__ = [
     # Attendance
     "AttendanceRecord",
     "AttendanceStatus",
+    "AbsenceReport",
+    "AbsenceReportStatus",
+    "AbsenceReason",
     # Report
     "DailyReport",
     "ReportTemplate",

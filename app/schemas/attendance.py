@@ -123,10 +123,14 @@ class StudentAttendanceSummary(BaseModel):
 
 
 class ParentAbsenceReport(BaseModel):
-    """Schema for a parent reporting their child's absence."""
+    """Schema for a parent reporting their child's absence (one day).
+
+    ``date`` defaults to the school's (tenant-local) today, not the
+    server's (N-12).
+    """
 
     student_id: uuid.UUID
-    date: date_type = Field(default_factory=date_type.today)
+    date: date_type | None = None
     reason: str = Field(..., min_length=1, max_length=500)
 
 
@@ -138,3 +142,28 @@ class ClassAttendanceForDate(BaseModel):
     date: date_type
     students: list[dict]  # List of {student_id, student_name, status, check_in_time, notes}
     stats: AttendanceStatsResponse
+
+
+class AbsenceReasonCode(str, Enum):
+    """Why the child is away (P-ATT-03)."""
+
+    SICK = "SICK"
+    MEDICAL = "MEDICAL"
+    FAMILY = "FAMILY"
+    TRAVEL = "TRAVEL"
+    OTHER = "OTHER"
+
+
+class AbsenceReportCreate(BaseModel):
+    """A parent reporting their child away for one or more school days.
+
+    ``end_date`` defaults to ``start_date`` (a single day). ``note`` is
+    optional and only shown to the class teachers, the office and the
+    parent who wrote it.
+    """
+
+    student_id: uuid.UUID
+    start_date: date_type
+    end_date: date_type | None = None
+    reason_code: AbsenceReasonCode = AbsenceReasonCode.OTHER
+    note: str | None = Field(None, max_length=500)

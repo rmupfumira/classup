@@ -112,6 +112,16 @@ class AttendanceRecord(Base, TimestampMixin):
         default=AttendanceSource.SCHOOL.value,
         server_default=text("'SCHOOL'"),
     )
+    # P-ATT-03: the parent's absence report this day belongs to (kept for
+    # audit even when the teacher marks something else), and the parent's
+    # reason code. ``notes`` stays the staff-only register note (Q-N05);
+    # parents see ``parent_reason``, never ``notes``.
+    absence_report_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("absence_reports.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    parent_reason: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # Relationships
     student = relationship("Student", back_populates="attendance_records", lazy="selectin")

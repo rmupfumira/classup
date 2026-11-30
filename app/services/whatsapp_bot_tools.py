@@ -499,7 +499,8 @@ async def get_child_attendance(
                 date=r.date,
                 status=r.status,
                 check_in_time=r.check_in_time,
-                notes=r.notes,
+                # Register notes are staff-only (Q-N05): never sent to parents.
+                notes=None,
             )
             for r in records
         ],

@@ -174,9 +174,14 @@ async def attendance_daily(
             db, is_active=True, page_size=100, light=True,
         )
 
-    # Default to today's date
+    # Default to the school's today (tenant timezone, N-12).
+    from app.models import Tenant
+    from app.utils.tenant_context import get_tenant_id
+    from app.utils.tenant_dates import tenant_today
+    tenant = await db.get(Tenant, get_tenant_id())
+    school_today = tenant_today(tenant)
     if not target_date:
-        target_date = date.today()
+        target_date = school_today
 
     # Attendance is taken by the class teacher, so a teacher only gets
     # classes they're class teacher of; subject-only classes get a friendly
@@ -213,9 +218,6 @@ async def attendance_daily(
     # boarders). Pure DAY schools block weekends. Previously the client
     # JS blocked weekends unconditionally regardless of this setting,
     # which was a hard bug for any boarding school. 2026-11-18 tuning.
-    from app.models import Tenant
-    from app.utils.tenant_context import get_tenant_id
-    tenant = await db.get(Tenant, get_tenant_id())
     school_type = (
         (tenant.settings if tenant else {}).get("school_type", "DAY")
         if tenant else "DAY"
@@ -256,7 +258,7 @@ async def attendance_daily(
         "classes": classes,
         "current_class_id": class_id,
         "target_date": target_date,
-        "today": date.today(),
+        "today": school_today,
         "attendance_data": attendance_data,
         "not_class_teacher": not_class_teacher,
         "weekends_allowed": weekends_allowed,
@@ -419,8 +421,19 @@ async def student_attendance_history(
         from datetime import timedelta
         child_ctx = await get_parent_child_context(request, db, explicit=student_id)
         context.update(child_ctx)
-        # The shared absence modal (N-04) needs today + timedelta.
-        context.update(today=date.today(), timedelta=timedelta)
+        # The shared absence modal (N-04) needs today + timedelta; "today"
+        # is the school's date (N-12). P-ATT-03: the "Reported by you" card.
+        from app.models import Tenant
+        from app.services.absence_service import get_absence_service
+        from app.utils.tenant_context import get_tenant_id
+        from app.utils.tenant_dates import tenant_today
+        tenant = await db.get(Tenant, get_tenant_id())
+        school_today = tenant_today(tenant)
+        absence_reports = await get_absence_service().parent_page_reports(
+            db, tenant, student_id, user.id, school_today,
+        )
+        context.update(today=school_today, timedelta=timedelta,
+                       absence_reports=absence_reports)
         response = templates.TemplateResponse("attendance/student_history.html", context)
         remember_child(response, child_ctx)
         return response
@@ -468,6 +481,7 @@ async def student_attendance_pdf(
     label = period_label or "Last 30 days"
 
     from app.models import Tenant
+    from app.models.absence_report import reason_label
     from app.services.document_pdf import (
         AttendanceDay,
         AttendanceTotals,
@@ -484,7 +498,12 @@ async def student_attendance_pdf(
             weekday=r.date.strftime("%A"),
             status=r.status,
             arrived=r.check_in_time.strftime("%H:%M") if r.check_in_time else "",
-            note=r.notes or "",
+            # Register notes are staff-only (Q-N05); parents get their own
+            # reported reason instead.
+            note=(
+                (f"Reported: {reason_label(r.parent_reason)}" if r.parent_reason else "")
+                if is_parent else (r.notes or "")
+            ),
         )
         for r in records
     ]

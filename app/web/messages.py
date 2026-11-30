@@ -250,9 +250,14 @@ async def messages_compose(
     request: Request,
     student_id: uuid.UUID | None = None,
     to: str | None = Query(None, pattern="^(teacher|school)$"),
+    topic: str | None = Query(None, max_length=30),
     db: AsyncSession = Depends(get_db),
 ):
-    """Render the compose message page."""
+    """Render the compose message page.
+
+    ``?to=school&topic=ABSENCE`` pre-selects the office and a topic chip
+    (e.g. from the absence modal's "longer than 15 school days" link).
+    """
     user_id = get_current_user_id_or_none()
     if not user_id:
         return login_redirect(request)
@@ -326,6 +331,7 @@ async def messages_compose(
                     for c in contact_service.TOPIC_ORDER
                 ],
                 "default_to": to or "",
+                "default_topic": topic if topic in contact_service.TOPICS else "",
                 "max_chars": contact_service.MAX_BODY_CHARS,
             }
     elif role == "TEACHER":

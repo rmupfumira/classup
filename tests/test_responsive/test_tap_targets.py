@@ -126,3 +126,9 @@ def test_parent_absence_modal_is_44px(open_page):
     small = page.evaluate(SMALL_TARGETS_JS.replace(
         "document.querySelector('main') || document.body", "document.getElementById('absence-modal')"))
     assert small == [], f"absence modal has controls under 44px: {small}"
+    # P-ATT-03: the "Several days" state (From / Until, reason chips). Nothing is submitted.
+    page.click('.absence-when[data-when="range"]')
+    page.click('.absence-reason[data-reason="SICK"]')
+    small = page.evaluate(SMALL_TARGETS_JS.replace(
+        "document.querySelector('main') || document.body", "document.getElementById('absence-modal')"))
+    assert small == [], f"absence modal (several days) has controls under 44px: {small}"

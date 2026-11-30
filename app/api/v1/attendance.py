@@ -17,19 +17,26 @@ from app.schemas.attendance import (
     BulkAttendanceCreate,
     BulkAttendanceResponse,
     ClassAttendanceForDate,
+    AbsenceReportCreate,
     ParentAbsenceReport,
     StudentAttendanceSummary,
 )
 from app.schemas.common import APIResponse, PaginationMeta
+from app.services.absence_service import get_absence_service
 from app.services.attendance_service import get_attendance_service
 from app.utils.permissions import require_role
+from app.utils.tenant_context import get_current_user_role
 
 
 router = APIRouter()
 
 
 def _build_attendance_response(record) -> AttendanceRecordResponse:
-    """Build attendance record response with related data."""
+    """Build attendance record response with related data.
+
+    The register note is staff-only (Q-N05): parents never receive it.
+    """
+    hide_notes = get_current_user_role() == Role.PARENT.value
     return AttendanceRecordResponse(
         id=record.id,
         tenant_id=record.tenant_id,
@@ -40,7 +47,7 @@ def _build_attendance_response(record) -> AttendanceRecordResponse:
         check_in_time=record.check_in_time,
         check_out_time=record.check_out_time,
         recorded_by=record.recorded_by,
-        notes=record.notes,
+        notes=None if hide_notes else record.notes,
         created_at=record.created_at,
         updated_at=record.updated_at,
         student_name=f"{record.student.first_name} {record.student.last_name}" if record.student else None,
@@ -218,30 +225,74 @@ async def get_attendance_stats(
     return APIResponse(data=stats)
 
 
-@router.post("/report-absence", response_model=APIResponse[AttendanceRecordResponse])
+@router.post("/report-absence", response_model=APIResponse[dict])
 @require_role(Role.PARENT)
 async def report_absence(
     data: ParentAbsenceReport,
     db: AsyncSession = Depends(get_db),
 ):
-    """Allow a parent to report their child's absence.
+    """Single-day absence report (kept for older clients).
 
-    Creates an EXCUSED attendance record and notifies class teachers and admins.
+    Files a one-day absence report — see ``POST /absence-reports``.
     """
     service = get_attendance_service()
-    record = await service.report_absence_by_parent(
+    result = await service.report_absence_by_parent(
         db,
         student_id=data.student_id,
         absence_date=data.date,
         reason=data.reason,
     )
     await db.commit()
-    await db.refresh(record)
+    return APIResponse(data=result, message=result["receipt"])
 
-    return APIResponse(
-        data=_build_attendance_response(record),
-        message="Absence reported successfully",
+
+@router.post("/absence-reports", response_model=APIResponse[dict])
+@require_role(Role.PARENT)
+async def create_absence_report(
+    data: AbsenceReportCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Report a child away for one or more school days (P-ATT-03).
+
+    Nothing is written to the register for unmarked days; the report
+    shows on the teacher's register with Excused pre-selected and the
+    teacher's save decides. Notifies the class teachers and the office,
+    and sends the parent a receipt.
+    """
+    result = await get_absence_service().create_report(
+        db,
+        student_id=data.student_id,
+        start_date=data.start_date,
+        end_date=data.end_date,
+        reason_code=data.reason_code.value,
+        note=data.note,
     )
+    await db.commit()
+    return APIResponse(data=result, message=result["receipt"])
+
+
+@router.post("/absence-reports/{report_id}/withdraw", response_model=APIResponse[dict])
+@require_role(Role.PARENT)
+async def withdraw_absence_report(
+    report_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Withdraw your own report. Days already on the register stay."""
+    result = await get_absence_service().withdraw_report(db, report_id)
+    await db.commit()
+    return APIResponse(data=result, message="Absence report withdrawn")
+
+
+@router.get("/absence-reports", response_model=APIResponse[list[dict]])
+@require_role(Role.SCHOOL_ADMIN, Role.TEACHER, Role.PARENT)
+async def list_absence_reports(
+    student_id: uuid.UUID = Query(..., description="The child"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Absence reports about one child (parents: own children; teachers:
+    pupils of their own classes; admins: all)."""
+    data = await get_absence_service().list_reports(db, student_id)
+    return APIResponse(data=data)
 
 
 @router.get("/{record_id}", response_model=APIResponse[AttendanceRecordResponse])

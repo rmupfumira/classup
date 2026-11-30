@@ -269,6 +269,14 @@
             routeText();
         });
     });
+    // ?topic=ABSENCE pre-selects that topic chip.
+    if (contactCtx && contactCtx.default_topic) {
+        const preset = document.querySelector('.cu-topic-chip[data-topic="' + contactCtx.default_topic + '"]');
+        if (preset) {
+            topic = contactCtx.default_topic;
+            document.querySelectorAll('.cu-topic-chip').forEach(function(c) { pressed(c, c === preset); });
+        }
+    }
     if (fileInput) fileInput.addEventListener('change', function() {
         fileName.textContent = fileInput.files && fileInput.files[0] ? fileInput.files[0].name : '';
     });

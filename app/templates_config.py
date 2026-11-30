@@ -40,3 +40,6 @@ def wa_verified(user) -> bool:
 
 
 templates.env.globals["wa_verified"] = wa_verified
+from app.models.absence_report import ABSENCE_REASON_LABELS, reason_label as _absence_reason_label  # noqa: E402
+templates.env.globals["absence_reason_label"] = _absence_reason_label
+templates.env.globals["ABSENCE_REASONS"] = list(ABSENCE_REASON_LABELS.items())

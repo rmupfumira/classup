@@ -26,7 +26,9 @@ class NotificationType(str, Enum):
     ATTENDANCE_ABSENT = "ATTENDANCE_ABSENT"
     ATTENDANCE_EXCUSED = "ATTENDANCE_EXCUSED"
     ATTENDANCE_CHECKED_OUT = "ATTENDANCE_CHECKED_OUT"
-    ABSENCE_REPORTED = "ABSENCE_REPORTED"
+    ABSENCE_REPORTED = "ABSENCE_REPORTED"  # staff: a parent filed a report
+    ABSENCE_WITHDRAWN = "ABSENCE_WITHDRAWN"  # staff: the parent withdrew it
+    ABSENCE_REPORT_RECEIPT = "ABSENCE_REPORT_RECEIPT"  # parent's own receipt (quiet)
 
     # Reports
     REPORT_FINALIZED = "REPORT_FINALIZED"
@@ -81,6 +83,8 @@ QUIET_TYPES: frozenset[str] = frozenset({
     NotificationType.DOCUMENT_SHARED.value,
     NotificationType.ANNOUNCEMENT.value,
     NotificationType.CHILD_LINKED.value,
+    # The parent's own action echoed back — a record, not news.
+    NotificationType.ABSENCE_REPORT_RECEIPT.value,
 })
 
 # Attendance status -> notification type of the parent's row.

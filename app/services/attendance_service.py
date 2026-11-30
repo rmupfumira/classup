@@ -25,6 +25,8 @@ from app.schemas.attendance import (
 )
 from app.utils.access_scope import scope_to_viewer, teacher_class_ids
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
+from app.utils.tenant_dates import tenant_today
+from app.services.absence_service import apply_report_to_record, get_absence_service
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +179,7 @@ class AttendanceService:
         residence = student.effective_residence(
             tenant.school_type if tenant else None,
         )
-        self._validate_attendance_date(data.date, residence=residence)
+        self._validate_attendance_date(data.date, residence=residence, today=tenant_today(tenant))
 
         # Verify class exists
         await self._get_class(db, data.class_id)
@@ -198,15 +200,18 @@ class AttendanceService:
             notes=data.notes,
             recorded_by=user_id,
         )
+        report = (await get_absence_service().active_reports_covering(
+            db, [data.student_id], data.date)).get(data.student_id)
+        apply_report_to_record(record, report, record.status)
 
         db.add(record)
         await db.flush()
         await db.refresh(record)
 
-        # Notify parents of attendance status
-        await self._notify_parents_attendance(
-            db, student, record.status, record.date, record.notes
-        )
+        # Notify parents of attendance status — except an Excused that
+        # just confirms the parent's own report (no echo).
+        if not (report is not None and record.status == AttendanceStatus.EXCUSED.value):
+            await self._notify_parents_attendance(db, student, record.status, record.date)
 
         return record
 
@@ -227,6 +232,9 @@ class AttendanceService:
         for field, value in update_data.items():
             if field == "status" and value:
                 setattr(record, field, value.value)
+                # Source fix: only an Excused kept from a parent's report
+                # stays "parent reported".
+                apply_report_to_record(record, None, value.value)
             else:
                 setattr(record, field, value)
 
@@ -250,6 +258,7 @@ class AttendanceService:
         target_date: date,
         *,
         residence: str = "DAY",
+        today: date | None = None,
     ) -> None:
         """Reject future dates. Reject weekends unless the student
         is a boarder.
@@ -267,7 +276,7 @@ class AttendanceService:
         Previously every tenant rejected weekends unconditionally,
         which broke boarding schools from day one. 2026-10-12.
         """
-        if target_date > date.today():
+        if target_date > (today or date.today()):
             raise ValidationException("Cannot record attendance for a future date")
 
         weekday = target_date.weekday()  # Mon=0 … Sun=6
@@ -297,18 +306,20 @@ class AttendanceService:
         user_id = get_current_user_id()
 
         # Future-date check runs once up-front — it's not per-student.
-        if data.date > date.today():
+        # "Today" is the school's date (N-12), not the server's.
+        tenant = await db.get(Tenant, tenant_id)
+        today = tenant_today(tenant)
+        if data.date > today:
             raise ValidationException("Cannot record attendance for a future date")
 
         # Verify class exists
         await self._get_class(db, data.class_id)
 
-        # Pre-load the tenant + every student in the batch. The
+        # Pre-load every student in the batch. The
         # per-student weekend check moves INSIDE the loop so a MIXED
         # tenant's class (day scholars + boarders in the same room)
         # doesn't fail wholesale on a Saturday — only the day
         # scholars reject.
-        tenant = await db.get(Tenant, tenant_id)
         school_type = tenant.school_type if tenant else None
         student_ids = [r.student_id for r in data.records]
         students_by_id: dict = {}
@@ -322,6 +333,10 @@ class AttendanceService:
                 student_col=Student.id, class_col=Student.class_id,
             ))).scalars().all()
             students_by_id = {s.id: s for s in rows}
+        # Parents' ACTIVE absence reports covering this day (P-ATT-03).
+        reports = await get_absence_service().active_reports_covering(
+            db, list(students_by_id), data.date,
+        )
 
         success_count = 0
         error_count = 0
@@ -335,37 +350,43 @@ class AttendanceService:
                 if student is None:
                     raise NotFoundException("Student")
                 residence = student.effective_residence(school_type)
-                self._validate_attendance_date(data.date, residence=residence)
+                self._validate_attendance_date(data.date, residence=residence, today=today)
 
                 # Check for existing record
                 existing = await self._get_existing_record(db, record_data.student_id, data.date)
+                report = reports.get(record_data.student_id)
+                status_value = record_data.status.value
 
                 if existing:
                     # Update existing record
-                    existing.status = record_data.status.value
+                    existing.status = status_value
                     existing.check_in_time = record_data.check_in_time
                     existing.notes = record_data.notes
                     existing.recorded_by = user_id
+                    target = existing
                 else:
                     # Create new record
-                    record = AttendanceRecord(
+                    target = AttendanceRecord(
                         tenant_id=tenant_id,
                         student_id=record_data.student_id,
                         class_id=data.class_id,
                         date=data.date,
-                        status=record_data.status.value,
+                        status=status_value,
                         check_in_time=record_data.check_in_time,
                         notes=record_data.notes,
                         recorded_by=user_id,
                     )
-                    db.add(record)
+                    db.add(target)
+                # The teacher's save is the decision (Q-A1); the badge
+                # only survives an Excused kept from the parent's report.
+                apply_report_to_record(target, report, status_value)
 
                 success_count += 1
 
-                # Track students for parent notification
-                notify_student_ids.append(
-                    (record_data.student_id, record_data.status.value, record_data.notes)
-                )
+                # Track students for parent notification. An Excused that
+                # confirms the parent's own report isn't echoed back.
+                if not (report is not None and status_value == AttendanceStatus.EXCUSED.value):
+                    notify_student_ids.append((record_data.student_id, status_value))
 
             except Exception as e:
                 error_count += 1
@@ -385,10 +406,10 @@ class AttendanceService:
         await db.flush()
 
         # Send notifications to parents for all students
-        for student_id, status, notes in notify_student_ids:
+        for student_id, status in notify_student_ids:
             try:
                 student = await self._get_student(db, student_id)
-                await self._notify_parents_attendance(db, student, status, data.date, notes)
+                await self._notify_parents_attendance(db, student, status, data.date)
             except Exception as e:
                 logger.error(f"Failed to notify parents for student {student_id}: {e}")
 
@@ -446,6 +467,12 @@ class AttendanceService:
         records_result = await db.execute(records_query)
         existing_records = {r.student_id: r for r in records_result.scalars().all()}
 
+        # Parents' absence reports overlay the register (P-ATT-03, lazy:
+        # unmarked reported days have no row until the teacher saves).
+        overlays = await get_absence_service().register_overlays(
+            db, [s.id for s in students], existing_records, target_date,
+        )
+
         # Build student list with attendance status
         student_data = []
         present_count = 0
@@ -459,6 +486,7 @@ class AttendanceService:
             check_in_time = record.check_in_time if record else None
             check_out_time = record.check_out_time if record else None
             notes = record.notes if record else None
+            overlay = overlays.get(student.id)
 
             student_data.append({
                 "student_id": str(student.id),
@@ -474,6 +502,13 @@ class AttendanceService:
                 # combination carries extra meaning for staff; everything
                 # else is left to the plain status buttons.
                 "source": record.source if record else None,
+                # P-ATT-03: the parent's report for this day (staff only),
+                # and the status the register pre-selects for an unmarked
+                # reported day. The teacher's save is the decision.
+                "absence_report": overlay,
+                "suggested_status": (
+                    AttendanceStatus.EXCUSED.value if overlay and record is None else None
+                ),
             })
 
             if status == AttendanceStatus.PRESENT.value:
@@ -493,6 +528,7 @@ class AttendanceService:
             "class_name": school_class.name,
             "date": target_date.isoformat(),
             "students": student_data,
+            "reported_pending_count": sum(1 for o in overlays.values() if o.get("pending")),
             "stats": {
                 "total_students": total_students,
                 "present_count": present_count,
@@ -627,150 +663,29 @@ class AttendanceService:
         self,
         db: AsyncSession,
         student_id: uuid.UUID,
-        absence_date: date,
+        absence_date: date | None,
         reason: str,
-    ) -> AttendanceRecord:
-        """Allow a parent to report their child's absence as EXCUSED."""
-        tenant_id = get_tenant_id()
-        user_id = get_current_user_id()
+    ) -> dict:
+        """Single-day report (the old ``/report-absence`` call). Files a
+        one-day absence report through ``AbsenceService`` — no register row
+        is written; the teacher's register decides (P-ATT-03)."""
+        from app.services.absence_service import get_absence_service as _svc
 
-        # Verify parent owns the student
-        ps_query = select(ParentStudent).where(
-            ParentStudent.parent_id == user_id,
-            ParentStudent.student_id == student_id,
+        if absence_date is None:
+            absence_date = tenant_today(await db.get(Tenant, get_tenant_id()))
+        text = (reason or "").strip()
+        lowered = text.lower()
+        code = "OTHER"
+        for key, value in (("sick", "SICK"), ("ill", "SICK"), ("medic", "MEDICAL"),
+                           ("doctor", "MEDICAL"), ("dentist", "MEDICAL"),
+                           ("family", "FAMILY"), ("travel", "TRAVEL")):
+            if key in lowered:
+                code = value
+                break
+        return await _svc().create_report(
+            db, student_id=student_id, start_date=absence_date, end_date=absence_date,
+            reason_code=code, note=text or None,
         )
-        result = await db.execute(ps_query)
-        if not result.scalar_one_or_none():
-            raise ForbiddenException("You can only report absence for your own children")
-
-        # Date must be today or in the future
-        if absence_date < date.today():
-            raise ValidationException("Cannot report absence for a past date")
-
-        # Weekends not allowed
-        if absence_date.weekday() >= 5:
-            raise ValidationException("Cannot report absence on weekends")
-
-        # Get student
-        student = await self._get_student(db, student_id)
-
-        if not student.is_active:
-            raise ForbiddenException("This child has left the school")
-        if not student.class_id:
-            raise ValidationException("Student is not assigned to a class")
-
-        # Check for existing record
-        existing = await self._get_existing_record(db, student_id, absence_date)
-        if existing:
-            if existing.status == AttendanceStatus.EXCUSED.value:
-                # Update notes on existing EXCUSED record
-                existing.notes = f"Reported by parent: {reason}"
-                await db.flush()
-                await db.refresh(existing)
-                return existing
-            else:
-                raise ConflictException(
-                    "Attendance has already been recorded by the teacher for this date"
-                )
-
-        # Create EXCUSED record. source=PARENT_REPORTED surfaces a
-        # badge in the teacher's attendance view so staff know who
-        # submitted it (parent vs school) and can override if needed.
-        from app.models.attendance import AttendanceSource
-        record = AttendanceRecord(
-            tenant_id=tenant_id,
-            student_id=student_id,
-            class_id=student.class_id,
-            date=absence_date,
-            status=AttendanceStatus.EXCUSED.value,
-            source=AttendanceSource.PARENT_REPORTED.value,
-            notes=f"Reported by parent: {reason}",
-            recorded_by=user_id,
-        )
-        db.add(record)
-        await db.flush()
-        await db.refresh(record)
-
-        # Notify staff
-        try:
-            await self._notify_staff_absence_reported(db, student, absence_date, reason)
-        except Exception as e:
-            logger.error(f"Failed to notify staff of absence report for student {student_id}: {e}")
-
-        return record
-
-    async def _notify_staff_absence_reported(
-        self,
-        db: AsyncSession,
-        student: Student,
-        absence_date: date,
-        reason: str,
-    ) -> None:
-        """Notify teachers and admins when a parent reports an absence."""
-        from app.services.email_service import get_email_service
-        from app.services.notification_service import get_notification_service
-
-        settings = get_settings()
-        tenant = await db.get(Tenant, student.tenant_id)
-        tenant_name = tenant.name if tenant else settings.app_name
-        student_name = student.full_name
-        date_str = absence_date.strftime("%B %d, %Y")
-
-        email_service = get_email_service()
-        notification_service = get_notification_service()
-
-        title = f"Absence Reported: {student_name}"
-        body = f"A parent has reported {student_name} absent for {date_str}. Reason: {reason}"
-
-        # Notify class teachers
-        if student.class_id:
-            teacher_query = select(TeacherClass).where(
-                TeacherClass.class_id == student.class_id,
-            )
-            result = await db.execute(teacher_query)
-            teacher_classes = result.scalars().all()
-
-            teacher_ids = []
-            for tc in teacher_classes:
-                teacher = await db.get(User, tc.teacher_id)
-                if not teacher or not teacher.is_active:
-                    continue
-                teacher_ids.append(teacher.id)
-                try:
-                    await email_service.send_teacher_notification(
-                        to=teacher.email,
-                        teacher_name=teacher.first_name,
-                        notification_type="ABSENCE_REPORTED",
-                        title=title,
-                        body=body,
-                        tenant_name=tenant_name,
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to email absence report to teacher {teacher.email}: {e}")
-
-            if teacher_ids:
-                try:
-                    await notification_service.create_bulk_notifications(
-                        db=db,
-                        user_ids=teacher_ids,
-                        title=title,
-                        body=body,
-                        notification_type="ABSENCE_REPORTED",
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to create absence report notifications for teachers: {e}")
-
-        # Notify admins
-        try:
-            await email_service.notify_admins(
-                db=db,
-                tenant_id=student.tenant_id,
-                notification_type="ABSENCE_REPORTED",
-                title=title,
-                body=body,
-            )
-        except Exception as e:
-            logger.error(f"Failed to notify admins of absence report: {e}")
 
     async def _notify_parents_attendance(
         self,
@@ -778,9 +693,12 @@ class AttendanceService:
         student: Student,
         status: str,
         attendance_date: date,
-        notes: str | None = None,
+        notes: str | None = None,  # noqa: ARG002 — accepted, never sent
     ) -> None:
         """Send email and in-app notifications to parents for attendance updates.
+
+        The teacher's register note is staff-only (Q-N05): ``notes`` is
+        accepted for old callers but never passed to the parent's email.
 
         Spec (CLAUDE.md attendance module): external channels (email +
         WhatsApp) fire only on ABSENT / LATE / EXCUSED. A daily "your
@@ -827,7 +745,6 @@ class AttendanceService:
                         status=status,
                         date=date_str,
                         tenant_name=tenant_name,
-                        notes=notes,
                     )
                 except Exception as e:
                     logger.error(

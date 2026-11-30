@@ -143,6 +143,47 @@
     </div>
     {% endif %}
 
+    {# ------ Reported absences (P-ATT-03) ------ #}
+    {% if is_parent and absence_reports %}
+    <section class="cu-card p-5" aria-labelledby="att-reported-h" data-absence-reports>
+        <h2 id="att-reported-h" class="text-base font-semibold text-navy-800 mb-1">Reported absences</h2>
+        <p class="text-xs text-navy-500 mb-3">The teacher confirms each day on the register.</p>
+        <ul class="divide-y divide-navy-100">
+            {% for r in absence_reports %}
+            <li class="py-3 first:pt-0 last:pb-0" data-absence-report="{{ r.id }}">
+                <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div class="min-w-0">
+                        <p class="text-sm font-semibold text-navy-900 {% if r.status == 'WITHDRAWN' %}line-through text-navy-400{% endif %}">
+                            {{ r.range_text }} &middot; {{ r.reason_label }}
+                        </p>
+                        <p class="text-xs text-navy-500">
+                            {% if r.status == 'WITHDRAWN' %}Withdrawn{% else %}Reported {{ r.reported_on }}{% if not r.reported_by_me %} by another parent{% endif %}{% endif %}
+                        </p>
+                        {% if r.note %}<p class="text-xs text-navy-600 mt-1 break-words">&ldquo;{{ r.note }}&rdquo;</p>{% endif %}
+                    </div>
+                    {% if r.can_withdraw %}
+                    <button type="button" class="min-h-[44px] px-3 -mr-3 text-sm font-semibold text-rose-700 hover:text-rose-900"
+                            data-withdraw-report="{{ r.id }}" data-range="{{ r.range_text }}">Withdraw</button>
+                    {% endif %}
+                </div>
+                {% if r.days %}
+                <ul class="mt-2 flex flex-wrap gap-1.5" aria-label="Days">
+                    {% for d in r.days %}
+                    <li class="inline-flex items-center gap-1.5 rounded-full bg-navy-50 pl-2.5 pr-1 py-0.5 text-xs text-navy-700" data-day-state="{{ d.state }}">
+                        {{ d.label }}
+                        {% if d.state == 'REPORTED' %}<span class="cu-status cu-status--info">Reported</span>
+                        {% elif d.state == 'WITHDRAWN' %}<span class="cu-status cu-status--info">Withdrawn</span>
+                        {% else %}{{ status_pill(d.state) }}{% endif %}
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+
     {# ------ Needs a look: non-present days first (parents) ------ #}
     {% if is_parent and exceptions %}
     <section class="cu-card p-5" aria-labelledby="att-exceptions-h">
@@ -198,8 +239,12 @@
                         {% if record.check_in_time %}
                         <p class="text-xs text-navy-500">Arrived {{ record.check_in_time.strftime('%H:%M') }}</p>
                         {% endif %}
-                        {% if record.notes %}
-                        <p class="text-xs text-navy-600 mt-1 break-words">{{ record.notes }}</p>
+                        {% if record.parent_reason %}
+                        <p class="text-xs text-amber-700 mt-1" data-parent-reason>{{ 'Reported by family' if is_parent else 'Parent reported' }} ({{ absence_reason_label(record.parent_reason) }})</p>
+                        {% endif %}
+                        {# The register note is staff-only (Q-N05). #}
+                        {% if record.notes and not is_parent %}
+                        <p class="text-xs text-navy-600 mt-1 break-words" data-staff-note>Staff note: {{ record.notes }}</p>
                         {% endif %}
                     </div>
                 </div>
@@ -241,5 +286,23 @@
     </div>
     {% endif %}
 </div>
-{% if is_parent %}{% include "components/_absence_modal.html" %}{% endif %}
+{% if is_parent %}
+{% include "components/_absence_modal.html" %}
+<script>
+document.querySelectorAll('[data-withdraw-report]').forEach(btn => btn.addEventListener('click', async () => {
+    const ok = await ClassUp.confirm(
+        'Withdraw the absence for ' + btn.dataset.range + '? Days already on the register stay as the teacher marked them.',
+        { confirmText: 'Withdraw', cancelText: 'Keep it' });
+    if (!ok) return;
+    btn.disabled = true;
+    try {
+        await ClassUp.fetch('/api/v1/attendance/absence-reports/' + encodeURIComponent(btn.dataset.withdrawReport) + '/withdraw', { method: 'POST' });
+        ClassUp.toast('Withdrawn. The teacher has been told.', 'success');
+        window.location.reload();
+    } catch (e) {
+        btn.disabled = false;
+    }
+}));
+</script>
+{% endif %}
 {% endblock %}
