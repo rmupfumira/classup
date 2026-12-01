@@ -75,7 +75,7 @@
                 Test connection
             </button>
             <div class="ml-auto flex gap-2">
-                <button type="button" onclick="loadConfig()"
+                <button type="button" data-onclick="loadConfig()"
                         class="px-3 py-1.5 bg-white text-navy-600 text-sm rounded-xl border border-navy-200 hover:bg-navy-50">
                     Revert
                 </button>
@@ -108,7 +108,7 @@
     </p>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 let _state = null;
 
 // Read a credential field's value in a type-aware way. Checkboxes come

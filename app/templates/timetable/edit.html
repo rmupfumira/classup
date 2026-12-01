@@ -33,12 +33,12 @@
             </div>
             <div class="flex flex-col sm:flex-row gap-3 shrink-0">
                 {% if is_admin %}
-                <button onclick="openGenerateModal()" class="cu-btn-gold">
+                <button data-onclick="openGenerateModal()" class="cu-btn-gold">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
                     Auto-generate draft
                 </button>
                 {% endif %}
-                <button onclick="window.print()" class="cu-btn-ghost-dark">
+                <button data-onclick="window.print()" class="cu-btn-ghost-dark">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/></svg>
                     Print
                 </button>
@@ -76,7 +76,7 @@
                         data-day="{{ day }}" data-period="{{ period.index }}"
                         data-subject-id="{{ cell.subject_id if cell else '' }}"
                         data-teacher-id="{{ cell.teacher_id if cell else '' }}"
-                        {% if is_admin %}onclick="openCellEditor('{{ day }}', {{ period.index }})"{% endif %}>
+                        {% if is_admin %}data-onclick="openCellEditor('{{ day }}', {{ period.index }})"{% endif %}>
                         {% if cell %}
                         <div class="cu-wrap text-xs font-medium text-navy-800">{{ cell.subject_name }}</div>
                         {% if cell.teacher_name %}
@@ -107,14 +107,14 @@
     <div class="p-6">
         <div class="flex items-center justify-between mb-4">
             <h3 class="text-lg font-bold text-navy-800">Edit Lesson</h3>
-            <button type="button" onclick="document.getElementById('cell-modal').close()" class="cu-icon-btn -mr-2" aria-label="Close">
+            <button type="button" data-onclick="document.getElementById('cell-modal').close()" class="cu-icon-btn -mr-2" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
             </button>
         </div>
         <p class="text-sm text-neutral-500 mb-4">
             <span id="cell-day-label"></span> · <span id="cell-period-label"></span>
         </p>
-        <form onsubmit="saveCell(event)">
+        <form data-onsubmit="saveCell(event)">
             <input type="hidden" id="cell-day">
             <input type="hidden" id="cell-period">
             <div class="mb-3">
@@ -136,9 +136,9 @@
                 </select>
             </div>
             <div class="flex justify-between">
-                <button type="button" onclick="clearCell()" class="cu-tap px-3 py-2 text-sm font-semibold text-danger-600 hover:text-danger-700">Clear Cell</button>
+                <button type="button" data-onclick="clearCell()" class="cu-tap px-3 py-2 text-sm font-semibold text-danger-600 hover:text-danger-700">Clear Cell</button>
                 <div class="flex gap-2">
-                    <button type="button" onclick="document.getElementById('cell-modal').close()" class="cu-btn-soft">Cancel</button>
+                    <button type="button" data-onclick="document.getElementById('cell-modal').close()" class="cu-btn-soft">Cancel</button>
                     <button type="submit" class="cu-btn-primary">Save</button>
                 </div>
             </div>
@@ -151,12 +151,12 @@
     <div class="p-6">
         <div class="flex items-center justify-between mb-4">
             <h3 class="text-lg font-bold text-navy-800">Auto-Generate Draft</h3>
-            <button type="button" onclick="document.getElementById('generate-modal').close()" class="cu-icon-btn -mr-2" aria-label="Close">
+            <button type="button" data-onclick="document.getElementById('generate-modal').close()" class="cu-icon-btn -mr-2" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
             </button>
         </div>
         <p class="text-sm text-neutral-600 mb-3">Set weekly periods per subject (leave blank for even distribution). This will replace all existing entries.</p>
-        <form onsubmit="runGenerate(event)">
+        <form data-onsubmit="runGenerate(event)">
             <div class="space-y-2 max-h-60 overflow-y-auto">
                 {% for cs in class_subjects %}
                 <div class="flex items-center gap-2">
@@ -169,7 +169,7 @@
                 {% endfor %}
             </div>
             <div class="flex justify-end gap-2 mt-5">
-                <button type="button" onclick="document.getElementById('generate-modal').close()" class="cu-btn-soft">Cancel</button>
+                <button type="button" data-onclick="document.getElementById('generate-modal').close()" class="cu-btn-soft">Cancel</button>
                 <button type="submit" class="cu-btn-primary">Generate Draft</button>
             </div>
         </form>
@@ -177,7 +177,7 @@
 </dialog>
 {% endif %}
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const TIMETABLE_ID = '{{ timetable.id }}';
 const PERIOD_LABELS = {{ config.periods|tojson }};
 

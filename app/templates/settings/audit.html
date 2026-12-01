@@ -49,7 +49,7 @@
                    placeholder="e.g. a user's email"
                    class="cu-input">
         </div>
-        <button onclick="load(1)" class="cu-btn-primary w-full sm:w-auto justify-center">Apply</button>
+        <button data-onclick="load(1)" class="cu-btn-primary w-full sm:w-auto justify-center">Apply</button>
     </div>
 
     <!-- Events table -->
@@ -79,14 +79,14 @@
         <div class="px-3 py-2 border-t border-navy-50 flex items-center justify-between text-xs text-navy-500">
             <span id="page-info">—</span>
             <div class="flex gap-2">
-                <button id="prev-btn" onclick="prevPage()" class="cu-btn-soft !py-1 !px-3 !text-xs disabled:opacity-40" disabled>Prev</button>
-                <button id="next-btn" onclick="nextPage()" class="cu-btn-soft !py-1 !px-3 !text-xs disabled:opacity-40" disabled>Next</button>
+                <button id="prev-btn" data-onclick="prevPage()" class="cu-btn-soft !py-1 !px-3 !text-xs disabled:opacity-40" disabled>Prev</button>
+                <button id="next-btn" data-onclick="nextPage()" class="cu-btn-soft !py-1 !px-3 !text-xs disabled:opacity-40" disabled>Next</button>
             </div>
         </div>
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 let _page = 1;
 let _totalPages = 1;
 

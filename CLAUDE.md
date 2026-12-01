@@ -17,6 +17,7 @@
 - **Mobile-First**: Tailwind responsive utilities. Touch targets min 44px.
 - **Convention Over Configuration**: Consistent patterns across all modules.
 - **No native JS dialogs**: Use `ClassUp.toast(msg, type)` and `ClassUp.confirm(msg, opts)` instead of `alert()`/`confirm()`/`prompt()`.
+- **Strict CSP** (`app/middleware/csp.py`): every inline `<script>` needs `nonce="{{ csp_nonce() }}"` (in `base.html` and `components/`: `{{ csp_nonce() if csp_nonce is defined }}`, they also render in bare Jinja envs; `type="application/json"` data blocks need none); inline handler attributes (`onclick=`, `onchange=`, ...) and `javascript:` URLs do not run. Write `data-onclick="fn('x')"` / `data-onchange` / `data-onsubmit` / `data-oninput` instead (`static/js/csp-actions.js`: calls to page-global functions with literal args, `this`, `event`, simple member chains). New external script/style hosts must be added to the policy.
 
 ## Tech Stack
 
@@ -72,7 +73,7 @@ tests/, scripts/, alembic/
 
 ## Configuration
 
-Settings via `pydantic-settings` from `.env`. Key vars: `APP_SECRET_KEY`, `APP_BASE_URL`, `DATABASE_URL` (asyncpg), `REDIS_URL`, `JWT_*`, `R2_*`, `WHATSAPP_*`, `DEFAULT_LANGUAGE=en`, `SUPPORTED_LANGUAGES=en,af`, `MAX_UPLOAD_SIZE_MB=10`, `INVITATION_CODE_EXPIRY_DAYS=7`, `TAILWIND_MODE=built|cdn` (default `built`; rollback switch for one release), `FORWARDED_ALLOW_IPS` (default `*`, see Authentication), `CLIENT_IP_HEADER` (default `x-real-ip`), `LOGIN_LOCKOUT_THRESHOLD/WINDOW_SECONDS/SECONDS` (10 / 900 / 900), `DB_RLS_ENFORCE` (default false) + `DATABASE_MIGRATION_URL` (owner URL for Alembic when `DATABASE_URL` is the restricted role).
+Settings via `pydantic-settings` from `.env`. Key vars: `MAX_IMPORT_SIZE_MB=5`, `MAX_IMPORT_ROWS=5000` (bulk import caps; request bodies are capped at `MAX_UPLOAD_SIZE_MB`+1 while streaming), `APP_SECRET_KEY`, `APP_BASE_URL`, `DATABASE_URL` (asyncpg), `REDIS_URL`, `JWT_*`, `R2_*`, `WHATSAPP_*`, `DEFAULT_LANGUAGE=en`, `SUPPORTED_LANGUAGES=en,af`, `MAX_UPLOAD_SIZE_MB=10`, `INVITATION_CODE_EXPIRY_DAYS=7`, `TAILWIND_MODE=built|cdn` (default `built`; rollback switch for one release), `FORWARDED_ALLOW_IPS` (default `*`, see Authentication), `CLIENT_IP_HEADER` (default `x-real-ip`), `LOGIN_LOCKOUT_THRESHOLD/WINDOW_SECONDS/SECONDS` (10 / 900 / 900), `DB_RLS_ENFORCE` (default false) + `DATABASE_MIGRATION_URL` (owner URL for Alembic when `DATABASE_URL` is the restricted role).
 
 Email provider config stored in `system_settings` DB table (not env vars), switchable via super admin UI.
 
@@ -278,7 +279,7 @@ Two entry paths — the admin picks one when adding a student.
 
 **Response envelope**: `{status, data, message, errors[], pagination{page, page_size, total_items, total_pages, has_next, has_prev}}`
 
-**Pagination**: `?page=1&page_size=20` (default 20, max 100), `?sort_by=created_at&sort_order=desc`
+**Pagination**: `?page=1&page_size=20` (default 20, max 100 — larger values get 422; use `app/utils/pagination.py` `MAX_PAGE_SIZE`/`page_size_query()`), `?sort_by=created_at&sort_order=desc`
 
 ### Endpoints
 
@@ -571,6 +572,7 @@ Kept as a running log — most-recent first.
 
 - **Tenant RLS + no financial cascades (F-08, F-20)** — migration `20261202_000101` adds RLS policies (off until the `classup_app` role + `DB_RLS_ENFORCE` switch, see Multi-Tenancy); `20261202_000102` makes billing FKs NO ACTION and the student purge refuses billed students.
 
+- **Input hardening (audit F-12/F-19/F-25/F-28)** — outbound requests to user-supplied URLs (webhooks) go through `app/utils/url_safety.py`: DNS-resolved, private/reserved/metadata/IPv4-mapped addresses refused at save and again at send, connection pinned to the vetted IP, no redirects, receiver bodies never stored or returned. Request bodies capped while streaming (413); CSV/xlsx imports have size and row caps. `page_size`/`limit` max 100 (422). Enforcing CSP with per-request nonce + `data-on*` handlers; violations are logged from `/csp-report`. Photo-share emails link to `/photos` (login + `?next=`) instead of embedding 7-day presigned URLs; `/api/v1/files/{id}/url` expiry max 1h.
 - **Payment integrity (audit F-02/F-03/F-06/F-07, migration `20261201_000001`)** — Paystack webhook fails closed without a secret and validates `metadata.tenant_id`; subscription payments from Paystack/Yoco/Paynow deduped via the new `payment_events` table + row locks + amount/currency checks; fee payments lock the invoice, recompute from payment rows, accept an `idempotency_key`, and refuse a duplicate reference (409); deleting a payment also removes its auto-linked income; invoice numbers come from `billing_invoice_counters`. The migration renamed existing duplicate live references to `<ref> [dup-N]` (oldest kept) and blank references to NULL. Tests: `tests/test_api/test_payment_integrity.py`.
 - **Auth hardening (audit F-04/F-09/F-10/F-22/F-24)** — web login now enforces 2FA through the same `auth_service.login()` path as the API (MFA step page `/login/mfa`); school chooser uses a signed pre-auth token instead of re-rendering the password; `users.token_version` (`tv` claim) revokes tokens on password change/reset, deactivation, role change, delete and "Sign out everywhere" (profile page); access tokens 60 min with rotated refresh cookie + silent refresh in AuthMiddleware; refresh reuse revokes all sessions; single-use reset links; `iss`/`aud` claims; Redis-backed rate limits with in-memory fallback + per-account lockout (10 fails / 15 min → 15 min lock); `FORWARDED_ALLOW_IPS` + rightmost-hop rate-limit key; WebSocket tickets; forgot-password handles one email at several schools; trial-signup email escaped; users/imports APIs return real HTTP status codes without exception text. Migration `20261201_000002`.
 - **WhatsApp queue + exact sender matching** (2026-12-01, migration `20261201_000003`, audit F-05/F-13/F-14/F-15, assessment F-04/F-08/F-16) — the webhook only verifies, checks the destination `phone_number_id`, stores + commits and queues `whatsapp_inbound`; the worker answers under a per-sender lock (in order, at most once). Exact-digit sender matching via the generated `users.whatsapp_phone_digits` column (existing numbers normalised to E.164 where unambiguous), parent-only bot with a neutral staff reply, "Which school?" picker for one parent at several schools, STOP / START on every matched account. Send retries for transient failures and accurate `auto_replied` / errors. Platform-wide AI budget (messages, model calls, tokens) + SDK `max_retries=1`. `whatsapp_retention` job (180 days) and WhatsApp logs purged on tenant hard-delete. The bot replies fastest with the Railway worker running; without Redis it still works inline in the web process.

@@ -205,7 +205,7 @@
                                     {% elif field.type == 'TIME' %}
                                     <input type="time" name="sections.{{ section.id }}.entries[{{ loop.index0 }}].{{ field.id }}"
                                            value="{{ entry.get(field.id, '') }}"
-                                           onchange="calculateDuration(this.closest('tr'))"
+                                           data-onchange="calculateDuration(this.closest('tr'))"
                                            class="block w-full rounded border-neutral-300 text-sm focus:ring-primary-500 focus:border-primary-500">
                                     {% elif field.type == 'NUMBER' %}
                                     <input type="number" name="sections.{{ section.id }}.entries[{{ loop.index0 }}].{{ field.id }}"
@@ -222,7 +222,7 @@
                                 </td>
                                 {% endfor %}
                                 <td class="pb-2">
-                                    <button type="button" onclick="this.closest('tr').remove()" class="text-neutral-400 hover:text-red-600">
+                                    <button type="button" data-onclick="this.closest('tr').remove()" class="text-neutral-400 hover:text-red-600">
                                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                                         </svg>
@@ -233,7 +233,7 @@
                         </tbody>
                     </table>
                     </div>
-                    <button type="button" onclick="addRepeatableEntry('{{ section.id }}')"
+                    <button type="button" data-onclick="addRepeatableEntry('{{ section.id }}')"
                             class="inline-flex items-center min-h-[2.75rem] text-sm text-primary-600 hover:text-primary-700">
                         <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path>
@@ -319,15 +319,15 @@
     <div class="sticky cu-above-tabbar z-10 sm:static">
         <div class="cu-card sm:!bg-transparent sm:!shadow-none p-2.5 sm:p-0 grid grid-cols-2 gap-2 sm:flex sm:items-center sm:justify-end sm:gap-3">
             <a href="/reports/{{ report.id }}" class="cu-btn-soft hidden sm:inline-flex">Cancel</a>
-            <button type="button" onclick="saveReport(false)" class="cu-btn-soft justify-center">Save draft</button>
-            <button type="button" onclick="saveReport(true)" class="cu-btn-primary justify-center">Save & Finalize</button>
+            <button type="button" data-onclick="saveReport(false)" class="cu-btn-soft justify-center">Save draft</button>
+            <button type="button" data-onclick="saveReport(true)" class="cu-btn-primary justify-center">Save & Finalize</button>
         </div>
     </div>
 </div>
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 const templateSections = {{ report.template.sections | tojson | safe }};
 
 function calculateDuration(row) {
@@ -380,7 +380,7 @@ function addRepeatableEntry(sectionId) {
                 break;
             case 'TIME':
                 input = `<input type="time" name="${fieldName}" class="block w-full rounded border-neutral-300 text-sm focus:ring-primary-500 focus:border-primary-500"
-                         onchange="calculateDuration(this.closest('tr'))">`;
+                         data-onchange="calculateDuration(this.closest('tr'))">`;
                 break;
             case 'NUMBER':
                 input = `<input type="number" name="${fieldName}" class="block w-24 rounded border-neutral-300 text-sm focus:ring-primary-500 focus:border-primary-500">`;
@@ -396,7 +396,7 @@ function addRepeatableEntry(sectionId) {
     });
 
     cells += `<td class="pb-2">
-        <button type="button" onclick="this.closest('tr').remove()" class="text-neutral-400 hover:text-red-600">
+        <button type="button" data-onclick="this.closest('tr').remove()" class="text-neutral-400 hover:text-red-600">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
             </svg>
@@ -497,10 +497,10 @@ async function saveReport(finalize = false) {
     }
 
     // Disable buttons and show loading state
-    const buttons = document.querySelectorAll('[onclick^="saveReport"]');
+    const buttons = document.querySelectorAll('[data-onclick^="saveReport"]');
     const btnTexts = Array.from(buttons).map(b => b.textContent);
     buttons.forEach(b => { b.disabled = true; });
-    const activeBtn = document.querySelector(`[onclick="saveReport(${finalize})"]`);
+    const activeBtn = document.querySelector(`[data-onclick="saveReport(${finalize})"]`);
     if (activeBtn) activeBtn.textContent = finalize ? 'Saving & Finalizing...' : 'Saving...';
 
     try {

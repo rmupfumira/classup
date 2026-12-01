@@ -40,11 +40,11 @@
         <div class="mt-3 flex flex-wrap items-center justify-between gap-3">
             <p class="text-xs text-navy-500">Events older than the retention period are purged on app startup. You can also purge manually.</p>
             <div class="flex flex-wrap gap-2">
-                <button onclick="purgeNow()"
+                <button data-onclick="purgeNow()"
                         class="cu-btn-soft !py-1.5 !px-3 !text-xs">
                     Purge old events now
                 </button>
-                <button onclick="saveConfig()"
+                <button data-onclick="saveConfig()"
                         class="cu-btn-primary !py-1.5 !px-3 !text-xs">
                     Save config
                 </button>
@@ -76,7 +76,7 @@
             </div>
             <div class="flex gap-2">
                 <button type="submit" class="cu-btn-primary !py-1.5 flex-1 sm:flex-none">Filter</button>
-                <button type="button" onclick="exportCsv()"
+                <button type="button" data-onclick="exportCsv()"
                         class="cu-btn-soft !py-1.5 flex-1 sm:flex-none">CSV</button>
             </div>
         </form>
@@ -107,14 +107,14 @@
         <div class="px-4 py-2 border-t border-navy-50 flex flex-wrap items-center justify-between gap-2 text-xs text-navy-500">
             <span id="page-info"></span>
             <div class="flex items-center gap-1">
-                <button id="prev-btn" onclick="prevPage()" class="cu-btn-soft cu-tap !py-1 !px-3 disabled:opacity-40" disabled>&larr; Prev</button>
-                <button id="next-btn" onclick="nextPage()" class="cu-btn-soft cu-tap !py-1 !px-3 disabled:opacity-40" disabled>Next &rarr;</button>
+                <button id="prev-btn" data-onclick="prevPage()" class="cu-btn-soft cu-tap !py-1 !px-3 disabled:opacity-40" disabled>&larr; Prev</button>
+                <button id="next-btn" data-onclick="nextPage()" class="cu-btn-soft cu-tap !py-1 !px-3 disabled:opacity-40" disabled>Next &rarr;</button>
             </div>
         </div>
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const STATUS_COLOURS = {
     2: 'text-green-700',
     3: 'text-blue-700',

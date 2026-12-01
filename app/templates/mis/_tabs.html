@@ -40,7 +40,7 @@
     </p>
 </div>
 {% endif %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (() => {
     const nav = document.querySelector('[data-mis-tabs]');
     const active = nav && nav.querySelector('a.border-primary-500');

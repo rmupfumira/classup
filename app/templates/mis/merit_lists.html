@@ -22,7 +22,7 @@
     {% set active_tab = 'merit_lists' %}
     {% include 'mis/_tabs.html' %}
 
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     window.MIS_EXPORT = {
         xlsxUrl: () => {
             const from = document.getElementById('from-date').value;
@@ -57,9 +57,9 @@
                 <input type="date" id="to-date" class="cu-input">
             </div>
             <div class="flex flex-wrap items-center gap-1 w-full sm:w-auto">
-                <button onclick="setRange('month')" class="cu-pill cu-tap">This month</button>
-                <button onclick="setRange('term')" class="cu-pill cu-tap">Term</button>
-                <button onclick="setRange('ytd')" class="cu-pill cu-tap">YTD</button>
+                <button data-onclick="setRange('month')" class="cu-pill cu-tap">This month</button>
+                <button data-onclick="setRange('term')" class="cu-pill cu-tap">Term</button>
+                <button data-onclick="setRange('ytd')" class="cu-pill cu-tap">YTD</button>
             </div>
             <div class="min-w-[160px]">
                 <label class="block text-xs font-medium text-navy-600 mb-1">Scope</label>
@@ -96,7 +96,7 @@
                     <option value="1000">Everyone</option>
                 </select>
             </div>
-            <button onclick="load()" class="cu-btn-primary w-full sm:w-auto sm:ml-auto justify-center">Refresh</button>
+            <button data-onclick="load()" class="cu-btn-primary w-full sm:w-auto sm:ml-auto justify-center">Refresh</button>
         </div>
     </div>
 
@@ -124,7 +124,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 function isoDate(d) { return d.toISOString().slice(0, 10); }
 
 function setRange(kind) {

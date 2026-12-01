@@ -283,6 +283,10 @@ class Settings(BaseSettings):
     default_language: str = "en"
     supported_languages: str = "en,af"
     max_upload_size_mb: int = 10
+    # Bulk import (CSV / enrollment xlsx): file size and data-row caps,
+    # enforced while the body streams in (audit F-19).
+    max_import_size_mb: int = 5
+    max_import_rows: int = 5000
     invitation_code_expiry_days: int = 7
 
     @model_validator(mode="after")
@@ -392,6 +396,16 @@ class Settings(BaseSettings):
     def max_upload_size_bytes(self) -> int:
         """Get max upload size in bytes."""
         return self.max_upload_size_mb * 1024 * 1024
+
+    @property
+    def max_import_size_bytes(self) -> int:
+        return self.max_import_size_mb * 1024 * 1024
+
+    @property
+    def max_request_body_bytes(self) -> int:
+        """Cap on any request body: one upload plus 1 MB for form fields
+        and multipart framing (every upload endpoint takes one file)."""
+        return (self.max_upload_size_mb + 1) * 1024 * 1024
 
     @property
     def r2_endpoint_url(self) -> str:

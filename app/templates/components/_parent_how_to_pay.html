@@ -63,7 +63,7 @@
     </div>
     {% endif %}
 </section>
-<script>
+<script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 (function () {
     if (window.__cuCopyBound) return;
     window.__cuCopyBound = true;

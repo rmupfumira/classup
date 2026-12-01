@@ -17,7 +17,7 @@
         </div>
         <div class="flex items-center gap-2">
             {% if not mis_teacher %}
-            <button onclick="openRulesModal()" class="px-3 py-1.5 text-sm text-navy-700 bg-white border border-navy-200 rounded-xl hover:bg-navy-50">
+            <button data-onclick="openRulesModal()" class="px-3 py-1.5 text-sm text-navy-700 bg-white border border-navy-200 rounded-xl hover:bg-navy-50">
                 Configure rules
             </button>
             {% endif %}
@@ -28,7 +28,7 @@
     {% set active_tab = 'early_warning' %}
     {% include 'mis/_tabs.html' %}
 
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     window.MIS_EXPORT = {
         xlsxUrl: () => {
             const from = document.getElementById('from-date').value;
@@ -54,9 +54,9 @@
                 <input type="date" id="to-date" class="cu-input">
             </div>
             <div class="flex flex-wrap items-center gap-1 w-full sm:w-auto">
-                <button onclick="setRange('month')" class="cu-pill cu-tap">This month</button>
-                <button onclick="setRange('term')" class="cu-pill cu-tap">Term</button>
-                <button onclick="setRange('ytd')" class="cu-pill cu-tap">YTD</button>
+                <button data-onclick="setRange('month')" class="cu-pill cu-tap">This month</button>
+                <button data-onclick="setRange('term')" class="cu-pill cu-tap">Term</button>
+                <button data-onclick="setRange('ytd')" class="cu-pill cu-tap">YTD</button>
             </div>
             <div class="min-w-[180px]">
                 <label class="block text-xs font-medium text-navy-600 mb-1">Class</label>
@@ -66,7 +66,7 @@
                     {% else %}<option value="">Whole school</option>{% endif %}
                 </select>
             </div>
-            <button onclick="load()" class="cu-btn-primary w-full sm:w-auto sm:ml-auto justify-center">Refresh</button>
+            <button data-onclick="load()" class="cu-btn-primary w-full sm:w-auto sm:ml-auto justify-center">Refresh</button>
         </div>
     </div>
 
@@ -129,7 +129,7 @@
 
 <!-- Rules modal -->
 <dialog id="rules-modal" class="rounded-xl border border-navy-100 shadow-xl p-0 w-full max-w-2xl backdrop:bg-black/50">
-    <form class="p-6" onsubmit="saveRules(event)">
+    <form class="p-6" data-onsubmit="saveRules(event)">
         <h3 class="text-lg font-semibold text-navy-800 mb-2">Early-warning rules</h3>
         <p class="text-xs text-navy-500 mb-4">
             Set risk thresholds per metric. Leave blank to reset a value to the system default.
@@ -166,14 +166,14 @@
             </div>
         </div>
         <div class="flex justify-end gap-2 mt-5">
-            <button type="button" onclick="document.getElementById('rules-modal').close()"
+            <button type="button" data-onclick="document.getElementById('rules-modal').close()"
                     class="px-4 py-2 text-sm text-navy-700 bg-navy-100 rounded hover:bg-neutral-200">Cancel</button>
             <button type="submit" class="px-4 py-2 text-sm text-white bg-navy-500 rounded hover:bg-primary-600">Save</button>
         </div>
     </form>
 </dialog>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 function isoDate(d) { return d.toISOString().slice(0, 10); }
 
 function setRange(kind) {

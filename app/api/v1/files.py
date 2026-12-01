@@ -166,7 +166,7 @@ async def get_file(
 @require_role(Role.SCHOOL_ADMIN, Role.TEACHER, Role.PARENT)
 async def get_file_url(
     file_id: uuid.UUID,
-    expires_in: int = Query(3600, ge=60, le=86400, description="URL expiry time in seconds (1 hour default)"),
+    expires_in: int = Query(3600, ge=60, le=3600, description="URL expiry time in seconds (max and default 1 hour)"),
     db: AsyncSession = Depends(get_db),
 ):
     """Get a presigned download URL for a file.

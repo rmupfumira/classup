@@ -96,7 +96,7 @@ async def list_audit_events(
     since_minutes: int | None = Query(None, ge=1, le=10080, description="Only events from the last N minutes"),
     search: str | None = None,
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=500),
+    page_size: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ) -> APIResponse:
     """List audit events with filters and pagination."""
@@ -162,7 +162,7 @@ async def list_tenant_audit_events(
     since_minutes: int | None = Query(None, ge=1, le=10080),
     search: str | None = None,
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ) -> APIResponse:
     """Tenant-scoped audit event list.

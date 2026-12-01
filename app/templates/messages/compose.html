@@ -159,7 +159,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     const recipientData = {{ compose_data_json | safe }};
     const contactCtx = {{ contact_ctx_json | safe }};

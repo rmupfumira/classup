@@ -107,7 +107,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     const threadId = '{{ thread_id }}';
     const currentUserId = '{{ user.id }}';

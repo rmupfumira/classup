@@ -345,6 +345,27 @@ async def _enrich_sections(
 # ---------------------------------------------------------------------------
 
 
+def _local_only_url_fetcher(weasyprint_module, root: Path):
+    """WeasyPrint must never fetch from the network (SSRF, audit F-12):
+    report content is user-entered, so only data: URIs and files under the
+    app directory are allowed."""
+    root_resolved = root.resolve()
+
+    def fetcher(url: str, *args, **kwargs):
+        if url.startswith("data:"):
+            return weasyprint_module.default_url_fetcher(url, *args, **kwargs)
+        if url.startswith("file:"):
+            from urllib.parse import unquote, urlparse
+            from urllib.request import url2pathname
+
+            path = Path(url2pathname(unquote(urlparse(url).path))).resolve()
+            if path == root_resolved or root_resolved in path.parents:
+                return weasyprint_module.default_url_fetcher(url, *args, **kwargs)
+        raise ValueError("External resources are not allowed in report PDFs")
+
+    return fetcher
+
+
 def _render_with_weasyprint(
     weasyprint_module,
     report: DailyReport,
@@ -399,6 +420,7 @@ def _render_with_weasyprint(
     static_root = Path(__file__).resolve().parent.parent
     pdf_bytes = weasyprint_module.HTML(
         string=html_str, base_url=str(static_root),
+        url_fetcher=_local_only_url_fetcher(weasyprint_module, static_root),
     ).write_pdf()
     return pdf_bytes
 

@@ -59,7 +59,7 @@
         </div>
 
         <!-- Dismiss Button -->
-        <button onclick="dismissAnnouncement('{{ ann.id }}')"
+        <button data-onclick="dismissAnnouncement('{{ ann.id }}')"
                 class="flex-shrink-0 p-1 rounded-lg transition-colors
                        {% if ann.severity == 'EMERGENCY' %}text-red-400 hover:text-red-600 hover:bg-red-100
                        {% elif ann.severity == 'URGENT' %}text-orange-400 hover:text-orange-600 hover:bg-orange-100
@@ -74,7 +74,7 @@
     {% endfor %}
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 async function dismissAnnouncement(id) {
     try {
         await ClassUp.fetch(`/api/v1/announcements/${id}/dismiss`, { method: 'POST' });

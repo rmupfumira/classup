@@ -17,7 +17,7 @@
                 </p>
             </div>
             <div class="flex flex-col sm:flex-row gap-3 shrink-0">
-                <button type="button" onclick="document.getElementById('invite-teacher-dialog').showModal()" class="cu-btn-gold">
+                <button type="button" data-onclick="document.getElementById('invite-teacher-dialog').showModal()" class="cu-btn-gold">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M21.75 6.75v10.5a2.25 2.25 0 01-2.25 2.25h-15a2.25 2.25 0 01-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0019.5 4.5h-15a2.25 2.25 0 00-2.25 2.25m19.5 0v.243a2.25 2.25 0 01-1.07 1.916l-7.5 4.615a2.25 2.25 0 01-2.36 0L3.32 8.91a2.25 2.25 0 01-1.07-1.916V6.75"/></svg>
                     Invite Teacher
                 </button>
@@ -75,7 +75,7 @@
                         </span>
                         {% endif %}
                         <div class="relative inline-block text-left" data-dropdown>
-                            <button type="button" onclick="toggleDropdown(this)"
+                            <button type="button" data-onclick="toggleDropdown(this)"
                                     class="cu-icon-btn" aria-label="More actions" aria-haspopup="menu">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -85,7 +85,7 @@
                             <div class="dropdown-menu hidden fixed w-56 bg-white rounded-md shadow-lg border border-neutral-200 z-50">
                                 {% if inv.status == 'PENDING' %}
                                 <button type="button"
-                                        onclick='editInvitationAssignments({{ inv.id|string|tojson }}, {{ (inv.intended_assignments or [])|tojson }})'
+                                        data-onclick='editInvitationAssignments({{ inv.id|string|tojson }}, {{ (inv.intended_assignments or [])|tojson }})'
                                         class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2">
                                     <svg class="w-4 h-4 text-neutral-400 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
                                         <rect x="2" y="2" width="7" height="7" rx="1.25"/>
@@ -96,7 +96,7 @@
                                     Manage Classes &amp; Subjects
                                 </button>
                                 {% endif %}
-                                <button type="button" onclick="resendInvitation('{{ inv.id }}')"
+                                <button type="button" data-onclick="resendInvitation('{{ inv.id }}')"
                                         class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2">
                                     <svg class="w-4 h-4 text-neutral-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -105,7 +105,7 @@
                                     Resend invitation
                                 </button>
                                 <div class="border-t border-neutral-100 my-1"></div>
-                                <button type="button" onclick="cancelInvitation('{{ inv.id }}')"
+                                <button type="button" data-onclick="cancelInvitation('{{ inv.id }}')"
                                         class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-red-600 hover:bg-red-50 flex items-center gap-2">
                                     <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -210,7 +210,7 @@
                         </td>
                         <td style="text-align:right">
                             <div class="relative inline-block text-left" data-dropdown>
-                                <button type="button" onclick="toggleDropdown(this)"
+                                <button type="button" data-onclick="toggleDropdown(this)"
                                         class="cu-icon-btn" aria-label="More actions" aria-haspopup="menu">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -227,7 +227,7 @@
                                         Edit Details
                                     </a>
                                     <button type="button"
-                                            onclick="openSetPasswordDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                            data-onclick="openSetPasswordDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                             class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2">
                                         <svg class="w-4 h-4 text-neutral-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -236,7 +236,7 @@
                                         Set Password
                                     </button>
                                     <button type="button"
-                                            onclick="openManageAssignmentsDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                            data-onclick="openManageAssignmentsDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                             class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2">
                                         <svg class="w-4 h-4 text-neutral-400 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
                                             <rect x="2" y="2" width="7" height="7" rx="1.25"/>
@@ -247,7 +247,7 @@
                                         Manage Classes &amp; Subjects
                                     </button>
                                     <button type="button"
-                                            onclick="sendResetEmail('{{ teacher.id }}', '{{ teacher.email }}')"
+                                            data-onclick="sendResetEmail('{{ teacher.id }}', '{{ teacher.email }}')"
                                             class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-neutral-700 hover:bg-neutral-50 flex items-center gap-2">
                                         <svg class="w-4 h-4 text-neutral-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -258,7 +258,7 @@
                                     <div class="border-t border-neutral-100 my-1"></div>
                                     {% if teacher.is_active %}
                                     <button type="button"
-                                            onclick="deactivateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                            data-onclick="deactivateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                             class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-red-600 hover:bg-red-50 flex items-center gap-2">
                                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -268,7 +268,7 @@
                                     </button>
                                     {% else %}
                                     <button type="button"
-                                            onclick="activateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                            data-onclick="activateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                             class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-green-600 hover:bg-green-50 flex items-center gap-2">
                                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -278,7 +278,7 @@
                                     </button>
                                     {% endif %}
                                     <button type="button"
-                                            onclick="deleteTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                            data-onclick="deleteTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                             class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-red-600 hover:bg-red-50 flex items-center gap-2">
                                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -336,17 +336,17 @@
                 <div class="mt-2 flex flex-wrap gap-2">
                     <a href="/teachers/{{ teacher.id }}/edit" class="cu-btn-soft !px-3 !text-xs">Edit</a>
                     <button type="button"
-                            onclick="openManageAssignmentsDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                            data-onclick="openManageAssignmentsDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                             class="cu-btn-soft !px-3 !text-xs">
                         Classes
                     </button>
                     <button type="button"
-                            onclick="openSetPasswordDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                            data-onclick="openSetPasswordDialog('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                             class="cu-btn-soft !px-3 !text-xs">
                         Set password
                     </button>
                     <div class="relative inline-block text-left ml-auto" data-dropdown>
-                        <button type="button" onclick="toggleDropdown(this)" class="cu-icon-btn" aria-label="More actions" aria-haspopup="menu">
+                        <button type="button" data-onclick="toggleDropdown(this)" class="cu-icon-btn" aria-label="More actions" aria-haspopup="menu">
                             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                       d="M12 5v.01M12 12v.01M12 19v.01M12 6a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2zm0 7a1 1 0 110-2 1 1 0 010 2z"></path>
@@ -354,26 +354,26 @@
                         </button>
                         <div class="dropdown-menu hidden fixed w-56 bg-white rounded-2xl shadow-lg border border-neutral-200 z-50 py-1">
                             <button type="button"
-                                    onclick="sendResetEmail('{{ teacher.id }}', '{{ teacher.email }}')"
+                                    data-onclick="sendResetEmail('{{ teacher.id }}', '{{ teacher.email }}')"
                                     class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-neutral-700 hover:bg-neutral-50">
                                 Send reset email
                             </button>
                             <div class="border-t border-neutral-100 my-1"></div>
                             {% if teacher.is_active %}
                             <button type="button"
-                                    onclick="deactivateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                    data-onclick="deactivateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                     class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-red-600 hover:bg-red-50">
                                 Deactivate
                             </button>
                             {% else %}
                             <button type="button"
-                                    onclick="activateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                    data-onclick="activateTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                     class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-green-600 hover:bg-green-50">
                                 Activate
                             </button>
                             {% endif %}
                             <button type="button"
-                                    onclick="deleteTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
+                                    data-onclick="deleteTeacher('{{ teacher.id }}', '{{ teacher.first_name }} {{ teacher.last_name }}')"
                                     class="w-full text-left px-4 py-2 min-h-[44px] text-sm text-red-600 hover:bg-red-50">
                                 Delete permanently
                             </button>
@@ -429,7 +429,7 @@
         </p>
         {% if not search %}
         <div class="mt-5">
-            <button type="button" onclick="document.getElementById('invite-teacher-dialog').showModal()"
+            <button type="button" data-onclick="document.getElementById('invite-teacher-dialog').showModal()"
                     class="cu-btn-primary">
                 <svg class="w-4 h-4 mr-1.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
@@ -448,7 +448,7 @@
     <div class="p-6 max-h-[90vh] overflow-y-auto">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold text-neutral-800">Invite Teacher</h2>
-            <button type="button" onclick="document.getElementById('invite-teacher-dialog').close()"
+            <button type="button" data-onclick="document.getElementById('invite-teacher-dialog').close()"
                     class="cu-icon-btn -mr-2" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"></path>
@@ -526,7 +526,7 @@
             <div id="form-error" class="hidden text-sm text-red-600 bg-red-50 border border-red-200 rounded-md p-3"></div>
             <div id="form-success" class="hidden text-sm text-green-700 bg-green-50 border border-green-200 rounded-md p-3"></div>
             <div class="flex justify-end gap-3 pt-2">
-                <button type="button" onclick="document.getElementById('invite-teacher-dialog').close()"
+                <button type="button" data-onclick="document.getElementById('invite-teacher-dialog').close()"
                         class="cu-btn-soft">
                     Cancel
                 </button>
@@ -544,7 +544,7 @@
     <div class="p-6 max-h-[90vh] overflow-y-auto">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold text-neutral-800">Edit Pending Assignments</h2>
-            <button type="button" onclick="document.getElementById('edit-invitation-dialog').close()"
+            <button type="button" data-onclick="document.getElementById('edit-invitation-dialog').close()"
                     class="cu-icon-btn -mr-2" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"></path>
@@ -584,7 +584,7 @@
             </div>
             <div id="ei-error" class="hidden text-sm text-red-600 bg-red-50 border border-red-200 rounded-md p-3"></div>
             <div class="flex justify-end gap-3 pt-2">
-                <button type="button" onclick="document.getElementById('edit-invitation-dialog').close()"
+                <button type="button" data-onclick="document.getElementById('edit-invitation-dialog').close()"
                         class="cu-btn-soft">
                     Cancel
                 </button>
@@ -605,7 +605,7 @@
                 Manage Classes &amp; Subjects
                 <span id="ma-teacher-name" class="ml-1 font-normal text-neutral-500 text-sm"></span>
             </h2>
-            <button type="button" onclick="document.getElementById('manage-assignments-dialog').close()"
+            <button type="button" data-onclick="document.getElementById('manage-assignments-dialog').close()"
                     class="cu-icon-btn -mr-2" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"></path>
@@ -668,7 +668,7 @@
     <div class="p-6">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold text-neutral-800">Set Password</h2>
-            <button type="button" onclick="document.getElementById('set-password-dialog').close()"
+            <button type="button" data-onclick="document.getElementById('set-password-dialog').close()"
                     class="cu-icon-btn -mr-2" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"></path>
@@ -695,7 +695,7 @@
             <div id="sp-error" class="hidden text-sm text-red-600 bg-red-50 border border-red-200 rounded-md p-3"></div>
             <div id="sp-success" class="hidden text-sm text-green-700 bg-green-50 border border-green-200 rounded-md p-3"></div>
             <div class="flex justify-end gap-3 pt-2">
-                <button type="button" onclick="document.getElementById('set-password-dialog').close()"
+                <button type="button" data-onclick="document.getElementById('set-password-dialog').close()"
                         class="cu-btn-soft">
                     Cancel
                 </button>
@@ -710,7 +710,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 // Tenant-wide toggle: subject-specialist mode. Flipped off hides every
 // subject-row builder (both the invite dialog and the manage dialog).
 const SUBJECT_TEACHER_ENABLED = {{ (subject_teacher_enabled or false)|tojson }};
@@ -1130,7 +1130,7 @@ async function refreshManageAssignments(teacherId) {
                         </span>
                     </div>
                     <button type="button" class="text-xs text-red-600 hover:text-red-700 font-medium"
-                            onclick="removeGeneralAssignment('${teacherId}','${g.class_id}')">
+                            data-onclick="removeGeneralAssignment('${teacherId}','${g.class_id}')">
                         Remove
                     </button>
                 </div>
@@ -1147,7 +1147,7 @@ async function refreshManageAssignments(teacherId) {
                         </span>
                     </div>
                     <button type="button" class="text-xs text-red-600 hover:text-red-700 font-medium"
-                            onclick="removeSubjectAssignment('${teacherId}','${s.class_id}','${s.subject_id}')">
+                            data-onclick="removeSubjectAssignment('${teacherId}','${s.class_id}','${s.subject_id}')">
                         Remove
                     </button>
                 </div>

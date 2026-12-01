@@ -7,7 +7,7 @@
 <div class="space-y-6">
     {% call platform_hero('Live Activity', "Who's online right now and what they're doing. Auto-refreshes every 3 seconds.", eyebrow='Platform security') %}
         <a href="/admin/audit" class="cu-btn-ghost-dark">Full audit log</a>
-        <button id="pause-btn" onclick="togglePause()" class="cu-btn-ghost-dark">Pause</button>
+        <button id="pause-btn" data-onclick="togglePause()" class="cu-btn-ghost-dark">Pause</button>
     {% endcall %}
 
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -19,7 +19,7 @@
                 </h2>
                 <select id="online-window"
                         class="cu-select !w-auto text-xs" aria-label="Online window"
-                        onchange="refreshOnline()">
+                        data-onchange="refreshOnline()">
                     <option value="5">Last 5 min</option>
                     <option value="15">Last 15 min</option>
                     <option value="30">Last 30 min</option>
@@ -44,7 +44,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const POLL_MS = 3000;
 let paused = false;
 let lastLoadedAt = null;

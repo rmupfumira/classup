@@ -98,7 +98,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.addEventListener('DOMContentLoaded', async function() {
     const form = document.getElementById('class-form');
     const deleteBtn = document.getElementById('delete-btn');

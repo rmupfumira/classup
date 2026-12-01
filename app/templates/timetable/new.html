@@ -38,7 +38,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.getElementById('create-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const class_id = document.getElementById('class_id').value;

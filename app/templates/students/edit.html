@@ -213,7 +213,7 @@
                 </div>
                 <h3 class="text-lg font-semibold text-neutral-800">Permanently delete student</h3>
             </div>
-            <button type="button" onclick="document.getElementById('purge-modal').close()"
+            <button type="button" data-onclick="document.getElementById('purge-modal').close()"
                     class="text-neutral-400 hover:text-neutral-600">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
@@ -270,7 +270,7 @@
             </div>
 
             <div class="flex gap-3 pt-2 border-t border-navy-50">
-                <button type="button" onclick="document.getElementById('purge-modal').close()"
+                <button type="button" data-onclick="document.getElementById('purge-modal').close()"
                         class="flex-1 py-2.5 text-sm font-medium text-neutral-700 bg-neutral-100 rounded-lg hover:bg-neutral-200 transition-colors">
                     Cancel
                 </button>
@@ -313,7 +313,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.addEventListener('DOMContentLoaded', function() {
     const form = document.getElementById('student-form');
     const contactsContainer = document.getElementById('contacts-container');

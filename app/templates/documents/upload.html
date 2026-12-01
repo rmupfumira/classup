@@ -30,20 +30,20 @@
                     <label class="flex items-center min-h-[2.75rem] cursor-pointer">
                         <input type="radio" name="scope" value="SCHOOL"
                                class="w-4 h-4 text-primary-600 border-neutral-300 focus:ring-primary-500"
-                               onchange="handleScopeChange()" checked>
+                               data-onchange="handleScopeChange()" checked>
                         <span class="ml-2 text-sm text-neutral-700">School-wide</span>
                     </label>
                     {% endif %}
                     <label class="flex items-center min-h-[2.75rem] cursor-pointer">
                         <input type="radio" name="scope" value="CLASS"
                                class="w-4 h-4 text-primary-600 border-neutral-300 focus:ring-primary-500"
-                               onchange="handleScopeChange()" {% if not is_admin %}checked{% endif %}>
+                               data-onchange="handleScopeChange()" {% if not is_admin %}checked{% endif %}>
                         <span class="ml-2 text-sm text-neutral-700">Class</span>
                     </label>
                     <label class="flex items-center min-h-[2.75rem] cursor-pointer">
                         <input type="radio" name="scope" value="STUDENT"
                                class="w-4 h-4 text-primary-600 border-neutral-300 focus:ring-primary-500"
-                               onchange="handleScopeChange()">
+                               data-onchange="handleScopeChange()">
                         <span class="ml-2 text-sm text-neutral-700">Specific Students</span>
                     </label>
                 </div>
@@ -54,7 +54,7 @@
                 <label for="class_id" class="block text-sm font-medium text-neutral-700 mb-1">Class</label>
                 <select id="class_id" name="class_id"
                         class="block w-full sm:w-64 cu-input !rounded-xl"
-                        onchange="handleClassChange()">
+                        data-onchange="handleClassChange()">
                     <option value="">Select class...</option>
                     {% for cls in classes %}
                     <option value="{{ cls.id }}" {% if selected_class_id and (selected_class_id|string) == (cls.id|string) %}selected{% endif %}>
@@ -94,7 +94,7 @@
                 <label class="block text-sm font-medium text-neutral-700 mb-2">Document File <span class="text-red-500">*</span></label>
                 <div id="upload-area"
                      class="border-2 border-dashed border-neutral-300 rounded-lg p-8 text-center hover:border-primary-500 transition-colors cursor-pointer"
-                     onclick="document.getElementById('file-input').click()">
+                     data-onclick="document.getElementById('file-input').click()">
                     <svg class="mx-auto h-12 w-12 text-neutral-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                               d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"></path>
@@ -121,7 +121,7 @@
                             <p id="file-size" class="text-xs text-neutral-500"></p>
                         </div>
                     </div>
-                    <button type="button" onclick="clearFile()" class="text-neutral-400 hover:text-red-600">
+                    <button type="button" data-onclick="clearFile()" class="text-neutral-400 hover:text-red-600">
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                         </svg>
@@ -144,7 +144,7 @@
         <!-- Form Actions -->
         <div class="px-6 py-4 bg-navy-50 border-t border-navy-100 flex items-center justify-end gap-3">
             <a href="/documents" class="cu-btn-soft">Cancel</a>
-            <button type="button" id="upload-btn" onclick="uploadDocument()" class="cu-btn-primary" disabled>
+            <button type="button" id="upload-btn" data-onclick="uploadDocument()" class="cu-btn-primary" disabled>
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                           d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path>
@@ -157,7 +157,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 let selectedFile = null;
 
 function handleScopeChange() {

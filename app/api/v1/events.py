@@ -404,7 +404,7 @@ async def _send_invitations(
 @require_role("SCHOOL_ADMIN", "TEACHER")
 async def list_events(
     upcoming_only: bool = Query(default=False),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=100, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):

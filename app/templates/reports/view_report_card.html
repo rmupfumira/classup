@@ -461,7 +461,7 @@
                    class="cu-btn-soft">
                     Edit Report
                 </a>
-                <button type="button" onclick="finalizeReport()"
+                <button type="button" data-onclick="finalizeReport()"
                         class="cu-btn-primary">
                     Finalize & Send
                 </button>
@@ -470,7 +470,7 @@
                        title=report.student.first_name ~ ' ' ~ report.student.last_name ~ ' - ' ~ (report.template.name if report.template else 'Report'),
                        text=report.student.first_name ~ "'s " ~ (report.template.name if report.template else 'report') ~ ((' from ' ~ tenant.name) if tenant else ''),
                        label=report.student.first_name ~ "'s " ~ (report.template.name if report.template else 'report')) }}
-                <button type="button" onclick="window.print()"
+                <button type="button" data-onclick="window.print()"
                         class="cu-btn-soft">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -485,13 +485,13 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function finalizeReport() {
     if (!(await ClassUp.confirm('Are you sure you want to finalize this report card? This will notify parents and the report cannot be edited afterwards.', { confirmText: 'Finalize' }))) {
         return;
     }
 
-    const btn = document.querySelector('[onclick="finalizeReport()"]');
+    const btn = document.querySelector('[data-onclick="finalizeReport()"]');
     if (btn) { btn.disabled = true; btn.textContent = 'Finalizing...'; }
 
     try {

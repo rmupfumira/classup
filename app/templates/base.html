@@ -21,7 +21,7 @@
 
     {# Anti-FOUC: apply the user's saved sidebar-collapsed state before Tailwind
        paints, so the sidebar doesn't visibly jump from 224px → 56px on load. #}
-    <script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
       (function() {
         try {
           if (localStorage.getItem('cu.sidebar.collapsed') === '1') {
@@ -60,8 +60,8 @@
        CDN used to inject its <style>, so the cascade order is unchanged. #}
     {% else %}
     <!-- Tailwind CSS (CDN mode; the theme is mirrored in tailwind.config.js) -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="https://cdn.tailwindcss.com"></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
         tailwind.config = {
             theme: {
                 extend: {
@@ -360,7 +360,10 @@
        any page that calls ClassUp.fetch() during parse-time (e.g. the
        accounting pages auto-loading on mount). app.js is ~5KB so the
        parse-blocking cost is negligible. #}
-    <script src="{{ static_url('js/app.js', 6) }}"></script>
+    {# data-onclick / data-onchange / data-onsubmit handlers (the CSP blocks
+       inline onclick= attributes). Blocking, before any content renders. #}
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/csp-actions.js', 1) }}"></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/app.js', 6) }}"></script>
 
     {% block head %}{% endblock %}
     {% if tw_built %}
@@ -441,26 +444,26 @@
     {% if user %}
     {# Notifications inbox: bell badge + sheet rows (before pwa.js so the
        sheet is wired by the time any deferred script runs). #}
-    <script src="{{ static_url('js/notifications.js', 1) }}" defer></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/notifications.js', 1) }}" defer></script>
     {% endif %}
-    <script src="{{ static_url('js/pwa.js', 3) }}" defer></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/pwa.js', 3) }}" defer></script>
     {# push.js depends on ClassUp.fetch (defined in head-loaded app.js) so
        it can defer-load alongside pwa.js. Loaded everywhere because:
        (a) the SW push handler needs no help from this file but (b) the
        Notifications settings page uses ClassUpPush.* helpers. #}
-    <script src="{{ static_url('js/push.js', 3) }}" defer></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/push.js', 3) }}" defer></script>
     {# Global page loader — progress bar + pressed link on same-origin
        navigations, speculation rules, standalone refresh button. Loaded
        everywhere (auth + public) so login submits get it too. #}
-    <script src="{{ static_url('js/loader.js', 2) }}" defer></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/loader.js', 2) }}" defer></script>
     {# Global navbar search — depends on ClassUp.fetch, which the head-
        loaded app.js has already defined. Safe to defer-load. #}
     {% if user %}
-    <script src="{{ static_url('js/search.js', 2) }}" defer></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/search.js', 2) }}" defer></script>
     {# PDF download + direct file sharing (ClassUp.sharePdf / downloadPdf). #}
-    <script src="{{ static_url('js/share.js', 2) }}" defer></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/share.js', 2) }}" defer></script>
     {% endif %}
-    <script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
     // Last-resort fallback if app.js failed to load (e.g. network failure
     // before the SW cached it). The head-loaded app.js should have already
     // defined ClassUp by the time we reach here; this only fires if the
@@ -485,7 +488,7 @@
     </script>
 
     {% if user %}
-    <script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
     (function() {
         function updateMessageBadges(count) {
             const badges = [

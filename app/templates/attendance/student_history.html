@@ -61,7 +61,7 @@
     {% if is_parent %}
     <button type="button" id="report-absence-btn"
             data-student-id="{{ student.id }}" data-student-name="{{ student.first_name }} {{ student.last_name }}"
-            onclick="reportAbsence(this.dataset.studentId, this.dataset.studentName)"
+            data-onclick="reportAbsence(this.dataset.studentId, this.dataset.studentName)"
             class="cu-btn-soft w-full sm:w-auto min-h-[44px]">
         <svg class="w-4 h-4 text-gold-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
         Report an absence
@@ -288,7 +288,7 @@
 </div>
 {% if is_parent %}
 {% include "components/_absence_modal.html" %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.querySelectorAll('[data-withdraw-report]').forEach(btn => btn.addEventListener('click', async () => {
     const ok = await ClassUp.confirm(
         'Withdraw the absence for ' + btn.dataset.range + '? Days already on the register stay as the teacher marked them.',

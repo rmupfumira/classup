@@ -28,7 +28,7 @@
                 </div>
                 <h3 id="absence-modal-title" class="text-lg font-semibold text-navy-900">Report an absence</h3>
             </div>
-            <button type="button" onclick="closeAbsenceModal()"
+            <button type="button" data-onclick="closeAbsenceModal()"
                     aria-label="Close"
                     class="-mr-2 -mt-2 inline-flex items-center justify-center w-11 h-11 rounded-full text-navy-400 hover:text-navy-500">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
@@ -99,10 +99,10 @@
             </div>
 
             <div class="flex gap-3 pt-2 border-t border-navy-50">
-                <button type="button" onclick="closeAbsenceModal()" class="cu-btn-soft flex-1 min-h-[44px]">
+                <button type="button" data-onclick="closeAbsenceModal()" class="cu-btn-soft flex-1 min-h-[44px]">
                     Cancel
                 </button>
-                <button type="button" id="absence-submit-btn" onclick="submitAbsence()"
+                <button type="button" id="absence-submit-btn" data-onclick="submitAbsence()"
                         class="cu-btn-primary flex-1 min-h-[44px]">
                     <span id="absence-submit-text">Tell the school</span>
                     <svg id="absence-submit-spinner" class="hidden w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true">
@@ -123,12 +123,12 @@
             <p class="text-xs text-navy-500">The teacher confirms each day on the register. You can withdraw this from the attendance page until then.</p>
             <div class="flex flex-col-reverse sm:flex-row gap-3">
                 <a id="absence-done-view" href="#" class="cu-btn-soft flex-1 min-h-[44px]">View on attendance</a>
-                <button type="button" onclick="closeAbsenceModal(true)" class="cu-btn-primary flex-1 min-h-[44px]">Done</button>
+                <button type="button" data-onclick="closeAbsenceModal(true)" class="cu-btn-primary flex-1 min-h-[44px]">Done</button>
             </div>
         </div>
     </div>
 </dialog>
-<script>
+<script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 (function () {
     const modal = document.getElementById('absence-modal');
     const fromEl = document.getElementById('absence-from');

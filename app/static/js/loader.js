@@ -150,6 +150,9 @@
         if (rules.prerender) delete rules.prerender;  // never prerender
         const script = document.createElement('script');
         script.type = 'speculationrules';
+        // The CSP only runs inline scripts that carry the page's nonce.
+        const nonced = document.querySelector('script[nonce]');
+        if (nonced && nonced.nonce) script.nonce = nonced.nonce;
         script.textContent = JSON.stringify(rules);
         document.head.appendChild(script);
     }

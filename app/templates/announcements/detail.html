@@ -97,7 +97,7 @@
         <!-- Actions -->
         {% if permissions.can_send_class_announcements() and (user.id == announcement.created_by or permissions.can_send_announcements()) %}
         <div class="px-6 py-3 bg-navy-50 border-t border-navy-50 flex gap-2">
-            <button onclick="deleteAnnouncement('{{ announcement.id }}')"
+            <button data-onclick="deleteAnnouncement('{{ announcement.id }}')"
                     class="px-4 py-2 text-sm font-medium text-red-600 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors">
                 Delete
             </button>
@@ -108,7 +108,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function deleteAnnouncement(id) {
     const confirmed = await ClassUp.confirm('Are you sure you want to delete this announcement?');
     if (!confirmed) return;

@@ -32,7 +32,7 @@
         <form method="get" class="flex flex-col sm:flex-row gap-4">
             <div class="sm:w-64">
                 <label for="class_id" class="block text-sm font-medium text-navy-800 mb-1">{{ 'Show' if class_child_names is defined else 'Filter by Class' }}</label>
-                <select name="class_id" id="class_id" onchange="this.form.submit()"
+                <select name="class_id" id="class_id" data-onchange="this.form.submit()"
                         class="block w-full cu-input !rounded-xl">
                     <option value="">{{ 'All my children' if class_child_names is defined else 'All Classes' }}</option>
                     {% for cls in classes %}
@@ -51,7 +51,7 @@
     <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
         {% for photo in photos %}
         <div class="group relative aspect-square bg-navy-50 rounded-lg overflow-hidden cursor-pointer"
-             onclick="openLightbox('{{ photo.full_url }}', '{{ photo.caption|e }}', '{{ photo.class_name|e }}', '{{ photo.sharer_name|e }}')">
+             data-onclick="openLightbox('{{ photo.full_url }}', '{{ photo.caption|e }}', '{{ photo.class_name|e }}', '{{ photo.sharer_name|e }}')">
             <img src="{{ photo.thumbnail_url }}" alt="{{ photo.original_name }}"
                  class="w-full h-full object-cover transition-transform group-hover:scale-105"
                  loading="lazy">
@@ -140,14 +140,14 @@
 </div>
 
 <!-- Lightbox Modal -->
-<div id="lightbox" class="fixed inset-0 z-50 hidden bg-black bg-opacity-90 flex items-center justify-center" onclick="closeLightbox()">
-    <button class="absolute top-4 right-4 text-white hover:text-navy-300 z-10" onclick="closeLightbox()">
+<div id="lightbox" class="fixed inset-0 z-50 hidden bg-black bg-opacity-90 flex items-center justify-center" data-onclick="closeLightbox()">
+    <button class="absolute top-4 right-4 text-white hover:text-navy-300 z-10" data-onclick="closeLightbox()">
         <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
         </svg>
     </button>
-    <img id="lightbox-image" src="" alt="" class="max-h-[85vh] max-w-[90vw] object-contain" onclick="event.stopPropagation()">
-    <div id="lightbox-info" class="absolute bottom-4 left-0 right-0 text-center" onclick="event.stopPropagation()">
+    <img id="lightbox-image" src="" alt="" class="max-h-[85vh] max-w-[90vw] object-contain" data-onclick="event.stopPropagation()">
+    <div id="lightbox-info" class="absolute bottom-4 left-0 right-0 text-center" data-onclick="event.stopPropagation()">
         <p id="lightbox-caption" class="text-white text-base font-medium"></p>
         <p id="lightbox-meta" class="text-white/70 text-sm mt-1"></p>
     </div>
@@ -155,7 +155,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 function openLightbox(url, caption, className, sharerName) {
     const lightbox = document.getElementById('lightbox');
     const image = document.getElementById('lightbox-image');

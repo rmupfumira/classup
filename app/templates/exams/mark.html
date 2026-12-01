@@ -63,7 +63,7 @@
             </div>
             <div class="cu-progress"><div id="mark-progress" class="cu-progress-fill" style="width:0%"></div></div>
         </div>
-        <button type="button" id="save-btn" onclick="saveAll()" class="cu-btn-gold shrink-0">
+        <button type="button" id="save-btn" data-onclick="saveAll()" class="cu-btn-gold shrink-0">
             Save all
         </button>
     </div>
@@ -116,7 +116,7 @@
     </div></div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const EXAM_SUBJECT_ID = {{ (exam_subject.id | string) | tojson }};
 const TOTAL_MARKS = {{ exam_subject.total_marks }};
 // The exam's grading scale, inlined so the UI can colour grades without a round-trip

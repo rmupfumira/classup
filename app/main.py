@@ -268,6 +268,13 @@ def create_app() -> FastAPI:
     #   → Auth → Tenant → Audit → Subscription → … → GZip → handler
     app.add_middleware(PrefetchGuardMiddleware)
     app.add_middleware(ResponseHeadersMiddleware)
+    # Body size caps (413), checked on Content-Length and while streaming.
+    from app.middleware.body_limit import BodySizeLimitMiddleware
+    app.add_middleware(BodySizeLimitMiddleware)
+    # CSP nonce + header (outer, so the nonce is set before any template
+    # renders, including error pages).
+    from app.middleware.csp import CSPMiddleware
+    app.add_middleware(CSPMiddleware)
     # Outermost: every request (and every log line it causes) gets an ID.
     app.add_middleware(RequestIDMiddleware)
 

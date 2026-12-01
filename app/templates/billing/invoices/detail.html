@@ -166,7 +166,7 @@
                                text=('Invoice ' ~ invoice.invoice_number ~ (' for ' ~ invoice.student.first_name ~ ' ' ~ invoice.student.last_name if invoice.student else '')),
                                label='invoice ' ~ invoice.invoice_number) }}
                 {% if invoice.status in ('DRAFT', 'SENT') %}
-                <button type="button" onclick="sendInvoice('{{ invoice.id }}')" class="cu-btn-gold">
+                <button type="button" data-onclick="sendInvoice('{{ invoice.id }}')" class="cu-btn-gold">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                               d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/>
@@ -176,7 +176,7 @@
                 {% endif %}
 
                 {% if invoice.status not in ('PAID', 'CANCELLED') %}
-                <button type="button" onclick="cancelInvoice('{{ invoice.id }}')" class="cu-btn-ghost-dark">
+                <button type="button" data-onclick="cancelInvoice('{{ invoice.id }}')" class="cu-btn-ghost-dark">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
                     </svg>
@@ -377,7 +377,7 @@
                                            text='Payment receipt for invoice ' ~ invoice.invoice_number,
                                            label='receipt for the ' ~ payment.payment_date.strftime('%d %b %Y') ~ ' payment',
                                            download_text='Receipt', share_text='Share') }}
-                            <button type="button" onclick="deletePayment('{{ payment.id }}')"
+                            <button type="button" data-onclick="deletePayment('{{ payment.id }}')"
                                     class="cu-tap inline-flex items-center justify-center text-xs font-semibold text-rose-600 hover:text-rose-700">
                                 Delete
                             </button>
@@ -457,7 +457,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.addEventListener('DOMContentLoaded', function() {
     const dateInput = document.getElementById('payment-date');
     if (dateInput && !dateInput.value) {

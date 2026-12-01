@@ -59,7 +59,7 @@
             </div>
         </div>
     </section>
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     (() => {
         const KEY = 'classup.waPromptDismissed';
         const card = document.getElementById('wa-connect-prompt');
@@ -121,7 +121,7 @@
                     <span class="cu-day-dot is-absent"><span></span>Absent</span>
                     <span class="cu-day-dot is-unmarked"><span></span>No register</span>
                 </p>
-                <script>
+                <script nonce="{{ csp_nonce() }}">
                 (function () {
                     try {
                         if (localStorage.getItem('cu.dayDotsLegendSeen') === '1') return;
@@ -283,7 +283,7 @@
         <div class="grid gap-3 sm:grid-cols-2">
             <button type="button"
                     data-student-id="{{ _sc.id }}" data-student-name="{{ _sc.first_name }} {{ _sc.last_name }}"
-                    onclick="reportAbsence(this.dataset.studentId, this.dataset.studentName)"
+                    data-onclick="reportAbsence(this.dataset.studentId, this.dataset.studentName)"
                     class="cu-card cu-card-hover p-4 text-left flex items-center gap-3 min-h-[72px]">
                 <div class="w-11 h-11 rounded-2xl bg-gold-50 flex items-center justify-center flex-shrink-0" aria-hidden="true">
                     <svg class="w-5 h-5 text-gold-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>

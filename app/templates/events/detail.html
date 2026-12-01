@@ -27,7 +27,7 @@
     {% endif %}
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const EVENT_ID = '{{ event_id }}';
 const IS_STAFF = {{ 'true' if is_staff else 'false' }};
 
@@ -57,16 +57,16 @@ async function loadEvent() {
             ? `<div class="mt-6 pt-6 border-t border-navy-100">
                 <p class="text-[11px] font-bold uppercase tracking-wider text-gold-600 mb-3">Will you be there?</p>
                 <div class="flex flex-col sm:flex-row gap-2">
-                    <button type="button" onclick="rsvp('YES')" class="flex-1 min-h-[48px] px-4 rounded-full text-sm font-semibold ${ev.my_rsvp === 'YES' ? 'bg-emerald-600 text-white' : 'bg-white text-navy-700 ring-1 ring-inset ring-navy-100 hover:bg-navy-50'}">✓ Yes, I'll be there</button>
-                    <button type="button" onclick="rsvp('MAYBE')" class="flex-1 min-h-[48px] px-4 rounded-full text-sm font-semibold ${ev.my_rsvp === 'MAYBE' ? 'bg-gold-500 text-navy-900' : 'bg-white text-navy-700 ring-1 ring-inset ring-navy-100 hover:bg-navy-50'}">Maybe</button>
-                    <button type="button" onclick="rsvp('NO')" class="flex-1 min-h-[48px] px-4 rounded-full text-sm font-semibold ${ev.my_rsvp === 'NO' ? 'bg-navy-600 text-white' : 'bg-white text-navy-700 ring-1 ring-inset ring-navy-100 hover:bg-navy-50'}">Can't make it</button>
+                    <button type="button" data-onclick="rsvp('YES')" class="flex-1 min-h-[48px] px-4 rounded-full text-sm font-semibold ${ev.my_rsvp === 'YES' ? 'bg-emerald-600 text-white' : 'bg-white text-navy-700 ring-1 ring-inset ring-navy-100 hover:bg-navy-50'}">✓ Yes, I'll be there</button>
+                    <button type="button" data-onclick="rsvp('MAYBE')" class="flex-1 min-h-[48px] px-4 rounded-full text-sm font-semibold ${ev.my_rsvp === 'MAYBE' ? 'bg-gold-500 text-navy-900' : 'bg-white text-navy-700 ring-1 ring-inset ring-navy-100 hover:bg-navy-50'}">Maybe</button>
+                    <button type="button" data-onclick="rsvp('NO')" class="flex-1 min-h-[48px] px-4 rounded-full text-sm font-semibold ${ev.my_rsvp === 'NO' ? 'bg-navy-600 text-white' : 'bg-white text-navy-700 ring-1 ring-inset ring-navy-100 hover:bg-navy-50'}">Can't make it</button>
                 </div>
               </div>`
             : '';
 
         const staffActions = (IS_STAFF && ev.can_edit && !ev.cancelled_at)
             ? `<div class="mt-6 pt-6 border-t border-navy-100 flex gap-2">
-                <button type="button" onclick="cancelEvent()" class="px-4 py-2 text-sm text-red-600 border border-red-200 rounded-md hover:bg-red-50 font-medium">Cancel event</button>
+                <button type="button" data-onclick="cancelEvent()" class="px-4 py-2 text-sm text-red-600 border border-red-200 rounded-md hover:bg-red-50 font-medium">Cancel event</button>
               </div>`
             : '';
 

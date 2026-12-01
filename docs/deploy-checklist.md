@@ -82,7 +82,15 @@ is wrong:
   `key=value`). Every line carries `request_id`, `tenant_id`, `user_id`.
 - `APP_LOG_LEVEL` (default `INFO`).
 - `WEB_CONCURRENCY` (default 2 uvicorn workers).
-- `TAILWIND_MODE=cdn` (rollback switch only).
+- `TAILWIND_MODE=cdn` (rollback switch only). The CSP allows
+  `cdn.tailwindcss.com` only while the CDN is in use; with the built CSS
+  deployed it is not in the policy.
+- `MAX_UPLOAD_SIZE_MB` (default 10; any request body is capped at this + 1 MB),
+  `MAX_IMPORT_SIZE_MB` (default 5) and `MAX_IMPORT_ROWS` (default 5000) for
+  CSV / enrollment imports.
+
+After deploy, grep the web logs for `CSP violation` (browsers report to
+`/csp-report`): any hit is a page feature the policy is blocking.
 
 ## Database connections and timeouts
 

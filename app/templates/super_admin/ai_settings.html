@@ -117,7 +117,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const setBadge = (kind, text) => {
     const el = document.getElementById('status-badge');
     el.textContent = text;

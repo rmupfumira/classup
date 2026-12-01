@@ -2,21 +2,19 @@
 
 import hashlib
 import hmac
-import ipaddress
 import json
 import logging
 import secrets
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlparse
 from uuid import UUID
 
-import httpx
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import WebhookEndpoint, WebhookEvent
 from app.utils.tenant_context import get_tenant_id
+from app.utils.url_safety import UnsafeURLError, safe_post, vet_url
 
 logger = logging.getLogger(__name__)
 
@@ -28,43 +26,14 @@ class WebhookService:
         """Generate a secure webhook signing secret."""
         return secrets.token_hex(32)
 
-    def _validate_webhook_url(self, url: str) -> None:
-        """Validate webhook URL to prevent SSRF attacks.
+    async def _validate_webhook_url(self, url: str) -> None:
+        """Reject URLs that point at internal addresses (SSRF, audit F-12).
 
-        Blocks: localhost, private IPs, link-local, cloud metadata endpoints.
+        Resolves DNS: every address the host resolves to must be public.
+        Delivery re-checks and pins the vetted IP (``safe_post``), so a
+        DNS-rebinding name that passes here still cannot reach the network.
         """
-        parsed = urlparse(url)
-
-        # Only allow http/https
-        if parsed.scheme not in ("http", "https"):
-            raise ValueError(f"Invalid URL scheme '{parsed.scheme}'. Only http and https are allowed.")
-
-        hostname = parsed.hostname or ""
-
-        # Block localhost variants
-        blocked_hostnames = {
-            "localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]",
-            "169.254.169.254",  # Cloud metadata (AWS/GCP/Railway)
-            "metadata.google.internal",
-        }
-        if hostname.lower() in blocked_hostnames:
-            raise ValueError(f"Webhook URL cannot point to internal addresses.")
-
-        # Block private/reserved IP ranges
-        try:
-            ip = ipaddress.ip_address(hostname)
-            if ip.is_private or ip.is_reserved or ip.is_loopback or ip.is_link_local:
-                raise ValueError("Webhook URL cannot point to private or reserved IP addresses.")
-        except ValueError as e:
-            if "private" in str(e) or "reserved" in str(e) or "internal" in str(e):
-                raise
-            # Not an IP address — that's fine, it's a hostname
-
-        # Block common internal hostnames
-        if any(hostname.lower().endswith(suffix) for suffix in (
-            ".local", ".internal", ".localhost", ".svc.cluster.local",
-        )):
-            raise ValueError("Webhook URL cannot point to internal hostnames.")
+        await vet_url(url)
 
     def _sign_payload(self, payload: str, secret: str) -> str:
         """Sign a payload with HMAC-SHA256."""
@@ -83,7 +52,7 @@ class WebhookService:
         is_active: bool = True,
     ) -> WebhookEndpoint:
         """Create a new webhook endpoint."""
-        self._validate_webhook_url(url)
+        await self._validate_webhook_url(url)
         tenant_id = get_tenant_id()
 
         endpoint = WebhookEndpoint(
@@ -133,7 +102,7 @@ class WebhookService:
             return None
 
         if url is not None:
-            self._validate_webhook_url(url)
+            await self._validate_webhook_url(url)
             endpoint.url = url
         if events is not None:
             endpoint.events = events
@@ -265,25 +234,27 @@ class WebhookService:
         event.last_attempt_at = datetime.now(timezone.utc)
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.post(endpoint.url, content=body, headers=headers)
-
-                event.response_code = response.status_code
-                event.response_body = response.text[:1000] if response.text else None
-
-                if response.status_code >= 200 and response.status_code < 300:
-                    event.status = "DELIVERED"
-                    logger.info(f"Webhook event {event.id} delivered successfully")
-                else:
-                    event.status = "FAILED"
-                    logger.warning(
-                        f"Webhook event {event.id} failed with status {response.status_code}"
-                    )
-
+            # Vetted again right now and pinned to the vetted IP; no redirects.
+            response = await safe_post(endpoint.url, content=body, headers=headers)
+            event.response_code = response.status_code
+            # The receiver's body is never stored or shown (audit F-12).
+            event.response_body = None
+            if 200 <= response.status_code < 300:
+                event.status = "DELIVERED"
+                logger.info(f"Webhook event {event.id} delivered successfully")
+            else:
+                event.status = "FAILED"
+                logger.warning(
+                    f"Webhook event {event.id} failed with status {response.status_code}"
+                )
+        except UnsafeURLError as e:
+            event.status = "FAILED"
+            event.response_body = str(e)[:300]
+            logger.warning(f"Webhook event {event.id} blocked: {e}")
         except Exception as e:
             event.status = "FAILED"
-            event.response_body = str(e)[:1000]
-            logger.error(f"Webhook event {event.id} delivery error: {e}")
+            event.response_body = f"Delivery failed ({type(e).__name__})"
+            logger.error(f"Webhook event {event.id} delivery error: {type(e).__name__}")
 
         await db.commit()
         return event.status == "DELIVERED"
@@ -325,20 +296,19 @@ class WebhookService:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.post(endpoint.url, content=body, headers=headers)
-
-                return {
-                    "success": response.status_code >= 200 and response.status_code < 300,
-                    "status_code": response.status_code,
-                    "response_body": response.text[:500] if response.text else None,
-                }
-
+            response = await safe_post(endpoint.url, content=body, headers=headers)
+        except UnsafeURLError as e:
+            return {"success": False, "error": str(e)}
         except Exception as e:
-            return {
-                "success": False,
-                "error": str(e),
-            }
+            # No exception text: it can describe the remote network.
+            return {"success": False, "error": f"Delivery failed ({type(e).__name__})"}
+
+        # Status only. The receiver's body is never returned (audit F-12).
+        return {
+            "success": 200 <= response.status_code < 300,
+            "status_code": response.status_code,
+            "response_body": None,
+        }
 
     async def get_endpoint_events(
         self,

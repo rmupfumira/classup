@@ -98,7 +98,7 @@
     </form>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const form = document.getElementById('uploadForm');
 const fileInput = document.getElementById('file');
 const dropzone = document.getElementById('dropzone');

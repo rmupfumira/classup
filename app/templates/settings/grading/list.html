@@ -92,10 +92,10 @@
                        class="cu-btn-soft !py-1.5 !px-3 !text-xs">Edit</a>
                     {% if not gs.is_default %}
                     <button type="button"
-                            onclick="setAsDefault('{{ gs.id }}')"
+                            data-onclick="setAsDefault('{{ gs.id }}')"
                             class="text-navy-600 hover:text-neutral-900 text-sm font-medium">Set as Default</button>
                     <button type="button"
-                            onclick="deleteGradingSystem('{{ gs.id }}', '{{ gs.name }}')"
+                            data-onclick="deleteGradingSystem('{{ gs.id }}', '{{ gs.name }}')"
                             class="text-red-600 hover:text-red-900 text-sm font-medium">Delete</button>
                     {% endif %}
                 </div>
@@ -123,7 +123,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function setAsDefault(gradingSystemId) {
     try {
         const response = await fetch(`/api/v1/academic/grading-systems/${gradingSystemId}`, {

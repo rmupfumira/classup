@@ -51,7 +51,7 @@
         {% if user.role == 'TEACHER' and teacher_classes is defined and teacher_classes|length > 0 %}
         <!-- Class Selector (Teacher only) -->
         <div class="relative">
-            <button type="button" onclick="toggleClassSelector()" id="class-selector-toggle"
+            <button type="button" data-onclick="toggleClassSelector()" id="class-selector-toggle"
                     aria-haspopup="true" aria-expanded="false" aria-controls="class-selector-menu"
                     aria-label="Switch class{% if selected_class %} (current: {{ selected_class.name }}){% endif %}"
                     class="flex min-h-[44px] items-center gap-2 px-3 py-1.5 text-sm rounded-full bg-navy-50 text-navy-700 hover:bg-navy-100 transition-colors">
@@ -73,7 +73,7 @@
                     <p class="text-xs font-semibold text-accent-700 uppercase tracking-wider">My Classes</p>
                 </div>
                 {% for tc in teacher_classes %}
-                <button type="button" onclick="switchClass('{{ tc.id }}')"
+                <button type="button" data-onclick="switchClass('{{ tc.id }}')"
                         class="w-full flex items-center gap-3 px-3 py-2.5 text-sm text-left hover:bg-navy-50 transition-colors
                                {% if selected_class and selected_class.id == tc.id %}bg-navy-50 text-navy-700{% else %}text-navy-600{% endif %}">
                     <div class="flex-shrink-0 w-8 h-8 rounded-xl {% if selected_class and selected_class.id == tc.id %}bg-navy-600 text-white{% else %}bg-navy-50 text-navy-600{% endif %} flex items-center justify-center">
@@ -100,14 +100,14 @@
              Enter still works without JS; static/js/search.js adds the
              autocomplete dropdown via the ids below. -->
         <!-- Mobile search trigger: opens the same form below as a sheet. -->
-        <button type="button" id="mobile-search-toggle" onclick="openMobileSearch(event)"
+        <button type="button" id="mobile-search-toggle" data-onclick="openMobileSearch(event)"
                 class="md:hidden w-11 h-11 shrink-0 flex items-center justify-center rounded-full text-navy-600 hover:bg-navy-50 transition"
                 aria-label="{{ t('common.search', current_language) }}" aria-controls="global-search-form" aria-expanded="false">
             <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
             </svg>
         </button>
-        <div id="mobile-search-backdrop" class="cu-search-backdrop md:hidden" onclick="closeMobileSearch()" aria-hidden="true"></div>
+        <div id="mobile-search-backdrop" class="cu-search-backdrop md:hidden" data-onclick="closeMobileSearch()" aria-hidden="true"></div>
         <form method="get" action="/search" id="global-search-form" class="cu-search-form hidden md:block md:min-w-0 md:shrink md:w-56 2xl:w-64" autocomplete="off" role="search">
             {# The search box is the one item allowed to shrink, so the fixed
                44px controls never push the bar wider than the screen. #}
@@ -132,7 +132,7 @@
                      class="hidden absolute right-0 mt-2 w-[22rem] max-w-[90vw] bg-white ring-1 ring-navy-100
                             rounded-2xl shadow-soft-lg z-50 max-h-[70vh] overflow-y-auto py-1 text-navy-800"></div>
             </div>
-            <button type="button" class="cu-search-cancel md:hidden" onclick="closeMobileSearch()">Cancel</button>
+            <button type="button" class="cu-search-cancel md:hidden" data-onclick="closeMobileSearch()">Cancel</button>
         </form>
 
         <!-- Help -->
@@ -145,7 +145,7 @@
         </a>
 
         <!-- Notifications -->
-        <button type="button" onclick="ClassUp.openNotificationsSheet && ClassUp.openNotificationsSheet()"
+        <button type="button" data-onclick="ClassUp.openNotificationsSheet && ClassUp.openNotificationsSheet()"
                 data-notifications-bell aria-haspopup="dialog" aria-controls="notifications-sheet"
                 class="relative w-11 h-11 shrink-0 flex items-center justify-center rounded-full text-navy-600 hover:bg-navy-50 transition"
                 title="{{ t('nav.notifications', current_language) }}" aria-label="{{ t('nav.notifications', current_language) }}">
@@ -160,7 +160,7 @@
 
         <!-- User Menu -->
         <div class="relative">
-            <button type="button" onclick="toggleUserMenu()" id="user-menu-toggle"
+            <button type="button" data-onclick="toggleUserMenu()" id="user-menu-toggle"
                     aria-haspopup="true" aria-expanded="false" aria-controls="user-menu"
                     aria-label="Account menu for {{ user.full_name }}"
                     class="flex items-center gap-2 min-h-[44px] min-w-[44px] pl-1 md:pl-1.5 pr-1 md:pr-3 py-1 rounded-full hover:bg-navy-50 transition">
@@ -218,7 +218,7 @@
   </div>
 </header>
 
-<script>
+<script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 function _cuSyncMenus() {
     const pairs = [['user-menu-toggle', 'user-menu'], ['class-selector-toggle', 'class-selector-menu']];
     for (const [btnId, menuId] of pairs) {
@@ -291,10 +291,10 @@ async function switchClass(classId) {
 document.addEventListener('click', function(event) {
     const userMenu = document.getElementById('user-menu');
     const classMenu = document.getElementById('class-selector-menu');
-    if (!event.target.closest('[onclick*="toggleUserMenu"]') && !event.target.closest('#user-menu')) {
+    if (!event.target.closest('[data-onclick*="toggleUserMenu"]') && !event.target.closest('#user-menu')) {
         userMenu?.classList.add('hidden');
     }
-    if (!event.target.closest('[onclick*="toggleClassSelector"]') && !event.target.closest('#class-selector-menu')) {
+    if (!event.target.closest('[data-onclick*="toggleClassSelector"]') && !event.target.closest('#class-selector-menu')) {
         classMenu?.classList.add('hidden');
     }
     _cuSyncMenus();

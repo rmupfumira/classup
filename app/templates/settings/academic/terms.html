@@ -93,7 +93,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function fetchTerms() {
     const tbody = document.getElementById('terms-body');
     try {

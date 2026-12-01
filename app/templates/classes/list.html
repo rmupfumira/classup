@@ -210,7 +210,7 @@
 
 {% block scripts %}
 {% if permissions.can_manage_classes() %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.addEventListener('DOMContentLoaded', function() {
     const openBtn = document.getElementById('open-bulk-create');
     const modal = document.getElementById('bulk-create-modal');

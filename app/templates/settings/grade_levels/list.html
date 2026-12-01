@@ -135,7 +135,7 @@
                             <a href="/settings/grade-levels/{{ gl.id }}/edit"
                                class="cu-btn-soft !py-1.5 !px-3 !text-xs">Edit</a>
                             <button type="button"
-                                    onclick="deleteGradeLevel('{{ gl.id }}', '{{ gl.name }}')"
+                                    data-onclick="deleteGradeLevel('{{ gl.id }}', '{{ gl.name }}')"
                                     class="cu-btn-soft !py-1.5 !px-3 !text-xs !text-rose-700">Delete</button>
                             </div>
                         </td>
@@ -178,7 +178,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function deleteGradeLevel(gradeLevelId, gradeLevelName) {
     if (!(await ClassUp.confirm(`Are you sure you want to delete "${gradeLevelName}"? This cannot be undone.`, { danger: true, confirmText: 'Delete' }))) {
         return;

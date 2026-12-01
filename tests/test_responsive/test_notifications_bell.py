@@ -31,7 +31,7 @@ def test_one_classup_object_with_sheet_and_install_hooks(open_page, role):
 @pytest.mark.parametrize("viewport", [PHONE, DESKTOP], ids=["phone", "desktop"])
 def test_tapping_the_bell_opens_the_sheet(open_page, role, viewport):
     page = open_page(role, viewport, "/dashboard")
-    bell = page.locator('header button[onclick*="openNotificationsSheet"]:visible').first
+    bell = page.locator('header button[data-onclick*="openNotificationsSheet"]:visible').first
     bell.wait_for()
     bell.click()
     sheet = page.locator("#notifications-sheet")

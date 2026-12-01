@@ -23,7 +23,7 @@ router = APIRouter()
 async def list_grade_levels(
     is_active: bool | None = True,
     page: int = Query(1, ge=1),
-    page_size: int = Query(100, ge=1, le=200),
+    page_size: int = Query(100, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     """List all grade levels for the current tenant."""

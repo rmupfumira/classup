@@ -51,7 +51,7 @@
     </div>
 </section>
 
-<script>
+<script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 (function () {
     'use strict';
 

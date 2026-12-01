@@ -41,23 +41,23 @@
                 <input type="date" id="to-date" class="cu-input">
             </div>
             <div data-range class="flex items-center gap-1 flex-wrap w-full sm:w-auto">
-                <button onclick="setRange('month')" class="cu-pill cu-tap">This month</button>
-                <button onclick="setRange('quarter')" class="cu-pill cu-tap">Quarter</button>
-                <button onclick="setRange('year')" class="cu-pill cu-tap">Year</button>
-                <button onclick="setRange('ytd')" class="cu-pill cu-tap">YTD</button>
+                <button data-onclick="setRange('month')" class="cu-pill cu-tap">This month</button>
+                <button data-onclick="setRange('quarter')" class="cu-pill cu-tap">Quarter</button>
+                <button data-onclick="setRange('year')" class="cu-pill cu-tap">Year</button>
+                <button data-onclick="setRange('ytd')" class="cu-pill cu-tap">YTD</button>
             </div>
 
             <div class="sm:ml-auto flex items-center gap-2 w-full sm:w-auto">
-                <button onclick="loadCurrent()" class="cu-btn-primary flex-1 sm:flex-none justify-center">
+                <button data-onclick="loadCurrent()" class="cu-btn-primary flex-1 sm:flex-none justify-center">
                     Run report
                 </button>
-                <button onclick="downloadCsv()" title="Download CSV" class="cu-btn-soft">
+                <button data-onclick="downloadCsv()" title="Download CSV" class="cu-btn-soft">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-7.5-9L12 3m0 0L8.25 7.5M12 3v13.5"/>
                     </svg>
                     CSV
                 </button>
-                <button onclick="window.print()" title="Print" class="cu-btn-soft">
+                <button data-onclick="window.print()" title="Print" class="cu-btn-soft">
                     Print
                 </button>
             </div>
@@ -84,7 +84,7 @@
 }
 </style>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const fmt = (n, code) => Acct.fmt(n, code);
 // One figure per currency, stacked. Currencies are never added together.
 const fmtEach = (lines, key) => lines.map(t => `<div>${fmt(t[key], t.currency)}</div>`).join('');
@@ -277,10 +277,16 @@ async function loadCash() {
 
 async function loadTx(from, to) {
     document.getElementById('report-subtitle').textContent = `${from} to ${to}`;
-    const res = await ClassUp.fetch(
-        `/api/v1/accounting/transactions?from_date=${from}&to_date=${to}&page_size=500`
-    );
-    const rows = res.data || [];
+    // The API serves at most 100 rows per page; walk the pages (capped at
+    // 20 pages = 2,000 rows on screen; the CSV export has everything).
+    const rows = [];
+    for (let page = 1; page <= 20; page++) {
+        const res = await ClassUp.fetch(
+            `/api/v1/accounting/transactions?from_date=${from}&to_date=${to}&page=${page}&page_size=100`
+        );
+        rows.push(...(res.data || []));
+        if (!res.pagination || !res.pagination.has_next) break;
+    }
     if (!rows.length) return '<p class="text-center text-navy-400 py-6 text-sm">No transactions in range.</p>';
     const badge = (t) => t === 'INCOME'
         ? '<span class="cu-chip-emerald">Income</span>'

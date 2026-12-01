@@ -51,7 +51,7 @@
                 <h3 class="text-lg font-medium text-navy-900">Webhook Endpoints</h3>
                 <p class="text-sm text-navy-500">Receive real-time notifications when events occur in your school.</p>
             </div>
-            <button type="button" onclick="openAddModal()"
+            <button type="button" data-onclick="openAddModal()"
                     class="cu-btn-primary">
                 <svg class="h-4 w-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
@@ -104,8 +104,8 @@
                         </td>
                         <td class="cu-stack-actions px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                             <div class="inline-flex items-center gap-2">
-                            <button onclick="testWebhook('{{ endpoint.id }}')" class="cu-btn-soft !py-1.5 !px-3 !text-xs">Test</button>
-                            <button onclick="deleteWebhook('{{ endpoint.id }}')" class="cu-btn-soft !py-1.5 !px-3 !text-xs !text-rose-700">Delete</button>
+                            <button data-onclick="testWebhook('{{ endpoint.id }}')" class="cu-btn-soft !py-1.5 !px-3 !text-xs">Test</button>
+                            <button data-onclick="deleteWebhook('{{ endpoint.id }}')" class="cu-btn-soft !py-1.5 !px-3 !text-xs !text-rose-700">Delete</button>
                             </div>
                         </td>
                     </tr>
@@ -152,7 +152,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 function openAddModal() {
     ClassUp.toast('Webhook creation UI coming soon. Use the API to create webhooks.', 'info');
 }

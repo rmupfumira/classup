@@ -66,8 +66,13 @@ class ImportService:
         file_name: str,
         import_type: str,
         csv_content: str,
+        max_rows: int | None = None,
     ) -> tuple[BulkImportJob, list[str], list[dict], int]:
-        """Create an import job and return preview data."""
+        """Create an import job and return preview data.
+
+        ``max_rows`` caps the data rows; a bigger file raises ValueError
+        before anything is stored (audit F-19).
+        """
         tenant_id = get_tenant_id()
         user_id = get_current_user_id()
 
@@ -84,6 +89,11 @@ class ImportService:
         total_rows = 0
         for i, row in enumerate(reader):
             total_rows += 1
+            if max_rows is not None and total_rows > max_rows:
+                raise ValueError(
+                    f"The file has more than {max_rows:,} rows. "
+                    "Split it into smaller files and import them one at a time."
+                )
             if i < 5:
                 clean: dict = {}
                 for key, value in row.items():
@@ -594,7 +604,11 @@ class ImportService:
         user_id = get_current_user_id()
 
         # Parse the Excel file
-        rows, total_rows = EnrollmentTemplateService.parse_excel(file_bytes)
+        from app.config import settings as _settings
+
+        rows, total_rows = EnrollmentTemplateService.parse_excel(
+            file_bytes, max_rows=_settings.max_import_rows,
+        )
 
         if total_rows == 0:
             raise ValueError("The uploaded file contains no student data. Please fill in the template and try again.")

@@ -112,7 +112,7 @@ async def get_compose_context(
 async def get_thread(
     thread_id: uuid.UUID,
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     """Get conversation messages (thread)."""

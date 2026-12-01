@@ -149,7 +149,7 @@
     {% endif %}
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 // State → badge label + colour + panel id
 const STATE_META = {
     'unsupported':            { label: 'Not supported',  cls: 'bg-warning-100 text-warning-800' },

@@ -65,7 +65,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const FIELDS = ['bank_name','account_holder','account_number','branch_code','account_type','swift_code','reference_instructions','notify_email'];
 
 async function load() {

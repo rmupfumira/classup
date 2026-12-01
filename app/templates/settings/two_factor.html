@@ -128,7 +128,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 const startBtn = document.getElementById('start-btn');
 const setupPanel = document.getElementById('setup-panel');
 const backupPanel = document.getElementById('backup-panel');

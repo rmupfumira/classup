@@ -16,7 +16,7 @@
                 </p>
             </div>
             <div class="flex flex-col sm:flex-row gap-3 shrink-0">
-                <button type="button" onclick="openAddModal()" class="cu-btn-gold">
+                <button type="button" data-onclick="openAddModal()" class="cu-btn-gold">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/>
                     </svg>
@@ -91,11 +91,11 @@
                         </td>
                         <td style="text-align:right">
                             <div class="flex items-center justify-end gap-3">
-                                <button type="button" onclick="openEditModal('{{ item.id }}')"
+                                <button type="button" data-onclick="openEditModal('{{ item.id }}')"
                                         class="text-xs text-navy-600 hover:text-navy-800 font-semibold">
                                     Edit
                                 </button>
-                                <button type="button" onclick="deleteFeeItem('{{ item.id }}', '{{ item.name }}')"
+                                <button type="button" data-onclick="deleteFeeItem('{{ item.id }}', '{{ item.name }}')"
                                         class="text-xs text-rose-600 hover:text-rose-700 font-semibold">
                                     Delete
                                 </button>
@@ -149,11 +149,11 @@
                 <p class="mt-1 text-xs text-navy-500">{{ item.description }}</p>
                 {% endif %}
                 <div class="mt-3 flex gap-2">
-                    <button type="button" onclick="openEditModal('{{ item.id }}')"
+                    <button type="button" data-onclick="openEditModal('{{ item.id }}')"
                             class="cu-btn-soft !px-4 !text-xs">
                         Edit
                     </button>
-                    <button type="button" onclick="deleteFeeItem('{{ item.id }}', '{{ item.name }}')"
+                    <button type="button" data-onclick="deleteFeeItem('{{ item.id }}', '{{ item.name }}')"
                             class="cu-btn-soft !px-4 !text-xs !text-rose-700">
                         Delete
                     </button>
@@ -173,7 +173,7 @@
         <p class="cu-empty-title">No fee items yet</p>
         <p class="cu-empty-text">Create fee items to define tuition, registration fees, and other charges.</p>
         <div class="mt-5">
-            <button type="button" onclick="openAddModal()" class="cu-btn-primary">
+            <button type="button" data-onclick="openAddModal()" class="cu-btn-primary">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
                 </svg>
@@ -189,7 +189,7 @@
     <div class="p-6">
         <div class="flex items-center justify-between mb-4">
             <h2 id="modal-title" class="text-lg font-bold text-navy-800">Add Fee Item</h2>
-            <button type="button" onclick="closeModal()"
+            <button type="button" data-onclick="closeModal()"
                     class="cu-icon-btn -mr-2" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"/>
@@ -217,7 +217,7 @@
                 </div>
                 <div>
                     <label for="fi-frequency" class="block text-sm font-medium text-navy-700 mb-1">Frequency</label>
-                    <select id="fi-frequency" name="frequency" required class="cu-select" onchange="toggleTermSelect()">
+                    <select id="fi-frequency" name="frequency" required class="cu-select" data-onchange="toggleTermSelect()">
                         <option value="MONTHLY">Monthly</option>
                         <option value="TERMLY">Termly</option>
                         <option value="QUARTERLY">Quarterly</option>
@@ -244,7 +244,7 @@
 
             <div>
                 <label for="fi-applies-to" class="block text-sm font-medium text-navy-700 mb-1">Applies To</label>
-                <select id="fi-applies-to" name="applies_to" class="cu-select" onchange="toggleClassSelect()">
+                <select id="fi-applies-to" name="applies_to" class="cu-select" data-onchange="toggleClassSelect()">
                     <option value="ALL">All Students</option>
                     <option value="CLASS">Specific Class</option>
                     {% if show_residence_scopes %}
@@ -281,7 +281,7 @@
             <div id="fi-error" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
 
             <div class="flex justify-end gap-3 pt-2">
-                <button type="button" onclick="closeModal()" class="cu-btn-soft">
+                <button type="button" data-onclick="closeModal()" class="cu-btn-soft">
                     Cancel
                 </button>
                 <button type="submit" id="fi-submit-btn" class="cu-btn-primary">
@@ -294,7 +294,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 const modal = document.getElementById('fee-item-modal');
 const form = document.getElementById('fee-item-form');
 const errorDiv = document.getElementById('fi-error');

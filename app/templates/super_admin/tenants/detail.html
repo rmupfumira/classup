@@ -353,7 +353,7 @@
                 </div>
                 <h3 class="text-lg font-semibold text-navy-800">Permanently delete tenant</h3>
             </div>
-            <button type="button" onclick="document.getElementById('tenant-purge-modal').close()"
+            <button type="button" data-onclick="document.getElementById('tenant-purge-modal').close()"
                     class="cu-icon-btn" aria-label="Close">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
@@ -393,7 +393,7 @@
             </div>
 
             <div class="flex gap-3 pt-2 border-t border-navy-50">
-                <button type="button" onclick="document.getElementById('tenant-purge-modal').close()"
+                <button type="button" data-onclick="document.getElementById('tenant-purge-modal').close()"
                         class="cu-tap flex-1 py-2.5 text-sm font-medium text-navy-700 bg-navy-100 rounded-lg hover:bg-neutral-200 transition-colors">
                     Cancel
                 </button>
@@ -406,7 +406,7 @@
     </div>
 </dialog>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 // Modal handling
 const modal = document.getElementById('add-admin-modal');
 const addAdminBtn = document.getElementById('add-admin-btn');

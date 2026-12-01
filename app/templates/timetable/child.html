@@ -24,7 +24,7 @@
                 {% if timetable %} &middot; {{ timetable.name }}{% endif %}
             </p>
         </header>
-        <button onclick="window.print()" class="cu-btn-soft !py-2 !text-xs no-print">
+        <button data-onclick="window.print()" class="cu-btn-soft !py-2 !text-xs no-print">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/>
             </svg>
@@ -35,7 +35,7 @@
     {% if parent_children is defined and parent_children %}
     <div class="child-picker">{% include "components/_child_switcher.html" %}</div>
     {% elif children and children|length > 1 %}
-    <select onchange="window.location.href='/timetable/child/' + this.value" class="child-picker cu-select max-w-xs" aria-label="Choose a child">
+    <select data-onchange="window.location.href='/timetable/child/' + this.value" class="child-picker cu-select max-w-xs" aria-label="Choose a child">
         {% for child in children %}
         <option value="{{ child.id }}" {% if child.id == student.id %}selected{% endif %}>{{ child.first_name }} {{ child.last_name }}</option>
         {% endfor %}

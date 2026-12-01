@@ -93,7 +93,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (() => {
     const form = document.getElementById('year-end-settings');
     form.addEventListener('submit', async (ev) => {

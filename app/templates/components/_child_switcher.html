@@ -38,7 +38,7 @@
         {% endfor %}
     </div>
     {% if parent_children|length > 1 %}
-    <script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
     // N-11: fade the right edge while more chips are off-screen.
     (function (sec) {
         const row = sec && sec.querySelector('.cu-filter-row--scroll');

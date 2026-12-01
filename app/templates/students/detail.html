@@ -265,7 +265,7 @@
                                 data-default-id="{{ row.default_subject_id }}"
                                 data-subject-name="{{ subject.name | escape }}"
                                 data-overridden="{{ 'true' if row.is_overridden else 'false' }}"
-                                onclick="openSubjectOverrideModal(this)"
+                                data-onclick="openSubjectOverrideModal(this)"
                                 class="flex-shrink-0 text-xs font-medium text-primary-600 hover:text-primary-700">
                             Change
                         </button>
@@ -284,7 +284,7 @@
                 <div class="flex items-center justify-between mb-4">
                     <h3 class="text-lg font-semibold text-navy-900">Parents/Guardians</h3>
                     {% if permissions.can_invite_parents() %}
-                    <button type="button" onclick="document.getElementById('invite-parent-dialog').showModal()"
+                    <button type="button" data-onclick="document.getElementById('invite-parent-dialog').showModal()"
                             class="cu-tap inline-flex items-center text-primary-600 text-sm hover:text-primary-700 font-medium">
                         Invite Parent
                     </button>
@@ -348,11 +348,11 @@
                                 </div>
                             </div>
                             <div class="flex items-center gap-2">
-                                <button type="button" onclick="resendInvitation('{{ inv.id }}')"
+                                <button type="button" data-onclick="resendInvitation('{{ inv.id }}')"
                                         class="text-xs text-primary-600 hover:text-primary-700 font-medium">
                                     Resend
                                 </button>
-                                <button type="button" onclick="cancelInvitation('{{ inv.id }}')"
+                                <button type="button" data-onclick="cancelInvitation('{{ inv.id }}')"
                                         class="text-xs text-red-600 hover:text-red-700 font-medium">
                                     Cancel
                                 </button>
@@ -393,7 +393,7 @@
                         Create Report
                     </a>
                     {% if permissions.can_invite_parents() %}
-                    <button type="button" onclick="document.getElementById('invite-parent-dialog').showModal()"
+                    <button type="button" data-onclick="document.getElementById('invite-parent-dialog').showModal()"
                             class="block w-full px-4 py-3 text-center text-sm font-medium text-navy-800 bg-navy-50 rounded-lg hover:bg-navy-100 transition-colors">
                         Invite Parent
                     </button>
@@ -530,7 +530,7 @@
                                 data-default-id="{{ row.default_subject_id }}"
                                 data-subject-name="{{ subject.name | escape }}"
                                 data-overridden="{{ 'true' if row.is_overridden else 'false' }}"
-                                onclick="openSubjectOverrideModal(this)"
+                                data-onclick="openSubjectOverrideModal(this)"
                                 class="text-xs font-medium text-primary-600 hover:text-primary-700">Change</button>
                         {% endif %}
                     </li>
@@ -612,7 +612,7 @@
 </div>
 
 {% set STUDENT_ID = student.id | string %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function() {
     // ───── Tab switching ─────
     const STUDENT_ID = {{ STUDENT_ID | tojson }};
@@ -957,7 +957,7 @@
     <div class="p-6">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold text-navy-900">Invite Parent</h2>
-            <button type="button" onclick="document.getElementById('invite-parent-dialog').close()"
+            <button type="button" data-onclick="document.getElementById('invite-parent-dialog').close()"
                     class="text-navy-400 hover:text-navy-600">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"></path>
@@ -1014,7 +1014,7 @@
             <div id="inv-error" class="hidden text-sm text-red-600 bg-red-50 border border-red-200 rounded-md p-3"></div>
             <div id="inv-success" class="hidden text-sm text-green-700 bg-green-50 border border-green-200 rounded-md p-3"></div>
             <div class="flex justify-end gap-3 pt-2">
-                <button type="button" onclick="document.getElementById('invite-parent-dialog').close()"
+                <button type="button" data-onclick="document.getElementById('invite-parent-dialog').close()"
                         class="px-4 py-2 text-sm text-navy-800 bg-white border border-navy-200 rounded-md hover:bg-navy-50">
                     Cancel
                 </button>
@@ -1031,7 +1031,7 @@
 
 {% block scripts %}
 {% if permissions.can_invite_parents() %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.addEventListener('DOMContentLoaded', function() {
     const form = document.getElementById('invite-parent-form');
     if (!form) return;
@@ -1263,7 +1263,7 @@ async function cancelInvitation(invitationId) {
             <h3 class="text-lg font-semibold text-navy-900">
                 Change subject: <span id="sor-subject-name"></span>
             </h3>
-            <button type="button" onclick="document.getElementById('subject-override-modal').close()"
+            <button type="button" data-onclick="document.getElementById('subject-override-modal').close()"
                     class="text-navy-400 hover:text-navy-600">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
@@ -1289,7 +1289,7 @@ async function cancelInvitation(invitationId) {
         </select>
 
         <div class="mt-5 flex gap-2 justify-end">
-            <button type="button" onclick="document.getElementById('subject-override-modal').close()"
+            <button type="button" data-onclick="document.getElementById('subject-override-modal').close()"
                     class="px-4 py-2 text-sm text-navy-800 bg-white border border-navy-200 rounded-lg hover:bg-navy-50">
                 Cancel
             </button>
@@ -1301,7 +1301,7 @@ async function cancelInvitation(invitationId) {
     </div>
 </dialog>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const SOR_STUDENT_ID = {{ (student.id | string) | tojson }};
 let sorCurrentClassSubjectId = null;
 let sorCurrentDefaultId = null;

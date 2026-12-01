@@ -406,10 +406,8 @@ class PhotoService:
         # Send emails to parent recipients
         try:
             from app.services.email_service import get_email_service
-            from app.services.file_service import get_file_service
 
             email_service = get_email_service()
-            file_service = get_file_service()
 
             from app.models.tenant import Tenant
             tenant = await db.get(Tenant, photo_share.tenant_id)
@@ -425,12 +423,18 @@ class PhotoService:
 
             tagged_names = photo_share.tagged_student_names
 
-            # Generate presigned URLs for photos to embed in email (longer expiry for email)
-            photo_urls = []
-            for psf in (photo_share.files or [])[:4]:  # Max 4 photos in email
-                if psf.file_entity:
-                    url = file_service.generate_presigned_url(psf.file_entity, expires_in=7 * 24 * 3600)
-                    photo_urls.append(url)
+            # No storage URLs in email (audit F-28): a forwarded email used
+            # to hand out a week of public access to a child's photo. The
+            # email links to the gallery instead; /photos sits behind
+            # _require_auth, so a signed-out tap logs in and comes back
+            # via ?next=.
+            from urllib.parse import urlencode
+
+            from app.config import settings as _settings
+            gallery_path = "/photos"
+            if photo_share.class_id:
+                gallery_path += "?" + urlencode({"class_id": str(photo_share.class_id)})
+            view_url = f"{(_settings.app_base_url or '').rstrip('/')}{gallery_path}"
 
             from app.services import parent_notifier
             for parent in parents:
@@ -445,7 +449,7 @@ class PhotoService:
                             "photo_count": photo_count,
                             "caption": photo_share.caption,
                             "tagged_students": tagged_names,
-                            "photo_urls": photo_urls,
+                            "view_url": view_url,
                             "tenant_name": tenant_name,
                         },
                         from_name=tenant_name,

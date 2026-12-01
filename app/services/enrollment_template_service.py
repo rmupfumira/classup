@@ -207,7 +207,7 @@ class EnrollmentTemplateService:
         return output.getvalue()
 
     @staticmethod
-    def parse_excel(file_bytes: bytes) -> tuple[list[dict], int]:
+    def parse_excel(file_bytes: bytes, max_rows: int | None = None) -> tuple[list[dict], int]:
         """
         Parse an uploaded Excel enrollment file.
 
@@ -225,7 +225,16 @@ class EnrollmentTemplateService:
         field_names = [col[0] for col in ENROLLMENT_COLUMNS]
 
         rows = []
-        for row_idx, row in enumerate(ws.iter_rows(min_row=3, values_only=True), start=3):
+        # Blank rows are skipped, but a sheet padded with a million of them
+        # must not be walked to the end: stop scanning well past the cap.
+        scan_limit = (max_rows * 2 + 1000) if max_rows is not None else None
+        for row_idx, row in enumerate(
+            ws.iter_rows(min_row=3, max_col=len(field_names), values_only=True), start=3,
+        ):
+            if scan_limit is not None and row_idx - 2 > scan_limit:
+                raise ValueError(
+                    f"The file has too many rows. The limit is {max_rows:,} students per file."
+                )
             if row is None:
                 continue
 
@@ -270,6 +279,12 @@ class EnrollmentTemplateService:
             # Store the original Excel row number for error reporting
             row_dict["_row_number"] = row_idx
             rows.append(row_dict)
+            if max_rows is not None and len(rows) > max_rows:
+                wb.close()
+                raise ValueError(
+                    f"The file has more than {max_rows:,} students. "
+                    "Split it into smaller files and upload them one at a time."
+                )
 
         wb.close()
         return rows, len(rows)

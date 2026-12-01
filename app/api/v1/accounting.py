@@ -416,7 +416,7 @@ async def list_transactions(
     vendor_id: uuid.UUID | None = None,
     search: str | None = None,
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=500),
+    page_size: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     items, total = await get_accounting_service().list_transactions(

@@ -121,7 +121,7 @@
             </div>
         </div>
     </section>
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     document.getElementById('year-end-alert-dismiss').addEventListener('click', async (ev) => {
         const button = ev.currentTarget;
         button.disabled = true;
@@ -208,7 +208,7 @@
                 <p class="text-xs text-success-600">All essential items have been configured.</p>
             </div>
         </div>
-        <button onclick="document.getElementById('setup-complete-banner').remove()"
+        <button data-onclick="document.getElementById('setup-complete-banner').remove()"
                 class="cu-icon-btn -mr-2 !text-success-500 hover:!text-success-700" aria-label="Dismiss">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />

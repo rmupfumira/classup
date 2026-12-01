@@ -1199,7 +1199,7 @@ async def list_my_eft_payments(
 async def list_eft_payments_admin(
     status: str | None = Query(None, description="Filter by status (PENDING/APPROVED/REJECTED)"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=200),
+    page_size: int = Query(50, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ) -> APIResponse:
     """Super admin lists all EFT payment submissions."""

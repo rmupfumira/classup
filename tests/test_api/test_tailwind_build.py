@@ -238,7 +238,7 @@ class TestTemplates:
     def test_cdn_mode(self, built_css, mode):
         mode("cdn")
         html = _render("base.html")
-        assert f'<script src="https://{CDN}"></script>' in html
+        assert re.search(rf'<script nonce="[^"]*" src="https://{re.escape(CDN)}"></script>', html)
         assert "tailwind.config = {" in html
         assert "fonts.googleapis.com" in html
         assert "css/tailwind.css" not in html
@@ -350,10 +350,11 @@ class TestOfflinePage:
 
     def test_service_worker_precaches_css_and_fonts(self):
         sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-        assert "const CACHE_VERSION = 'v9';" in sw
+        assert "const CACHE_VERSION = 'v10';" in sw
         urls = sw.split("const PRECACHE_URLS = [", 1)[1].split("];", 1)[0]
         for url in ("/static/css/tailwind.css", "/static/fonts/inter-latin-var.woff2",
-                    "/static/fonts/inter-latin-ext-var.woff2", "OFFLINE_URL"):
+                    "/static/fonts/inter-latin-ext-var.woff2", "OFFLINE_URL",
+                    "/static/js/csp-actions.js"):
             assert url in urls
 
 

@@ -305,7 +305,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.getElementById('profile-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const body = {

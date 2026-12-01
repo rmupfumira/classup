@@ -30,6 +30,9 @@ templates.env.globals["app_name"] = settings.app_name
 templates.env.globals["asset_url"] = asset_url
 templates.env.globals["tailwind_built"] = tailwind_built
 templates.env.globals["in_school_text"] = in_school_text
+# CSP nonce for inline <script> blocks: <script nonce="{{ csp_nonce() }}">
+from app.middleware.csp import get_csp_nonce  # noqa: E402
+templates.env.globals["csp_nonce"] = get_csp_nonce
 
 
 def wa_verified(user) -> bool:

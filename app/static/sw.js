@@ -33,7 +33,7 @@
  * phones pick up the new worker and drop the old caches.
  */
 
-const CACHE_VERSION = 'v9';
+const CACHE_VERSION = 'v10';
 const PRECACHE = `classup-precache-${CACHE_VERSION}`;
 const RUNTIME = `classup-runtime-${CACHE_VERSION}`;
 const RUNTIME_PREFIX = 'classup-runtime-';
@@ -49,6 +49,7 @@ const PRECACHE_URLS = [
   '/static/css/tailwind.css',
   '/static/fonts/inter-latin-var.woff2',
   '/static/fonts/inter-latin-ext-var.woff2',
+  '/static/js/csp-actions.js',
   '/static/js/app.js',
   '/static/img/icons/icon-192.png',
   '/static/img/icons/icon-512.png',

@@ -44,7 +44,7 @@
                 {% if permissions.can_send_announcements() %}
                 <label class="flex items-center gap-2 cursor-pointer">
                     <input type="radio" name="level" value="SCHOOL" checked
-                           onchange="toggleClassSelect()"
+                           data-onchange="toggleClassSelect()"
                            class="text-primary-600 focus:ring-primary-500">
                     <span class="text-sm text-neutral-700">School-wide</span>
                 </label>
@@ -52,7 +52,7 @@
                 <label class="flex items-center gap-2 cursor-pointer">
                     <input type="radio" name="level" value="CLASS"
                            {{ 'checked' if not permissions.can_send_announcements() }}
-                           onchange="toggleClassSelect()"
+                           data-onchange="toggleClassSelect()"
                            class="text-primary-600 focus:ring-primary-500">
                     <span class="text-sm text-neutral-700">Specific class</span>
                 </label>
@@ -112,7 +112,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 function toggleClassSelect() {
     const level = document.querySelector('input[name="level"]:checked').value;
     const wrapper = document.getElementById('class-select-wrapper');

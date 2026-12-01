@@ -18,7 +18,7 @@
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
                     Add subject
                 </a>
-                <button type="button" onclick="openCurriculumPicker()" class="cu-btn-ghost-dark">
+                <button type="button" data-onclick="openCurriculumPicker()" class="cu-btn-ghost-dark">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/></svg>
                     Load curriculum
                 </button>
@@ -36,7 +36,7 @@
                     <h3 class="text-lg font-semibold text-neutral-800">Load curriculum pack</h3>
                     <p class="text-sm text-navy-500 mt-1" id="curriculum-country-label">&nbsp;</p>
                 </div>
-                <button type="button" onclick="document.getElementById('curriculum-modal').close()"
+                <button type="button" data-onclick="document.getElementById('curriculum-modal').close()"
                         class="cu-icon-btn -mr-2 -mt-2" aria-label="Close">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
@@ -59,7 +59,7 @@
                 <label class="block text-sm font-medium text-neutral-700 mb-1">Category</label>
                 <select name="category"
                         class="cu-select"
-                        onchange="this.form.submit()">
+                        data-onchange="this.form.submit()">
                     <option value="">All Categories</option>
                     {% for cat in categories %}
                     <option value="{{ cat }}" {% if current_category == cat %}selected{% endif %}>{{ cat }}</option>
@@ -123,7 +123,7 @@
                             <a href="/settings/academic/subjects/{{ subject.id }}/edit"
                                class="cu-btn-soft !py-1.5 !px-3 !text-xs">Edit</a>
                             <button type="button"
-                                    onclick="deleteSubject('{{ subject.id }}', '{{ subject.name }}')"
+                                    data-onclick="deleteSubject('{{ subject.id }}', '{{ subject.name }}')"
                                     class="cu-btn-soft !py-1.5 !px-3 !text-xs !text-rose-700">Delete</button>
                             </div>
                         </td>
@@ -172,7 +172,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function openCurriculumPicker() {
     const dialog = document.getElementById('curriculum-modal');
     const list = document.getElementById('curriculum-options');

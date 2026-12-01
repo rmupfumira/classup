@@ -43,12 +43,12 @@
                 </div>
                 <div class="flex items-center gap-2">
                     {% if not tc.is_primary %}
-                    <button type="button" onclick="setPrimary('{{ teacher.id }}')"
+                    <button type="button" data-onclick="setPrimary('{{ teacher.id }}')"
                             class="text-sm text-primary-600 hover:text-primary-700 font-medium">
                         Set Primary
                     </button>
                     {% endif %}
-                    <button type="button" onclick="removeTeacher('{{ teacher.id }}')"
+                    <button type="button" data-onclick="removeTeacher('{{ teacher.id }}')"
                             class="text-sm text-red-600 hover:text-red-700 font-medium">
                         Remove
                     </button>
@@ -121,7 +121,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 const classId = '{{ school_class.id }}';
 
 async function removeTeacher(teacherId) {

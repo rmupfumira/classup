@@ -72,7 +72,7 @@
             {% endif %}
         {% endif %}
         <button type="button" class="cu-tab" id="mobile-menu-toggle" aria-label="Menu"
-                onclick="toggleMobileMenu()"
+                data-onclick="toggleMobileMenu()"
                 aria-controls="mobile-menu" aria-expanded="false">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 6h16M4 12h16M4 18h16"/>
@@ -84,7 +84,7 @@
 </nav>
 
 <!-- Slide-out navigation drawer -->
-<div id="mobile-menu-overlay" class="cu-drawer-overlay md:hidden" onclick="closeMobileMenu()" aria-hidden="true"></div>
+<div id="mobile-menu-overlay" class="cu-drawer-overlay md:hidden" data-onclick="closeMobileMenu()" aria-hidden="true"></div>
 <div id="mobile-menu" class="cu-drawer md:hidden" role="dialog" aria-modal="true" aria-label="Menu" aria-hidden="true">
     <div class="cu-drawer-head">
         <div class="w-10 h-10 rounded-full bg-gradient-to-br from-navy-500 to-navy-700 flex items-center justify-center text-white text-sm font-bold flex-shrink-0">
@@ -94,14 +94,14 @@
             <p class="font-semibold text-navy-800 truncate">{{ user.full_name }}</p>
             <p class="text-xs text-navy-500 truncate">{% if user.role == 'PARENT' %}{{ _mt.name if _mt else '' }}{% else %}{{ user.role | replace('_', ' ') | title }}{% if _mt and user.role != 'SUPER_ADMIN' %} · {{ _mt.name }}{% endif %}{% endif %}</p>
         </div>
-        <button type="button" class="cu-icon-btn" onclick="closeMobileMenu()" aria-label="Close menu" data-drawer-close>
+        <button type="button" class="cu-icon-btn" data-onclick="closeMobileMenu()" aria-label="Close menu" data-drawer-close>
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
         </button>
     </div>
 
     <div class="cu-drawer-body">
         {% if user.role == 'TEACHER' and teacher_classes is defined and teacher_classes|length > 1 %}
-        <button type="button" onclick="closeMobileMenu(); toggleMobileClassSwitcher();"
+        <button type="button" data-onclick="closeMobileMenu(); toggleMobileClassSwitcher();"
                 class="nav-card w-full flex items-center gap-3 text-left mb-4">
             <span class="w-9 h-9 rounded-xl bg-navy-600 text-white flex items-center justify-center text-xs font-bold flex-shrink-0">
                 {{ (selected_class.name[:2] if selected_class is defined and selected_class else 'CL') | upper }}
@@ -126,7 +126,7 @@
 
         <div class="nav-card mt-4 space-y-1">
             <button id="menu-notifications" type="button"
-                    onclick="closeMobileMenu(); ClassUp.openNotificationsSheet && ClassUp.openNotificationsSheet()"
+                    data-onclick="closeMobileMenu(); ClassUp.openNotificationsSheet && ClassUp.openNotificationsSheet()"
                     class="w-full flex items-center gap-3 px-2.5 py-2 rounded-2xl text-left text-navy-600 hover:bg-navy-50">
                 <span class="w-8 h-8 rounded-xl bg-gold-50 text-gold-700 flex items-center justify-center flex-shrink-0">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M14.857 17.082a23.848 23.848 0 005.454-1.31A8.967 8.967 0 0118 9.75v-.7V9A6 6 0 006 9v.75a8.967 8.967 0 01-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 01-5.714 0m5.714 0a3 3 0 11-5.714 0"/></svg>
@@ -140,7 +140,7 @@
                       class="hidden min-w-[20px] h-5 px-1.5 rounded-full bg-accent-500 text-white text-[11px] font-bold leading-5 text-center"></span>
             </button>
             <button id="pwa-install-trigger" type="button"
-                    onclick="ClassUp.installApp && ClassUp.installApp()"
+                    data-onclick="ClassUp.installApp && ClassUp.installApp()"
                     class="hidden w-full items-center gap-3 px-2.5 py-2 rounded-2xl text-left text-navy-700 bg-navy-50">
                 <span class="w-8 h-8 rounded-xl bg-white text-navy-600 flex items-center justify-center flex-shrink-0">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m0 0l-6.75-6.75M12 19.5l6.75-6.75M3.75 21h16.5"/></svg>
@@ -165,7 +165,7 @@
 
 {% if user.role == 'TEACHER' and teacher_classes is defined and teacher_classes|length > 1 %}
 <!-- Teacher class switcher (bottom sheet) -->
-<div id="mobile-class-overlay" class="hidden fixed inset-0 bg-navy-900/40 z-[60]" onclick="toggleMobileClassSwitcher()"></div>
+<div id="mobile-class-overlay" class="hidden fixed inset-0 bg-navy-900/40 z-[60]" data-onclick="toggleMobileClassSwitcher()"></div>
 <div id="mobile-class-switcher" role="dialog" aria-modal="true" aria-label="Switch class"
      class="hidden fixed bottom-0 left-0 right-0 bg-white rounded-t-3xl z-[60] shadow-soft-lg"
      style="padding-bottom: env(safe-area-inset-bottom);">
@@ -175,7 +175,7 @@
         <div class="space-y-1">
             {% for tc in teacher_classes %}
             {% set _cur = selected_class is defined and selected_class and selected_class.id == tc.id %}
-            <button type="button" onclick="switchClass('{{ tc.id }}')"
+            <button type="button" data-onclick="switchClass('{{ tc.id }}')"
                     class="w-full flex items-center gap-3 p-3 rounded-2xl text-left {% if _cur %}bg-navy-50{% else %}hover:bg-navy-50{% endif %}">
                 <span class="w-10 h-10 rounded-xl flex items-center justify-center text-sm font-bold {% if _cur %}bg-navy-600 text-white{% else %}bg-navy-50 text-navy-600{% endif %}">{{ tc.name[:2] | upper }}</span>
                 <span class="flex-1 min-w-0">
@@ -190,7 +190,7 @@
 </div>
 {% endif %}
 
-<script>
+<script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 (function () {
     'use strict';
     const drawer = document.getElementById('mobile-menu');

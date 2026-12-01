@@ -8,8 +8,9 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
-<script src="https://cdn.tailwindcss.com"></script>
-<script>
+<script nonce="{{ csp_nonce() }}" src="https://cdn.tailwindcss.com"></script>
+<script nonce="{{ csp_nonce() }}" src="{{ url_for('static', path='js/csp-actions.js') }}"></script>
+<script nonce="{{ csp_nonce() }}">
 tailwind.config = { theme: { extend: {
     fontFamily: {
         sans: ['Inter', 'system-ui', 'sans-serif'],
@@ -121,9 +122,9 @@ tailwind.config = { theme: { extend: {
 
 <!-- Mobile preview modal -->
 <div id="mobile-modal" class="hidden fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
-     onclick="if (event.target === this) closeMobile()">
+     data-onclick="if (event.target === this) closeMobile()">
     <div class="bg-white rounded-2xl overflow-hidden shadow-2xl relative">
-        <button type="button" onclick="closeMobile()"
+        <button type="button" data-onclick="closeMobile()"
                 class="absolute top-2 right-2 z-10 w-9 h-9 flex items-center justify-center rounded-full bg-white/90 hover:bg-white shadow">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
         </button>
@@ -133,7 +134,7 @@ tailwind.config = { theme: { extend: {
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const designs = {{ designs | tojson }};
     const grid = document.getElementById('design-grid');

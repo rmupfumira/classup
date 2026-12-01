@@ -42,7 +42,7 @@
             <!-- Class Selection -->
             <div class="flex-1 sm:max-w-xs">
                 <label for="class_id" class="block text-sm font-medium text-neutral-700 mb-1">Class</label>
-                <select name="class_id" id="class_id" onchange="this.form.submit()"
+                <select name="class_id" id="class_id" data-onchange="this.form.submit()"
                         class="block w-full px-3 py-2.5 border border-neutral-300 rounded-lg focus:ring-primary-500 focus:border-primary-500">
                     <option value="">Select a class</option>
                     {% for cls in classes %}
@@ -59,7 +59,7 @@
                 <input type="date" name="target_date" id="target_date"
                        value="{{ target_date.isoformat() }}"
                        max="{{ today.isoformat() }}"
-                       onchange="validateAttendanceDate(this)"
+                       data-onchange="validateAttendanceDate(this)"
                        class="block w-full px-3 py-2.5 border border-neutral-300 rounded-lg focus:ring-primary-500 focus:border-primary-500">
             </div>
         </form>
@@ -153,7 +153,7 @@
                 <p class="text-sm font-medium text-amber-700" data-reported-count>{{ _rc }} {{ 'pupil' if _rc == 1 else 'pupils' }} reported absent by parents {{ 'today' if target_date == today else 'on this day' }}</p>
                 {% endif %}
             </div>
-            <button type="button" onclick="saveAttendance()" data-save-attendance
+            <button type="button" data-onclick="saveAttendance()" data-save-attendance
                     class="cu-btn-primary hidden sm:inline-flex">
                 <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
@@ -198,7 +198,7 @@
                                 <button type="button" class="inline-flex min-h-[44px] items-center -my-2"
                                         data-absence-badge="{{ student.student_id }}"
                                         aria-expanded="false" aria-controls="absence-detail-{{ student.student_id }}"
-                                        onclick="toggleAbsenceDetail(this)">
+                                        data-onclick="toggleAbsenceDetail(this)">
                                     <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-50 text-amber-800 border border-amber-200">
                                         <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"></path>
@@ -233,25 +233,25 @@
 
                     <!-- Status Buttons: a full-width 4-up grid on phones (thumb-sized), inline row from sm -->
                     <div class="grid grid-cols-4 gap-1.5 sm:flex sm:items-center sm:gap-2" role="group" aria-label="Attendance status for {{ student.student_name }}">
-                        <button type="button" onclick="setStatus('{{ student.student_id }}', 'PRESENT')"
+                        <button type="button" data-onclick="setStatus('{{ student.student_id }}', 'PRESENT')"
                                 class="status-btn min-h-[2.75rem] px-1.5 sm:px-4 py-2.5 rounded-xl sm:rounded-lg text-sm font-semibold sm:font-medium touch-manipulation select-none focus:ring-2 focus:ring-offset-1 focus:ring-green-400
                                        {% if _eff == 'PRESENT' %}bg-green-600 text-white shadow-sm shadow-green-200{% else %}bg-neutral-100 text-neutral-700 hover:bg-green-50 hover:text-green-700{% endif %}"
                                 data-status="PRESENT">
                             Present
                         </button>
-                        <button type="button" onclick="setStatus('{{ student.student_id }}', 'LATE')"
+                        <button type="button" data-onclick="setStatus('{{ student.student_id }}', 'LATE')"
                                 class="status-btn min-h-[2.75rem] px-1.5 sm:px-4 py-2.5 rounded-xl sm:rounded-lg text-sm font-semibold sm:font-medium touch-manipulation select-none focus:ring-2 focus:ring-offset-1 focus:ring-amber-400
                                        {% if _eff == 'LATE' %}bg-amber-500 text-white shadow-sm shadow-amber-200{% else %}bg-neutral-100 text-neutral-700 hover:bg-amber-50 hover:text-amber-700{% endif %}"
                                 data-status="LATE">
                             Late
                         </button>
-                        <button type="button" onclick="setStatus('{{ student.student_id }}', 'ABSENT')"
+                        <button type="button" data-onclick="setStatus('{{ student.student_id }}', 'ABSENT')"
                                 class="status-btn min-h-[2.75rem] px-1.5 sm:px-4 py-2.5 rounded-xl sm:rounded-lg text-sm font-semibold sm:font-medium touch-manipulation select-none focus:ring-2 focus:ring-offset-1 focus:ring-red-400
                                        {% if _eff == 'ABSENT' %}bg-red-600 text-white shadow-sm shadow-red-200{% else %}bg-neutral-100 text-neutral-700 hover:bg-red-50 hover:text-red-700{% endif %}"
                                 data-status="ABSENT">
                             Absent
                         </button>
-                        <button type="button" onclick="setStatus('{{ student.student_id }}', 'EXCUSED')"
+                        <button type="button" data-onclick="setStatus('{{ student.student_id }}', 'EXCUSED')"
                                 class="status-btn min-h-[2.75rem] px-1.5 sm:px-4 py-2.5 rounded-xl sm:rounded-lg text-sm font-semibold sm:font-medium touch-manipulation select-none focus:ring-2 focus:ring-offset-1 focus:ring-neutral-400
                                        {% if _eff == 'EXCUSED' %}bg-neutral-600 text-white shadow-sm shadow-neutral-200{% else %}bg-neutral-100 text-neutral-700 hover:bg-neutral-200{% endif %}"
                                 data-status="EXCUSED">
@@ -264,7 +264,7 @@
                                 Checked Out
                             </span>
                             {% else %}
-                            <button type="button" onclick="checkOutStudent('{{ student.record_id }}')"
+                            <button type="button" data-onclick="checkOutStudent('{{ student.record_id }}')"
                                     class="col-span-4 sm:col-span-1 min-h-[2.75rem] px-3 py-2.5 rounded-xl sm:rounded-lg text-sm font-medium bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
                                 Check Out
                             </button>
@@ -288,7 +288,7 @@
         <!-- Save Button (Mobile Fixed) — floats ABOVE the mobile bottom tab bar -->
         <div class="sm:hidden fixed cu-above-tabbar left-3 right-3 mb-2 p-2 bg-white/95 backdrop-blur rounded-2xl shadow-lg ring-1 ring-navy-100 z-30 flex items-center gap-3">
             <span class="pl-2 text-xs font-semibold text-navy-700 tabular-nums whitespace-nowrap" id="attendance-marked-mobile" aria-live="polite"></span>
-            <button type="button" onclick="saveAttendance()" data-save-attendance
+            <button type="button" data-onclick="saveAttendance()" data-save-attendance
                     class="cu-btn-primary flex-1 !py-3 !rounded-xl">
                 Save attendance
             </button>
@@ -344,7 +344,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 function validateAttendanceDate(input) {
     const d = new Date(input.value + 'T00:00:00');
     const day = d.getDay();

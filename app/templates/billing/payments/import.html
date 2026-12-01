@@ -42,7 +42,7 @@
     {# ------ Step 2: Upload ------ #}
     <section class="cu-card p-6 space-y-3">
         <h2 class="text-base font-bold text-navy-800">2. Upload the filled template</h2>
-        <form id="upload-form" class="space-y-4" onsubmit="submitUpload(event)">
+        <form id="upload-form" class="space-y-4" data-onsubmit="submitUpload(event)">
             <input type="file" id="file-input" accept=".xlsx" required
                    class="block w-full text-sm text-navy-700 border border-navy-100 rounded-2xl p-2
                           file:mr-3 file:py-2 file:px-4 file:border-0 file:bg-navy-50 file:rounded-full
@@ -81,7 +81,7 @@
     </section>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 async function submitUpload(ev) {
     ev.preventDefault();
     const btn = document.getElementById('upload-btn');

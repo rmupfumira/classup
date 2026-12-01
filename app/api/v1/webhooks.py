@@ -3,7 +3,7 @@
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -17,7 +17,9 @@ from app.schemas.webhook import (
     WebhookTestResponse,
 )
 from app.services.webhook_service import get_webhook_service
+from app.utils.pagination import MAX_PAGE_SIZE
 from app.utils.permissions import require_role
+from app.utils.url_safety import UnsafeURLError
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +62,15 @@ async def create_endpoint(
     """Create a new webhook endpoint."""
     service = get_webhook_service()
 
-    endpoint = await service.create_endpoint(
-        db,
-        url=str(data.url),
-        events=[e.value for e in data.events],
-        is_active=data.is_active,
-    )
+    try:
+        endpoint = await service.create_endpoint(
+            db,
+            url=str(data.url),
+            events=[e.value for e in data.events],
+            is_active=data.is_active,
+        )
+    except UnsafeURLError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
     return APIResponse(
         status="success",
@@ -119,13 +124,16 @@ async def update_endpoint(
     """Update a webhook endpoint."""
     service = get_webhook_service()
 
-    endpoint = await service.update_endpoint(
-        db,
-        endpoint_id,
-        url=str(data.url) if data.url else None,
-        events=[e.value for e in data.events] if data.events else None,
-        is_active=data.is_active,
-    )
+    try:
+        endpoint = await service.update_endpoint(
+            db,
+            endpoint_id,
+            url=str(data.url) if data.url else None,
+            events=[e.value for e in data.events] if data.events else None,
+            is_active=data.is_active,
+        )
+    except UnsafeURLError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
     if not endpoint:
         raise HTTPException(status_code=404, detail="Webhook endpoint not found")
@@ -168,7 +176,7 @@ async def delete_endpoint(
 @require_role("SCHOOL_ADMIN")
 async def get_endpoint_events(
     endpoint_id: UUID,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=MAX_PAGE_SIZE),
     db: AsyncSession = Depends(get_db),
 ):
     """Get recent events for a webhook endpoint."""

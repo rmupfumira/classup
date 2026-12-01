@@ -95,7 +95,7 @@
     <div class="cu-card overflow-hidden">
         <div class="px-4 py-2 bg-neutral-50 border-b border-neutral-200 flex items-center justify-between gap-3">
             <h2 class="text-md font-medium text-neutral-900">Report Sections</h2>
-            <button type="button" onclick="addSection()"
+            <button type="button" data-onclick="addSection()"
                     class="cu-tap shrink-0 inline-flex items-center text-sm font-semibold text-primary-600 hover:text-primary-700">
                 <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path>
@@ -116,7 +116,7 @@
     <!-- Form Actions -->
     <div class="sticky cu-above-tabbar z-20 rounded-2xl bg-white/95 backdrop-blur shadow-lg p-3 md:static md:z-auto md:rounded-none md:bg-transparent md:backdrop-blur-none md:shadow-none md:p-0 flex items-center justify-end gap-3">
         <a href="/reports/templates/manage" class="cu-btn-soft">Cancel</a>
-        <button type="button" onclick="saveTemplate()" class="cu-btn-primary">
+        <button type="button" data-onclick="saveTemplate()" class="cu-btn-primary">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
             </svg>
@@ -217,7 +217,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 let sections = [];
 let originalSections = [];
 {% if template and template.sections %}

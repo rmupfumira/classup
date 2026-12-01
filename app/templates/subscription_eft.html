@@ -27,7 +27,7 @@
     <section class="cu-card p-6">
         <div class="flex items-center justify-between mb-4">
             <h2 class="text-lg font-semibold text-navy-800">Banking details</h2>
-            <button type="button" onclick="copyBanking()"
+            <button type="button" data-onclick="copyBanking()"
                     class="cu-btn-soft !py-1.5 !px-3 !text-xs hidden" id="copy-btn">
                 Copy details
             </button>
@@ -95,7 +95,7 @@
     </section>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 const STATUS_COLOURS = {
     PENDING:  'cu-status cu-status-progress',
     APPROVED: 'cu-status cu-status-finalized',

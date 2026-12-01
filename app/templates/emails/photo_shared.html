@@ -23,19 +23,20 @@
 </p>
 {% endif %}
 
-{% if photo_urls %}
-{% for url in photo_urls %}
-<img src="{{ url }}" alt="Shared photo" style="display: block; max-width: 100%; width: 100%; height: auto; border-radius: 16px; margin: 0 0 {% if not loop.last %}10{% else %}20{% endif %}px 0;" />
-{% endfor %}
-{% if photo_count > photo_urls|length %}
-<p style="margin: 0 0 20px 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 13px; color: #5a7eb3; text-align: center;">
-    + {{ photo_count - photo_urls|length }} more photo{{ 's' if (photo_count - photo_urls|length) != 1 else '' }}
-</p>
-{% endif %}
-{% endif %}
+{# No photo URLs in email (audit F-28): the button opens the gallery,
+   which asks for a login first and comes back here via ?next=. #}
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 24px auto 8px auto;">
+    <tr>
+        <td class="cta-full" align="center" bgcolor="#C9962A" style="border-radius: 12px; background-color: #C9962A; background-image: linear-gradient(135deg, #dcae31 0%, #C9962A 60%, #a07420 100%); box-shadow: 0 10px 30px -10px rgba(201, 150, 42, 0.45);">
+            <a href="{{ view_url }}" target="_blank" style="display: inline-block; padding: 14px 32px; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 16px; font-weight: 700; color: #0e1b34; text-decoration: none; line-height: 1;">
+                View photo{{ 's' if photo_count != 1 else '' }} &rarr;
+            </a>
+        </td>
+    </tr>
+</table>
 
-<p style="margin: 8px 0 0 0; font-size: 14px; color: #3a5f96; line-height: 1.6;">
-    Log in to <strong style="color: #162f57;">{{ tenant_name }}</strong> to view all photos.
+<p style="margin: 8px 0 0 0; font-size: 14px; color: #3a5f96; line-height: 1.6; text-align: center;">
+    You will be asked to log in to <strong style="color: #162f57;">{{ tenant_name }}</strong> first.
 </p>
 {% endblock %}
 

@@ -97,7 +97,7 @@
                 <!-- Class Selection -->
                 <div>
                     <label for="class_id" class="block text-sm font-medium text-neutral-700 mb-1">Class</label>
-                    <select id="class_id" name="class_id" onchange="handleClassChange()"
+                    <select id="class_id" name="class_id" data-onchange="handleClassChange()"
                             class="block w-full sm:w-64 cu-input !rounded-xl">
                         <option value="">Select class...</option>
                         {% for cls in classes %}
@@ -111,7 +111,7 @@
                 <!-- Student Selection -->
                 <div>
                     <label for="student_id" class="block text-sm font-medium text-neutral-700 mb-1">Student</label>
-                    <select id="student_id" name="student_id" onchange="handleStudentChange()"
+                    <select id="student_id" name="student_id" data-onchange="handleStudentChange()"
                             class="block w-full sm:w-64 cu-input !rounded-xl">
                         <option value="">Select student...</option>
                         {% if selected_student %}
@@ -137,7 +137,7 @@
                 <!-- Template Selection -->
                 <div>
                     <label for="template_id" class="block text-sm font-medium text-neutral-700 mb-1">Report Template</label>
-                    <select id="template_id" name="template_id" onchange="handleTemplateChange()"
+                    <select id="template_id" name="template_id" data-onchange="handleTemplateChange()"
                             class="block w-full sm:w-64 cu-input !rounded-xl">
                         <option value="">Select template...</option>
                         {% for template in templates %}
@@ -174,7 +174,7 @@
                         Academic Term <span class="text-xs text-neutral-500">(for report cards)</span>
                     </label>
                     <select id="term_id" name="term_id"
-                            onchange="handleTermChange()"
+                            data-onchange="handleTermChange()"
                             class="block w-full sm:w-64 cu-input !rounded-xl">
                         <option value="">None (daily / non-term report)</option>
                     </select>
@@ -280,7 +280,7 @@
                                 </tbody>
                             </table>
                             </div>
-                            <button type="button" onclick="addRepeatableEntry('{{ section.id }}')"
+                            <button type="button" data-onclick="addRepeatableEntry('{{ section.id }}')"
                                     class="inline-flex items-center min-h-[2.75rem] text-sm text-primary-600 hover:text-primary-700">
                                 <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path>
@@ -304,8 +304,8 @@
             <div class="hidden sm:flex items-center justify-between">
                 <a href="/reports" class="text-sm font-medium text-navy-500 hover:text-navy-700 transition-colors">Cancel</a>
                 <div class="flex items-center gap-3">
-                    <button type="button" onclick="saveReport(false)" class="cu-btn-soft">Save as draft</button>
-                    <button type="button" onclick="saveReport(true)" class="cu-btn-primary">
+                    <button type="button" data-onclick="saveReport(false)" class="cu-btn-soft">Save as draft</button>
+                    <button type="button" data-onclick="saveReport(true)" class="cu-btn-primary">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
                         </svg>
@@ -316,8 +316,8 @@
             <!-- Mobile layout -->
             {# One compact row so the sticky bar doesn't eat the screen; Cancel is the hero back arrow. #}
             <div class="sm:hidden grid grid-cols-2 gap-2">
-                <button type="button" onclick="saveReport(false)" class="cu-btn-soft w-full justify-center">Save draft</button>
-                <button type="button" onclick="saveReport(true)" class="cu-btn-primary w-full justify-center">
+                <button type="button" data-onclick="saveReport(false)" class="cu-btn-soft w-full justify-center">Save draft</button>
+                <button type="button" data-onclick="saveReport(true)" class="cu-btn-primary w-full justify-center">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
                     </svg>
@@ -330,7 +330,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 let currentTemplate = null;
 let templateSections = {};
 let classSubjects = [];
@@ -630,8 +630,8 @@ function renderAcademicGradesSection(section) {
                 <input type="number" name="sections.${section.id}.${subject.id}.marks_obtained" inputmode="decimal"
                        aria-label="Marks for ${subject.name}"
                        min="0" max="${subject.total_marks}" step="0.5"
-                       onchange="updateSubjectGrade(this, ${subject.total_marks})"
-                       oninput="updateSubjectGrade(this, ${subject.total_marks})"
+                       data-onchange="updateSubjectGrade(this, ${subject.total_marks})"
+                       data-oninput="updateSubjectGrade(this, ${subject.total_marks})"
                        class="block w-20 mx-auto rounded border border-neutral-300 text-sm text-center focus:ring-primary-500 focus:border-primary-500">
             </td>
             <td class="border border-neutral-300 px-4 py-2 text-sm text-center font-bold g-grade">
@@ -764,7 +764,7 @@ function renderRepeatableSection(section) {
             </tbody>
         </table>
         </div>
-        <button type="button" onclick="addRepeatableEntry('${section.id}')"
+        <button type="button" data-onclick="addRepeatableEntry('${section.id}')"
                 class="inline-flex items-center min-h-[2.75rem] text-sm text-primary-600 hover:text-primary-700">
             <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path>
@@ -824,7 +824,7 @@ function addRepeatableEntry(sectionId) {
                 break;
             case 'TIME':
                 input = `<input type="time" name="${fieldName}" class="block w-full rounded border-neutral-300 text-sm focus:ring-primary-500 focus:border-primary-500"
-                         onchange="calculateDuration(this.closest('tr'))">`;
+                         data-onchange="calculateDuration(this.closest('tr'))">`;
                 break;
             case 'NUMBER':
                 input = `<input type="number" name="${fieldName}" class="block w-24 rounded border-neutral-300 text-sm focus:ring-primary-500 focus:border-primary-500">`;
@@ -840,7 +840,7 @@ function addRepeatableEntry(sectionId) {
     });
 
     cells += `<td class="pb-2">
-        <button type="button" onclick="this.closest('tr').remove()" class="text-neutral-400 hover:text-red-600">
+        <button type="button" data-onclick="this.closest('tr').remove()" class="text-neutral-400 hover:text-red-600">
             <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
             </svg>
@@ -945,10 +945,10 @@ async function saveReport(finalize = false) {
 
     const reportData = collectFormData();
 
-    const buttons = document.querySelectorAll('[onclick^="saveReport"]');
+    const buttons = document.querySelectorAll('[data-onclick^="saveReport"]');
     const btnTexts = Array.from(buttons).map(b => b.textContent);
     buttons.forEach(b => { b.disabled = true; });
-    const activeBtn = document.querySelector(`[onclick="saveReport(${finalize})"]`);
+    const activeBtn = document.querySelector(`[data-onclick="saveReport(${finalize})"]`);
     if (activeBtn) activeBtn.textContent = finalize ? 'Saving & Finalizing...' : 'Saving...';
 
     try {

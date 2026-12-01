@@ -39,7 +39,7 @@
             </div>
             {% if permissions.can_manage_classes() %}
             <div class="flex shrink-0">
-                <button type="button" onclick="document.getElementById('new-exam-modal').showModal()" class="cu-btn-gold">
+                <button type="button" data-onclick="document.getElementById('new-exam-modal').showModal()" class="cu-btn-gold">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
                     New exam
                 </button>
@@ -199,7 +199,7 @@
 
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const grid = document.getElementById('exam-grid');
     if (!grid) return;
@@ -232,7 +232,7 @@
 
 {% if permissions.can_manage_classes() %}
 <dialog id="new-exam-modal" class="rounded-xl border border-neutral-200 shadow-xl p-0 w-full max-w-md backdrop:bg-black/50">
-    <form class="p-5 sm:p-6" onsubmit="createExam(event)">
+    <form class="p-5 sm:p-6" data-onsubmit="createExam(event)">
         <h3 class="text-lg font-semibold text-neutral-800 mb-4">New exam</h3>
         <p class="text-xs text-neutral-500 mb-4">
             One exam per (class, term). On save we auto-create a paper for every subject
@@ -283,14 +283,14 @@
             {% endif %}
         </div>
         <div class="flex justify-end gap-2 mt-5">
-            <button type="button" onclick="document.getElementById('new-exam-modal').close()"
+            <button type="button" data-onclick="document.getElementById('new-exam-modal').close()"
                     class="min-h-[2.75rem] sm:min-h-0 px-4 py-2 text-sm text-neutral-700 bg-neutral-100 rounded hover:bg-neutral-200">Cancel</button>
             <button type="submit" class="min-h-[2.75rem] sm:min-h-0 px-4 py-2 text-sm text-white bg-primary-500 rounded hover:bg-primary-600">Create</button>
         </div>
     </form>
 </dialog>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 /* Auto-fill the Name field from the class + term picks, but stop
  * the moment the admin types something of their own. Rule: if the
  * field is empty OR still holds the last suggestion we wrote, we

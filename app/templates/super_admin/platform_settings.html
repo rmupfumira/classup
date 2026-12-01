@@ -77,7 +77,7 @@
 
         <!-- Save button -->
         <div class="flex items-center justify-end gap-3">
-            <button type="button" onclick="loadSettings()"
+            <button type="button" data-onclick="loadSettings()"
                     class="cu-tap px-4 py-2 bg-white text-navy-700 text-sm font-medium rounded-xl border border-navy-200 hover:bg-navy-50">
                 Revert
             </button>
@@ -93,7 +93,7 @@
     </p>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 let _reference = null;  // dropdown contents from the API
 
 async function loadSettings() {

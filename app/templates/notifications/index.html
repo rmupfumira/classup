@@ -109,7 +109,7 @@
     {% endif %}
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
     const btn = document.getElementById('np-mark-all');
     if (!btn) return;

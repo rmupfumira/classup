@@ -7,8 +7,9 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<script src="https://cdn.tailwindcss.com"></script>
-<script>
+<script nonce="{{ csp_nonce() }}" src="https://cdn.tailwindcss.com"></script>
+<script nonce="{{ csp_nonce() }}" src="{{ url_for('static', path='js/csp-actions.js') }}"></script>
+<script nonce="{{ csp_nonce() }}">
 tailwind.config = {
     theme: {
         extend: {
@@ -160,7 +161,7 @@ tailwind.config = {
 </header>
 
 <!-- Backdrop for mobile sidebar -->
-<div id="sidebar-backdrop" class="lg:hidden fixed inset-0 bg-black/40 z-30 top-14" onclick="closeSidebar()"></div>
+<div id="sidebar-backdrop" class="lg:hidden fixed inset-0 bg-black/40 z-30 top-14" data-onclick="closeSidebar()"></div>
 
 <!-- ============================================================
      LAYOUT WRAPPER
@@ -184,7 +185,7 @@ tailwind.config = {
             <!-- ACADEMIC group -->
             <div class="nav-group px-3 pt-2 pb-2 border-t border-slate-100">
                 <button type="button"
-                        onclick="toggleGroup(event)"
+                        data-onclick="toggleGroup(event)"
                         class="w-full flex items-center justify-between px-2 pt-1 pb-1.5 text-[10.5px] font-bold text-gold-600 uppercase tracking-[0.1em] hover:text-gold-700">
                     Academic
                     <svg class="nav-group-chevron w-3 h-3 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
@@ -215,7 +216,7 @@ tailwind.config = {
             <!-- PEOPLE group -->
             <div class="nav-group px-3 pt-2 pb-2 border-t border-slate-100">
                 <button type="button"
-                        onclick="toggleGroup(event)"
+                        data-onclick="toggleGroup(event)"
                         class="w-full flex items-center justify-between px-2 pt-1 pb-1.5 text-[10.5px] font-bold text-gold-600 uppercase tracking-[0.1em] hover:text-gold-700">
                     People
                     <svg class="nav-group-chevron w-3 h-3 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
@@ -239,7 +240,7 @@ tailwind.config = {
             <!-- FINANCE group -->
             <div class="nav-group px-3 pt-2 pb-2 border-t border-slate-100">
                 <button type="button"
-                        onclick="toggleGroup(event)"
+                        data-onclick="toggleGroup(event)"
                         class="w-full flex items-center justify-between px-2 pt-1 pb-1.5 text-[10.5px] font-bold text-gold-600 uppercase tracking-[0.1em] hover:text-gold-700">
                     Finance
                     <svg class="nav-group-chevron w-3 h-3 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
@@ -569,7 +570,7 @@ tailwind.config = {
     </main>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
     // Mobile sidebar toggle
     const sidebar = document.getElementById('sidebar');
     const backdrop = document.getElementById('sidebar-backdrop');

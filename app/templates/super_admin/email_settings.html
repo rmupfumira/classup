@@ -18,7 +18,7 @@
                     <label class="relative cursor-pointer">
                         <input type="radio" name="provider" value="smtp"
                                {% if email_config.get('provider', 'smtp') == 'smtp' %}checked{% endif %}
-                               class="peer sr-only" onchange="toggleProvider()">
+                               class="peer sr-only" data-onchange="toggleProvider()">
                         <div class="flex items-center gap-3 p-4 border-2 rounded-lg
                                     peer-checked:border-primary-500 peer-checked:bg-navy-50
                                     border-navy-100 hover:border-navy-200 transition-colors">
@@ -37,7 +37,7 @@
                     <label class="relative cursor-pointer">
                         <input type="radio" name="provider" value="resend"
                                {% if email_config.get('provider') == 'resend' %}checked{% endif %}
-                               class="peer sr-only" onchange="toggleProvider()">
+                               class="peer sr-only" data-onchange="toggleProvider()">
                         <div class="flex items-center gap-3 p-4 border-2 rounded-lg
                                     peer-checked:border-primary-500 peer-checked:bg-navy-50
                                     border-navy-100 hover:border-navy-200 transition-colors">
@@ -225,7 +225,7 @@
     </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 function toggleProvider() {
     const provider = document.querySelector('input[name="provider"]:checked').value;
     document.getElementById('smtp-settings').classList.toggle('hidden', provider !== 'smtp');

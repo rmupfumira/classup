@@ -296,7 +296,7 @@
                 </p>
                 <div class="space-y-2">
                     {% for tc in teacher_classes %}
-                    <button onclick="switchClass('{{ tc.id }}')"
+                    <button data-onclick="switchClass('{{ tc.id }}')"
                             class="w-full flex items-center gap-3 p-2 rounded-2xl text-left transition-colors
                                    {% if selected_class and selected_class.id == tc.id %}bg-navy-600 text-white shadow-soft-md{% else %}hover:bg-navy-50/60{% endif %}">
                         <div class="flex-shrink-0 w-8 h-8 rounded-xl

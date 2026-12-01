@@ -211,7 +211,7 @@
         </div>
     </div>
 
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     // Saving jurisdiction merges country/billing_currency/timezone into
     // tenant.settings via the standard PUT /admin/tenants/{id} endpoint —
     // no dedicated route needed because update_tenant already deep-merges
@@ -332,7 +332,7 @@
         </div>
     </div>
 
-    <script>
+    <script nonce="{{ csp_nonce() }}">
     // Depend on WhatsApp: unchecking WhatsApp forces AI off in the UI too.
     (function () {
         const waBox = document.getElementById('feature-whatsapp-enabled');
@@ -394,7 +394,7 @@
     </script>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.getElementById('edit-tenant-form').addEventListener('submit', async function(e) {
     e.preventDefault();
 

@@ -116,7 +116,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.getElementById('grade-level-form').addEventListener('submit', async (e) => {
     e.preventDefault();
 

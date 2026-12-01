@@ -33,7 +33,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
+<script nonce="{{ csp_nonce() }}">
 document.addEventListener('DOMContentLoaded', async function() {
     const phone = "{{ phone }}";
     const titleEl = document.getElementById('conv-title');

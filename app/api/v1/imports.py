@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.database import get_db
 from app.models import SchoolClass
 from app.schemas.common import APIResponse
@@ -27,6 +28,28 @@ from app.utils.tenant_context import get_tenant_id
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_READ_CHUNK = 64 * 1024
+
+
+async def _read_capped(file: UploadFile, limit: int) -> bytes:
+    """Read an upload in chunks, refusing it (413) as soon as it passes
+    ``limit``. The body-size middleware already stops oversized requests
+    while they stream; this keeps the file cap exact."""
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = await file.read(_READ_CHUNK)
+        if not chunk:
+            break
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File is too large. The limit is {settings.max_import_size_mb} MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.get("/fields", response_model=APIResponse)
@@ -64,21 +87,24 @@ async def upload_csv(
     if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="File must be a CSV")
 
-    # Read file content
+    content = await _read_capped(file, settings.max_import_size_bytes)
     try:
-        content = await file.read()
         csv_content = content.decode("utf-8-sig")  # Handle BOM
     except Exception as e:
         logger.warning("Import upload could not be read: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Failed to read file. Make sure it is a UTF-8 CSV.")
 
-    # Create job and get preview
-    job, headers, sample_rows, total_rows = await service.create_job(
-        db,
-        file_name=file.filename,
-        import_type=import_type.value,
-        csv_content=csv_content,
-    )
+    # Create job and get preview (refuses files over MAX_IMPORT_ROWS rows)
+    try:
+        job, headers, sample_rows, total_rows = await service.create_job(
+            db,
+            file_name=file.filename,
+            import_type=import_type.value,
+            csv_content=csv_content,
+            max_rows=settings.max_import_rows,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
     # Get available fields for this import type
     available_fields = {
@@ -161,9 +187,11 @@ async def upload_enrollment(
             detail="File must be an Excel file (.xlsx). Please use the downloaded template.",
         )
 
-    # Read file content
+    # Read file content (413 past MAX_IMPORT_SIZE_MB)
     try:
-        file_bytes = await file.read()
+        file_bytes = await _read_capped(file, settings.max_import_size_bytes)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning("Enrollment upload could not be read: %s", type(e).__name__)
         raise HTTPException(status_code=400, detail="Failed to read the uploaded file.")
@@ -302,8 +330,8 @@ async def get_job_errors(
 @router.get("", response_model=APIResponse)
 @require_role("SCHOOL_ADMIN")
 async def list_jobs(
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     """List import jobs."""
