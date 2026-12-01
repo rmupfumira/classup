@@ -1643,7 +1643,7 @@ async def delete_school_calendar(
 @require_super_admin()
 async def list_job_dead_letters(
     include_resolved: bool = Query(False),
-    limit: int = Query(100, ge=1, le=500),
+    limit: int = Query(100, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ) -> APIResponse:
     """Jobs that failed after their retries (open ones unless asked)."""
