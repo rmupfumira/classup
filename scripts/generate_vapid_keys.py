@@ -45,6 +45,7 @@ from sqlalchemy import select
 
 from app.database import async_session_factory
 from app.models import SystemSettings
+from app.utils.settings_crypto import encrypt_settings
 
 
 VAPID_SETTINGS_KEY = "vapid_config"
@@ -92,10 +93,12 @@ async def store(config: dict, force: bool) -> None:
             return
 
         if row:
-            row.value = config
+            row.value = encrypt_settings(VAPID_SETTINGS_KEY, config)
             print("Overwrote existing VAPID keypair (existing subscriptions are now stale).")
         else:
-            db.add(SystemSettings(key=VAPID_SETTINGS_KEY, value=config))
+            db.add(SystemSettings(
+                key=VAPID_SETTINGS_KEY, value=encrypt_settings(VAPID_SETTINGS_KEY, config)
+            ))
             print("Created VAPID keypair.")
 
         await db.commit()

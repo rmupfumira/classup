@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+
+{% block title %}Failed Jobs - {{ app_name }}{% endblock %}
+
+{% block content %}
+{% from "super_admin/_hero.html" import platform_hero %}
+<div class="space-y-6">
+    {% call platform_hero('Failed Jobs', 'Background and scheduled jobs that still failed after their retries. Re-run one once the cause is fixed; jobs are idempotent, so a re-run only does work that is still due.', eyebrow='Platform system') %}
+        {% if show == 'all' %}
+        <a href="/admin/jobs" class="cu-btn-ghost-dark">Open only</a>
+        {% else %}
+        <a href="/admin/jobs?show=all" class="cu-btn-ghost-dark">Include closed</a>
+        {% endif %}
+    {% endcall %}
+
+    <div class="cu-card">
+        {% if not dead_letters %}
+        <p class="text-center text-navy-400 py-10 text-sm">
+            {% if show == 'all' %}No failed jobs recorded.{% else %}No open failed jobs. Everything ran.{% endif %}
+        </p>
+        {% else %}
+        <p class="cu-scroll-hint hidden sm:flex lg:hidden px-4 pt-3 !mb-0">Swipe sideways for more columns</p>
+        <div class="overflow-x-auto">
+        <table class="cu-table cu-table--stack text-sm">
+            <thead>
+                <tr class="border-b border-navy-50 bg-navy-50">
+                    <th>Job</th>
+                    <th>School</th>
+                    <th>Error</th>
+                    <th>Attempts</th>
+                    <th>Last failed</th>
+                    <th style="text-align:right">Actions</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-navy-50">
+                {% for d in dead_letters %}
+                <tr id="dl-{{ d.id }}">
+                    <td class="cu-stack-primary px-3 py-2 font-medium text-navy-800">
+                        {{ d.job_name }}
+                        <span class="block text-xs font-normal text-navy-400">{{ d.kind | lower }}{% if d.kwargs %} · {{ d.kwargs | tojson }}{% endif %}</span>
+                    </td>
+                    <td data-label="School" class="px-3 py-2 text-navy-600">{{ d.tenant_name or '—' }}</td>
+                    <td data-label="Error" class="px-3 py-2 text-xs text-red-700 break-all max-w-md">{{ d.error }}</td>
+                    <td data-label="Attempts" class="px-3 py-2 text-navy-600">
+                        {{ d.attempts }}{% if d.failure_count > 1 %} <span class="text-xs text-navy-400">(failed {{ d.failure_count }} runs)</span>{% endif %}
+                    </td>
+                    <td data-label="Last failed" class="px-3 py-2 text-xs text-navy-600" data-ts="{{ d.last_failed_at }}">{{ d.last_failed_at }}</td>
+                    <td class="cu-stack-actions px-3 py-2 text-right">
+                        {% if d.resolved_at %}
+                        <span class="text-xs text-navy-400">{{ d.resolution | lower }}</span>
+                        {% else %}
+                        <div class="flex flex-wrap justify-end gap-2">
+                            <button type="button" data-dl-action="rerun" data-dl-id="{{ d.id }}" data-dl-name="{{ d.job_name }}"
+                                    class="cu-tap px-3 py-1.5 text-xs font-semibold text-white bg-primary-600 rounded hover:bg-primary-700">Re-run</button>
+                            <button type="button" data-dl-action="dismiss" data-dl-id="{{ d.id }}" data-dl-name="{{ d.job_name }}"
+                                    class="cu-tap px-3 py-1.5 text-xs font-semibold text-navy-700 bg-navy-100 rounded hover:bg-navy-200">Dismiss</button>
+                        </div>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+<script>
+document.querySelectorAll('[data-ts]').forEach((el) => {
+    const v = el.dataset.ts;
+    if (v) el.textContent = new Date(v).toLocaleString();
+});
+
+document.querySelectorAll('[data-dl-action]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+        const action = btn.dataset.dlAction;
+        const name = btn.dataset.dlName;
+        const question = action === 'rerun'
+            ? `Re-run ${name} now?`
+            : `Dismiss this ${name} failure without re-running it?`;
+        if (!(await ClassUp.confirm(question))) return;
+        btn.disabled = true;
+        try {
+            const res = await ClassUp.fetch(`/api/v1/admin/jobs/dead-letters/${btn.dataset.dlId}/${action}`, {method: 'POST'});
+            ClassUp.toast(res.message || 'Done', 'success');
+            document.getElementById(`dl-${btn.dataset.dlId}`)?.remove();
+        } catch (e) {
+            btn.disabled = false;
+        }
+    });
+});
+</script>
+{% endblock %}

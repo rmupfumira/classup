@@ -1,5 +1,7 @@
 # Railway config for the background worker service (scheduled + queued jobs,
-# see app/jobs.py). Same image as the web service; no HTTP, so no healthcheck.
+# see app/jobs.py). Same image as the web service; no HTTP, so no
+# health check path here (adding one would keep the deploy from ever going
+# healthy). The Docker HEALTHCHECK in the image reports a worker healthy.
 # In the worker service's Settings, set "Config-as-code path" to
 # railway.worker.toml and give it the same DATABASE_URL, REDIS_URL, APP_ENV,
 # APP_* and JWT_SECRET_KEY variables as the web service (the config checks

@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings as get_app_settings
 from app.models import PlatformInvoice, SystemSettings
+from app.utils.settings_crypto import decrypt_settings, encrypt_settings
 
 logger = logging.getLogger(__name__)
 
@@ -753,7 +754,7 @@ async def get_config(db: AsyncSession) -> GatewayConfig:
     row = result.scalar_one_or_none()
     if not row or not row.value:
         return GatewayConfig(provider_id="", is_enabled=False, credentials={})
-    v = row.value or {}
+    v = decrypt_settings(GATEWAY_SETTINGS_KEY, row.value)
     return GatewayConfig(
         provider_id=str(v.get("provider_id", "")),
         is_enabled=bool(v.get("is_enabled", False)),
@@ -790,10 +791,11 @@ async def save_config(
         select(SystemSettings).where(SystemSettings.key == GATEWAY_SETTINGS_KEY)
     )
     row = result.scalar_one_or_none()
+    stored = encrypt_settings(GATEWAY_SETTINGS_KEY, new_value)
     if row:
-        row.value = new_value
+        row.value = stored
     else:
-        db.add(SystemSettings(key=GATEWAY_SETTINGS_KEY, value=new_value))
+        db.add(SystemSettings(key=GATEWAY_SETTINGS_KEY, value=stored))
     await db.flush()
     logger.info(
         f"Payment gateway config saved: provider={provider_id} enabled={is_enabled}"

@@ -172,7 +172,10 @@ async def get_student_attendance(
 
     Parents can only view their own children's attendance.
     """
-    # TODO: Add parent permission check (verify student is their child)
+    # Access is enforced in the service: get_student_attendance_history
+    # loads the student through scope_to_viewer (parent: own children only,
+    # teacher: own classes), so anyone else gets a 404. Covered by
+    # tests/test_api/test_attendance_student_scope.py.
 
     service = get_attendance_service()
     records, total, summary = await service.get_student_attendance_history(

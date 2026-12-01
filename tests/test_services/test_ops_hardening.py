@@ -30,13 +30,20 @@ DB = "postgresql+asyncpg://u:p@localhost:5432/x"
 def _clean_env(monkeypatch):
     # Only the kwargs below may reach Settings (no .env, no stray vars).
     for name in ("APP_ENV", "APP_DEBUG", "APP_SECRET_KEY", "JWT_SECRET_KEY",
-                 "RAILWAY_ENVIRONMENT", "DATABASE_URL"):
+                 "RAILWAY_ENVIRONMENT", "DATABASE_URL", "SETTINGS_ENCRYPTION_KEY",
+                 "SETTINGS_ENCRYPTION_OLD_KEYS"):
         monkeypatch.delenv(name, raising=False)
+
+
+# A valid Fernet key (test constant). Its absence on a deployed instance
+# is covered in test_settings_crypto.py.
+GOOD_SETTINGS_KEY = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
 
 
 def make(**kw) -> Settings:
     kw.setdefault("database_url", DB)
     kw.setdefault("app_secret_key", GOOD_APP)
+    kw.setdefault("settings_encryption_key", GOOD_SETTINGS_KEY)
     return Settings(_env_file=None, **kw)
 
 

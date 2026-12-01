@@ -60,6 +60,31 @@ def check_secrets(app_secret: str | None, jwt_secret: str | None) -> list[str]:
     return problems
 
 
+_FERNET_HINT = (
+    "Generate one with: python -c \"from cryptography.fernet import Fernet; "
+    "print(Fernet.generate_key().decode())\""
+)
+
+
+def check_encryption_keys(current: str | None, old_keys: str | None) -> list[str]:
+    """Format problems with SETTINGS_ENCRYPTION_KEY / _OLD_KEYS (never the
+    values themselves). Missing is not a problem here."""
+    from app.utils.settings_crypto import SettingsKeyError, parse_old_keys, validate_key
+
+    problems: list[str] = []
+    if current and current.strip():
+        try:
+            validate_key(current, "SETTINGS_ENCRYPTION_KEY")
+        except SettingsKeyError as e:
+            problems.append(str(e))
+    for i, key in enumerate(parse_old_keys(old_keys), start=1):
+        try:
+            validate_key(key, f"SETTINGS_ENCRYPTION_OLD_KEYS entry {i}")
+        except SettingsKeyError as e:
+            problems.append(str(e))
+    return problems
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
@@ -247,6 +272,13 @@ class Settings(BaseSettings):
     paystack_webhook_secret: str = ""
     paystack_base_url: str = "https://api.paystack.co"
 
+    # Encryption at rest for secret fields in system_settings (F-15).
+    # Fernet key; required on deployed instances. Retired keys go in
+    # SETTINGS_ENCRYPTION_OLD_KEYS (comma-separated, decrypt only) during
+    # a rotation. See app/utils/settings_crypto.py.
+    settings_encryption_key: str | None = None
+    settings_encryption_old_keys: str = ""
+
     # Defaults
     default_language: str = "en"
     supported_languages: str = "en,af"
@@ -267,6 +299,12 @@ class Settings(BaseSettings):
                 "(or staging) on this Railway service. Refusing to start with "
                 "development defaults on a deployed service."
             )
+        key_problems = check_encryption_keys(
+            self.settings_encryption_key, self.settings_encryption_old_keys
+        )
+        if key_problems:
+            # A malformed key is a typo everywhere, development included.
+            raise UnsafeConfigError("; ".join(key_problems) + ". " + _FERNET_HINT)
         if not self.is_deployed:
             return self
 
@@ -276,6 +314,11 @@ class Settings(BaseSettings):
                 f"Unsafe secrets for APP_ENV={self.app_env}: " + "; ".join(problems)
                 + ". Generate each with: python -c \"import secrets; "
                 "print(secrets.token_hex(32))\""
+            )
+        if not (self.settings_encryption_key or "").strip():
+            raise UnsafeConfigError(
+                f"SETTINGS_ENCRYPTION_KEY is missing for APP_ENV={self.app_env}: "
+                "secrets in system_settings are encrypted with it. " + _FERNET_HINT
             )
         if self.app_debug and self.app_env in ("production", "staging"):
             logging.getLogger("app.config").warning(

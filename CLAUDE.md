@@ -76,6 +76,8 @@ Settings via `pydantic-settings` from `.env`. Key vars: `APP_SECRET_KEY`, `APP_B
 
 Email provider config stored in `system_settings` DB table (not env vars), switchable via super admin UI.
 
+**Secrets at rest**: secret fields in `system_settings` (email, WhatsApp, AI, payment gateway, VAPID configs — list in `app/utils/settings_crypto.SECRET_FIELDS`) are stored as `enc:v1:<Fernet>`. Services call `encrypt_settings(key, value)` on write and `decrypt_settings(key, value)` on read; plaintext legacy values still read. Key: `SETTINGS_ENCRYPTION_KEY` (+ `SETTINGS_ENCRYPTION_OLD_KEYS` for rotation, `python -m app.utils.settings_crypto rotate`); deployed instances refuse to start without it. Admin GETs return masked values only.
+
 **Fail-safe config** (`app/config.py`): when `APP_ENV` is production/staging, or the process runs on Railway (`RAILWAY_ENVIRONMENT`), import raises `UnsafeConfigError` (no values echoed) if `APP_SECRET_KEY`/`JWT_SECRET_KEY` are missing, < 32 chars, placeholders, or equal; on Railway an unset `APP_ENV` is refused. `APP_DEBUG` is forced off in staging/production; `settings.docs_enabled` / `settings.sql_echo` are never true on a deployed instance. Local dev and tests need no new vars. Observability vars: `LOG_FORMAT=text|json`, `SENTRY_DSN`, `SENTRY_TRACES_SAMPLE_RATE`. DB vars: `DATABASE_POOL_SIZE` (10), `DATABASE_MAX_OVERFLOW` (5), `DATABASE_POOL_TIMEOUT`, `DATABASE_POOL_RECYCLE`, `DATABASE_STATEMENT_TIMEOUT_MS` (30s web), `DATABASE_WORKER_STATEMENT_TIMEOUT_MS` (5 min), `DATABASE_LOCK_TIMEOUT_MS` (10s), `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60s) — sent as asyncpg `server_settings`. Full production list: `docs/deploy-checklist.md`.
 
 ## Database Architecture
@@ -367,7 +369,7 @@ Subjects managed per tenant with code (unique), default_total_marks, category. S
 
 Two providers: **SMTP** (aiosmtplib, ports 465/587) and **Resend** (resend-python). Config stored in `system_settings` table (key=`email_config`), managed via super admin UI at `/admin/email-settings`.
 
-Config shape: `{provider, enabled, from_email, from_name, smtp_host, smtp_port, smtp_username, smtp_password, smtp_use_tls, resend_api_key}`
+Config shape: `{provider, enabled, from_email, from_name, smtp_host, smtp_port, smtp_username, smtp_password, smtp_use_tls, resend_api_key}` — `smtp_password` and `resend_api_key` are encrypted at rest (see Configuration → Secrets at rest).
 
 Tenant-scoped emails use tenant name as sender display name. Service loads config from DB on every send; skips silently if not configured.
 
@@ -428,7 +430,7 @@ School events with per-parent RSVP. Staff create events with a scope (SCHOOL / C
 
 ## WhatsApp Integration
 
-Meta Cloud API. Config lives in `system_settings.whatsapp_config` (managed via `/admin/whatsapp-settings`) — env vars (`WHATSAPP_*`, incl. `WHATSAPP_APP_SECRET`) are fallback only. Outbound via httpx POST to `graph.facebook.com`. Inbound webhook is persisted to `whatsapp_inbound_messages`, deduped by `meta_message_id`, and dispatched to the bot.
+Meta Cloud API. Config lives in `system_settings.whatsapp_config` (managed via `/admin/whatsapp-settings`) — env vars (`WHATSAPP_*`, incl. `WHATSAPP_APP_SECRET`) are fallback only; `access_token`, `app_secret`, `verify_token` are encrypted at rest. Outbound via httpx POST to `graph.facebook.com`. Inbound webhook is persisted to `whatsapp_inbound_messages`, deduped by `meta_message_id`, and dispatched to the bot.
 
 **Webhook signature (fail closed)** — every `POST /api/v1/whatsapp/webhook` must carry `X-Hub-Signature-256: sha256=<HMAC-SHA256(raw body, Meta app secret)>`. Missing header, bad signature, or no app secret configured → 403 before anything is parsed or stored. The Meta app secret never falls back to `APP_SECRET_KEY`. The verify token is shown masked (last 4 chars) in the super-admin API; saving the masked value back keeps the real one. Tests sign their payloads (see `tests/test_api/test_whatsapp_security.py`).
 
@@ -504,6 +506,7 @@ Declared in one place: `app/jobs.py` (registry, `@scheduled` / `@background` dec
 - **Queued**: `whatsapp_inbound(inbound_id)` — answers one stored inbound WhatsApp message (see WhatsApp → Queued inbound).
 - Jobs run school by school via `for_each_tenant` (tenant context set, own transaction); a failing school is logged and the rest still run. Every job must be idempotent — the page-load safety nets (admin dashboard year end, `/events` reminders, `/billing` overdue) still run the same work.
 - `await enqueue(name, **kwargs)` queues a `@background` job for the worker, or runs it in-process when Redis is missing or down.
+- Retries: `@background(name, max_attempts=3, retry_delays=(10, 60))` (defaults) — a raise or timeout retries with backoff (arq `Retry` on the worker, a short loop in-process). After the last attempt the job lands in `job_dead_letters` (name, kwargs, tenant, error, attempts); per-school scheduled failures and crashed cron ticks too (auto-closed when a later run succeeds). Super admins re-run or dismiss at `/admin/jobs` (`/api/v1/admin/jobs/dead-letters`); scheduled re-runs go through the `scheduled_rerun` job, limited to that school.
 - By hand: `python -m app.jobs list`, `python -m app.jobs run <name>`.
 - Railway: a separate worker service from this repo with config-as-code path `railway.worker.toml` (`python scripts/startup.py worker`; no healthcheck, no migrations) and the web service's `DATABASE_URL`, `REDIS_URL`, `APP_ENV`, `APP_*` and `JWT_SECRET_KEY` variables (the config checks refuse to start without them). Worker config: max_jobs=10, job_timeout=300s; worker processes (argv `arq`, `WORKER_MODE=true` or `CLASSUP_PROCESS=worker`) get the 5-minute statement timeout.
 - Alerting: every cron tick logs `Cron tick: <job> started` / `finished in Ns (N school(s) reported, M failed)` (heartbeat). `for_each_tenant` ends with `report_job_failures`: any "failed" school logs at ERROR on `app.jobs.summary` with the job name and count, and goes to Sentry when configured.

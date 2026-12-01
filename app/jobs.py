@@ -34,14 +34,33 @@ Rules for job functions
   same work. Guard with "already done" columns, as the existing jobs do.
 * Work per school through ``for_each_tenant`` so tenant context is set and
   one school's failure never stops the rest.
+
+Retries and the dead-letter store (F-21)
+----------------------------------------
+* A ``@background`` job that raises (or runs past its timeout) is retried
+  up to ``max_attempts`` times in all, waiting ``retry_delays[n]`` seconds
+  before attempt n+2 (the last delay repeats). Per job:
+  ``@background("x", max_attempts=5, retry_delays=(5, 30, 120))``.
+  The same applies to the in-process fallback, with waits capped at
+  ``INLINE_MAX_RETRY_DELAY``.
+* After the last attempt the job is recorded in ``job_dead_letters``
+  (name, kwargs, school, error, attempts). Scheduled jobs are not retried
+  inside a tick (the next tick is the retry), but every failing school
+  and every crashed tick is recorded there too, and closed automatically
+  when a later tick succeeds for that school.
+* Super admins see open rows at /admin/jobs and can re-run one (queued
+  on the worker) or dismiss it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import json
 import logging
 import sys
 import uuid
+from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -61,7 +80,23 @@ class Job:
     minute: set[int] | None = None
     scheduled: bool = False
     timeout: int = 300
+    # Background jobs only: total attempts (1 = no retry) and the waits
+    # between them, in seconds (the last one repeats).
+    max_attempts: int = 1
+    retry_delays: tuple[float, ...] = ()
     extra: dict = field(default_factory=dict)
+
+    def retry_delay(self, attempt: int) -> float:
+        """Seconds to wait after failed attempt ``attempt`` (1-based)."""
+        if not self.retry_delays:
+            return 0.0
+        return float(self.retry_delays[min(attempt, len(self.retry_delays)) - 1])
+
+
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_DELAYS: tuple[float, ...] = (10.0, 60.0)
+# The in-process fallback runs in a web worker: keep its waits short.
+INLINE_MAX_RETRY_DELAY = 30.0
 
 
 _REGISTRY: dict[str, Job] = {}
@@ -94,11 +129,24 @@ def scheduled(
     return deco
 
 
-def background(name: str, *, description: str = "", timeout: int = 300) -> Callable[[JobFunc], JobFunc]:
-    """Register a job that requests can queue with ``enqueue``."""
+def background(
+    name: str,
+    *,
+    description: str = "",
+    timeout: int = 300,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
+) -> Callable[[JobFunc], JobFunc]:
+    """Register a job that requests can queue with ``enqueue``.
+
+    ``max_attempts`` counts the first run; the job must be idempotent
+    because a retry can follow a partial run."""
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
 
     def deco(func: JobFunc) -> JobFunc:
-        _register(Job(name, func, description, timeout=timeout))
+        _register(Job(name, func, description, timeout=timeout,
+                      max_attempts=max_attempts, retry_delays=tuple(retry_delays)))
         return func
 
     return deco
@@ -154,11 +202,16 @@ async def for_each_tenant(
     query = select(Tenant.id).where(Tenant.is_active.is_(True), Tenant.deleted_at.is_(None))
     if feature:
         query = query.where(Tenant.settings["features"][feature].astext == "true")
+    only = _only_tenant.get()
+    if only is not None:
+        query = query.where(Tenant.id == only)  # a dead-letter re-run
     with rls_bypass("jobs: list schools to run for"):
         async with factory() as db:
             tenant_ids: list[uuid.UUID] = list((await db.execute(query)).scalars().all())
 
     results: dict[str, Any] = {}
+    errors: dict[uuid.UUID, str] = {}
+    succeeded: list[uuid.UUID] = []
     for tenant_id in tenant_ids:
         tokens = (_tenant_id.set(tenant_id), _current_user_id.set(None), _current_user_role.set(None))
         try:
@@ -171,9 +224,11 @@ async def for_each_tenant(
                     raise
             if outcome:
                 results[str(tenant_id)] = outcome
-        except Exception:
+            succeeded.append(tenant_id)
+        except Exception as exc:
             logger.exception("Job %s failed for tenant %s", job_name, tenant_id)
             results[str(tenant_id)] = "failed"
+            errors[tenant_id] = describe_error(exc)
         finally:
             _tenant_id.reset(tokens[0])
             _current_user_id.reset(tokens[1])
@@ -184,7 +239,171 @@ async def for_each_tenant(
     from app.observability import report_job_failures
 
     report_job_failures(job_name, results)
+    await record_scheduled_outcomes(job_name, errors, succeeded, session_factory=factory)
     return results
+
+
+# Set while a dead-letter re-run of a scheduled job runs: for_each_tenant
+# then only visits that school.
+_only_tenant: contextvars.ContextVar[uuid.UUID | None] = contextvars.ContextVar(
+    "jobs_only_tenant", default=None
+)
+
+
+# ---------------------------------------------------------------------------
+# Dead-letter store
+# ---------------------------------------------------------------------------
+
+ERROR_MAX_CHARS = 2000
+
+
+def describe_error(exc: BaseException) -> str:
+    if isinstance(exc, asyncio.TimeoutError):
+        return "Timed out"
+    text = f"{type(exc).__name__}: {exc}".strip()
+    return text[:ERROR_MAX_CHARS]
+
+
+def _json_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """kwargs as stored (JSON-safe: UUIDs, dates etc. become strings)."""
+    return json.loads(json.dumps(kwargs or {}, default=str))
+
+
+def _tenant_from(kwargs: dict[str, Any]) -> uuid.UUID | None:
+    raw = (kwargs or {}).get("tenant_id")
+    if raw is None:
+        from app.utils.tenant_context import get_tenant_id_or_none
+
+        return get_tenant_id_or_none()
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+async def record_dead_letter(
+    job_name: str,
+    *,
+    kind: str = "BACKGROUND",
+    kwargs: dict[str, Any] | None = None,
+    tenant_id: uuid.UUID | None = None,
+    error: str = "",
+    attempts: int = 1,
+    session_factory=None,
+) -> None:
+    """Store (or bump) an open dead-letter row. Never raises: the store
+    being down is logged, and the failure is already in the logs."""
+    try:
+        from sqlalchemy import select
+
+        from app.database import async_session_factory
+        from app.models import JobDeadLetter
+
+        factory = session_factory or async_session_factory
+        stored_kwargs = _json_kwargs(kwargs or {})
+        now = datetime.now(timezone.utc)
+        async with factory() as db:
+            query = select(JobDeadLetter).where(
+                JobDeadLetter.job_name == job_name,
+                JobDeadLetter.kind == kind,
+                JobDeadLetter.resolved_at.is_(None),
+                JobDeadLetter.kwargs == stored_kwargs,
+                (JobDeadLetter.tenant_id == tenant_id) if tenant_id is not None
+                else JobDeadLetter.tenant_id.is_(None),
+            ).with_for_update().limit(1)
+            row = (await db.execute(query)).scalar_one_or_none()
+            if row is not None:
+                row.failure_count += 1
+                row.attempts = attempts
+                row.error = error[:ERROR_MAX_CHARS]
+                row.last_failed_at = now
+            else:
+                db.add(JobDeadLetter(
+                    job_name=job_name, kind=kind, kwargs=stored_kwargs,
+                    tenant_id=tenant_id, error=error[:ERROR_MAX_CHARS],
+                    attempts=attempts, failure_count=1,
+                    first_failed_at=now, last_failed_at=now,
+                ))
+            await db.commit()
+        logger.error("Job %s dead-lettered after %d attempt(s) (tenant %s)",
+                     job_name, attempts, tenant_id or "-")
+    except Exception:
+        logger.exception("Could not record dead letter for job %s", job_name)
+
+
+async def record_scheduled_outcomes(
+    job_name: str,
+    errors: dict[uuid.UUID, str],
+    succeeded: list[uuid.UUID],
+    *,
+    session_factory=None,
+) -> None:
+    """Dead-letter each failed school of a scheduled run, and close open
+    rows for schools that now succeeded."""
+    for tenant_id, error in errors.items():
+        await record_dead_letter(job_name, kind="SCHEDULED", tenant_id=tenant_id,
+                                 error=error, session_factory=session_factory)
+    if not succeeded:
+        return
+    try:
+        from sqlalchemy import update
+
+        from app.database import async_session_factory
+        from app.models import JobDeadLetter
+
+        factory = session_factory or async_session_factory
+        async with factory() as db:
+            await db.execute(
+                update(JobDeadLetter)
+                .where(
+                    JobDeadLetter.job_name == job_name,
+                    JobDeadLetter.kind == "SCHEDULED",
+                    JobDeadLetter.resolved_at.is_(None),
+                    JobDeadLetter.tenant_id.in_(succeeded),
+                )
+                .values(resolved_at=datetime.now(timezone.utc), resolution="RECOVERED")
+            )
+            await db.commit()
+    except Exception:
+        logger.exception("Could not close recovered dead letters for job %s", job_name)
+
+
+async def run_with_retries(job: Job, kwargs: dict[str, Any], *, attempt: int = 1,
+                           inline: bool = False, ctx: dict | None = None) -> Any:
+    """Run a background job attempt; on failure retry with backoff or,
+    after the last attempt, dead-letter it.
+
+    On the worker (``inline=False``) a retry is arq's ``Retry`` exception,
+    so the job goes back on the queue after the backoff delay and survives
+    a worker restart. In-process (``inline=True``) the retries loop here.
+    """
+    while True:
+        run_ctx = dict(ctx or {})
+        run_ctx["job_try"] = attempt
+        try:
+            return await asyncio.wait_for(job.func(run_ctx, **kwargs), timeout=job.timeout)
+        except Exception as exc:
+            error = describe_error(exc)
+            if isinstance(exc, asyncio.TimeoutError):
+                error = f"Timed out after {job.timeout}s"
+            if attempt < job.max_attempts:
+                delay = job.retry_delay(attempt)
+                logger.warning("Job %s attempt %d/%d failed (%s); retrying in %.0fs",
+                               job.name, attempt, job.max_attempts, error, delay)
+                if not inline:
+                    from arq.worker import Retry
+
+                    raise Retry(defer=delay) from exc
+                await asyncio.sleep(min(delay, INLINE_MAX_RETRY_DELAY))
+                attempt += 1
+                continue
+            logger.exception("Job %s failed on its last attempt (%d)", job.name, attempt)
+            await record_dead_letter(job.name, kind="BACKGROUND", kwargs=kwargs,
+                                     tenant_id=_tenant_from(kwargs), error=error,
+                                     attempts=attempt)
+            if inline:
+                return None
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +425,7 @@ async def _get_pool():
     return _pool
 
 
-async def enqueue(name: str, *, _defer_seconds: float | None = None, **kwargs: Any) -> str:
+async def enqueue(name: str, /, *, _defer_seconds: float | None = None, **kwargs: Any) -> str:
     """Queue a registered job for the worker. Returns "queued" or "inline".
 
     Without Redis, or if Redis can't be reached, the job runs in this
@@ -231,7 +450,7 @@ async def enqueue(name: str, *, _defer_seconds: float | None = None, **kwargs: A
         try:
             if _defer_seconds:
                 await asyncio.sleep(_defer_seconds)
-            await job.func({}, **kwargs)
+            await run_with_retries(job, kwargs, inline=True)
         except Exception:
             logger.exception("Inline job %s failed", name)
 

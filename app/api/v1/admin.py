@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.database import get_db
 from app.models.system_settings import SystemSettings
+from app.utils.settings_crypto import encrypt_settings
 from app.models.tenant import EducationType
 from app.schemas.common import APIResponse, PaginationMeta
 from app.schemas.tenant import (
@@ -478,12 +479,14 @@ async def update_email_settings(
     config = request.model_dump()
 
     # Preserve existing secrets if the masked placeholder was sent back
+    # (the stored value is kept as is: still encrypted)
     if row:
         if config["smtp_password"] == MASKED:
             config["smtp_password"] = row.value.get("smtp_password", "")
         if config["resend_api_key"] == MASKED:
             config["resend_api_key"] = row.value.get("resend_api_key", "")
 
+    config = encrypt_settings(EMAIL_CONFIG_KEY, config)
     if row:
         row.value = config
     else:
@@ -1629,3 +1632,54 @@ async def delete_school_calendar(
         status="success",
         message=f"Calendar removed for {country_code.upper()} {year}",
     )
+
+
+# ---------------------------------------------------------------------------
+# Background job dead letters (F-21)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/jobs/dead-letters")
+@require_super_admin()
+async def list_job_dead_letters(
+    include_resolved: bool = Query(False),
+    limit: int = Query(100, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+) -> APIResponse:
+    """Jobs that failed after their retries (open ones unless asked)."""
+    from app.services import job_dead_letter_service
+
+    rows = await job_dead_letter_service.list_dead_letters(
+        db, include_resolved=include_resolved, limit=limit,
+    )
+    return APIResponse(status="success", data=rows)
+
+
+@router.post("/jobs/dead-letters/{dead_letter_id}/rerun")
+@require_super_admin()
+async def rerun_job_dead_letter(
+    dead_letter_id: uuid.UUID, db: AsyncSession = Depends(get_db),
+) -> APIResponse:
+    """Queue the failed job again (on the worker; in-process without Redis)."""
+    from app.services import job_dead_letter_service
+
+    data = await job_dead_letter_service.rerun(
+        db, dead_letter_id, user_id=get_current_user_id(),
+    )
+    await db.commit()
+    return APIResponse(status="success", data=data, message=f"{data['job_name']} queued again")
+
+
+@router.post("/jobs/dead-letters/{dead_letter_id}/dismiss")
+@require_super_admin()
+async def dismiss_job_dead_letter(
+    dead_letter_id: uuid.UUID, db: AsyncSession = Depends(get_db),
+) -> APIResponse:
+    """Close a dead letter without re-running it."""
+    from app.services import job_dead_letter_service
+
+    data = await job_dead_letter_service.dismiss(
+        db, dead_letter_id, user_id=get_current_user_id(),
+    )
+    await db.commit()
+    return APIResponse(status="success", data=data, message="Dismissed")

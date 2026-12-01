@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.database import get_db_context
 from app.models.system_settings import SystemSettings
+from app.utils.settings_crypto import decrypt_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -237,7 +238,7 @@ async def _load_email_config() -> dict[str, Any] | None:
             )
             row = result.scalar_one_or_none()
             if row and row.value and row.value.get("enabled"):
-                cfg = row.value
+                cfg = decrypt_settings(EMAIL_CONFIG_KEY, row.value)
                 _warn_if_suspicious_from(cfg.get("from_email") or "")
                 return cfg
             return None

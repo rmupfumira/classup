@@ -44,6 +44,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import PushSubscription, SystemSettings
+from app.utils.settings_crypto import decrypt_settings, encrypt_settings
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ async def get_vapid_config(db: AsyncSession) -> VapidConfig:
     if not row or not row.value:
         return VapidConfig(public_key_b64url="", private_pem="", subject="")
 
-    value = row.value or {}
+    value = decrypt_settings(VAPID_SETTINGS_KEY, row.value)
     return VapidConfig(
         public_key_b64url=str(value.get("public_key_b64url", "")),
         private_pem=str(value.get("private_pem", "")),
@@ -402,10 +403,11 @@ async def generate_and_store_keypair(
 
     config = _generate_keypair(subject)
 
+    stored = encrypt_settings(VAPID_SETTINGS_KEY, config)
     if row:
-        row.value = config
+        row.value = stored
     else:
-        db.add(SystemSettings(key=VAPID_SETTINGS_KEY, value=config))
+        db.add(SystemSettings(key=VAPID_SETTINGS_KEY, value=stored))
 
     await db.flush()
     reset_cache()  # next send refreshes from the new keypair

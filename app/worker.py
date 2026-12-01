@@ -15,7 +15,7 @@ from arq.connections import RedisSettings
 from arq.worker import func
 
 from app.config import settings
-from app.jobs import Job, all_jobs
+from app.jobs import Job, all_jobs, describe_error, record_dead_letter, run_with_retries
 from app.observability import configure_logging, init_sentry
 
 logger = logging.getLogger(__name__)
@@ -44,9 +44,11 @@ def _with_heartbeat(job: Job):
         logger.info("Cron tick: %s started", job.name)
         try:
             result = await job.func(ctx, *args, **kwargs)
-        except Exception:
+        except Exception as exc:
             logger.exception("Cron tick: %s crashed after %.1fs", job.name,
                              time.monotonic() - started)
+            # The whole tick failed (not one school): dead-letter it too.
+            await record_dead_letter(job.name, kind="SCHEDULED", error=describe_error(exc))
             raise
         failed = (
             sum(1 for v in result.values() if v == "failed") if isinstance(result, dict) else 0
@@ -59,8 +61,28 @@ def _with_heartbeat(job: Job):
     return run
 
 
+def _with_retries(job: Job):
+    """Wrap a queued job: retry with backoff (arq ``Retry``), dead-letter
+    after the last attempt. See ``app.jobs.run_with_retries``."""
+
+    @functools.wraps(job.func)
+    async def run(ctx, **kwargs):
+        attempt = int((ctx or {}).get("job_try") or 1)
+        return await run_with_retries(job, kwargs, attempt=attempt, ctx=ctx)
+
+    return run
+
+
 def _functions():
-    return [func(j.func, name=j.name, timeout=j.timeout) for j in all_jobs() if not j.scheduled]
+    # The wrapper enforces job.timeout itself (so a timeout counts as a
+    # failed attempt); arq's own timeout is a backstop just above it.
+    # max_tries leaves one spare try so a job cancelled by a worker
+    # shutdown on its last attempt still reaches the dead-letter step.
+    return [
+        func(_with_retries(j), name=j.name, timeout=j.timeout + 30,
+             max_tries=j.max_attempts + 1)
+        for j in all_jobs() if not j.scheduled
+    ]
 
 
 def _cron_jobs():

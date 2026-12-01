@@ -17,6 +17,11 @@ Speed notes:
   or cancellation made here blocks on the next request too. Writes made in
   another process (a second Uvicorn worker, the arq worker) are picked up
   within the TTL.
+
+Failure handling (F-27): the gate fails closed. If the check in
+TenantMiddleware's session errors, it is retried once on a fresh session;
+if that fails too, the request gets a 503 "try again in a minute" page
+(JSON for /api/), never access and never a redirect to /subscription.
 """
 
 import logging
@@ -25,7 +30,7 @@ import uuid
 from typing import Callable
 
 from fastapi import Request, Response
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -172,11 +177,13 @@ def needs_subscription_check(path: str) -> bool:
     return bool(tenant_id and role and role != "SUPER_ADMIN")
 
 
-async def evaluate_subscription(db: AsyncSession, tenant_id: uuid.UUID) -> bool:
+async def evaluate_subscription(db: AsyncSession, tenant_id: uuid.UUID) -> bool | None:
     """Load the tenant's subscription once and decide whether to let it in.
 
-    Fails open (returns True, uncached) if the lookup or the trial
-    auto-enrolment errors, matching the previous behaviour.
+    Returns True (granted), False (blocked) or None when it could not be
+    decided (database error). None is never treated as "granted" (F-27):
+    the caller retries on a fresh session and, if that fails too, answers
+    503 (``subscription_unavailable_response``).
     """
     if cached_access_granted(tenant_id):
         return True
@@ -194,16 +201,52 @@ async def evaluate_subscription(db: AsyncSession, tenant_id: uuid.UUID) -> bool:
             except Exception:
                 logger.exception("Failed to auto-enroll tenant in trial")
                 await db.rollback()
-                return True
+                # A concurrent request may have enrolled it first.
+                sub = await service.get_tenant_subscription(db, tenant_id)
+                if sub is None:
+                    return None
         granted = service.subscription_grants_access(sub)
     except Exception:
-        # If we can't check, let the request through (fail open)
         logger.exception("Failed to check subscription status")
-        return True
+        return None
 
     if granted:
         remember_access_granted(tenant_id)
-    return granted
+    return bool(granted)
+
+
+UNAVAILABLE_MESSAGE = (
+    "We couldn't confirm your school's subscription just now. "
+    "Please try again in a minute."
+)
+
+
+def subscription_unavailable_response(request: Request) -> Response:
+    """503 when neither check could reach the database. Not a redirect:
+    /subscription would hit the same database and could loop."""
+    if request.url.path.startswith("/api/"):
+        response: Response = JSONResponse(
+            status_code=503,
+            content={"status": "error", "message": UNAVAILABLE_MESSAGE},
+        )
+    else:
+        try:
+            from app.templates_config import templates
+
+            response = templates.TemplateResponse(
+                "errors/generic.html",
+                {"request": request, "message": UNAVAILABLE_MESSAGE, "status_code": 503},
+                status_code=503,
+            )
+        except Exception:  # the page itself must never fail
+            logger.exception("Could not render the subscription-unavailable page")
+            response = HTMLResponse(
+                f"<!doctype html><title>Try again shortly</title><p>{UNAVAILABLE_MESSAGE}</p>",
+                status_code=503,
+            )
+    response.headers["Retry-After"] = "30"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 class SubscriptionMiddleware(BaseHTTPMiddleware):
@@ -217,7 +260,8 @@ class SubscriptionMiddleware(BaseHTTPMiddleware):
 
         tenant_id = get_tenant_id_or_none()
 
-        # Verdict computed by TenantMiddleware in its shared session.
+        # Verdict computed by TenantMiddleware in its shared session. None
+        # = missing or undecided there: check again on a fresh session.
         is_active = getattr(request.state, "subscription_active", None)
         if is_active is None:
             from app.database import get_db_context
@@ -227,7 +271,12 @@ class SubscriptionMiddleware(BaseHTTPMiddleware):
                     is_active = await evaluate_subscription(db, tenant_id)
             except Exception:
                 logger.exception("Failed to check subscription status")
-                is_active = True
+                is_active = None
+
+        if is_active is None:
+            # Fail closed, but with a "try again" page, not /subscription.
+            logger.error("Subscription check unavailable for tenant %s; answering 503", tenant_id)
+            return subscription_unavailable_response(request)
 
         if is_active:
             return await call_next(request)

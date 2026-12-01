@@ -487,12 +487,16 @@ def test_forwarded_allow_ips_setting_parses():
 def test_access_token_lifetime_is_clamped_outside_development():
     from app.config import Settings
 
-    # Production refuses weak or shared secrets, so pass distinct strong ones.
+    # Production refuses weak or shared secrets (and a missing settings
+    # encryption key), so pass distinct strong ones.
     import secrets as _secrets
+
+    from cryptography.fernet import Fernet
 
     secrets = {
         "app_secret_key": _secrets.token_hex(32),
         "jwt_secret_key": _secrets.token_hex(32),
+        "settings_encryption_key": Fernet.generate_key().decode(),
     }
     assert Settings(
         app_env="production", jwt_access_token_expire_minutes=1440, **secrets

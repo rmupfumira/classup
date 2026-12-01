@@ -8,7 +8,12 @@ Generate secrets with `python -c "import secrets; print(secrets.token_hex(32))"`
 | Service | Config-as-code path | Start | Healthcheck |
 |---|---|---|---|
 | `classup-web` | `railway.toml` | `python scripts/startup.py` (migrate under advisory lock, then uvicorn) | `/health/ready` |
-| `classup-worker` | `railway.worker.toml` | `python scripts/startup.py worker` (arq, no migrations) | none (arq writes its own health key) |
+| `classup-worker` | `railway.worker.toml` | `python scripts/startup.py worker` (arq, no migrations) | none (arq writes its own health key). Make sure no healthcheck path is set in the worker service's Railway Settings either |
+
+Railway ignores the Dockerfile `HEALTHCHECK`; it uses `healthcheckPath` from
+`railway.toml` (web only). The Dockerfile `HEALTHCHECK`
+(`scripts/healthcheck.py`: `/health` on `$PORT`, always healthy in a worker
+container) is for plain Docker / compose.
 | PostgreSQL 16 | Railway plugin | | |
 | Redis 7 | Railway plugin | | |
 
@@ -30,6 +35,19 @@ is wrong:
 - `DATABASE_URL` (Railway reference to the Postgres plugin).
 - `REDIS_URL` (Railway reference to the Redis plugin). Without it, queued jobs
   run in the web process and the worker cannot run.
+- `SETTINGS_ENCRYPTION_KEY`: Fernet key that encrypts the secrets stored in
+  `system_settings` (SMTP password, Resend key, WhatsApp token / app secret /
+  verify token, Anthropic key, payment gateway secrets, VAPID private key).
+  Generate with
+  `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+  Use the **same value on web and worker** (both read the secrets). It is
+  not derived from any other secret. Lose it and every stored secret must
+  be re-entered in the super admin screens, so keep a copy in the team's
+  password manager. A malformed value is refused everywhere, development
+  included; locally an unset key falls back to one derived from
+  `APP_SECRET_KEY` (with a warning).
+- `SETTINGS_ENCRYPTION_OLD_KEYS` (optional, comma-separated): retired keys,
+  decrypt only. Used during a rotation (see below).
 
 `APP_DEBUG` is forced off in staging/production (a warning is logged);
 `/api/docs` and SQL echo are never enabled on a deployed instance.
@@ -179,6 +197,41 @@ student, recorded_by) and `platform_invoices.subscription_id` into
 has financial rows is refused by the database. "Delete student" now answers
 409 for a student with any invoice or payment (set them Inactive instead).
 Deleting a whole school (super admin) still removes its financial rows.
+## Settings encryption (first rollout and key rotation)
+
+First rollout (release with migration `20261202_000301`):
+
+1. Set `SETTINGS_ENCRYPTION_KEY` on web and worker **before** deploying.
+   Without it the new release refuses to start (the old one keeps serving).
+2. Deploy. The migration encrypts the existing plaintext secrets in place
+   (idempotent; values already encrypted are skipped). Its log lists field
+   counts per config row, never values.
+3. Check `/admin/email-settings`, `/admin/whatsapp-settings`,
+   `/admin/ai-settings`, `/admin/payment-gateways` still show the secrets as
+   set (masked), and send a test email / WhatsApp.
+
+Rotating the key:
+
+1. Generate a new key. Set `SETTINGS_ENCRYPTION_OLD_KEYS` to the current key
+   and `SETTINGS_ENCRYPTION_KEY` to the new one, on web and worker. Deploy.
+2. From a Railway shell on the web service:
+   `python -m app.utils.settings_crypto rotate` (re-encrypts every stored
+   secret with the new key; prints counts only).
+3. Remove `SETTINGS_ENCRYPTION_OLD_KEYS` and redeploy.
+
+Downgrading past `20261202_000301` decrypts the values back to plaintext and
+needs a key that opens them.
+
+## Failed jobs (dead letters)
+
+- Queued (`@background`) jobs retry with backoff (default 3 attempts, 10 s
+  then 60 s; per job in `app/job_definitions.py`). After the last attempt
+  the job is stored in `job_dead_letters`. A school failing in a scheduled
+  job, and a crashed cron tick, are stored there too and close themselves
+  when a later run succeeds for that school.
+- Super admins see open rows at `/admin/jobs` (sidebar: System > Failed
+  Jobs) and can re-run (queued on the worker) or dismiss each one. Check it
+  after an incident and during the weekly review.
 
 ## Before each deploy
 

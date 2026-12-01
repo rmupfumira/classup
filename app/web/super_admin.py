@@ -357,6 +357,40 @@ async def audit_log_page(request: Request, db: AsyncSession = Depends(get_db)):
     )
 
 
+@router.get("/jobs", response_class=HTMLResponse)
+async def job_dead_letters_page(
+    request: Request,
+    show: str = "open",
+    db: AsyncSession = Depends(get_db),
+):
+    """Super admin page: background jobs that failed after their retries."""
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login?next=/admin/jobs", status_code=302)
+    user = await _get_current_user(db)
+    if not user:
+        return RedirectResponse(url="/login?next=/admin/jobs", status_code=302)
+    _require_super_admin()
+
+    from app.services import job_dead_letter_service
+
+    include_resolved = show == "all"
+    rows = await job_dead_letter_service.list_dead_letters(
+        db, include_resolved=include_resolved, limit=200,
+    )
+    return templates.TemplateResponse(
+        "super_admin/jobs.html",
+        {
+            "request": request,
+            "user": user,
+            "current_language": get_current_language(),
+            "permissions": PermissionChecker(user.role),
+            "dead_letters": rows,
+            "show": "all" if include_resolved else "open",
+        },
+    )
+
+
 @router.get("/activity", response_class=HTMLResponse)
 async def live_activity_page(request: Request, db: AsyncSession = Depends(get_db)):
     """Super admin page: live view of who is online and recent events."""

@@ -99,7 +99,7 @@ async def test_enqueue_runs_inline_without_redis(monkeypatch):
     monkeypatch.setitem(jobs._REGISTRY, "test_inline", jobs.Job("test_inline", job))
     assert await jobs.enqueue("test_inline", n=7) == "inline"
     await asyncio.wait_for(done.wait(), 5)
-    assert seen == {"n": 7, "ctx": {}}
+    assert seen == {"n": 7, "ctx": {"job_try": 1}}
 
 
 async def test_enqueue_falls_back_when_redis_is_down(monkeypatch):

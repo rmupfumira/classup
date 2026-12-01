@@ -16,7 +16,14 @@ async def year_end(ctx) -> dict:
     # still runs. Has its own per-school loop (it emails after commit).
     from app.services.year_end_service import run_due_year_ends
 
+    from app.jobs import record_scheduled_outcomes
+
     results = await run_due_year_ends()
+    await record_scheduled_outcomes(
+        "year_end",
+        {k: "Year end failed (see the worker logs)" for k, v in results.items() if v == "failed"},
+        [k for k, v in results.items() if v != "failed"],
+    )
     return {str(k): v for k, v in results.items()}
 
 
@@ -72,6 +79,24 @@ async def whatsapp_inbound(ctx, inbound_id: str, lock_attempt: int = 0) -> None:
     from app.api.v1.whatsapp import process_stored_inbound
 
     await process_stored_inbound(inbound_id, lock_attempt=lock_attempt)
+
+
+@background("scheduled_rerun", timeout=600, max_attempts=1,
+            description="Re-run a scheduled job from the dead-letter list (one school or all)")
+async def scheduled_rerun(ctx, job_name: str, tenant_id: str | None = None):
+    # Queued by /admin/jobs. No retries here: the scheduled job records
+    # its own per-school failures as new dead letters. Scheduled jobs are
+    # idempotent, so a re-run only does work that is still due.
+    from app.jobs import _only_tenant, get_job
+
+    job = get_job(job_name)
+    if not job.scheduled:
+        raise ValueError(f"{job_name} is not a scheduled job")
+    token = _only_tenant.set(uuid.UUID(tenant_id) if tenant_id else None)
+    try:
+        return await job.func(ctx)
+    finally:
+        _only_tenant.reset(token)
 
 
 @scheduled("whatsapp_retention", hour={3}, minute={15},

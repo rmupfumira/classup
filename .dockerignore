@@ -52,7 +52,8 @@ Thumbs.db
 # requirements, and seed / one-off scripts (seed.py carries a test
 # password). scripts/startup.py, build_css.py, create_super_admin.py and
 # generate_vapid_keys.py stay: startup runs the first and third, the CSS
-# stage the second, operators the last.
+# stage the second, operators the last. healthcheck.py is the Docker
+# HEALTHCHECK.
 tests/
 docs/
 .github/

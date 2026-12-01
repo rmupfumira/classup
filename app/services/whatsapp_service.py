@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import SystemSettings
+from app.utils.settings_crypto import decrypt_settings, encrypt_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -121,7 +122,7 @@ async def get_config(db: AsyncSession) -> WhatsAppConfig:
         select(SystemSettings).where(SystemSettings.key == WHATSAPP_SETTINGS_KEY)
     )
     row = result.scalar_one_or_none()
-    v = (row.value if row else None) or {}
+    v = decrypt_settings(WHATSAPP_SETTINGS_KEY, row.value if row else None)
     return WhatsAppConfig(
         phone_number_id=str(v.get("phone_number_id") or settings.whatsapp_phone_number_id or "").strip(),
         business_account_id=str(v.get("business_account_id") or settings.whatsapp_business_account_id or "").strip(),
@@ -160,7 +161,9 @@ async def save_config(db: AsyncSession, updates: dict[str, Any]) -> WhatsAppConf
         select(SystemSettings).where(SystemSettings.key == WHATSAPP_SETTINGS_KEY)
     )
     row = row_result.scalar_one_or_none()
-    merged = {**(row.value if row else {}), **clean}
+    merged = encrypt_settings(
+        WHATSAPP_SETTINGS_KEY, {**(row.value if row else {}), **clean}
+    )
     if row:
         row.value = merged
     else:
