@@ -396,6 +396,10 @@
     <div class="cu-card p-6">
         <h2 class="text-lg font-bold text-navy-800 mb-4">Record Payment</h2>
         <form id="record-payment-form" class="space-y-4">
+            {# One key per page load: a double-click or retry resends it and the
+               API returns the original payment instead of booking a second. #}
+            <input type="hidden" id="payment-idempotency-key" name="idempotency_key" value="">
+
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                     <label for="payment-amount" class="block text-sm font-medium text-navy-700 mb-1">Amount</label>
@@ -466,6 +470,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     const form = document.getElementById('record-payment-form');
     if (form) {
+        document.getElementById('payment-idempotency-key').value = ClassUp.uuid();
         form.addEventListener('submit', function(e) {
             e.preventDefault();
             recordPayment();
@@ -576,6 +581,8 @@ async function recordPayment() {
         payment_method: method,
         payment_date: paymentDate,
     };
+    const idemKey = document.getElementById('payment-idempotency-key').value;
+    if (idemKey) data.idempotency_key = idemKey;
     if (reference) data.reference_number = reference;
     if (notes) data.notes = notes;
 

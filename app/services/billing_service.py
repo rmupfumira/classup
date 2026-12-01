@@ -6,11 +6,17 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, func, select, update
+from sqlalchemy import and_, func, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import lazyload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.exceptions import ForbiddenException, NotFoundException, ValidationException
+from app.exceptions import (
+    ConflictException,
+    ForbiddenException,
+    NotFoundException,
+    ValidationException,
+)
 from app.models.billing import (
     BillingFeeItem,
     BillingInvoice,
@@ -298,22 +304,48 @@ class BillingService:
     # Invoice Number Generation
     # =========================================================================
 
-    async def _generate_invoice_number(self, db: AsyncSession) -> str:
-        """Generate the next invoice number for the tenant: INV-YYYY-NNNN."""
+    async def _allocate_invoice_numbers(self, db: AsyncSession, n: int) -> list[str]:
+        """Reserve ``n`` consecutive INV-YYYY-NNNN numbers for the tenant.
+
+        One atomic upsert on ``billing_invoice_counters``: the row lock it
+        takes is held until the caller's transaction ends, so concurrent
+        single creates and bulk runs queue behind each other and never get
+        the same number. A missing counter row (new tenant / new year) is
+        seeded from the highest existing number in the same statement, and
+        GREATEST() keeps the counter ahead of any number already in the
+        table (e.g. one imported by hand).
+        """
+        if n <= 0:
+            return []
         tenant_id = get_tenant_id()
         year = date.today().year
         prefix = f"INV-{year}-"
-
-        query = (
-            select(func.count())
-            .select_from(BillingInvoice)
-            .where(
-                BillingInvoice.tenant_id == tenant_id,
-                BillingInvoice.invoice_number.like(f"{prefix}%"),
-            )
+        stmt = text(
+            """
+            INSERT INTO billing_invoice_counters (tenant_id, year, last_number, updated_at)
+            SELECT :tenant_id, :year,
+                   COALESCE(MAX(substring(invoice_number from '^INV-[0-9]{4}-([0-9]{1,9})$')::int), 0) + :n,
+                   now()
+            FROM billing_invoices
+            WHERE tenant_id = :tenant_id AND invoice_number LIKE :prefix
+            ON CONFLICT (tenant_id, year) DO UPDATE
+            SET last_number = GREATEST(
+                    billing_invoice_counters.last_number + :n,
+                    EXCLUDED.last_number
+                ),
+                updated_at = now()
+            RETURNING last_number
+            """
         )
-        count = (await db.execute(query)).scalar() or 0
-        return f"{prefix}{count + 1:04d}"
+        last = (await db.execute(stmt, {
+            "tenant_id": tenant_id, "year": year, "n": n, "prefix": f"{prefix}%",
+        })).scalar_one()
+        first = last - n + 1
+        return [f"{prefix}{num:04d}" for num in range(first, last + 1)]
+
+    async def _generate_invoice_number(self, db: AsyncSession) -> str:
+        """Next invoice number for the tenant: INV-YYYY-NNNN."""
+        return (await self._allocate_invoice_numbers(db, 1))[0]
 
     # =========================================================================
     # Invoices
@@ -367,12 +399,14 @@ class BillingService:
 
     async def get_invoice(
         self, db: AsyncSession, invoice_id: uuid.UUID, view: bool = False,
+        lock: bool = False,
     ) -> BillingInvoice:
         """Get a single invoice with items and payments.
 
         ``view=True`` loads only what the detail page and the API
         serializer read; other callers (PDF, email, edits) keep the
-        model's default eager graph.
+        model's default eager graph. ``lock=True`` takes the invoice row
+        FOR UPDATE (held until commit) and reloads it from the database.
         """
         tenant_id = get_tenant_id()
         query = select(BillingInvoice).where(
@@ -388,6 +422,10 @@ class BillingService:
             )
         if view:
             query = query.options(*_invoice_view_options())
+        if lock:
+            query = query.with_for_update(of=BillingInvoice).execution_options(
+                populate_existing=True
+            )
         result = await db.execute(query)
         invoice = result.scalar_one_or_none()
         if not invoice:
@@ -525,24 +563,8 @@ class BillingService:
         if not fee_items:
             raise ValidationException("No valid fee items selected")
 
-        # Pre-allocate invoice numbers in a single batch. Calling
-        # _generate_invoice_number() inside the loop is wrong here: it does a
-        # COUNT(*) which only sees flushed rows, so every iteration before
-        # the post-loop flush sees the same count → every invoice gets the
-        # SAME number → UNIQUE constraint violation on flush → the entire
-        # batch fails with a 500. Counting once + incrementing locally is
-        # correct (and one query instead of N).
-        year = date.today().year
-        prefix = f"INV-{year}-"
-        count_query = (
-            select(func.count())
-            .select_from(BillingInvoice)
-            .where(
-                BillingInvoice.tenant_id == tenant_id,
-                BillingInvoice.invoice_number.like(f"{prefix}%"),
-            )
-        )
-        starting_count = (await db.execute(count_query)).scalar() or 0
+        # Invoice numbers are reserved in one block from the per-tenant
+        # counter once we know how many invoices this run creates (below).
 
         # Pre-load the students + tenant so we can honour residence-
         # targeted fee items (applies_to = DAY_SCHOLARS or BOARDERS).
@@ -623,9 +645,7 @@ class BillingService:
             return fi.name
 
         invoices = []
-        for i, student_id in enumerate(data.student_ids):
-            invoice_number = f"{prefix}{starting_count + i + 1:04d}"
-
+        for student_id in data.student_ids:
             student = students_by_id.get(student_id)
             if student is None:
                 continue
@@ -660,7 +680,7 @@ class BillingService:
             invoice = BillingInvoice(
                 tenant_id=tenant_id,
                 student_id=student_id,
-                invoice_number=invoice_number,
+                invoice_number="",  # assigned from the counter below
                 billing_period_start=data.billing_period_start,
                 billing_period_end=data.billing_period_end,
                 due_date=data.due_date,
@@ -673,8 +693,14 @@ class BillingService:
                 created_by=user_id,
                 items=line_items,
             )
-            db.add(invoice)
             invoices.append(invoice)
+
+        # Reserve the numbers before the invoices join the session, so the
+        # counter query's autoflush can't flush blank-numbered rows.
+        numbers = await self._allocate_invoice_numbers(db, len(invoices))
+        for inv, number in zip(invoices, numbers):
+            inv.invoice_number = number
+        db.add_all(invoices)
 
         await db.flush()
         for inv in invoices:
@@ -760,11 +786,28 @@ class BillingService:
     async def record_payment(
         self, db: AsyncSession, data: PaymentCreate
     ) -> BillingPayment:
-        """Record a payment and update invoice balances."""
+        """Record a payment and update invoice balances.
+
+        Concurrency-safe: the invoice row is locked (FOR UPDATE) before the
+        balance check, so two payments on one invoice run one after the
+        other, and amount_paid / balance are recomputed from the live
+        payment rows. ``data.idempotency_key`` (client-generated) makes a
+        retry or double-click return the original payment; a reference
+        number already booked on a live payment is a 409.
+        """
         tenant_id = get_tenant_id()
         user_id = get_current_user_id()
+        reference = (data.reference_number or "").strip() or None
 
-        invoice = await self.get_invoice(db, data.invoice_id)
+        invoice = await self.get_invoice(db, data.invoice_id, lock=True)
+
+        # Checked after taking the lock, so a concurrent twin with the same
+        # key has committed (or rolled back) by the time we look.
+        if data.idempotency_key is not None:
+            original = await self._payment_by_idempotency_key(db, data.idempotency_key)
+            if original is not None:
+                return await self._replayed_payment(db, original, data)
+
         if invoice.status in (
             InvoiceStatus.PAID.value,
             InvoiceStatus.CANCELLED.value,
@@ -773,10 +816,15 @@ class BillingService:
                 f"Cannot record payment on a {invoice.status} invoice"
             )
 
-        if data.amount > invoice.balance:
+        paid_so_far = await self._live_payments_total(db, invoice.id)
+        balance = invoice.total_amount - paid_so_far
+        if data.amount > balance:
             raise ValidationException(
-                f"Payment amount ({data.amount}) exceeds invoice balance ({invoice.balance})"
+                f"Payment amount ({data.amount}) exceeds invoice balance ({balance})"
             )
+
+        if reference is not None:
+            await self._ensure_reference_free(db, reference)
 
         # Decided before the payment lands: clearing the last balance can
         # end a leaver's parent's access, and they still get this receipt.
@@ -788,23 +836,31 @@ class BillingService:
             student_id=invoice.student_id,
             amount=data.amount,
             payment_method=data.payment_method.value,
-            reference_number=data.reference_number,
+            reference_number=reference,
             payment_date=data.payment_date,
             notes=data.notes,
+            idempotency_key=data.idempotency_key,
             recorded_by=user_id,
         )
-        db.add(payment)
+        try:
+            async with db.begin_nested():
+                db.add(payment)
+                await db.flush()
+        except IntegrityError as exc:
+            # Lost a race with a payment on another invoice (the invoice
+            # lock only serialises payments on the same invoice).
+            constraint = str(getattr(exc, "orig", exc))
+            if data.idempotency_key is not None and "idempotency_key" in constraint:
+                original = await self._payment_by_idempotency_key(db, data.idempotency_key)
+                if original is not None:
+                    return await self._replayed_payment(db, original, data)
+            if reference is not None and "reference" in constraint:
+                raise ConflictException(
+                    f"A payment with reference '{reference}' is already recorded."
+                )
+            raise
 
-        # Update invoice denormalized fields
-        invoice.amount_paid += data.amount
-        invoice.balance = invoice.total_amount - invoice.amount_paid
-
-        if invoice.balance <= Decimal("0.00"):
-            invoice.status = InvoiceStatus.PAID.value
-            invoice.balance = Decimal("0.00")
-        elif invoice.amount_paid > Decimal("0.00"):
-            invoice.status = InvoiceStatus.PARTIALLY_PAID.value
-
+        await self._recompute_invoice_totals(db, invoice)
         await db.flush()
 
         # Notify parents
@@ -1032,26 +1088,113 @@ class BillingService:
         if not payment:
             raise NotFoundException("Payment not found")
 
-        invoice = await self.get_invoice(db, payment.invoice_id)
+        # Same lock as record_payment, so a delete and a new payment on one
+        # invoice can't interleave their balance updates.
+        invoice = await self.get_invoice(db, payment.invoice_id, lock=True)
+        await db.refresh(payment, ["deleted_at"])
+        if payment.deleted_at is not None:  # deleted by a concurrent request
+            raise NotFoundException("Payment not found")
 
         # Soft-delete the payment
         payment.deleted_at = datetime.now(timezone.utc)
 
-        # Recalculate invoice totals
-        invoice.amount_paid -= payment.amount
-        if invoice.amount_paid < Decimal("0.00"):
-            invoice.amount_paid = Decimal("0.00")
-        invoice.balance = invoice.total_amount - invoice.amount_paid
-
-        # Update status
-        if invoice.balance <= Decimal("0.00"):
-            invoice.status = InvoiceStatus.PAID.value
-        elif invoice.amount_paid > Decimal("0.00"):
-            invoice.status = InvoiceStatus.PARTIALLY_PAID.value
-        else:
-            invoice.status = InvoiceStatus.SENT.value
+        # The auto-linked income goes with its source payment (it can't be
+        # deleted from Accounting directly).
+        from app.models.accounting import AccountingTransaction
+        await db.execute(
+            update(AccountingTransaction)
+            .where(
+                AccountingTransaction.tenant_id == tenant_id,
+                AccountingTransaction.billing_payment_id == payment.id,
+                AccountingTransaction.deleted_at.is_(None),
+            )
+            .values(deleted_at=datetime.now(timezone.utc))
+        )
 
         await db.flush()
+        await self._recompute_invoice_totals(db, invoice)
+        await db.flush()
+
+    # -------------------------------------------------------------------------
+    # Payment integrity helpers
+    # -------------------------------------------------------------------------
+
+    async def _live_payments_total(self, db: AsyncSession, invoice_id: uuid.UUID) -> Decimal:
+        """Sum of the invoice's non-deleted payments (the source of truth)."""
+        total = (await db.execute(
+            select(func.coalesce(func.sum(BillingPayment.amount), 0)).where(
+                BillingPayment.tenant_id == get_tenant_id(),
+                BillingPayment.invoice_id == invoice_id,
+                BillingPayment.deleted_at.is_(None),
+            )
+        )).scalar()
+        return Decimal(total or 0)
+
+    async def _recompute_invoice_totals(self, db: AsyncSession, invoice: BillingInvoice) -> None:
+        """Set amount_paid / balance / status from the live payment rows."""
+        paid = await self._live_payments_total(db, invoice.id)
+        invoice.amount_paid = paid
+        balance = invoice.total_amount - paid
+        if balance <= Decimal("0.00"):
+            invoice.balance = Decimal("0.00")
+            invoice.status = InvoiceStatus.PAID.value
+        elif paid > Decimal("0.00"):
+            invoice.balance = balance
+            invoice.status = InvoiceStatus.PARTIALLY_PAID.value
+        else:
+            invoice.balance = balance
+            if invoice.status in (InvoiceStatus.PAID.value, InvoiceStatus.PARTIALLY_PAID.value):
+                invoice.status = InvoiceStatus.SENT.value
+
+    async def _payment_by_idempotency_key(
+        self, db: AsyncSession, key: uuid.UUID,
+    ) -> BillingPayment | None:
+        return (await db.execute(
+            select(BillingPayment)
+            .where(
+                BillingPayment.tenant_id == get_tenant_id(),
+                BillingPayment.idempotency_key == key,
+            )
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+
+    async def _replayed_payment(
+        self, db: AsyncSession, original: BillingPayment, data: PaymentCreate,
+    ) -> BillingPayment:
+        """A retry of an already-recorded payment: hand back the original.
+        The same key on a different invoice or amount is a client bug."""
+        if original.invoice_id != data.invoice_id or original.amount != data.amount:
+            raise ConflictException(
+                "This idempotency key was already used for a different payment."
+            )
+        from app.models.accounting import AccountingTransaction
+        linked = (await db.execute(
+            select(AccountingTransaction.id).where(
+                AccountingTransaction.billing_payment_id == original.id,
+            )
+        )).first() is not None
+        logger.info("Payment %s replayed by idempotency key", original.id)
+        original.accounting_linked = linked  # type: ignore[attr-defined]
+        original.replayed = True  # type: ignore[attr-defined]
+        return original
+
+    async def _ensure_reference_free(self, db: AsyncSession, reference: str) -> None:
+        """409 when a live payment on this school already has the reference."""
+        clash = (await db.execute(
+            select(BillingPayment.id, BillingInvoice.invoice_number)
+            .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
+            .where(
+                BillingPayment.tenant_id == get_tenant_id(),
+                BillingPayment.reference_number == reference,
+                BillingPayment.deleted_at.is_(None),
+            )
+            .limit(1)
+        )).first()
+        if clash is not None:
+            raise ConflictException(
+                f"A payment with reference '{reference}' is already recorded "
+                f"(invoice {clash.invoice_number})."
+            )
 
     # =========================================================================
     # Statement

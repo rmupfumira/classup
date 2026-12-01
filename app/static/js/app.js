@@ -254,6 +254,22 @@ const ClassUp = {
     },
 
     /**
+     * Random v4 UUID (idempotency keys). crypto.randomUUID needs a secure
+     * context, so fall back to getRandomValues on plain http.
+     * @returns {string}
+     */
+    uuid() {
+        if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+            return window.crypto.randomUUID();
+        }
+        const b = window.crypto.getRandomValues(new Uint8Array(16));
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+        return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    },
+
+    /**
      * Debounce a function call
      * @param {Function} fn - The function to debounce
      * @param {number} delay - Delay in milliseconds

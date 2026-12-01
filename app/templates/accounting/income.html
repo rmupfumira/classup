@@ -287,6 +287,8 @@ async function onAccountChange() {
     }
 }
 
+let _incPaymentKey = null;
+
 function openInc() {
     document.getElementById('i-date').valueAsDate = new Date();
     document.getElementById('i-amount').value = '';
@@ -300,6 +302,9 @@ function openInc() {
     document.getElementById('i-inv-ref').value = '';
     document.getElementById('i-inv-notes').value = '';
     document.getElementById('i-method').value = 'CASH';
+    // Fresh key per opening: a double-submit of this entry returns the
+    // original fee payment instead of recording it twice.
+    _incPaymentKey = ClassUp.uuid();
     setMode('plain');
     document.getElementById('inc-modal').showModal();
 }
@@ -320,6 +325,7 @@ async function submitInc(e) {
                 payment_date: document.getElementById('i-date').value,
                 reference_number: document.getElementById('i-inv-ref').value || null,
                 notes: document.getElementById('i-inv-notes').value || null,
+                idempotency_key: _incPaymentKey,
             };
             await ClassUp.fetch('/api/v1/billing/payments', { method: 'POST', body: JSON.stringify(body) });
             document.getElementById('inc-modal').close();

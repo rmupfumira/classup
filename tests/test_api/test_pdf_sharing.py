@@ -124,11 +124,11 @@ async def world(db, test_tenant, test_class, test_admin, test_teacher):
     db.add_all([w[k] for k in ("report", "draft_report", "invoice", "draft_invoice")])
     await db.flush()
 
-    def payment(inv, amount):
+    def payment(inv, amount, ref="EFT-9"):
         return BillingPayment(id=uuid.uuid4(), tenant_id=tid, invoice_id=inv.id, student_id=kid.id,
-                              amount=Decimal(amount), payment_method="EFT", reference_number="EFT-9",
+                              amount=Decimal(amount), payment_method="EFT", reference_number=ref,
                               payment_date=date.today(), recorded_by=test_admin.id)
-    w["payment"], w["draft_payment"] = payment(w["invoice"], "400"), payment(w["draft_invoice"], "50")
+    w["payment"], w["draft_payment"] = payment(w["invoice"], "400"), payment(w["draft_invoice"], "50", "EFT-10")
     w["deleted_payment"] = payment(w["invoice"], "999")
     w["deleted_payment"].deleted_at = datetime.now(timezone.utc)
     db.add_all([w["payment"], w["draft_payment"], w["deleted_payment"], AttendanceRecord(

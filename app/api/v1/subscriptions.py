@@ -770,10 +770,17 @@ async def verify_payment(
     tenant_id = get_tenant_id()
     service = get_subscription_service()
 
+    # A charge made for another school can't be claimed by this one.
+    txn_tenant = str((txn.get("metadata") or {}).get("tenant_id") or "") if isinstance(
+        txn.get("metadata"), dict) else ""
+    if txn_tenant and txn_tenant != str(tenant_id):
+        raise HTTPException(status_code=403, detail="This payment belongs to another account")
+
     authorization = txn.get("authorization", {})
     customer = txn.get("customer", {})
 
-    await service.handle_payment_success(
+    # Same checks + dedupe as the webhook: whichever arrives first credits.
+    outcome = await service.handle_payment_success(
         db,
         tenant_id=tenant_id,
         paystack_reference=reference,
@@ -781,9 +788,16 @@ async def verify_payment(
         amount_cents=txn.get("amount", 0),
         authorization_code=authorization.get("authorization_code"),
         customer_code=customer.get("customer_code"),
+        currency=txn.get("currency"),
+        payload=txn,
     )
     await db.commit()
 
+    if outcome == "REJECTED":
+        return APIResponse(
+            status="error",
+            message="Payment received but it does not match your plan — please contact support.",
+        )
     return APIResponse(status="success", message="Payment verified and subscription activated")
 
 
@@ -847,9 +861,13 @@ async def paystack_webhook(request: Request, db: AsyncSession = Depends(get_db))
     body = await request.body()
     signature = request.headers.get("x-paystack-signature", "")
 
-    # Verify webhook signature
+    # Verify webhook signature. Fails closed: with no Paystack secret
+    # configured, every event is refused (nothing to verify it against).
     paystack = get_paystack_service()
-    if paystack.is_configured and not paystack.verify_webhook_signature(body, signature):
+    if not paystack.webhook_secret:
+        logger.warning("Paystack webhook received but no Paystack secret is configured — refused")
+        raise HTTPException(status_code=403, detail="Paystack webhooks are not enabled")
+    if not paystack.verify_webhook_signature(body, signature):
         logger.warning("Invalid Paystack webhook signature")
         raise HTTPException(status_code=400, detail="Invalid signature")
 
@@ -858,37 +876,52 @@ async def paystack_webhook(request: Request, db: AsyncSession = Depends(get_db))
         payload = json.loads(body)
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid payload")
 
     event = payload.get("event", "")
-    data = payload.get("data", {})
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid payload")
 
     logger.info(f"Paystack webhook: {event}")
 
     service = get_subscription_service()
 
+    def _tenant_from_metadata() -> uuid.UUID | None:
+        metadata = data.get("metadata") or {}
+        raw = metadata.get("tenant_id") if isinstance(metadata, dict) else None
+        if not raw:
+            return None
+        try:
+            return uuid.UUID(str(raw))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid tenant_id in metadata")
+
     if event == "charge.success":
-        metadata = data.get("metadata", {})
-        tenant_id_str = metadata.get("tenant_id")
-        if tenant_id_str:
-            tenant_id = uuid.UUID(tenant_id_str)
-            authorization = data.get("authorization", {})
-            customer = data.get("customer", {})
-            await service.handle_payment_success(
+        tenant_id = _tenant_from_metadata()
+        if tenant_id:
+            authorization = data.get("authorization") or {}
+            customer = data.get("customer") or {}
+            outcome = await service.handle_payment_success(
                 db,
                 tenant_id=tenant_id,
-                paystack_reference=data.get("reference", ""),
+                paystack_reference=str(data.get("reference") or ""),
                 paystack_transaction_id=str(data.get("id", "")),
                 amount_cents=data.get("amount", 0),
                 authorization_code=authorization.get("authorization_code"),
                 customer_code=customer.get("customer_code"),
+                currency=data.get("currency"),
+                payload=body,
             )
             await db.commit()
+            # 200 either way: a duplicate or rejected charge is recorded in
+            # payment_events and a retry would change nothing.
+            return {"status": "ok", "outcome": outcome.lower()}
 
     elif event in ("charge.failed", "invoice.payment_failed"):
-        metadata = data.get("metadata", {})
-        tenant_id_str = metadata.get("tenant_id")
-        if tenant_id_str:
-            tenant_id = uuid.UUID(tenant_id_str)
+        tenant_id = _tenant_from_metadata()
+        if tenant_id:
             await service.handle_payment_failure(
                 db,
                 tenant_id=tenant_id,

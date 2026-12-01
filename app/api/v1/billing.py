@@ -414,11 +414,12 @@ async def record_payment(
     # Surface whether the income was auto-posted so the school admin gets
     # explicit feedback — no surprises later when they go to Accounting.
     linked = getattr(payment, "accounting_linked", False)
-    message = (
-        "Payment recorded. Income posted to Accounting (Tuition Fees)."
-        if linked else
-        "Payment recorded."
-    )
+    if getattr(payment, "replayed", False):
+        message = "Payment already recorded."
+    elif linked:
+        message = "Payment recorded. Income posted to Accounting (Tuition Fees)."
+    else:
+        message = "Payment recorded."
     return APIResponse(data=_build_payment_response(payment), message=message)
 
 

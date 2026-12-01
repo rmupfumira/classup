@@ -221,35 +221,149 @@ class SubscriptionService:
 
         return sub
 
+    async def _lock_subscription(
+        self, db: AsyncSession, sub_id: uuid.UUID,
+    ) -> TenantSubscription | None:
+        """Re-read a subscription row FOR UPDATE (held until commit)."""
+        return (await db.execute(
+            select(TenantSubscription)
+            .where(TenantSubscription.id == sub_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+
     async def handle_payment_success(
         self, db: AsyncSession, tenant_id: uuid.UUID,
         paystack_reference: str, paystack_transaction_id: str,
         amount_cents: int, authorization_code: str | None = None,
         customer_code: str | None = None,
-    ) -> None:
-        """Handle a successful payment from Paystack webhook."""
+        currency: str | None = None,
+        payload: bytes | dict | None = None,
+    ) -> str:
+        """Credit a successful Paystack charge. Returns the outcome
+        (a ``PaymentEventOutcome`` value, or "DUPLICATE").
+
+        - Deduped on (paystack, "success:<reference>") — the webhook, its
+          retries and /verify-payment for the same charge credit once.
+        - The subscription row is locked FOR UPDATE before the period moves.
+        - Amount and currency must match: the PENDING platform invoice that
+          was initialised with this reference when there is one (and it must
+          belong to ``tenant_id``), otherwise one cycle of the tenant's plan
+          (monthly or annual). A mismatch is logged and nothing is credited.
+        """
+        from app.models.subscription import PaymentEventOutcome
+        from app.services.payment_event_service import claim_payment_event, mark
+
+        reference = (paystack_reference or "").strip()
+        if not reference:
+            logger.warning("Paystack charge for tenant %s has no reference — ignored", tenant_id)
+            return PaymentEventOutcome.IGNORED.value
+
         sub = await self.get_tenant_subscription(db, tenant_id)
         if not sub:
             logger.warning(f"No subscription found for tenant {tenant_id}")
-            return
+            return PaymentEventOutcome.IGNORED.value
 
         paystack = get_paystack_service()
-        amount = paystack.cents_to_rands(amount_cents)
+        try:
+            amount = paystack.cents_to_rands(int(amount_cents)).quantize(Decimal("0.01"))
+        except (TypeError, ValueError, ArithmeticError):
+            amount = None
+        cur = (currency or "").strip().upper()
 
-        # Record the platform invoice
-        today = date.today()
-        invoice = PlatformInvoice(
-            tenant_id=tenant_id,
-            subscription_id=sub.id,
-            amount=amount,
-            status=PlatformInvoiceStatus.PAID.value,
-            billing_period_start=sub.current_period_end or today,
-            billing_period_end=(sub.current_period_end or today) + timedelta(days=30),
-            paystack_reference=paystack_reference,
-            paystack_transaction_id=paystack_transaction_id,
-            paid_at=datetime.now(timezone.utc),
+        record = await claim_payment_event(
+            db, provider="paystack", event_key=f"success:{reference}",
+            event_type="charge.success", tenant_id=tenant_id,
+            amount=amount, currency=cur or None, payload=payload,
         )
-        db.add(invoice)
+        if record is None:
+            return "DUPLICATE"
+
+        def reject(problem: str) -> str:
+            logger.warning(
+                "Paystack charge %s for tenant %s NOT credited: %s",
+                reference, tenant_id, problem,
+            )
+            mark(record, PaymentEventOutcome.REJECTED, problem)
+            return PaymentEventOutcome.REJECTED.value
+
+        sub = await self._lock_subscription(db, sub.id)
+        if amount is None:
+            await db.flush()
+            return reject("charge carries no amount")
+
+        today = date.today()
+        # The invoice initialised with this reference, if any (locked).
+        invoice = (await db.execute(
+            select(PlatformInvoice)
+            .where(PlatformInvoice.paystack_reference == reference)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalars().first()
+
+        if invoice is not None:
+            record.platform_invoice_id = invoice.id
+            problem = None
+            if invoice.tenant_id != tenant_id:
+                problem = "reference belongs to another school's invoice"
+            elif invoice.status == PlatformInvoiceStatus.PAID.value:
+                problem = "invoice for this reference is already paid"
+            elif amount != Decimal(invoice.amount).quantize(Decimal("0.01")):
+                problem = f"paid {amount} but invoice is {invoice.amount}"
+            elif cur != (invoice.currency or "").upper():
+                problem = f"paid in {cur or 'no currency'} but invoice is in {invoice.currency}"
+            if problem:
+                await db.flush()
+                return reject(problem)
+            invoice.status = PlatformInvoiceStatus.PAID.value
+            invoice.paid_at = datetime.now(timezone.utc)
+            invoice.paystack_transaction_id = paystack_transaction_id
+            invoice.payment_method = "paystack"
+            invoice.failure_reason = None
+        else:
+            plan = sub.plan
+            if plan is None:
+                await db.flush()
+                return reject("subscription has no plan to price the charge against")
+            if cur != (plan.currency or "").upper():
+                await db.flush()
+                return reject(f"paid in {cur or 'no currency'} but plan is in {plan.currency}")
+            count = await self.count_active_students(db, tenant_id)
+            preferred = (sub.billing_frequency or BillingFrequency.MONTHLY.value).upper()
+            freqs = [preferred] + [
+                f.value for f in BillingFrequency if f.value != preferred
+            ]
+            freq = next(
+                (f for f in freqs if self.compute_cycle_amount(plan, f, count) == amount),
+                None,
+            )
+            if freq is None:
+                await db.flush()
+                return reject(
+                    f"paid {amount} but {plan.name} costs "
+                    f"{self.compute_cycle_amount(plan, preferred, count)} per cycle"
+                )
+            start = (
+                sub.current_period_end
+                if sub.current_period_end and sub.current_period_end > today
+                else today
+            )
+            invoice = PlatformInvoice(
+                tenant_id=tenant_id,
+                subscription_id=sub.id,
+                amount=amount,
+                currency=plan.currency or cur,
+                status=PlatformInvoiceStatus.PAID.value,
+                billing_period_start=start,
+                billing_period_end=start + timedelta(days=BillingFrequency(freq).period_days),
+                paystack_reference=reference,
+                paystack_transaction_id=paystack_transaction_id,
+                payment_method="paystack",
+                paid_at=datetime.now(timezone.utc),
+            )
+            db.add(invoice)
+            await db.flush()
+            record.platform_invoice_id = invoice.id
 
         # Extend the subscription period
         sub.status = SubscriptionStatus.ACTIVE.value
@@ -263,23 +377,39 @@ class SubscriptionService:
         if customer_code:
             sub.paystack_customer_code = customer_code
 
+        mark(record, PaymentEventOutcome.CREDITED)
         await db.flush()
 
         # Sync plan features to tenant settings
         if sub.plan:
             await self.sync_tenant_features(db, tenant_id, sub.plan)
 
-        logger.info(f"Payment recorded for tenant {tenant_id}: R{amount}")
+        logger.info(f"Payment recorded for tenant {tenant_id}: {amount} {cur}")
+        return PaymentEventOutcome.CREDITED.value
 
     async def handle_payment_failure(
         self, db: AsyncSession, tenant_id: uuid.UUID,
         paystack_reference: str | None = None,
         failure_reason: str | None = None,
     ) -> None:
-        """Handle a failed payment from Paystack webhook."""
+        """Handle a failed payment from Paystack webhook. A repeated
+        delivery of the same failed charge counts once."""
+        from app.models.subscription import PaymentEventOutcome
+        from app.services.payment_event_service import claim_payment_event, mark
+
         sub = await self.get_tenant_subscription(db, tenant_id)
         if not sub:
             return
+
+        if paystack_reference:
+            record = await claim_payment_event(
+                db, provider="paystack", event_key=f"failed:{paystack_reference}",
+                event_type="charge.failed", tenant_id=tenant_id,
+            )
+            if record is None:
+                return
+            mark(record, PaymentEventOutcome.RECORDED)
+        sub = await self._lock_subscription(db, sub.id)
 
         sub.failed_payment_count += 1
         today = date.today()

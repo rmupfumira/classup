@@ -45,6 +45,7 @@ from app.models.system_settings import SystemSettings
 from app.models.billing import (
     BillingFeeItem,
     BillingInvoice,
+    BillingInvoiceCounter,
     BillingInvoiceItem,
     BillingPayment,
     FeeFrequency,
@@ -57,6 +58,8 @@ from app.models.subscription import (
     TenantSubscription,
     PlatformInvoice,
     PlatformEftPayment,
+    PaymentEventRecord,
+    PaymentEventOutcome,
     SubscriptionStatus,
     PlatformInvoiceStatus,
     EftPaymentStatus,
@@ -193,6 +196,7 @@ __all__ = [
     # Billing
     "BillingFeeItem",
     "BillingInvoice",
+    "BillingInvoiceCounter",
     "BillingInvoiceItem",
     "BillingPayment",
     "FeeFrequency",
@@ -204,6 +208,8 @@ __all__ = [
     "TenantSubscription",
     "PlatformInvoice",
     "PlatformEftPayment",
+    "PaymentEventRecord",
+    "PaymentEventOutcome",
     "SubscriptionStatus",
     "PlatformInvoiceStatus",
     "EftPaymentStatus",

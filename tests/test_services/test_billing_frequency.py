@@ -11,13 +11,17 @@ lands) is protected.
 from __future__ import annotations
 
 from datetime import date, timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+import pytest_asyncio
+from sqlalchemy import delete
 
 from app.models.subscription import (
-    BillingFrequency, PlatformInvoiceStatus, SubscriptionStatus,
+    BillingFrequency, PlatformInvoice, PlatformInvoiceStatus, SubscriptionPlan,
+    SubscriptionStatus, TenantSubscription,
 )
 from app.services import gateway_service
 
@@ -51,127 +55,101 @@ class TestSubscriptionActivationOnPaidInvoice:
     the tenant paid but stays trialing — which is exactly the bug we
     just fixed."""
 
-    async def test_paid_invoice_activates_subscription(self):
-        """apply_payment_event on a succeeded event runs the
-        activation helper. Using mocks so no DB is required."""
-        invoice_id = uuid4()
-        subscription_id = uuid4()
-        tenant_id = uuid4()
+    @pytest_asyncio.fixture
+    async def paid_setup(self, db, test_tenant):
+        """A TRIALING subscription (3 failed payments, in grace) and a
+        PENDING 100.00 ZAR invoice for 2026-09-10 → 2026-10-10."""
+        plan = SubscriptionPlan(
+            id=uuid4(), name=f"Freq {uuid4().hex[:6]}", price_monthly=Decimal("100.00"),
+            currency="ZAR", trial_days=14, is_active=False, features={},
+        )
+        db.add(plan)
+        await db.flush()
+        sub = TenantSubscription(
+            id=uuid4(), tenant_id=test_tenant.id, plan_id=plan.id,
+            status=SubscriptionStatus.TRIALING.value, failed_payment_count=3,
+            grace_period_end=date(2026, 9, 20),
+        )
+        db.add(sub)
+        await db.flush()
+        invoice = PlatformInvoice(
+            id=uuid4(), tenant_id=test_tenant.id, subscription_id=sub.id,
+            amount=Decimal("100.00"), currency="ZAR",
+            status=PlatformInvoiceStatus.PENDING.value,
+            billing_period_start=date(2026, 9, 10), billing_period_end=date(2026, 10, 10),
+        )
+        db.add(invoice)
+        sub_id, plan_id = sub.id, plan.id
+        await db.commit()
+        try:
+            yield {"sub": sub, "invoice": invoice}
+        finally:
+            await db.rollback()
+            await db.execute(delete(TenantSubscription).where(TenantSubscription.id == sub_id))
+            await db.execute(delete(SubscriptionPlan).where(SubscriptionPlan.id == plan_id))
+            await db.commit()
 
-        # Fake invoice — PENDING, becomes PAID
-        invoice = MagicMock()
-        invoice.id = invoice_id
-        invoice.subscription_id = subscription_id
-        invoice.status = PlatformInvoiceStatus.PENDING.value
-        invoice.billing_period_start = date(2026, 9, 10)
-        invoice.billing_period_end = date(2026, 10, 10)
+    @staticmethod
+    def _event(invoice, ref):
+        return gateway_service.PaymentEvent(
+            invoice_id=invoice.id, succeeded=True, provider_reference=ref,
+            payment_method="paynow_ecocash", failure_reason=None, raw={},
+            amount=Decimal("100.00"),
+        )
 
-        # Fake subscription — starts TRIALING, should end ACTIVE
-        sub = MagicMock()
-        sub.id = subscription_id
-        sub.tenant_id = tenant_id
-        sub.plan_id = uuid4()
-        sub.status = SubscriptionStatus.TRIALING.value
-        sub.current_period_start = None
-        sub.current_period_end = None
-        sub.failed_payment_count = 3
-        sub.grace_period_end = date(2026, 9, 20)
-
-        db = AsyncMock()
-        # db.get called twice: first for the invoice, then for the sub,
-        # then possibly for the plan. Sequence the return values.
-        db.get.side_effect = [invoice, sub, MagicMock(name="plan")]
-        db.flush = AsyncMock()
-
-        # sync_tenant_features is called after activation — mock the
-        # whole service to prove activation happened WITHOUT needing
-        # the real feature-syncing machinery.
+    async def test_paid_invoice_activates_subscription(self, db, paid_setup):
+        """apply_payment_event on a succeeded event runs the activation
+        helper: TRIALING → ACTIVE with the invoice's coverage window."""
+        invoice, sub = paid_setup["invoice"], paid_setup["sub"]
         with patch(
             "app.services.subscription_service.get_subscription_service"
         ) as mock_svc:
             mock_svc.return_value.sync_tenant_features = AsyncMock()
+            result = await gateway_service.apply_payment_event(
+                db, self._event(invoice, f"paynow-{uuid4().hex}"), provider_id="paynow")
+            await db.commit()
 
-            event = gateway_service.PaymentEvent(
-                invoice_id=invoice_id,
-                succeeded=True,
-                provider_reference="paynow-ref-123",
-                payment_method="paynow_ecocash",
-                failure_reason=None,
-                raw={},
-            )
-            result = await gateway_service.apply_payment_event(db, event)
-
-        assert result is invoice
+        assert result.id == invoice.id
+        await db.refresh(invoice)
+        await db.refresh(sub)
         assert invoice.status == PlatformInvoiceStatus.PAID.value
-        # Activation happened — the whole point of this test
         assert sub.status == SubscriptionStatus.ACTIVE.value
         assert sub.current_period_start == date(2026, 9, 10)
         assert sub.current_period_end == date(2026, 10, 10)
         assert sub.failed_payment_count == 0
         assert sub.grace_period_end is None
+        assert mock_svc.return_value.sync_tenant_features.call_count == 1
 
-    async def test_duplicate_webhook_is_noop_and_doesnt_reactivate(self):
-        """PayNow retries up to 10 times if we return non-2xx. An
-        already-PAID invoice must not trigger a second activation (which
-        would reset the period window incorrectly)."""
-        invoice = MagicMock()
-        invoice.id = uuid4()
-        invoice.subscription_id = uuid4()
-        invoice.status = PlatformInvoiceStatus.PAID.value  # already paid
-
-        db = AsyncMock()
-        db.get = AsyncMock(return_value=invoice)
-        db.flush = AsyncMock()
-
+    async def test_duplicate_webhook_is_noop_and_doesnt_reactivate(self, db, paid_setup):
+        """PayNow retries up to 10 times if we return non-2xx. A repeat of
+        an already-applied payment must not trigger a second activation."""
+        invoice = paid_setup["invoice"]
+        event = self._event(invoice, f"dup-{uuid4().hex}")
         with patch(
             "app.services.subscription_service.get_subscription_service"
         ) as mock_svc:
             mock_svc.return_value.sync_tenant_features = AsyncMock()
+            await gateway_service.apply_payment_event(db, event, provider_id="paynow")
+            await db.commit()
+            await gateway_service.apply_payment_event(db, event, provider_id="paynow")
+            await db.commit()
 
-            event = gateway_service.PaymentEvent(
-                invoice_id=invoice.id, succeeded=True,
-                provider_reference="dup", payment_method="paynow_visa",
-                failure_reason=None, raw={},
-            )
-            await gateway_service.apply_payment_event(db, event)
+        assert mock_svc.return_value.sync_tenant_features.call_count == 1
 
-        # sync_tenant_features must NOT have been called on a dup —
-        # activation would incorrectly re-fire otherwise.
-        assert mock_svc.return_value.sync_tenant_features.call_count == 0
-
-    async def test_activation_failure_doesnt_lose_the_payment(self):
+    async def test_activation_failure_doesnt_lose_the_payment(self, db, paid_setup):
         """The payment status is authoritative — if the follow-on
-        subscription-activation code crashes (bad plan_id, DB race,
-        whatever), the invoice must still be PAID. Otherwise a
-        retriable webhook rolls back the payment record too."""
-        invoice = MagicMock()
-        invoice.id = uuid4()
-        invoice.subscription_id = uuid4()
-        invoice.status = PlatformInvoiceStatus.PENDING.value
-        invoice.billing_period_start = date(2026, 9, 10)
-        invoice.billing_period_end = date(2026, 10, 10)
-
-        db = AsyncMock()
-        # First .get returns the invoice; second (in the activation helper)
-        # blows up.
-        call_count = 0
-        async def flaky_get(model, obj_id):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return invoice
-            raise RuntimeError("simulated DB failure inside activation")
-        db.get = flaky_get
-        db.flush = AsyncMock()
-
-        event = gateway_service.PaymentEvent(
-            invoice_id=invoice.id, succeeded=True,
-            provider_reference="ok", payment_method="paynow_ecocash",
-            failure_reason=None, raw={},
-        )
-        # Must NOT raise — payment stays recorded.
-        result = await gateway_service.apply_payment_event(db, event)
-        assert result is invoice
+        subscription-activation code crashes, the invoice must still be PAID."""
+        invoice = paid_setup["invoice"]
+        with patch(
+            "app.services.subscription_service.get_subscription_service"
+        ) as mock_svc:
+            mock_svc.return_value.sync_tenant_features = AsyncMock(
+                side_effect=RuntimeError("simulated failure inside activation"))
+            result = await gateway_service.apply_payment_event(
+                db, self._event(invoice, f"ok-{uuid4().hex}"), provider_id="paynow")
+            await db.commit()
+        assert result.id == invoice.id
+        await db.refresh(invoice)
         assert invoice.status == PlatformInvoiceStatus.PAID.value
 
     async def test_failed_event_does_not_activate(self):

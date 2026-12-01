@@ -194,6 +194,9 @@ class PaymentCreate(BaseModel):
     reference_number: str | None = Field(None, max_length=100)
     payment_date: date
     notes: str | None = None
+    # Client-generated UUID; resubmitting the same key returns the original
+    # payment instead of recording a second one.
+    idempotency_key: uuid.UUID | None = None
 
     model_config = ConfigDict(str_strip_whitespace=True)
 

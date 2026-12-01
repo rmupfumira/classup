@@ -347,3 +347,53 @@ class PlatformEftPayment(Base, TimestampMixin):
     subscription = relationship("TenantSubscription", lazy="selectin")
     pop_file = relationship("FileEntity", lazy="selectin", foreign_keys=[pop_file_id])
     reviewer = relationship("User", lazy="selectin", foreign_keys=[reviewed_by])
+
+
+class PaymentEventOutcome(str, Enum):
+    """What processing a gateway payment event did."""
+
+    CREDITED = "CREDITED"   # invoice paid / subscription extended
+    REJECTED = "REJECTED"   # amount, currency or reference did not match
+    IGNORED = "IGNORED"     # nothing to apply it to (unknown invoice / tenant)
+    RECORDED = "RECORDED"   # non-credit event (e.g. failed charge) applied
+
+
+class PaymentEventRecord(Base):
+    """One row per gateway payment event we have processed.
+
+    The dedupe boundary for subscription payments across Paystack, Yoco
+    and Paynow: the row is inserted FIRST, in the same transaction that
+    credits the invoice, so a retried or concurrent duplicate delivery
+    hits UNIQUE(provider, event_key) and changes nothing.
+    """
+
+    __tablename__ = "payment_events"
+    __table_args__ = (
+        Index("uq_payment_events_provider_key", "provider", "event_key", unique=True),
+        Index("idx_payment_events_tenant", "tenant_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4,
+    )
+    provider: Mapped[str] = mapped_column(String(30), nullable=False)
+    # "<kind>:<provider reference>", e.g. "success:T123" / "failed:T123".
+    event_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    event_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=True,
+    )
+    platform_invoice_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("platform_invoices.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    payload_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    outcome: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=PaymentEventOutcome.IGNORED.value,
+    )
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    processed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"),
+    )

@@ -342,7 +342,7 @@ class TestApplyPaymentEvent:
         event = PaymentEvent(
             invoice_id=_platform_invoice.id, succeeded=True,
             provider_reference="pmt_abc", payment_method="yoco_card",
-            failure_reason=None, raw={},
+            failure_reason=None, raw={}, amount=Decimal("100.00"), currency="ZAR",
         )
         result = await apply_payment_event(db, event)
         await db.commit()
@@ -359,7 +359,7 @@ class TestApplyPaymentEvent:
         event = PaymentEvent(
             invoice_id=_platform_invoice.id, succeeded=True,
             provider_reference="pmt_abc", payment_method="yoco_card",
-            failure_reason=None, raw={},
+            failure_reason=None, raw={}, amount=Decimal("100.00"), currency="ZAR",
         )
         await apply_payment_event(db, event)
         await db.commit()
@@ -375,7 +375,7 @@ class TestApplyPaymentEvent:
         event = PaymentEvent(
             invoice_id=uuid.uuid4(),  # not in DB
             succeeded=True, provider_reference="r", payment_method="m",
-            failure_reason=None, raw={},
+            failure_reason=None, raw={}, amount=Decimal("100.00"), currency="ZAR",
         )
         assert await apply_payment_event(db, event) is None
 

@@ -200,9 +200,16 @@ class PaystackService:
 
     # ── Webhook verification ───────────────────────────────────
 
+    @property
+    def webhook_secret(self) -> str:
+        return settings.paystack_webhook_secret or self.secret_key or ""
+
     def verify_webhook_signature(self, payload: bytes, signature: str) -> bool:
-        """Verify Paystack webhook HMAC signature."""
-        secret = settings.paystack_webhook_secret or self.secret_key
+        """Verify Paystack webhook HMAC signature. Fails closed: with no
+        secret configured nothing verifies."""
+        secret = self.webhook_secret
+        if not secret or not signature:
+            return False
         expected = hmac.new(
             secret.encode("utf-8"),
             payload,

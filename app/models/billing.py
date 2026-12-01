@@ -20,7 +20,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.models.base import BaseModel, TenantScopedModel, TimestampMixin
+from app.models.base import Base, BaseModel, TenantScopedModel, TimestampMixin
 
 
 class FeeFrequency(str, Enum):
@@ -229,6 +229,23 @@ class BillingPayment(TenantScopedModel):
             "student_id",
             postgresql_where=text("deleted_at IS NULL"),
         ),
+        # A retried / double-clicked submit carries the same client key and
+        # gets the original payment back instead of a second one.
+        Index(
+            "uq_billing_payments_idempotency_key",
+            "tenant_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+        # A bank / receipt reference can only be booked once per school.
+        Index(
+            "uq_billing_payments_reference",
+            "tenant_id",
+            "reference_number",
+            unique=True,
+            postgresql_where=text("reference_number IS NOT NULL AND deleted_at IS NULL"),
+        ),
     )
 
     invoice_id: Mapped[uuid.UUID] = mapped_column(
@@ -250,6 +267,10 @@ class BillingPayment(TenantScopedModel):
     )
     payment_date: Mapped[date] = mapped_column(Date, nullable=False)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Client-generated UUID (hidden field on the payment form / API field).
+    idempotency_key: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
     recorded_by: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),
@@ -267,3 +288,25 @@ class BillingPayment(TenantScopedModel):
     )
     student = relationship("Student", lazy="selectin")
     recorded_by_user = relationship("User", lazy="selectin")
+
+
+class BillingInvoiceCounter(Base):
+    """Last invoice number issued per tenant per year (INV-YYYY-NNNN).
+
+    Bumped with an atomic upsert (``billing_service._allocate_invoice_numbers``)
+    whose row lock serialises concurrent invoice creation, so two requests
+    never get the same number.
+    """
+
+    __tablename__ = "billing_invoice_counters"
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenants.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    year: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )

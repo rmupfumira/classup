@@ -67,6 +67,10 @@ class PaymentEvent:
     payment_method: str | None
     failure_reason: str | None
     raw: dict  # full payload for debugging
+    # What the gateway says was paid (major units). apply_payment_event
+    # refuses to credit an invoice when these don't match it.
+    amount: Decimal | None = None
+    currency: str | None = None
 
 
 # ============================================================================
@@ -284,6 +288,13 @@ class YocoProvider(PaymentProvider):
             invoice_id = None
 
         succeeded = event_type == "payment.succeeded"
+        # Yoco amounts are in cents.
+        amount: Decimal | None = None
+        try:
+            if payload.get("amount") is not None:
+                amount = (Decimal(str(payload["amount"])) / 100).quantize(Decimal("0.01"))
+        except (ArithmeticError, ValueError):
+            amount = None
         return PaymentEvent(
             invoice_id=invoice_id,
             succeeded=succeeded,
@@ -291,6 +302,8 @@ class YocoProvider(PaymentProvider):
             payment_method="yoco_card",
             failure_reason=(payload.get("statusMessage") if not succeeded else None),
             raw=data,
+            amount=amount,
+            currency=(str(payload.get("currency") or "").upper() or None),
         )
 
     async def test_credentials(self) -> tuple[bool, str]:
@@ -597,6 +610,19 @@ class PayNowProvider(PaymentProvider):
             or "paynow"
         )
 
+        # Paynow sends the amount in major units and no currency (the
+        # integration's currency is fixed). It sends no timestamp either, so
+        # there is no replay window to check: a replayed "Paid" POST is
+        # stopped by the payment_events dedupe row and the invoice's PAID
+        # state instead.
+        amount: Decimal | None = None
+        try:
+            raw_amount = (fields.get("amount") or fields.get("Amount") or "").strip()
+            if raw_amount:
+                amount = Decimal(raw_amount).quantize(Decimal("0.01"))
+        except (ArithmeticError, ValueError):
+            amount = None
+
         return PaymentEvent(
             invoice_id=invoice_id,
             succeeded=succeeded,
@@ -604,6 +630,7 @@ class PayNowProvider(PaymentProvider):
             payment_method=f"paynow_{channel.lower().replace(' ', '_')}",
             failure_reason=None if succeeded else raw_status or "Unknown",
             raw=dict(fields),
+            amount=amount,
         )
 
     async def test_credentials(self) -> tuple[bool, str]:
@@ -816,45 +843,110 @@ async def test_config(
 # ============================================================================
 
 async def apply_payment_event(
-    db: AsyncSession, event: PaymentEvent
+    db: AsyncSession, event: PaymentEvent, provider_id: str = "gateway",
 ) -> PlatformInvoice | None:
     """Mark the invoice paid / failed based on the parsed event.
 
-    Idempotent: if the invoice is already PAID, this is a no-op (handles
-    duplicate webhook deliveries which every gateway does sometimes).
+    Idempotent and race-safe for successful payments:
+      1. a ``payment_events`` row keyed (provider, "success:<provider ref>")
+         is inserted first — a duplicate delivery (sequential or
+         concurrent) fails that insert and returns without changes;
+      2. the invoice row is locked FOR UPDATE, so an already-PAID invoice
+         is seen as PAID;
+      3. the event's amount (and currency, when the gateway sends one) must
+         match the invoice, otherwise nothing is credited.
     """
+    from app.models.subscription import PaymentEventOutcome, PlatformInvoiceStatus
+    from app.services.payment_event_service import claim_payment_event, mark
+
     if not event.invoice_id:
         logger.warning("Payment event without invoice_id metadata, ignored")
         return None
 
-    invoice = await db.get(PlatformInvoice, event.invoice_id)
-    if not invoice:
+    if not event.succeeded:
+        invoice = await db.get(PlatformInvoice, event.invoice_id)
+        if not invoice:
+            logger.warning(f"Payment event for unknown invoice {event.invoice_id}")
+            return None
+        if invoice.status != PlatformInvoiceStatus.PAID.value:
+            # Don't change status on failure — tenant can retry. Just log.
+            invoice.failure_reason = event.failure_reason or "Payment failed"
+        logger.info(f"Invoice {invoice.id} payment failed: {event.failure_reason}")
+        await db.flush()
+        return invoice
+
+    target = await db.get(PlatformInvoice, event.invoice_id)
+    if target is None:
         logger.warning(f"Payment event for unknown invoice {event.invoice_id}")
         return None
 
-    from app.models.subscription import PlatformInvoiceStatus
+    record = await claim_payment_event(
+        db,
+        provider=provider_id,
+        tenant_id=target.tenant_id,
+        # platform_invoice_id is set only after the invoice lock below: the
+        # FK would take a KEY SHARE lock on the invoice first, and two
+        # different payments for one invoice would then deadlock on FOR UPDATE.
+        event_key=f"success:{event.provider_reference or event.invoice_id}",
+        event_type="payment.succeeded",
+        amount=event.amount,
+        currency=event.currency,
+        payload=event.raw,
+    )
+    if record is None:  # duplicate delivery — already handled
+        return await db.get(PlatformInvoice, event.invoice_id, populate_existing=True)
 
-    if event.succeeded:
-        if invoice.status == PlatformInvoiceStatus.PAID.value:
-            logger.info(f"Invoice {invoice.id} already PAID — duplicate webhook")
-            return invoice
-        from datetime import datetime, timezone
-        invoice.status = PlatformInvoiceStatus.PAID.value
-        invoice.paid_at = datetime.now(timezone.utc)
-        invoice.payment_method = event.payment_method or "gateway"
-        # Reuse the existing paystack_* columns generically — they're typed
-        # as nullable strings, the name's historical
-        invoice.paystack_reference = event.provider_reference
-        logger.info(f"Invoice {invoice.id} marked PAID via {event.payment_method}")
+    invoice = (await db.execute(
+        select(PlatformInvoice)
+        .where(PlatformInvoice.id == event.invoice_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if not invoice:  # deleted between the two reads
+        mark(record, PaymentEventOutcome.IGNORED, "unknown invoice")
+        await db.flush()
+        return None
+    record.platform_invoice_id = invoice.id
 
-        # Activate the tenant's subscription. Without this the invoice
-        # is paid but the tenant stays TRIALING — they paid but got no
-        # active plan.
-        await _activate_subscription_from_invoice(db, invoice)
-    else:
-        # Don't change status on failure — tenant can retry. Just log.
-        invoice.failure_reason = event.failure_reason or "Payment failed"
-        logger.info(f"Invoice {invoice.id} payment failed: {event.failure_reason}")
+    if invoice.status == PlatformInvoiceStatus.PAID.value:
+        logger.info(f"Invoice {invoice.id} already PAID — duplicate payment event")
+        mark(record, PaymentEventOutcome.IGNORED, "invoice already paid")
+        await db.flush()
+        return invoice
+
+    expected = Decimal(invoice.amount).quantize(Decimal("0.01"))
+    problem = None
+    if event.amount is None:
+        problem = "event carries no amount"
+    elif event.amount != expected:
+        problem = f"paid {event.amount} but invoice is {expected}"
+    elif event.currency and event.currency.upper() != (invoice.currency or "").upper():
+        problem = f"paid in {event.currency} but invoice is in {invoice.currency}"
+    if problem:
+        logger.warning(
+            "%s payment %s NOT credited to invoice %s: %s",
+            provider_id, event.provider_reference, invoice.id, problem,
+        )
+        mark(record, PaymentEventOutcome.REJECTED, problem)
+        invoice.failure_reason = f"Payment not applied: {problem}"
+        await db.flush()
+        return invoice
+
+    from datetime import datetime, timezone
+    invoice.status = PlatformInvoiceStatus.PAID.value
+    invoice.paid_at = datetime.now(timezone.utc)
+    invoice.payment_method = event.payment_method or "gateway"
+    invoice.failure_reason = None
+    # Reuse the existing paystack_* columns generically — they're typed
+    # as nullable strings, the name's historical
+    invoice.paystack_reference = event.provider_reference
+    logger.info(f"Invoice {invoice.id} marked PAID via {event.payment_method}")
+
+    # Activate the tenant's subscription. Without this the invoice
+    # is paid but the tenant stays TRIALING — they paid but got no
+    # active plan.
+    await _activate_subscription_from_invoice(db, invoice)
+    mark(record, PaymentEventOutcome.CREDITED)
 
     await db.flush()
     return invoice
@@ -876,7 +968,10 @@ async def _activate_subscription_from_invoice(
     from app.models.subscription import TenantSubscription, SubscriptionStatus
 
     try:
-        sub = await db.get(TenantSubscription, invoice.subscription_id)
+        sub = await db.get(
+            TenantSubscription, invoice.subscription_id,
+            with_for_update=True, populate_existing=True,
+        )
         if sub is None:
             logger.warning(
                 "Paid invoice %s has no subscription %s to activate",
