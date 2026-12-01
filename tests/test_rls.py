@@ -149,10 +149,19 @@ async def schools(db: AsyncSession):
 # Schema
 # ---------------------------------------------------------------------------
 
+# Platform-wide tables that carry a tenant_id for reference only. They are read
+# by super admins and written by the worker outside any school (a crashed cron
+# tick has no tenant), so they deliberately have no RLS policy.
+PLATFORM_TABLES = {"job_dead_letters"}
+
+
 def _tenant_tables() -> set[str]:
     import app.models  # noqa: F401  (register every model)
 
-    return {name for name, t in Base.metadata.tables.items() if "tenant_id" in t.c}
+    return {
+        name for name, t in Base.metadata.tables.items()
+        if "tenant_id" in t.c and name not in PLATFORM_TABLES
+    }
 
 
 @pytest.mark.asyncio
