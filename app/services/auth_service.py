@@ -1,6 +1,8 @@
 """Authentication service for login, registration, and token management."""
 
+import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -31,30 +33,72 @@ class MultipleTenantsException(Exception):
     ``tenants`` is a list of ``(slug, name)`` tuples for every tenant
     where the (email, password) pair verified. The UI renders a chooser
     and the next login attempt includes ``tenant_slug``.
+
+    ``preauth_token`` is a 5-minute signed proof that the password already
+    verified for those accounts; the web chooser posts it back instead of
+    the password (F-24 — the plaintext password never goes into HTML).
     """
 
-    def __init__(self, tenants: list[tuple[str, str]]):
+    def __init__(self, tenants: list[tuple[str, str]], preauth_token: str | None = None):
         self.tenants = tenants
+        self.preauth_token = preauth_token
         super().__init__(
             f"This email is registered at {len(tenants)} schools. "
             "Pick which one you're signing in to."
         )
-from app.utils.security import (
+
+
+class MfaChallengeInvalid(UnauthorizedException):
+    """The MFA challenge itself is missing, expired, used or stale — the
+    user must redo the password step (as opposed to a wrong code)."""
+
+
+@dataclass
+class LoginResult:
+    """Outcome of the password step (or of the MFA step).
+
+    Exactly one of ``tokens`` / ``mfa_token`` is set. When ``mfa_token``
+    is set the caller must NOT treat the user as signed in: it sends the
+    challenge to the client (API JSON / web MFA page) and finishes with
+    :meth:`AuthService.complete_mfa`.
+    """
+
+    user: User
+    tokens: LoginResponse | None = None
+    mfa_token: str | None = None
+    remember: bool = False
+
+    @property
+    def mfa_required(self) -> bool:
+        return self.mfa_token is not None
+
+
+from app.services import login_throttle, token_version  # noqa: E402  (registers ORM hooks)
+from app.services.security_store import store as _security_store  # noqa: E402
+from app.utils.security import (  # noqa: E402
     create_access_token,
+    create_mfa_challenge_token,
+    create_preauth_token,
     create_refresh_token,
+    decode_mfa_challenge_token,
+    decode_preauth_token,
     decode_refresh_token,
     hash_password,
     verify_password,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class AuthService:
     """Service for handling authentication operations."""
 
-    async def login(
-        self, db: AsyncSession, request: LoginRequest
-    ) -> tuple[LoginResponse, User]:
-        """Authenticate a user and return tokens.
+    # ------------------------------------------------------------------
+    # Login — the ONE code path used by the web form and the JSON API.
+    # ------------------------------------------------------------------
+
+    async def login(self, db: AsyncSession, request: LoginRequest) -> LoginResult:
+        """Password step of sign-in (web form and ``/api/v1/auth/login``).
 
         Owner directive 2026-10-06: the same email can be registered at
         multiple schools (a parent at two campuses, an admin running
@@ -64,28 +108,21 @@ class AuthService:
           tenant. Standard single-row flow.
         - Otherwise, find every User with this email and verify the
           password against each. 0 verified → UnauthorizedException.
-          1 verified → log that one in. 2+ verified → raise
+          1 verified → that one. 2+ verified → raise
           :class:`MultipleTenantsException` so the UI can render a
-          school chooser and the caller re-submits with ``tenant_slug``.
+          school chooser.
 
-        Super admin rows (``tenant_id = NULL``) are included — a super
-        admin's email is unique by convention, so they never hit the
-        chooser.
-
-        Args:
-            db: Database session
-            request: Login request with email, password, and optional
-                tenant_slug.
-
-        Returns:
-            Tuple of (LoginResponse, User)
+        Then: per-account lockout (F-10), active check, and 2FA (F-04) —
+        a user with ``totp_enabled`` gets an MFA challenge, never tokens.
 
         Raises:
-            UnauthorizedException: If credentials are invalid
-            MultipleTenantsException: If the email + password matched
-                multiple tenants and the caller must pick one.
+            UnauthorizedException: invalid credentials / inactive account
+            AccountLockedException: too many failures for this account
+            MultipleTenantsException: caller must pick a school
         """
         slug = (request.tenant_slug or "").strip() or None
+        keys = login_throttle.login_keys(request.email, slug)
+        await login_throttle.check(keys)
 
         # Find candidate users. With a tenant_slug, scope to that
         # tenant's row. Without, we might get several rows (same email
@@ -107,15 +144,13 @@ class AuthService:
         result = await db.execute(stmt)
         candidates = list(result.scalars().all())
 
-        if not candidates:
-            raise UnauthorizedException("Invalid email or password")
-
         matches = [
             u for u in candidates
             if verify_password(request.password, u.password_hash)
         ]
 
         if not matches:
+            await login_throttle.record_failure(keys)
             raise UnauthorizedException("Invalid email or password")
 
         if len(matches) > 1:
@@ -124,51 +159,171 @@ class AuthService:
             # (no tenant) can't collide with tenant-scoped rows under
             # the UNIQUE(email, tenant_id) constraint, so this list is
             # purely tenant-scoped users.
-            tenant_ids = [u.tenant_id for u in matches if u.tenant_id]
-            tenant_rows = []
-            if tenant_ids:
-                tres = await db.execute(
-                    select(Tenant).where(Tenant.id.in_(tenant_ids))
-                )
-                tenant_rows = list(tres.scalars().all())
-            by_id = {t.id: t for t in tenant_rows}
-            choices = sorted(
-                (
-                    (by_id[u.tenant_id].slug, by_id[u.tenant_id].name)
-                    for u in matches
-                    if u.tenant_id and u.tenant_id in by_id
-                ),
-                key=lambda x: x[1].lower(),
+            await login_throttle.record_success(keys)
+            raise await self._choose_tenant(db, request.email, matches, request.remember_me)
+
+        await login_throttle.record_success(keys)
+        return await self._after_password(db, matches[0], request.remember_me)
+
+    async def login_with_preauth(
+        self, db: AsyncSession, preauth_token: str, tenant_slug: str,
+    ) -> LoginResult:
+        """Finish a multi-school login from the chooser.
+
+        ``preauth_token`` proves the password already verified for the
+        listed accounts; the chosen school must be one of them. Single use.
+        """
+        payload = decode_preauth_token(preauth_token or "")
+        if not payload:
+            raise UnauthorizedException("Your sign-in expired. Please enter your password again.")
+        slug = (tenant_slug or "").strip().lower()
+        uids = []
+        for raw in payload.get("uids") or []:
+            try:
+                uids.append(uuid.UUID(raw))
+            except (TypeError, ValueError):
+                continue
+        if not slug or not uids:
+            raise UnauthorizedException("Your sign-in expired. Please enter your password again.")
+        res = await db.execute(
+            select(User)
+            .join(Tenant, User.tenant_id == Tenant.id)
+            .where(
+                User.id.in_(uids),
+                User.deleted_at.is_(None),
+                Tenant.slug == slug,
+                Tenant.deleted_at.is_(None),
             )
-            raise MultipleTenantsException(choices)
+        )
+        user = res.scalars().first()
+        if user is None:
+            raise UnauthorizedException("Pick one of the schools listed.")
+        if not await _security_store.set(f"preauth:{payload['jti']}", "1", ttl=600, nx=True):
+            raise UnauthorizedException("Your sign-in expired. Please enter your password again.")
+        return await self._after_password(db, user, bool(payload.get("rm")))
 
-        user = matches[0]
+    async def _choose_tenant(
+        self, db: AsyncSession, email: str, matches: list[User], remember: bool,
+    ) -> MultipleTenantsException:
+        tenant_ids = [u.tenant_id for u in matches if u.tenant_id]
+        tenant_rows = []
+        if tenant_ids:
+            tres = await db.execute(
+                select(Tenant).where(Tenant.id.in_(tenant_ids))
+            )
+            tenant_rows = list(tres.scalars().all())
+        by_id = {t.id: t for t in tenant_rows}
+        choices = sorted(
+            (
+                (by_id[u.tenant_id].slug, by_id[u.tenant_id].name)
+                for u in matches
+                if u.tenant_id and u.tenant_id in by_id
+            ),
+            key=lambda x: x[1].lower(),
+        )
+        preauth = create_preauth_token(email, [u.id for u in matches], remember=remember)
+        return MultipleTenantsException(choices, preauth_token=preauth)
 
-        # Check if account is active
+    async def _after_password(
+        self, db: AsyncSession, user: User, remember: bool,
+    ) -> LoginResult:
+        """Password verified for ``user`` — enforce active + MFA, or issue tokens."""
         if not user.is_active:
             raise UnauthorizedException("Your account is inactive")
 
-        # Update last login time
+        if getattr(user, "totp_enabled", False):
+            challenge = create_mfa_challenge_token(
+                user.id, user.tenant_id,
+                token_version=user.token_version or 0, remember=remember,
+            )
+            return LoginResult(user=user, mfa_token=challenge, remember=remember)
+
+        tokens = await self.issue_tokens(db, user, remember=remember)
+        return LoginResult(user=user, tokens=tokens, remember=remember)
+
+    async def complete_mfa(
+        self, db: AsyncSession, mfa_token: str, code: str,
+    ) -> LoginResult:
+        """Second step of a 2FA login (web ``/login/mfa`` and API
+        ``/auth/login/mfa``). Accepts a 6-digit TOTP or a one-use backup
+        code. Wrong codes count towards a per-user lockout."""
+        from app.services import totp_service
+
+        payload = decode_mfa_challenge_token(mfa_token or "")
+        if not payload or not payload.get("sub"):
+            raise MfaChallengeInvalid("MFA challenge expired. Please log in again.")
+        try:
+            user_id = uuid.UUID(payload["sub"])
+        except (TypeError, ValueError):
+            raise MfaChallengeInvalid("Invalid MFA challenge.")
+
+        user = await db.get(User, user_id)
+        if (
+            user is None
+            or not user.is_active
+            or user.deleted_at is not None
+            or not user.totp_enabled
+            or ("tv" in payload and int(payload["tv"]) != int(user.token_version or 0))
+        ):
+            raise MfaChallengeInvalid("Invalid MFA challenge.")
+
+        keys = login_throttle.mfa_keys(user.id)
+        await login_throttle.check(keys)
+
+        code = (code or "").strip()
+        ok = False
+        # TOTP path first — the common case.
+        if len(code) == 6 and code.isdigit():
+            ok = totp_service.verify_token(user.totp_secret or "", code)
+        # Backup code fallback. Case-insensitive, consumed on success.
+        if not ok:
+            idx = totp_service.verify_backup_code(user, code)
+            if idx is not None:
+                remaining = list(user.totp_backup_codes or [])
+                remaining.pop(idx)
+                user.totp_backup_codes = remaining
+                ok = True
+
+        if not ok:
+            await login_throttle.record_failure(keys)
+            raise UnauthorizedException("Invalid or expired code.")
+
+        # Single use: a challenge (and the code typed with it) can't be replayed.
+        if not await _security_store.set(f"mfa_used:{payload['jti']}", "1", ttl=600, nx=True):
+            raise MfaChallengeInvalid("MFA challenge expired. Please log in again.")
+
+        await login_throttle.record_success(keys)
+        remember = bool(payload.get("rm"))
+        tokens = await self.issue_tokens(db, user, remember=remember)
+        return LoginResult(user=user, tokens=tokens, remember=remember)
+
+    async def issue_tokens(
+        self, db: AsyncSession, user: User, remember: bool = False,
+    ) -> LoginResponse:
+        """Mint an access + refresh pair for a fully authenticated user."""
         user.last_login_at = datetime.utcnow()
         await db.commit()
+        return self._token_pair(user, remember)
 
-        # Generate tokens
+    @staticmethod
+    def _token_pair(user: User, remember: bool) -> LoginResponse:
+        tv = int(user.token_version or 0)
         access_token = create_access_token(
             user_id=user.id,
             tenant_id=user.tenant_id,
             role=user.role,
             name=user.full_name,
+            token_version=tv,
         )
-        refresh_token = create_refresh_token(user_id=user.id)
-
-        response = LoginResponse(
+        refresh_token = create_refresh_token(
+            user_id=user.id, token_version=tv, remember=remember,
+        )
+        return LoginResponse(
             access_token=access_token,
             refresh_token=refresh_token,
             token_type="bearer",
             expires_in=settings.jwt_access_token_expire_minutes * 60,
         )
-
-        return response, user
 
     async def register_parent(
         self, db: AsyncSession, request: RegisterRequest
@@ -497,51 +652,90 @@ class AuthService:
     async def refresh_token(
         self, db: AsyncSession, refresh_token: str
     ) -> LoginResponse:
-        """Refresh an access token using a refresh token.
+        """Rotate a refresh token: returns a new access + refresh pair.
 
-        Args:
-            db: Database session
-            refresh_token: The refresh token
+        Each refresh token works once. Presenting it again:
 
-        Returns:
-            LoginResponse with new tokens
+        * within ``jwt_refresh_reuse_grace_seconds`` (parallel requests
+          from one browser all refreshing at once) returns the same new
+          pair the first request got;
+        * after that, it is treated as theft — the user's token_version is
+          bumped, which revokes every session ("family") they have.
 
         Raises:
-            UnauthorizedException: If refresh token is invalid
+            UnauthorizedException: invalid / expired / revoked / reused token
         """
-        # Decode and validate refresh token
-        payload = decode_refresh_token(refresh_token)
-        if not payload:
+        import asyncio
+        import json
+        import time
+
+        payload = decode_refresh_token(refresh_token or "")
+        if not payload or not payload.get("jti"):
             raise UnauthorizedException("Invalid or expired refresh token")
 
-        user_id = uuid.UUID(payload["sub"])
+        try:
+            user_id = uuid.UUID(payload["sub"])
+        except (TypeError, ValueError):
+            raise UnauthorizedException("Invalid or expired refresh token")
 
-        # Get user from database
         stmt = select(User).where(User.id == user_id, User.deleted_at.is_(None))
         result = await db.execute(stmt)
         user = result.scalar_one_or_none()
 
         if not user:
             raise UnauthorizedException("User not found")
-
         if not user.is_active:
             raise UnauthorizedException("Your account is inactive")
+        if "tv" in payload and int(payload["tv"]) != int(user.token_version or 0):
+            raise UnauthorizedException("Your session has ended. Please sign in again.")
 
-        # Generate new tokens
-        new_access_token = create_access_token(
-            user_id=user.id,
-            tenant_id=user.tenant_id,
-            role=user.role,
-            name=user.full_name,
+        jti = payload["jti"]
+        remaining = max(1, int(payload["exp"]) - int(time.time()))
+        grace = settings.jwt_refresh_reuse_grace_seconds
+        claimed = await _security_store.set(
+            f"rt_used:{jti}", str(time.time()), ttl=remaining, nx=True,
         )
-        new_refresh_token = create_refresh_token(user_id=user.id)
+        if not claimed:
+            used_at_raw = await _security_store.get(f"rt_used:{jti}")
+            try:
+                used_at = float(used_at_raw) if used_at_raw else 0.0
+            except ValueError:
+                used_at = 0.0
+            if time.time() - used_at <= grace:
+                # A sibling request rotated this token moments ago — hand
+                # back the pair it minted (it may still be writing it).
+                for _ in range(20):
+                    cached = await _security_store.get(f"rt_grace:{jti}")
+                    if cached:
+                        return LoginResponse(**json.loads(cached))
+                    await asyncio.sleep(0.05)
+            logger.warning(
+                "Refresh token reuse detected for user %s — revoking all sessions", user.id,
+            )
+            await token_version.bump(db, user)
+            raise UnauthorizedException(
+                "This sign-in was ended for your security. Please sign in again."
+            )
 
-        return LoginResponse(
-            access_token=new_access_token,
-            refresh_token=new_refresh_token,
-            token_type="bearer",
-            expires_in=settings.jwt_access_token_expire_minutes * 60,
-        )
+        tokens = self._token_pair(user, remember=bool(payload.get("rm", True)))
+        await _security_store.set(f"rt_grace:{jti}", tokens.model_dump_json(), ttl=grace)
+        return tokens
+
+    async def revoke_refresh_token(self, refresh_token: str | None) -> None:
+        """Logout: burn this refresh token so it can't mint new access
+        tokens (a later replay counts as reuse)."""
+        import time
+
+        payload = decode_refresh_token(refresh_token or "") if refresh_token else None
+        if not payload or not payload.get("jti"):
+            return
+        remaining = max(1, int(payload["exp"]) - int(time.time()))
+        # Timestamp 0 → outside the grace window, so a replay revokes.
+        await _security_store.set(f"rt_used:{payload['jti']}", "0", ttl=remaining, nx=True)
+
+    async def sign_out_everywhere(self, db: AsyncSession, user: User) -> int:
+        """Revoke every access and refresh token the user holds."""
+        return await token_version.bump(db, user)
 
     async def get_current_user(self, db: AsyncSession, user_id: uuid.UUID) -> User:
         """Get the current user by ID.

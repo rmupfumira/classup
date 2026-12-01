@@ -14,7 +14,6 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 from app.config import settings
@@ -24,7 +23,7 @@ from app.exceptions import (
     ValidationException,
     create_exception_handlers,
 )
-from app.rate_limit import limiter
+from app.rate_limit import limiter, rate_limit_exceeded_handler
 from app.templates_config import templates
 
 # Configure logging from config: APP_LOG_LEVEL, or DEBUG when APP_DEBUG is on.
@@ -187,7 +186,7 @@ def create_app() -> FastAPI:
 
     # Rate limiting
     app.state.limiter = limiter
-    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
     # Security headers middleware
     class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -211,9 +210,11 @@ def create_app() -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware)
 
     # Trust proxy headers (Railway terminates SSL at the proxy)
-    # This ensures url_for() generates https:// URLs in production
+    # This ensures url_for() generates https:// URLs in production.
+    # FORWARDED_ALLOW_IPS limits whose X-Forwarded-* we believe; rate-limit
+    # keys never use the client-supplied leftmost hop (app/rate_limit.py).
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["*"])
+    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=settings.forwarded_allow_ips_list)
 
     # Add CORS middleware
     cors_origins = ["*"] if settings.is_development else [

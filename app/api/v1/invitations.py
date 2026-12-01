@@ -3,7 +3,7 @@
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,7 @@ from app.schemas.invitation import (
 from app.services.email_service import get_email_service
 from app.services.invitation_service import get_invitation_service
 from app.utils.permissions import require_role
+from app.rate_limit import INVITATION_VERIFY_LIMIT, limiter
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -251,7 +252,9 @@ async def create_invitation(
 
 
 @router.post("/verify", response_model=APIResponse)
+@limiter.limit(INVITATION_VERIFY_LIMIT)
 async def verify_invitation(
+    request: Request,
     data: InvitationVerify,
     db: AsyncSession = Depends(get_db),
 ):

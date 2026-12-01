@@ -69,7 +69,8 @@ async def upload_csv(
         content = await file.read()
         csv_content = content.decode("utf-8-sig")  # Handle BOM
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read file: {e}")
+        logger.warning("Import upload could not be read: %s", type(e).__name__)
+        raise HTTPException(status_code=400, detail="Failed to read file. Make sure it is a UTF-8 CSV.")
 
     # Create job and get preview
     job, headers, sample_rows, total_rows = await service.create_job(
@@ -164,7 +165,8 @@ async def upload_enrollment(
     try:
         file_bytes = await file.read()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read file: {e}")
+        logger.warning("Enrollment upload could not be read: %s", type(e).__name__)
+        raise HTTPException(status_code=400, detail="Failed to read the uploaded file.")
 
     if len(file_bytes) == 0:
         raise HTTPException(status_code=400, detail="The uploaded file is empty.")
@@ -200,8 +202,8 @@ async def upload_enrollment(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.error(f"Enrollment upload failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to process enrollment: {e}")
+        logger.exception("Enrollment upload failed")
+        raise HTTPException(status_code=500, detail="Failed to process the enrollment file. Please try again.")
 
 
 @router.post("/{job_id}/start", response_model=APIResponse)

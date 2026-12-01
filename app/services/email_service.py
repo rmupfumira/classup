@@ -574,17 +574,24 @@ class EmailService:
         user_name: str,
         reset_url: str,
         expires_in_hours: int = 24,
+        school_name: str | None = None,
     ) -> str | None:
-        """Send a password reset email."""
+        """Send a password reset email. ``school_name`` tells the reader
+        which account the link is for when one email is registered at
+        several schools."""
         return await self.send(
             to=to,
-            subject="Reset your ClassUp password",
+            subject=(
+                f"Reset your ClassUp password ({school_name})"
+                if school_name else "Reset your ClassUp password"
+            ),
             template_name="password_reset.html",
             context={
                 "user_name": user_name,
                 "reset_url": reset_url,
                 "expires_in_hours": expires_in_hours,
                 "app_name": settings.app_name,
+                "school_name": school_name,
             },
         )
 

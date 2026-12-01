@@ -46,12 +46,32 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
+def _encode(payload: dict[str, Any]) -> str:
+    payload.setdefault("iss", settings.jwt_issuer)
+    payload.setdefault("aud", settings.jwt_audience)
+    return jwt.encode(
+        payload,
+        settings.effective_jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+
+
+def password_hash_fingerprint(password_hash: str | None) -> str:
+    """Short digest of the current bcrypt hash. Bound into reset tokens so
+    a reset link dies the moment the password changes (single use)."""
+    digest = hashlib.sha256(
+        (settings.effective_jwt_secret + ":" + (password_hash or "")).encode("utf-8")
+    ).hexdigest()
+    return digest[:24]
+
+
 def create_access_token(
     user_id: uuid.UUID,
     tenant_id: uuid.UUID | None = None,
     role: str = "",
     name: str = "",
     expires_delta: timedelta | None = None,
+    token_version: int | None = None,
 ) -> str:
     """Create a JWT access token.
 
@@ -61,6 +81,8 @@ def create_access_token(
         role: User's role
         name: User's display name
         expires_delta: Custom expiration time
+        token_version: ``users.token_version`` at issue time (``tv``).
+            AuthMiddleware rejects the token once the user's version moves on.
 
     Returns:
         Encoded JWT token string
@@ -81,29 +103,31 @@ def create_access_token(
         "jti": str(uuid.uuid4()),  # Unique token ID
         "type": "access",
     }
+    if token_version is not None:
+        payload["tv"] = int(token_version)
 
-    return jwt.encode(
-        payload,
-        settings.effective_jwt_secret,
-        algorithm=settings.jwt_algorithm,
-    )
+    return _encode(payload)
 
 
 def create_refresh_token(
     user_id: uuid.UUID,
     expires_delta: timedelta | None = None,
+    token_version: int | None = None,
+    remember: bool = True,
 ) -> str:
     """Create a JWT refresh token.
 
-    Args:
-        user_id: User's UUID
-        expires_delta: Custom expiration time
-
-    Returns:
-        Encoded JWT refresh token string
+    Refresh tokens are rotated on every use (``auth_service.refresh_token``);
+    presenting a used one again after the grace window revokes all of the
+    user's sessions. ``rm`` remembers whether the session was a "remember
+    me" login so the rotated token keeps the same lifetime.
     """
     if expires_delta is None:
-        expires_delta = timedelta(days=settings.jwt_refresh_token_expire_days)
+        expires_delta = (
+            timedelta(days=settings.jwt_refresh_token_expire_days)
+            if remember
+            else timedelta(hours=settings.jwt_session_refresh_hours)
+        )
 
     now = datetime.utcnow()
     expire = now + expires_delta
@@ -114,45 +138,52 @@ def create_refresh_token(
         "iat": now,
         "jti": str(uuid.uuid4()),
         "type": "refresh",
+        "rm": bool(remember),
     }
+    if token_version is not None:
+        payload["tv"] = int(token_version)
 
-    return jwt.encode(
-        payload,
-        settings.effective_jwt_secret,
-        algorithm=settings.jwt_algorithm,
-    )
+    return _encode(payload)
 
 
 def decode_token(token: str) -> dict[str, Any] | None:
     """Decode and validate a JWT token.
 
-    Args:
-        token: JWT token string to decode
+    ``iss`` / ``aud`` are checked when present. Tokens issued before the
+    claims existed carry neither and are accepted until they expire.
 
     Returns:
         Token payload dictionary if valid, None if invalid/expired
     """
+    if not token:
+        return None
     try:
         payload = jwt.decode(
             token,
             settings.effective_jwt_secret,
             algorithms=[settings.jwt_algorithm],
+            options={"verify_aud": False, "verify_iss": False},
         )
-        return payload
     except jwt.ExpiredSignatureError:
         return None
     except jwt.InvalidTokenError:
         return None
+    if "iss" in payload and payload["iss"] != settings.jwt_issuer:
+        return None
+    if "aud" in payload:
+        aud = payload["aud"]
+        auds = aud if isinstance(aud, list) else [aud]
+        if settings.jwt_audience not in auds:
+            return None
+    return payload
 
 
 def decode_access_token(token: str) -> dict[str, Any] | None:
     """Decode an access token and verify it's an access token type.
 
-    Args:
-        token: JWT token string to decode
-
-    Returns:
-        Token payload dictionary if valid access token, None otherwise
+    Signature, expiry, iss/aud and type only — the ``tv`` (revocation)
+    check needs the user's current version and lives in
+    ``app.services.token_version``.
     """
     payload = decode_token(token)
     if payload and payload.get("type") == "access":
@@ -161,12 +192,16 @@ def decode_access_token(token: str) -> dict[str, Any] | None:
 
 
 def create_mfa_challenge_token(
-    user_id: uuid.UUID, tenant_id: uuid.UUID | None = None,
+    user_id: uuid.UUID,
+    tenant_id: uuid.UUID | None = None,
+    token_version: int | None = None,
+    remember: bool = False,
 ) -> str:
     """Short-lived JWT the client submits with the MFA code to finish
     login. 5-minute lifespan — enough for an authenticator open +
     type, short enough that a leaked challenge is useless by the time
-    anyone could try to replay it."""
+    anyone could try to replay it. Single use: ``auth_service`` burns
+    the ``jti`` once the code is accepted."""
     now = datetime.utcnow()
     payload = {
         "sub": str(user_id),
@@ -175,12 +210,11 @@ def create_mfa_challenge_token(
         "iat": now,
         "jti": str(uuid.uuid4()),
         "type": "mfa_challenge",
+        "rm": bool(remember),
     }
-    return jwt.encode(
-        payload,
-        settings.effective_jwt_secret,
-        algorithm=settings.jwt_algorithm,
-    )
+    if token_version is not None:
+        payload["tv"] = int(token_version)
+    return _encode(payload)
 
 
 def decode_mfa_challenge_token(token: str) -> dict[str, Any] | None:
@@ -191,15 +225,36 @@ def decode_mfa_challenge_token(token: str) -> dict[str, Any] | None:
     return None
 
 
-def decode_refresh_token(token: str) -> dict[str, Any] | None:
-    """Decode a refresh token and verify it's a refresh token type.
+def create_preauth_token(
+    email: str, user_ids: list[uuid.UUID], remember: bool = False,
+) -> str:
+    """Proof that a password was already verified for these accounts.
 
-    Args:
-        token: JWT token string to decode
-
-    Returns:
-        Token payload dictionary if valid refresh token, None otherwise
+    Issued when one email + password matched users at several schools; the
+    school chooser posts it back instead of the password (F-24). Five
+    minutes, single use.
     """
+    now = datetime.utcnow()
+    return _encode({
+        "sub": email,
+        "uids": [str(u) for u in user_ids],
+        "exp": now + timedelta(minutes=5),
+        "iat": now,
+        "jti": str(uuid.uuid4()),
+        "type": "preauth",
+        "rm": bool(remember),
+    })
+
+
+def decode_preauth_token(token: str) -> dict[str, Any] | None:
+    payload = decode_token(token)
+    if payload and payload.get("type") == "preauth":
+        return payload
+    return None
+
+
+def decode_refresh_token(token: str) -> dict[str, Any] | None:
+    """Decode a refresh token and verify it's a refresh token type."""
     payload = decode_token(token)
     if payload and payload.get("type") == "refresh":
         return payload
@@ -227,12 +282,17 @@ def get_user_id_from_token(token: str) -> uuid.UUID | None:
 def create_password_reset_token(
     user_id: uuid.UUID,
     expires_delta: timedelta | None = None,
+    password_hash: str | None = None,
 ) -> str:
     """Create a JWT token for password reset.
+
+    ``ph`` binds the token to the user's current password hash, so the
+    link stops working once it (or any other password change) is used.
 
     Args:
         user_id: User's UUID
         expires_delta: Custom expiration time (default 24 hours)
+        password_hash: The user's current ``password_hash``
 
     Returns:
         Encoded JWT token string
@@ -249,28 +309,31 @@ def create_password_reset_token(
         "iat": now,
         "jti": str(uuid.uuid4()),
         "type": "password_reset",
+        "ph": password_hash_fingerprint(password_hash),
     }
 
-    return jwt.encode(
-        payload,
-        settings.effective_jwt_secret,
-        algorithm=settings.jwt_algorithm,
-    )
+    return _encode(payload)
 
 
 def decode_password_reset_token(token: str) -> dict[str, Any] | None:
     """Decode a password reset token and verify its type.
 
-    Args:
-        token: JWT token string to decode
-
-    Returns:
-        Token payload dictionary if valid password reset token, None otherwise
+    Callers must also check ``reset_token_matches(payload, user)``.
     """
     payload = decode_token(token)
     if payload and payload.get("type") == "password_reset":
         return payload
     return None
+
+
+def reset_token_matches(payload: dict[str, Any], password_hash: str | None) -> bool:
+    """True when the reset token was issued for the user's current
+    password. Tokens without ``ph`` (pre-rollout) are refused: a reset
+    link must be single use."""
+    ph = payload.get("ph")
+    if not ph:
+        return False
+    return hmac.compare_digest(str(ph), password_hash_fingerprint(password_hash))
 
 
 def get_tenant_id_from_token(token: str) -> uuid.UUID | None:

@@ -1,6 +1,9 @@
 """Authentication API endpoints."""
 
+import logging
+
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -28,25 +31,40 @@ from app.schemas.auth import (
     VerifyInvitationResponse,
 )
 from app.schemas.common import APIResponse
-from app.services.auth_service import get_auth_service
+from app.services.auth_service import MultipleTenantsException, get_auth_service
 from app.services.email_service import get_email_service
 from app.services.user_service import get_user_service
+from app.utils.auth_cookies import (
+    REFRESH_COOKIE,
+    clear_auth_cookies,
+    set_auth_cookies,
+)
 from app.utils.security import (
-    create_mfa_challenge_token,
     create_password_reset_token,
-    decode_mfa_challenge_token,
     decode_password_reset_token,
     hash_password,
+    reset_token_matches,
     verify_password,
 )
-from app.rate_limit import limiter
+from app.rate_limit import (
+    FORGOT_PASSWORD_LIMIT,
+    INVITATION_VERIFY_LIMIT,
+    LOGIN_LIMIT,
+    MFA_LIMIT,
+    REFRESH_LIMIT,
+    RESET_PASSWORD_LIMIT,
+    TWO_FA_DISABLE_LIMIT,
+    limiter,
+)
 from app.utils.tenant_context import get_current_user_id_or_none
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 
 @router.post("/login", response_model=APIResponse[LoginResponse])
-@limiter.limit("10/minute")
+@limiter.limit(LOGIN_LIMIT)
 async def login(
     request: Request,
     response: Response,
@@ -55,24 +73,25 @@ async def login(
 ):
     """Authenticate user and return tokens.
 
-    Sets an HttpOnly cookie for web clients in addition to returning
-    tokens in the response body for API clients.
+    Sets HttpOnly ``access_token`` + ``refresh_token`` cookies for web
+    clients in addition to returning tokens in the response body for API
+    clients. Same code path as the web form (``auth_service.login``).
 
     Multi-tenant resolution (owner directive 2026-10-06): if the email
     is registered at multiple schools and no ``tenant_slug`` was
     provided, returns a 300-level status payload listing the tenants
     the API client should offer the user. The client re-POSTs with
     ``tenant_slug`` set.
-    """
-    from app.services.auth_service import MultipleTenantsException
 
+    2FA: a user with TOTP enabled gets ``{"status": "mfa_required",
+    "mfa_token": ...}`` and no tokens; finish at ``/auth/login/mfa``.
+    """
     auth_service = get_auth_service()
     try:
-        login_response, user = await auth_service.login(db, body)
+        result = await auth_service.login(db, body)
     except MultipleTenantsException as e:
         # Return 300 Multiple Choices with the tenant list. API callers
         # should present a chooser and re-POST with tenant_slug.
-        from fastapi.responses import JSONResponse
         return JSONResponse(
             status_code=300,
             content={
@@ -85,40 +104,26 @@ async def login(
     # 2FA challenge — if the user has it enabled, don't issue the
     # access cookie yet. Return a short-lived challenge token the
     # client submits to /auth/login/mfa with the 6-digit code.
-    if getattr(user, "totp_enabled", False):
-        challenge = create_mfa_challenge_token(user.id, user.tenant_id)
-        from fastapi.responses import JSONResponse
+    if result.mfa_required:
         return JSONResponse(
             status_code=200,
             content={
                 "status": "mfa_required",
                 "message": "Enter the 6-digit code from your authenticator.",
-                "mfa_token": challenge,
+                "mfa_token": result.mfa_token,
             },
         )
 
-    # Set HttpOnly cookie for web clients
-    cookie_max_age = settings.jwt_access_token_expire_minutes * 60
-    if body.remember_me:
-        cookie_max_age = settings.jwt_refresh_token_expire_days * 24 * 60 * 60
-
-    response.set_cookie(
-        key="access_token",
-        value=login_response.access_token,
-        httponly=True,
-        secure=settings.is_production,
-        samesite="lax",
-        max_age=cookie_max_age,
-    )
+    set_auth_cookies(response, result.tokens, remember=body.remember_me)
 
     return APIResponse(
-        data=login_response,
-        message=f"Welcome back, {user.first_name}!",
+        data=result.tokens,
+        message=f"Welcome back, {result.user.first_name}!",
     )
 
 
 @router.post("/login/mfa", response_model=APIResponse[LoginResponse])
-@limiter.limit("10/minute")
+@limiter.limit(MFA_LIMIT)
 async def login_mfa(
     request: Request,
     response: Response,
@@ -128,74 +133,15 @@ async def login_mfa(
     """Complete login after /auth/login returned mfa_required.
 
     Accepts either a 6-digit TOTP token or a backup code. Backup codes
-    are one-use — consumed on success. Three strikes (handled by the
-    rate limiter) and the client has to redo the password step.
+    are one-use — consumed on success. Limited per IP and per account
+    (10 wrong codes in 15 minutes lock the account for 15 minutes).
     """
-    from app.models.user import User
-    from app.services import totp_service
-    from app.utils.security import create_access_token, create_refresh_token
-
-    payload = decode_mfa_challenge_token(body.mfa_token)
-    if not payload:
-        raise UnauthorizedException("MFA challenge expired. Please log in again.")
-    user_id = payload.get("sub")
-    if not user_id:
-        raise UnauthorizedException("Invalid MFA challenge.")
-
-    user = await db.get(User, user_id)
-    if user is None or not user.is_active or not user.totp_enabled:
-        raise UnauthorizedException("Invalid MFA challenge.")
-
-    code = body.code.strip()
-    ok = False
-
-    # TOTP path first — the common case.
-    if len(code) == 6 and code.isdigit():
-        ok = totp_service.verify_token(user.totp_secret or "", code)
-
-    # Backup code fallback. Case-insensitive, consumed on success.
-    if not ok:
-        idx = totp_service.verify_backup_code(user, code)
-        if idx is not None:
-            remaining = list(user.totp_backup_codes or [])
-            remaining.pop(idx)
-            user.totp_backup_codes = remaining
-            ok = True
-
-    if not ok:
-        raise UnauthorizedException("Invalid or expired code.")
-
-    # Issue the real access tokens now.
-    access_token = create_access_token(
-        user_id=user.id,
-        tenant_id=user.tenant_id,
-        role=user.role,
-        name=f"{user.first_name} {user.last_name}".strip(),
-    )
-    refresh_token = create_refresh_token(user.id)
-
-    # Update last-login so the audit log is correct.
-    from datetime import datetime, timezone as _tz
-    user.last_login_at = datetime.now(_tz.utc)
-    await db.commit()
-
-    cookie_max_age = settings.jwt_access_token_expire_minutes * 60
-    response.set_cookie(
-        key="access_token",
-        value=access_token,
-        httponly=True,
-        secure=settings.is_production,
-        samesite="lax",
-        max_age=cookie_max_age,
-    )
+    result = await get_auth_service().complete_mfa(db, body.mfa_token, body.code)
+    set_auth_cookies(response, result.tokens, remember=result.remember)
 
     return APIResponse(
-        data=LoginResponse(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            expires_in=settings.jwt_access_token_expire_minutes * 60,
-        ),
-        message=f"Welcome back, {user.first_name}!",
+        data=result.tokens,
+        message=f"Welcome back, {result.user.first_name}!",
     )
 
 
@@ -217,47 +163,69 @@ async def register(
 
 
 @router.post("/refresh", response_model=APIResponse[LoginResponse])
+@limiter.limit(REFRESH_LIMIT)
 async def refresh_token(
-    request: RefreshTokenRequest,
+    request: Request,
     response: Response,
+    body: RefreshTokenRequest | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Refresh access token using refresh token."""
-    auth_service = get_auth_service()
-    login_response = await auth_service.refresh_token(db, request.refresh_token)
+    """Rotate a refresh token (body, or the HttpOnly cookie for web).
 
-    # Update cookie
-    response.set_cookie(
-        key="access_token",
-        value=login_response.access_token,
-        httponly=True,
-        secure=settings.is_production,
-        samesite="lax",
-        max_age=settings.jwt_access_token_expire_minutes * 60,
-    )
+    Each refresh token works once; the response carries a new one.
+    Re-using an old one revokes every session of the user.
+    """
+    from app.utils.security import decode_refresh_token
+
+    raw = (body.refresh_token if body else None) or request.cookies.get(REFRESH_COOKIE)
+    if not raw:
+        raise UnauthorizedException("Invalid or expired refresh token")
+    auth_service = get_auth_service()
+    try:
+        login_response = await auth_service.refresh_token(db, raw)
+    except UnauthorizedException:
+        clear_auth_cookies(response)
+        raise
+
+    payload = decode_refresh_token(login_response.refresh_token) or {}
+    set_auth_cookies(response, login_response, remember=bool(payload.get("rm", True)))
 
     return APIResponse(data=login_response)
 
 
 @router.post("/logout", response_model=APIResponse[None])
-async def logout(response: Response):
-    """Clear authentication cookie.
+async def logout(request: Request, response: Response):
+    """Clear the session cookies and burn this session's refresh token.
 
-    Note: This only clears the cookie. The JWT tokens remain valid until
-    they expire. For true token revocation, implement a token blacklist.
+    The (≤60 min) access token itself stays valid until it expires; use
+    ``/auth/logout-all`` to revoke every session immediately.
     """
-    response.delete_cookie(
-        key="access_token",
-        httponly=True,
-        secure=settings.is_production,
-        samesite="lax",
-    )
+    await get_auth_service().revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
+    clear_auth_cookies(response)
 
     return APIResponse(message="Logged out successfully")
 
 
+@router.post("/logout-all", response_model=APIResponse[None])
+async def logout_all(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Sign out everywhere: revoke every access and refresh token the
+    current user holds (all devices, this one included)."""
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        raise UnauthorizedException("Not authenticated")
+    auth_service = get_auth_service()
+    user = await auth_service.get_current_user(db, user_id)
+    await auth_service.sign_out_everywhere(db, user)
+    clear_auth_cookies(response)
+    return APIResponse(message="Signed out on every device.")
+
+
 @router.post("/forgot-password", response_model=APIResponse[ForgotPasswordResponse])
-@limiter.limit("3/minute")
+@limiter.limit(FORGOT_PASSWORD_LIMIT)
 async def forgot_password(
     request: Request,
     body: ForgotPasswordRequest,
@@ -265,34 +233,37 @@ async def forgot_password(
 ):
     """Request a password reset email.
 
-    Always returns success to prevent email enumeration attacks.
+    Always returns the same success response, whether or not the email
+    exists, to prevent enumeration. An email registered at several
+    schools gets one reset link per account, each naming its school.
     """
-    import logging
     from sqlalchemy import select
-    from app.models import User
+    from app.models import Tenant, User
 
-    logger = logging.getLogger(__name__)
-
-    # Look up user by email (don't reveal if not found)
-    stmt = select(User).where(
-        User.email == body.email,
-        User.deleted_at.is_(None),
-        User.is_active == True,
+    # Look up users by email (don't reveal if not found)
+    stmt = (
+        select(User, Tenant.name)
+        .outerjoin(Tenant, User.tenant_id == Tenant.id)
+        .where(
+            User.email == body.email,
+            User.deleted_at.is_(None),
+            User.is_active == True,  # noqa: E712
+        )
     )
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+    rows = (await db.execute(stmt)).all()
+    several = len(rows) > 1
 
-    if user:
-        reset_token = create_password_reset_token(user.id)
+    email_service = get_email_service()
+    for user, school_name in rows:
+        reset_token = create_password_reset_token(user.id, password_hash=user.password_hash)
         reset_url = f"{settings.app_base_url}/reset-password?token={reset_token}"
-
-        email_service = get_email_service()
         try:
             await email_service.send_password_reset(
                 to=user.email,
                 user_name=user.first_name,
                 reset_url=reset_url,
                 expires_in_hours=24,
+                school_name=school_name if several else None,
             )
         except Exception:
             logger.exception("Failed to send password reset email")
@@ -304,13 +275,18 @@ async def forgot_password(
 
 
 @router.post("/reset-password", response_model=APIResponse[None])
-@limiter.limit("5/minute")
+@limiter.limit(RESET_PASSWORD_LIMIT)
 async def reset_password(
     request: Request,
     body: ResetPasswordRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Reset password using a valid reset token."""
+    """Reset password using a valid reset token.
+
+    Reset links are single use: the token is bound to the password hash
+    it was issued for, so it dies once the password changes. Inactive
+    accounts can't reset. The new password revokes every existing session.
+    """
     import uuid as uuid_mod
     from sqlalchemy import select
     from app.models import User
@@ -319,15 +295,19 @@ async def reset_password(
     if not payload:
         raise UnauthorizedException("Invalid or expired reset token")
 
-    user_id = uuid_mod.UUID(payload["sub"])
+    try:
+        user_id = uuid_mod.UUID(payload["sub"])
+    except (KeyError, TypeError, ValueError):
+        raise UnauthorizedException("Invalid or expired reset token")
 
     stmt = select(User).where(User.id == user_id, User.deleted_at.is_(None))
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
 
-    if not user:
+    if not user or not user.is_active or not reset_token_matches(payload, user.password_hash):
         raise UnauthorizedException("Invalid or expired reset token")
 
+    # token_version is bumped by the ORM hook (password_hash changed).
     user.password_hash = hash_password(body.password)
     await db.commit()
 
@@ -453,12 +433,17 @@ async def two_factor_verify(
 
 
 @router.post("/2fa/disable", response_model=APIResponse[None])
+@limiter.limit(TWO_FA_DISABLE_LIMIT)
 async def two_factor_disable(
+    request: Request,
     body: Disable2FARequest,
     db: AsyncSession = Depends(get_db),
 ):
     """Turn 2FA off. Requires both the current password AND a live
-    token (or backup code) so a stolen password alone can't disable."""
+    token (or backup code) so a stolen password alone can't disable.
+    Wrong attempts count towards the account's MFA lockout."""
+    from app.services import login_throttle
+
     user_id = get_current_user_id_or_none()
     if not user_id:
         raise UnauthorizedException("Not authenticated")
@@ -470,7 +455,11 @@ async def two_factor_disable(
     if not user.totp_enabled:
         return APIResponse(message="Two-factor is already off.")
 
+    keys = login_throttle.mfa_keys(user.id)
+    await login_throttle.check(keys)
+
     if not verify_password(body.current_password, user.password_hash):
+        await login_throttle.record_failure(keys)
         raise UnauthorizedException("Current password is incorrect.")
 
     ok = False
@@ -482,8 +471,10 @@ async def two_factor_disable(
         ok = idx is not None
 
     if not ok:
+        await login_throttle.record_failure(keys)
         raise UnauthorizedException("Invalid 2FA code.")
 
+    await login_throttle.record_success(keys)
     user.totp_secret = None
     user.totp_enabled = False
     user.totp_backup_codes = []
@@ -495,10 +486,17 @@ async def two_factor_disable(
 @limiter.limit("10/hour")
 async def change_password(
     request: Request,
+    response: Response,
     body: ChangePasswordRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Change the current user's password (requires current password)."""
+    """Change the current user's password (requires current password).
+
+    Every other session is signed out (token_version bump via the ORM
+    hook); this browser gets fresh cookies so it stays signed in.
+    """
+    from app.utils.security import decode_refresh_token
+
     user_id = get_current_user_id_or_none()
     if not user_id:
         raise UnauthorizedException("Not authenticated")
@@ -511,22 +509,31 @@ async def change_password(
 
     user.password_hash = hash_password(body.new_password)
     await db.commit()
+    await db.refresh(user)
+
+    old_refresh = decode_refresh_token(request.cookies.get(REFRESH_COOKIE) or "") or {}
+    remember = bool(old_refresh.get("rm", False))
+    tokens = await auth_service.issue_tokens(db, user, remember=remember)
+    if request.cookies.get("access_token"):
+        set_auth_cookies(response, tokens, remember=remember)
     return APIResponse(message="Password changed successfully")
 
 
 @router.post("/invitations/verify", response_model=APIResponse[VerifyInvitationResponse])
+@limiter.limit(INVITATION_VERIFY_LIMIT)
 async def verify_invitation(
-    request: VerifyInvitationRequest,
+    request: Request,
+    body: VerifyInvitationRequest,
     db: AsyncSession = Depends(get_db),
 ):
     """Verify an invitation code and email combination.
 
     This endpoint is public (no auth required) and is used during
-    the parent registration flow.
+    the parent registration flow. Rate limited per IP (8-char codes).
     """
     auth_service = get_auth_service()
     is_valid, invitation = await auth_service.verify_invitation(
-        db, request.code, request.email
+        db, body.code, body.email
     )
 
     if not is_valid or not invitation:
@@ -570,12 +577,18 @@ async def trial_signup(
     email to the SUPER_ADMIN with the school details, and a confirmation
     email to the applicant.
     """
-    import logging
+    import html
     from sqlalchemy import select
     from app.models import User
     from app.models.user import Role
 
-    logger = logging.getLogger(__name__)
+    def _e(value) -> str:
+        """Escape public input before it goes into HTML email (F-24)."""
+        return html.escape(str(value if value is not None else ""), quote=True)
+
+    def _plain(value) -> str:
+        """Single-line plain text for an email subject."""
+        return " ".join(str(value or "").split())[:150]
 
     school_type_labels = {
         "daycare": "Daycare / Creche",
@@ -600,7 +613,8 @@ async def trial_signup(
         User.deleted_at.is_(None),
     )
     result = await db.execute(stmt)
-    super_admin = result.scalar_one_or_none()
+    # Several super admins (or one email at several rows) must not 500.
+    super_admins = list(result.scalars().all())
 
     email_service = get_email_service()
 
@@ -614,44 +628,44 @@ async def trial_signup(
             <table style="width: 100%; border-collapse: collapse;">
                 <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 12px 0; color: #6b7280; font-size: 14px; width: 140px;">School Name</td>
-                    <td style="padding: 12px 0; color: #111827; font-size: 14px; font-weight: 600;">{body.school_name}</td>
+                    <td style="padding: 12px 0; color: #111827; font-size: 14px; font-weight: 600;">{_e(body.school_name)}</td>
                 </tr>
                 <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 12px 0; color: #6b7280; font-size: 14px;">Contact Person</td>
-                    <td style="padding: 12px 0; color: #111827; font-size: 14px; font-weight: 600;">{body.contact_name}</td>
+                    <td style="padding: 12px 0; color: #111827; font-size: 14px; font-weight: 600;">{_e(body.contact_name)}</td>
                 </tr>
                 <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 12px 0; color: #6b7280; font-size: 14px;">Email</td>
-                    <td style="padding: 12px 0; color: #111827; font-size: 14px;"><a href="mailto:{body.email}" style="color: #1B3A6B;">{body.email}</a></td>
+                    <td style="padding: 12px 0; color: #111827; font-size: 14px;"><a href="mailto:{_e(body.email)}" style="color: #1B3A6B;">{_e(body.email)}</a></td>
                 </tr>
                 <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 12px 0; color: #6b7280; font-size: 14px;">Phone</td>
-                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{body.phone}</td>
+                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{_e(body.phone)}</td>
                 </tr>
                 <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 12px 0; color: #6b7280; font-size: 14px;">Location</td>
-                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{location_label}</td>
+                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{_e(location_label)}</td>
                 </tr>
                 <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 12px 0; color: #6b7280; font-size: 14px;">School Type</td>
-                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{school_type_label}</td>
+                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{_e(school_type_label)}</td>
                 </tr>
                 <tr style="border-bottom: 1px solid #f3f4f6;">
                     <td style="padding: 12px 0; color: #6b7280; font-size: 14px;">Students</td>
-                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{body.student_count or 'Not specified'}</td>
+                    <td style="padding: 12px 0; color: #111827; font-size: 14px;">{_e(body.student_count or 'Not specified')}</td>
                 </tr>
-                {"<tr><td style='padding: 12px 0; color: #6b7280; font-size: 14px; vertical-align: top;'>Message</td><td style='padding: 12px 0; color: #111827; font-size: 14px;'>" + body.message + "</td></tr>" if body.message else ""}
+                {"<tr><td style='padding: 12px 0; color: #6b7280; font-size: 14px; vertical-align: top;'>Message</td><td style='padding: 12px 0; color: #111827; font-size: 14px;'>" + _e(body.message) + "</td></tr>" if body.message else ""}
             </table>
         </div>
     </div>
     """
 
     # Send notification to super admin
-    if super_admin:
+    for super_admin in super_admins:
         try:
             await email_service.send_raw_email(
                 to=super_admin.email,
-                subject=f"New Trial Signup: {body.school_name}",
+                subject=f"New Trial Signup: {_plain(body.school_name)}",
                 html_body=admin_html,
                 from_name="ClassUp Signups",
             )
@@ -666,10 +680,10 @@ async def trial_signup(
         </div>
         <div style="background: #ffffff; padding: 32px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 12px 12px;">
             <p style="color: #374151; font-size: 16px; line-height: 1.6; margin: 0 0 16px;">
-                Hi {body.contact_name},
+                Hi {_e(body.contact_name)},
             </p>
             <p style="color: #374151; font-size: 16px; line-height: 1.6; margin: 0 0 16px;">
-                Thank you for your interest in ClassUp! We've received your free trial request for <strong>{body.school_name}</strong>.
+                Thank you for your interest in ClassUp! We've received your free trial request for <strong>{_e(body.school_name)}</strong>.
             </p>
             <p style="color: #374151; font-size: 16px; line-height: 1.6; margin: 0 0 16px;">
                 Our team will review your details and get in touch within <strong>24 hours</strong> to set up your account and walk you through the platform.
@@ -701,6 +715,6 @@ async def trial_signup(
             from_name="ClassUp",
         )
     except Exception:
-        logger.exception(f"Failed to send trial confirmation to {body.email}")
+        logger.exception("Failed to send trial confirmation email")
 
     return APIResponse(message="Thank you! We'll be in touch within 24 hours to set up your free trial.")

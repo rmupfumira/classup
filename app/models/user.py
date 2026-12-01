@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     text,
 )
@@ -125,6 +126,14 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
     )
     last_login_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # Session generation (F-09). Embedded in access / refresh tokens as
+    # ``tv``; bumping it (password change or reset, deactivation, role
+    # change, delete, "sign out everywhere", refresh-token reuse) makes
+    # every token issued before the bump invalid. Bumped automatically by
+    # the ORM hook in ``app/services/token_version.py``.
+    token_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0"),
     )
 
     # Relationships

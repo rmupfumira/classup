@@ -1,35 +1,75 @@
 """Authentication web routes for HTML pages."""
 
+import logging
+
 from fastapi import APIRouter, Depends, Form, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
+from app.exceptions import ClassUpException
+from app.rate_limit import INVITATION_VERIFY_LIMIT, LOGIN_LIMIT, MFA_LIMIT, limiter
 from app.schemas.auth import LoginRequest, RegisterRequest
 from app.services.auth_service import MultipleTenantsException, get_auth_service
 from app.templates_config import templates
+from app.utils.auth_cookies import (
+    MFA_COOKIE,
+    REFRESH_COOKIE,
+    clear_auth_cookies,
+    clear_mfa_cookie,
+    set_auth_cookies,
+    set_mfa_cookie,
+)
 from app.utils.tenant_context import get_current_language
 from app.web._parent_context import safe_next_path
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+
+def _login_error(request: Request, message: str, email: str, next: str, status_code: int):
+    return templates.TemplateResponse(
+        "auth/login.html",
+        {
+            "request": request,
+            "error": message,
+            "email": email,
+            "next": next,
+            "current_language": get_current_language(),
+        },
+        status_code=status_code,
+    )
+
+
+def _finish_login(result, next: str):
+    """Password (or preauth) step passed: either go to the MFA page or set
+    the session cookies. The access cookie is NEVER set before MFA."""
+    from urllib.parse import quote
+
+    if result.mfa_required:
+        redirect = RedirectResponse(
+            url=f"/login/mfa?next={quote(next, safe='/?&=')}", status_code=302,
+        )
+        set_mfa_cookie(redirect, result.mfa_token)
+        return redirect
+    redirect = RedirectResponse(url=next, status_code=302)
+    set_auth_cookies(redirect, result.tokens, remember=result.remember)
+    return redirect
 
 
 @router.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, error: str | None = None, next: str | None = None):
     """Render the login page."""
     from app.utils.security import decode_access_token
+    from app.utils.tenant_context import get_current_user_id_or_none
 
-    # Check if already authenticated with a valid token
+    # Already authenticated? (AuthMiddleware has validated / refreshed the
+    # cookie and removed a revoked one before we get here.)
     token = request.cookies.get("access_token")
-    if token:
-        payload = decode_access_token(token)
-        if payload:
-            return RedirectResponse(url="/dashboard", status_code=302)
-        # Invalid token - clear the cookie
-        response = RedirectResponse(url="/login", status_code=302)
-        response.delete_cookie("access_token")
-        return response
+    if token and decode_access_token(token) and get_current_user_id_or_none():
+        return RedirectResponse(url=safe_next_path(next), status_code=302)
 
     return templates.TemplateResponse(
         "auth/login.html",
@@ -43,58 +83,47 @@ async def login_page(request: Request, error: str | None = None, next: str | Non
 
 
 @router.post("/login", response_class=HTMLResponse)
+@limiter.limit(LOGIN_LIMIT)
 async def login_submit(
     request: Request,
     response: Response,
     email: str = Form(...),
-    password: str = Form(...),
+    password: str | None = Form(None),
     remember_me: bool = Form(False),
     next: str = Form("/dashboard"),
     tenant_slug: str | None = Form(None),
+    preauth: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
     """Handle login form submission.
 
+    Same code path as ``POST /api/v1/auth/login`` (``auth_service.login``):
+    per-account lockout, then 2FA — a user with TOTP enabled is sent to
+    ``/login/mfa`` and gets no session cookie until the code checks out.
+
     Owner directive 2026-10-06: when the same email is registered at
     multiple schools, catch MultipleTenantsException and re-render
-    with a school chooser instead of logging in blindly.
+    with a school chooser instead of logging in blindly. The chooser
+    carries a short-lived signed pre-auth token, never the password.
     """
     # Only same-site paths: a crafted ?next=https://evil.example must not
     # bounce a freshly logged-in user off-site.
     next = safe_next_path(next)
+    auth_service = get_auth_service()
     try:
-        auth_service = get_auth_service()
-        login_request = LoginRequest(
-            email=email,
-            password=password,
-            remember_me=remember_me,
-            tenant_slug=(tenant_slug or None),
-        )
-        login_response, user = await auth_service.login(db, login_request)
-
-        # Create redirect response
-        redirect = RedirectResponse(url=next, status_code=302)
-
-        # Set cookie
-        cookie_max_age = settings.jwt_access_token_expire_minutes * 60
-        if remember_me:
-            cookie_max_age = settings.jwt_refresh_token_expire_days * 24 * 60 * 60
-
-        redirect.set_cookie(
-            key="access_token",
-            value=login_response.access_token,
-            httponly=True,
-            secure=settings.is_production,
-            samesite="lax",
-            max_age=cookie_max_age,
-        )
-
-        return redirect
+        if preauth and tenant_slug:
+            result = await auth_service.login_with_preauth(db, preauth, tenant_slug)
+        else:
+            login_request = LoginRequest(
+                email=email,
+                password=password or "",
+                remember_me=remember_me,
+                tenant_slug=(tenant_slug or None),
+            )
+            result = await auth_service.login(db, login_request)
+        return _finish_login(result, next)
 
     except MultipleTenantsException as e:
-        # Re-render with the school chooser. The password stays in a
-        # hidden field so the next submit re-authenticates — we don't
-        # keep server-side session state for the half-finished login.
         return templates.TemplateResponse(
             "auth/login.html",
             {
@@ -103,29 +132,87 @@ async def login_submit(
                 "email": email,
                 "next": next,
                 "tenant_choices": e.tenants,
-                "pending_password": password,
-                "remember_me": remember_me,
+                "preauth_token": e.preauth_token,
                 "current_language": get_current_language(),
             },
             status_code=200,
         )
 
-    except Exception as e:
-        # Re-render login page with error
+    except ClassUpException as e:
+        return _login_error(request, e.message, email, next, e.status_code)
+
+    except ValueError:
+        # Pydantic validation (malformed email, over-long password …)
+        return _login_error(request, "Invalid email or password", email, next, 400)
+
+
+@router.get("/login/mfa", response_class=HTMLResponse)
+async def login_mfa_page(request: Request, next: str | None = None, error: str | None = None):
+    """Second step of a 2FA login: ask for the 6-digit code."""
+    from app.utils.security import decode_mfa_challenge_token
+
+    next = safe_next_path(next)
+    if not decode_mfa_challenge_token(request.cookies.get(MFA_COOKIE) or ""):
+        from urllib.parse import quote
+
+        return RedirectResponse(url=f"/login?next={quote(next, safe='/?&=')}", status_code=302)
+    return templates.TemplateResponse(
+        "auth/login_mfa.html",
+        {
+            "request": request,
+            "error": error,
+            "next": next,
+            "current_language": get_current_language(),
+        },
+    )
+
+
+@router.post("/login/mfa", response_class=HTMLResponse)
+@limiter.limit(MFA_LIMIT)
+async def login_mfa_submit(
+    request: Request,
+    response: Response,
+    code: str = Form(""),
+    next: str = Form("/dashboard"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Check the TOTP / backup code against the MFA challenge cookie and
+    only then set the session cookies."""
+    next = safe_next_path(next)
+    challenge = request.cookies.get(MFA_COOKIE) or ""
+    try:
+        result = await get_auth_service().complete_mfa(db, challenge, code)
+    except ClassUpException as e:
+        from app.services.auth_service import MfaChallengeInvalid
+
+        if isinstance(e, MfaChallengeInvalid):
+            from urllib.parse import quote
+
+            redirect = RedirectResponse(
+                url=f"/login?next={quote(next, safe='/?&=')}&error=Your+sign-in+expired.+Please+try+again.",
+                status_code=302,
+            )
+            clear_mfa_cookie(redirect)
+            return redirect
         return templates.TemplateResponse(
-            "auth/login.html",
+            "auth/login_mfa.html",
             {
                 "request": request,
-                "error": str(e.message) if hasattr(e, "message") else "Invalid email or password",
-                "email": email,
+                "error": e.message,
                 "next": next,
                 "current_language": get_current_language(),
             },
-            status_code=400,
+            status_code=e.status_code,
         )
+
+    redirect = RedirectResponse(url=next, status_code=302)
+    set_auth_cookies(redirect, result.tokens, remember=result.remember)
+    clear_mfa_cookie(redirect)
+    return redirect
 
 
 @router.get("/register", response_class=HTMLResponse)
+@limiter.limit(INVITATION_VERIFY_LIMIT)
 async def register_page(
     request: Request,
     code: str | None = None,
@@ -269,6 +356,7 @@ async def register_submit(
 
 
 @router.get("/register/teacher", response_class=HTMLResponse)
+@limiter.limit(INVITATION_VERIFY_LIMIT)
 async def teacher_register_page(
     request: Request,
     code: str | None = None,
@@ -371,7 +459,8 @@ async def teacher_register_submit(
         elif hasattr(e, "message"):
             msg = str(e.message)
         else:
-            msg = str(e) or "Registration failed"
+            logger.exception("Teacher registration failed")
+            msg = "Registration failed. Please try again or contact your school."
 
         return templates.TemplateResponse(
             "auth/register_teacher.html",
@@ -390,15 +479,15 @@ async def teacher_register_submit(
 
 
 @router.get("/logout")
-async def logout(response: Response):
-    """Log out the current user."""
+async def logout(request: Request):
+    """Log out the current user: clear both session cookies and burn the
+    refresh token so it can't mint new access tokens."""
+    try:
+        await get_auth_service().revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
+    except Exception:  # noqa: BLE001 - logging out must always work
+        logger.exception("Could not revoke refresh token on logout")
     redirect = RedirectResponse(url="/login", status_code=302)
-    redirect.delete_cookie(
-        key="access_token",
-        httponly=True,
-        secure=settings.is_production,
-        samesite="lax",
-    )
+    clear_auth_cookies(redirect)
     # Wipe the browser's HTTP cache for this site so the next person on a
     # shared phone can't go Back into the previous user's pages.
     redirect.headers["Clear-Site-Data"] = '"cache"'

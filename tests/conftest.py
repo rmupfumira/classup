@@ -8,6 +8,7 @@ in the teardown.
 import uuid
 from typing import AsyncGenerator
 
+import pytest
 import pytest_asyncio
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +32,22 @@ from app.utils.tenant_context import (
     _current_user_role,
     _tenant_id,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_auth_rate_state():
+    """Every test starts with empty rate-limit counters and auth state.
+
+    All in-process test requests share one client IP, so without this a
+    suite that logs in more than 10 times a minute would trip the (real,
+    unchanged) login limit in unrelated tests.
+    """
+    from app.rate_limit import limiter
+    from app.services.security_store import store
+
+    limiter.reset()
+    store.reset()
+    yield
 
 
 @pytest_asyncio.fixture

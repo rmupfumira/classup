@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -45,6 +45,26 @@ class Settings(BaseSettings):
             return v.strip().lower()
         return v
 
+    @model_validator(mode="after")
+    def _clamp_access_token_lifetime(self):
+        """Deployed environments never issue access tokens longer than the
+        cap, even if an old JWT_ACCESS_TOKEN_EXPIRE_MINUTES=1440 is still
+        set on the host."""
+        if self.app_env != "development":
+            self.jwt_access_token_expire_minutes = min(
+                self.jwt_access_token_expire_minutes,
+                self.jwt_access_token_max_minutes,
+            )
+        return self
+
+    @property
+    def forwarded_allow_ips_list(self) -> list[str] | str:
+        """Value for uvicorn's ProxyHeadersMiddleware ``trusted_hosts``."""
+        raw = (self.forwarded_allow_ips or "").strip()
+        if raw == "*":
+            return "*"
+        return [h.strip() for h in raw.split(",") if h.strip()] or ["127.0.0.1"]
+
     @field_validator("app_base_url", mode="before")
     @classmethod
     def _normalize_app_base_url(cls, v):
@@ -73,8 +93,40 @@ class Settings(BaseSettings):
     # JWT Authentication
     jwt_secret_key: str | None = None
     jwt_algorithm: str = "HS256"
-    jwt_access_token_expire_minutes: int = 1440  # 24 hours
+    # Access tokens are short-lived (F-09). The web app refreshes them
+    # silently from the HttpOnly refresh cookie (AuthMiddleware), so users
+    # are not logged out every hour. Staging/production clamp this to
+    # ``jwt_access_token_max_minutes`` even if the env var says more.
+    jwt_access_token_expire_minutes: int = 60
+    jwt_access_token_max_minutes: int = 60
     jwt_refresh_token_expire_days: int = 30
+    # Refresh token lifetime when "remember me" is NOT ticked (sliding).
+    jwt_session_refresh_hours: int = 24
+    # iss / aud claims on every token we issue. Tokens without them
+    # (issued before the rollout) are accepted until they expire.
+    jwt_issuer: str = "classup"
+    jwt_audience: str = "classup-app"
+    # A rotated refresh token presented again within this many seconds
+    # gets the same new pair back (parallel requests from one browser);
+    # after that, a reuse revokes every session of the user.
+    jwt_refresh_reuse_grace_seconds: int = 30
+    # How long AuthMiddleware trusts a cached users.token_version.
+    token_version_cache_seconds: int = 60
+
+    # Login throttling (F-10): this many failed passwords (or MFA codes)
+    # for one account inside the window locks it for lock_seconds.
+    login_lockout_threshold: int = 10
+    login_lockout_window_seconds: int = 900
+    login_lockout_seconds: int = 900
+
+    # Proxy trust (F-10). Comma-separated IPs / CIDRs whose
+    # X-Forwarded-For / X-Forwarded-Proto we believe. Railway does not
+    # publish its edge proxy range (staff advise "*"), so "*" is the
+    # default; the rate-limit key then comes from ``client_ip_header``
+    # (Railway's edge overwrites X-Real-IP) or the rightmost
+    # X-Forwarded-For hop, never the leftmost client-supplied value.
+    forwarded_allow_ips: str = "*"
+    client_ip_header: str = "x-real-ip"
 
     # Cloudflare R2
     r2_account_id: str = ""

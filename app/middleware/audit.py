@@ -43,7 +43,10 @@ NEVER_AUDIT_PREFIXES = (
 # Auth endpoints always audited at MINIMAL
 AUTH_PATHS = {
     "/api/v1/auth/login",
+    "/api/v1/auth/login/mfa",
     "/api/v1/auth/logout",
+    "/api/v1/auth/logout-all",
+    "/login/mfa",
     "/api/v1/auth/register",
     "/api/v1/auth/forgot-password",
     "/api/v1/auth/reset-password",

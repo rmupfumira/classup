@@ -16,7 +16,7 @@ class LoginRequest(BaseModel):
     """
 
     email: EmailStr
-    password: str = Field(..., min_length=8)
+    password: str = Field(..., max_length=128)
     remember_me: bool = False
     tenant_slug: str | None = Field(None, max_length=100, pattern=r"^[a-z0-9-]+$")
 
@@ -69,7 +69,7 @@ class Disable2FARequest(BaseModel):
     """Both current_password and a live TOTP code are required to
     turn 2FA off — a stolen password alone can't disable."""
 
-    current_password: str = Field(..., min_length=8)
+    current_password: str = Field(..., max_length=128)
     code: str = Field(..., min_length=6, max_length=32)
 
 
@@ -114,8 +114,8 @@ class RegisterRequest(BaseModel):
 
     invitation_code: str = Field(..., min_length=8, max_length=8)
     email: EmailStr
-    password: str = Field(..., min_length=8)
-    confirm_password: str = Field(..., min_length=8)
+    password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
     first_name: str = Field(..., min_length=1, max_length=100)
     last_name: str = Field(..., min_length=1, max_length=100)
     phone: str = Field(..., max_length=50)
@@ -150,8 +150,8 @@ class TeacherRegisterRequest(BaseModel):
 
     invitation_code: str = Field(..., min_length=8, max_length=8)
     email: EmailStr
-    password: str = Field(..., min_length=8)
-    confirm_password: str = Field(..., min_length=8)
+    password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
     first_name: str = Field(..., min_length=1, max_length=100)
     last_name: str = Field(..., min_length=1, max_length=100)
     phone: str | None = Field(None, max_length=50)
@@ -181,7 +181,7 @@ class RegisterResponse(BaseModel):
 class RefreshTokenRequest(BaseModel):
     """Token refresh request."""
 
-    refresh_token: str
+    refresh_token: str | None = None  # web clients use the HttpOnly cookie
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -200,8 +200,8 @@ class ResetPasswordRequest(BaseModel):
     """Password reset request."""
 
     token: str
-    password: str = Field(..., min_length=8)
-    confirm_password: str = Field(..., min_length=8)
+    password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
 
     @field_validator("confirm_password")
     @classmethod
@@ -215,9 +215,9 @@ class ResetPasswordRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     """Change password request (for authenticated users)."""
 
-    current_password: str
-    new_password: str = Field(..., min_length=8)
-    confirm_password: str = Field(..., min_length=8)
+    current_password: str = Field(..., max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
 
     @field_validator("confirm_password")
     @classmethod

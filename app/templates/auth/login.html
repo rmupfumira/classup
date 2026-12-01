@@ -128,9 +128,9 @@
 
             {% if tenant_choices %}
             <!-- School chooser — the same email is registered at more
-                 than one school. Pick which one to sign in to. Password
-                 is hidden so the next submit re-authenticates (we
-                 never store half-finished login state server-side). -->
+                 than one school. Pick which one to sign in to. The
+                 password is NOT carried here: a 5-minute signed pre-auth
+                 token proves it was already checked (F-24). -->
             <div class="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
                 This email is registered at <strong>{{ tenant_choices|length }}</strong>
                 schools. Pick which one you're signing in to.
@@ -138,10 +138,7 @@
             <form method="POST" action="/login" class="space-y-6">
                 <input type="hidden" name="next" value="{{ next }}">
                 <input type="hidden" name="email" value="{{ email }}">
-                <input type="hidden" name="password" value="{{ pending_password }}">
-                {% if remember_me %}
-                <input type="hidden" name="remember_me" value="true">
-                {% endif %}
+                <input type="hidden" name="preauth" value="{{ preauth_token }}">
                 <div>
                     <label for="tenant_slug" class="block text-sm font-medium text-navy-700 mb-1">School</label>
                     <select id="tenant_slug" name="tenant_slug" required class="cu-select">

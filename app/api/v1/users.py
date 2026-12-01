@@ -22,6 +22,28 @@ from app.utils.security import create_password_reset_token
 from app.utils.tenant_context import get_tenant_id
 
 logger = logging.getLogger(__name__)
+
+
+def _error_response(e: Exception):
+    """Error JSON with a real HTTP status (F-24).
+
+    Keeps the ``{"status": "error", "message": ...}`` body the teacher /
+    parent pages read, but no longer answers 200, and never echoes an
+    unexpected exception's text to the client.
+    """
+    from fastapi.responses import JSONResponse
+
+    from app.exceptions import ClassUpException
+
+    if isinstance(e, ClassUpException):
+        status_code, message = e.status_code, e.message
+    elif isinstance(e, ValueError):
+        # Services raise ValueError with a user-facing sentence.
+        status_code, message = 400, str(e)
+    else:
+        logger.exception("Unexpected error in users API")
+        status_code, message = 500, "Something went wrong. Please try again."
+    return JSONResponse(status_code=status_code, content={"status": "error", "message": message})
 settings = get_settings()
 
 router = APIRouter()
@@ -184,10 +206,7 @@ async def invite_teacher(
             intended_assignments=[a.model_dump() for a in data.intended_assignments],
         )
     except ValueError as e:
-        return APIResponse(
-            status="error",
-            message=str(e),
-        )
+        return _error_response(e)
 
     # Send invitation email
     tenant = await db.get(Tenant, get_tenant_id())
@@ -265,7 +284,7 @@ async def resend_teacher_invitation(
     try:
         invitation = await invitation_service.resend_invitation(db, invitation_id)
     except ValueError as e:
-        return APIResponse(status="error", message=str(e))
+        return _error_response(e)
 
     if not invitation:
         return APIResponse(status="error", message="Invitation not found")
@@ -330,7 +349,7 @@ async def update_invitation_assignments(
             [a.model_dump() for a in data.intended_assignments],
         )
     except ValueError as e:
-        return APIResponse(status="error", message=str(e))
+        return _error_response(e)
 
     return APIResponse(
         status="success",
@@ -396,7 +415,7 @@ async def get_teacher_assignments(
     try:
         payload = await service.get_teacher_assignments(db, teacher_id)
     except NotFoundException as e:
-        return APIResponse(status="error", message=e.message)
+        return _error_response(e)
 
     return APIResponse(
         status="success",
@@ -449,10 +468,10 @@ async def add_teacher_assignment(
         await db.commit()
     except NotFoundException as e:
         await db.rollback()
-        return APIResponse(status="error", message=e.message)
+        return _error_response(e)
     except ValueError as e:
         await db.rollback()
-        return APIResponse(status="error", message=str(e))
+        return _error_response(e)
 
     payload = await service.get_teacher_assignments(db, teacher_id)
     return APIResponse(
@@ -480,7 +499,7 @@ async def remove_general_assignment(
         await db.commit()
     except NotFoundException as e:
         await db.rollback()
-        return APIResponse(status="error", message=e.message)
+        return _error_response(e)
 
     if not removed:
         return APIResponse(
@@ -513,7 +532,7 @@ async def remove_subject_assignment(
         await db.commit()
     except NotFoundException as e:
         await db.rollback()
-        return APIResponse(status="error", message=e.message)
+        return _error_response(e)
 
     if not removed:
         return APIResponse(
@@ -542,10 +561,7 @@ async def update_teacher(
             phone=data.phone if data.phone is not None else ...,
         )
     except Exception as e:
-        return APIResponse(
-            status="error",
-            message=str(e.message) if hasattr(e, "message") else str(e),
-        )
+        return _error_response(e)
 
     return APIResponse(
         status="success",
@@ -571,10 +587,7 @@ async def deactivate_teacher(
     try:
         teacher = await user_service.deactivate_teacher(db, teacher_id)
     except Exception as e:
-        return APIResponse(
-            status="error",
-            message=str(e.message) if hasattr(e, "message") else str(e),
-        )
+        return _error_response(e)
 
     return APIResponse(
         status="success",
@@ -593,10 +606,7 @@ async def activate_teacher(
     try:
         teacher = await user_service.activate_teacher(db, teacher_id)
     except Exception as e:
-        return APIResponse(
-            status="error",
-            message=str(e.message) if hasattr(e, "message") else str(e),
-        )
+        return _error_response(e)
 
     return APIResponse(
         status="success",
@@ -615,10 +625,7 @@ async def delete_teacher(
     try:
         teacher = await user_service.delete_teacher(db, teacher_id)
     except Exception as e:
-        return APIResponse(
-            status="error",
-            message=str(e.message) if hasattr(e, "message") else str(e),
-        )
+        return _error_response(e)
     return APIResponse(
         status="success",
         message=f"{teacher.first_name} {teacher.last_name} has been deleted",
@@ -667,7 +674,7 @@ async def admin_send_reset_email(
         )
 
     # Generate reset token and URL
-    reset_token = create_password_reset_token(teacher.id)
+    reset_token = create_password_reset_token(teacher.id, password_hash=teacher.password_hash)
     reset_url = f"{settings.app_base_url}/reset-password?token={reset_token}"
 
     email_service = get_email_service()
@@ -807,10 +814,7 @@ async def update_parent(
             language=payload.get("language"),
         )
     except Exception as e:
-        return APIResponse(
-            status="error",
-            message=getattr(e, "message", None) or str(e),
-        )
+        return _error_response(e)
     return APIResponse(
         status="success",
         message=f"{parent.first_name} {parent.last_name} updated",
@@ -827,7 +831,7 @@ async def deactivate_parent(
     try:
         parent = await service.deactivate_parent(db, parent_id)
     except Exception as e:
-        return APIResponse(status="error", message=getattr(e, "message", None) or str(e))
+        return _error_response(e)
     return APIResponse(
         status="success",
         message=f"{parent.first_name} {parent.last_name} has been deactivated",
@@ -843,7 +847,7 @@ async def activate_parent(
     try:
         parent = await service.activate_parent(db, parent_id)
     except Exception as e:
-        return APIResponse(status="error", message=getattr(e, "message", None) or str(e))
+        return _error_response(e)
     return APIResponse(
         status="success",
         message=f"{parent.first_name} {parent.last_name} has been reactivated",
@@ -893,7 +897,7 @@ async def admin_send_parent_reset_email(
             message=getattr(e, "message", None) or "Parent not found",
         )
 
-    reset_token = create_password_reset_token(parent.id)
+    reset_token = create_password_reset_token(parent.id, password_hash=parent.password_hash)
     reset_url = f"{settings.app_base_url}/reset-password?token={reset_token}"
 
     email_service = get_email_service()

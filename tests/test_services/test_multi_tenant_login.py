@@ -110,7 +110,8 @@ async def test_login_with_slug_scopes_to_that_tenant(
         password=two_tenants_same_email["password"],
         tenant_slug=two_tenants_same_email["t1"].slug,
     )
-    resp, user = await svc.login(db, req)
+    result = await svc.login(db, req)
+    resp, user = result.tokens, result.user
     assert user.tenant_id == two_tenants_same_email["t1"].id
     assert resp.access_token
 
@@ -152,6 +153,7 @@ async def test_login_single_tenant_unchanged(
 
     svc = AuthService()
     req = LoginRequest(email=email, password=password)
-    resp, logged_in_user = await svc.login(db, req)
+    result = await svc.login(db, req)
+    resp, logged_in_user = result.tokens, result.user
     assert logged_in_user.id == user.id
     assert resp.access_token

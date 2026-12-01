@@ -26,7 +26,10 @@ def test_same_site_next_kept(raw):
 
 class _FakeAuth:
     async def login(self, db, req):
-        return SimpleNamespace(access_token="tok"), SimpleNamespace()
+        return SimpleNamespace(
+            mfa_required=False, mfa_token=None, remember=False, user=SimpleNamespace(),
+            tokens=SimpleNamespace(access_token="tok", refresh_token="rtok"),
+        )
 
 
 async def _login(monkeypatch, next_value: str):
