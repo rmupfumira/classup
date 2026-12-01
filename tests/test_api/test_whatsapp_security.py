@@ -82,6 +82,7 @@ def _payload(from_phone: str, text: str, msg_id: str | None = None) -> bytes:
                 "field": "messages",
                 "value": {
                     "messaging_product": "whatsapp",
+                    "metadata": {"phone_number_id": "1555000"},
                     "messages": [{
                         "from": from_phone,
                         "id": msg_id or f"wamid.TEST{uuid.uuid4().hex}",
@@ -96,10 +97,22 @@ def _payload(from_phone: str, text: str, msg_id: str | None = None) -> bytes:
     return json.dumps(body).encode()
 
 
+class _WebhookClient(httpx.AsyncClient):
+    """The webhook queues the bot work; without Redis (tests) it runs in
+    this process. Wait for it so assertions see the outcome."""
+
+    async def post(self, *args, **kwargs):
+        from app.jobs import drain_inline
+
+        response = await super().post(*args, **kwargs)
+        await drain_inline()
+        return response
+
+
 def _client() -> httpx.AsyncClient:
     from app.main import app
 
-    return httpx.AsyncClient(
+    return _WebhookClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver",
     )
 
@@ -837,10 +850,17 @@ class TestRateLimitsAndAiFallback:
         monkeypatch.setattr(ai_telemetry, "check_user_rate_limit", _deny)
         meta_id = f"wamid.TEST{uuid.uuid4().hex}"
         body = _payload(wa_parent.phone.lstrip("+"), "hi", meta_id)
-        async with _client() as c:
-            r = await c.post(WEBHOOK, content=body, headers={"X-Hub-Signature-256": _sign(body)})
+        bot = AsyncMock(return_value=(BotMode.MENU, TextReply(body="menu")))
+        with patch("app.api.v1.whatsapp.handle_inbound_message", bot):
+            async with _client() as c:
+                r = await c.post(WEBHOOK, content=body, headers={"X-Hub-Signature-256": _sign(body)})
         assert r.status_code == 200
-        assert await _inbound_rows(meta_id) == []
+        # Stored (the webhook stores before the worker matches the user),
+        # but never answered.
+        [row] = await _inbound_rows(meta_id)
+        assert row.auto_replied is False
+        assert row.auto_reply_error == "rate limited"
+        bot.assert_not_awaited()
 
     def test_default_tenant_cap_is_non_zero(self):
         cfg = AIConfig(api_key="k", model="m", daily_message_cap_per_user=200,

@@ -74,6 +74,13 @@ class WhatsAppInboundMessage(Base):
     )
     auto_reply_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Set when the worker claims the row (``whatsapp_inbound`` job). The
+    # webhook only stores + queues; a row with processed_at set is never
+    # handled again, so Meta retries and duplicate jobs reply once.
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

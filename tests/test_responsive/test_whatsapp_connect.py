@@ -120,11 +120,14 @@ def connect_parent():
         _teardown(ctx)
 
 
-def _signed_link(phone_digits: str, text: str, secret: str) -> tuple[bytes, str]:
+def _signed_link(phone_digits: str, text: str, secret: str,
+                 phone_number_id: str) -> tuple[bytes, str]:
     body = json.dumps({
         "object": "whatsapp_business_account",
         "entry": [{"id": "waba", "changes": [{"field": "messages", "value": {
             "messaging_product": "whatsapp",
+            # The webhook ignores messages to any other business number.
+            "metadata": {"phone_number_id": phone_number_id},
             "messages": [{"from": phone_digits, "id": f"wamid.E2E{uuid.uuid4().hex}",
                           "timestamp": "1700000000", "type": "text", "text": {"body": text}}],
         }}]}],
@@ -169,7 +172,12 @@ def test_profile_connect_whatsapp_375(browser, base_url, connect_parent):
         secret = os.environ.get("WHATSAPP_APP_SECRET") or os.environ.get("CLASSUP_E2E_WA_APP_SECRET")
         if not secret:
             pytest.skip("WHATSAPP_APP_SECRET not set for this process; can't sign the webhook")
-        body, sig = _signed_link(connect_parent["phone"].lstrip("+"), message.lower(), secret)
+        number_id = (os.environ.get("WHATSAPP_PHONE_NUMBER_ID")
+                     or os.environ.get("CLASSUP_E2E_WA_PHONE_NUMBER_ID"))
+        if not number_id:
+            pytest.skip("WHATSAPP_PHONE_NUMBER_ID not set for this process; can't address the webhook")
+        body, sig = _signed_link(connect_parent["phone"].lstrip("+"), message.lower(),
+                                 secret, number_id)
         r = ctx.request.post("/api/v1/whatsapp/webhook", data=body,
                              headers={"Content-Type": "application/json",
                                       "X-Hub-Signature-256": sig})

@@ -59,6 +59,15 @@ class _FakeRedis:
         self.counts[key] = self.counts.get(key, 0) + 1
         return self.counts[key]
 
+    async def incrby(self, key, n):
+        # Platform token budget (F-14).
+        self.counts[key] = self.counts.get(key, 0) + n
+        return self.counts[key]
+
+    async def get(self, key):
+        v = self.counts.get(key)
+        return None if v is None else str(v)
+
     async def expire(self, key, ttl):
         return True
 

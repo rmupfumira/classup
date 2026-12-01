@@ -35,6 +35,7 @@ def test_worker_schedules_every_registered_job():
         "event_reminders": (None, {0, 15, 30, 45}),
         "billing_overdue": ({4}, {0}),
         "notifications_archive": ({3}, {30}),
+        "whatsapp_retention": ({3}, {15}),
     }
     assert {j.name for j in jobs.all_jobs() if j.scheduled} == set(crons)
     # Every cron is unique: two workers never run the same tick twice.

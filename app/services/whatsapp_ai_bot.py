@@ -789,6 +789,18 @@ async def handle_ai_message(
             )
             return await _menu_fallback(db, user, text)
 
+    # Platform-wide daily budget (F-14): every school together. Counted
+    # last so a message refused by a user / tenant cap doesn't use it.
+    global_quota = await ai_telemetry.check_and_increment_global_messages(
+        cfg.global_daily_message_cap,
+    )
+    if not global_quota.allowed:
+        logger.warning(
+            "AI platform daily message budget reached (%d/%d) — menu fallback",
+            global_quota.current, global_quota.cap,
+        )
+        return await _menu_fallback(db, user, text)
+
     tenant_tok = _tenant_id.set(user.tenant_id) if user.tenant_id else None
     user_tok = _current_user_id.set(user.id)
     role_tok = _current_user_role.set(user.role)
@@ -873,7 +885,11 @@ async def _handle_ai_message_inner(
     # Hard per-call timeout — the WHOLE_LOOP_TIMEOUT_S wrapper around
     # this coroutine is the belt; this is the braces, so one slow call
     # doesn't eat the whole budget.
-    client = AsyncAnthropic(api_key=cfg.api_key, timeout=PER_CALL_TIMEOUT_S)
+    # max_retries=1: the SDK's default (2 retries with backoff) could turn
+    # one loop iteration into three billed calls behind our back (F-14).
+    client = AsyncAnthropic(
+        api_key=cfg.api_key, timeout=PER_CALL_TIMEOUT_S, max_retries=1,
+    )
     store = get_bot_session_store()
 
     # Load conversation history + build the turn.
@@ -924,6 +940,12 @@ async def _handle_ai_message_inner(
 
     try:
         for iteration in range(MAX_LOOP_ITERATIONS):
+            # Every model call counts against the platform budget, not
+            # just the inbound message (one message can loop 10 times).
+            if not await ai_telemetry.check_model_call_budget(
+                cfg.global_daily_model_call_cap, cfg.global_daily_token_cap,
+            ):
+                raise ai_telemetry.AIBudgetExceeded()
             resp = await client.messages.create(
                 model=cfg.model,
                 max_tokens=1024,
@@ -944,8 +966,11 @@ async def _handle_ai_message_inner(
             try:
                 usage = getattr(resp, "usage", None)
                 if usage is not None:
-                    agg_input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
-                    agg_output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+                    call_in = int(getattr(usage, "input_tokens", 0) or 0)
+                    call_out = int(getattr(usage, "output_tokens", 0) or 0)
+                    agg_input_tokens += call_in
+                    agg_output_tokens += call_out
+                    await ai_telemetry.record_model_tokens(call_in, call_out)
             except Exception:
                 pass
 
@@ -1048,6 +1073,9 @@ async def _handle_ai_message_inner(
                 "Could you try asking one thing at a time?"
             )
 
+    except ai_telemetry.AIBudgetExceeded:
+        logger.warning("AI platform budget used up mid-turn for user %s — menu fallback", user.id)
+        raise  # outer handle_ai_message falls back to the menu bot
     except Exception as e:
         # Surface the exception name in the log so we can tell 400s
         # (usually recoverable corrupt history) apart from 401 /

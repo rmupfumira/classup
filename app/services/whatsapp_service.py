@@ -10,6 +10,7 @@ callers that construct the service without a DB session — they fall back
 to env vars alone.
 """
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -179,6 +180,14 @@ class WhatsAppService:
     calling `service.with_config(cfg)` when you already have a WhatsAppConfig
     in hand — avoids one round-trip.
     """
+
+    # Waits between send attempts on a transient failure (timeout,
+    # connection error, 429, 5xx): three attempts in all.
+    SEND_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
+    MAX_RETRY_DELAY = 5.0
+    # Why the last send failed (None after a success). Read by the bot's
+    # reply funnel so the inbound / outbound log rows record it.
+    last_send_error: str | None = None
 
     def __init__(self, config: WhatsAppConfig | None = None):
         """Initialize the WhatsApp service. Pass a WhatsAppConfig to use DB
@@ -620,6 +629,7 @@ class WhatsAppService:
         they have file bytes in hand and don't care about the media_id."""
         media_id = await self.upload_media(file_bytes, mime_type, filename)
         if not media_id:
+            self.last_send_error = "media upload failed"
             return None
         return await self.send_document_message(
             to_phone=to_phone, media_id=media_id,
@@ -636,6 +646,7 @@ class WhatsAppService:
         """Convenience: upload bytes + send in one call for images."""
         media_id = await self.upload_media(image_bytes, mime_type, filename="image")
         if not media_id:
+            self.last_send_error = "media upload failed"
             return None
         return await self.send_image_message(
             to_phone=to_phone, media_id=media_id, caption=caption,
@@ -791,19 +802,42 @@ class WhatsAppService:
         # below can use the same values, regardless of where it exits.
         to_phone = str(payload.get("to") or "")
         msg_kind = _describe_payload(payload)
+        self.last_send_error = None
 
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(
-                    url,
-                    json=payload,
-                    headers={
-                        "Authorization": f"Bearer {self.access_token}",
-                        "Content-Type": "application/json",
-                    },
+        # Bounded retry (F-13): timeouts, connection errors, 429 and 5xx
+        # are retried with backoff; any other 4xx is final (retrying a
+        # bad request only repeats the rejection).
+        attempts = len(self.SEND_RETRY_DELAYS) + 1
+        for attempt in range(attempts):
+            transient = False
+            delay_hint: float | None = None
+            try:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    response = await client.post(
+                        url,
+                        json=payload,
+                        headers={
+                            "Authorization": f"Bearer {self.access_token}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                transient = True
+                self.last_send_error = f"{type(e).__name__}: {str(e)[:200]}"
+                logger.warning(
+                    "WhatsApp SEND EXC  to=%s kind=%s attempt=%d error=%s",
+                    mask_phone(to_phone), msg_kind, attempt + 1, type(e).__name__,
                 )
-
+            except Exception as e:
+                self.last_send_error = f"{type(e).__name__}: {str(e)[:200]}"
+                logger.error(
+                    "WhatsApp SEND EXC  to=%s kind=%s error=%s",
+                    mask_phone(to_phone), msg_kind, e,
+                )
+                return None
+            else:
                 if response.status_code == 200:
+                    self.last_send_error = None
                     result = response.json()
                     meta_id = (result.get("messages") or [{}])[0].get("id")
                     logger.info(
@@ -811,22 +845,30 @@ class WhatsAppService:
                         mask_phone(to_phone), msg_kind, meta_id,
                     )
                     return result
-                else:
-                    logger.error(
-                        "WhatsApp SEND FAIL  to=%s kind=%s status=%s body=%s",
-                        mask_phone(to_phone), msg_kind, response.status_code,
-                        response.text[:500],
-                    )
-                    return None
+                self.last_send_error = (
+                    f"HTTP {response.status_code}: {(response.text or '')[:300]}"
+                )
+                logger.error(
+                    "WhatsApp SEND FAIL  to=%s kind=%s status=%s attempt=%d body=%s",
+                    mask_phone(to_phone), msg_kind, response.status_code,
+                    attempt + 1, (response.text or "")[:500],
+                )
+                transient = response.status_code == 429 or response.status_code >= 500
+                if response.status_code == 429:
+                    try:
+                        delay_hint = float(response.headers.get("Retry-After") or "")
+                    except (TypeError, ValueError):
+                        delay_hint = None
+            if not transient or attempt == attempts - 1:
+                return None
+            delay = self.SEND_RETRY_DELAYS[attempt]
+            if delay_hint is not None:
+                delay = min(max(delay, delay_hint), self.MAX_RETRY_DELAY)
+            await asyncio.sleep(delay)
+        return None
 
-        except Exception as e:
-            logger.error(
-                "WhatsApp SEND EXC  to=%s kind=%s error=%s",
-                mask_phone(to_phone), msg_kind, e,
-            )
-            return None
-
-    def parse_webhook_message(self, body: dict) -> list[dict]:
+    @staticmethod
+    def parse_webhook_message(body: dict) -> list[dict]:
         """
         Parse incoming webhook payload and extract messages.
 
@@ -901,8 +943,14 @@ class WhatsAppService:
                         else:
                             parsed["text"] = f"[{msg.get('type')} message]"
 
-                        parsed["business_display_phone"] = (
-                            (value.get("metadata") or {}).get("display_phone_number")
+                        metadata = value.get("metadata") or {}
+                        parsed["business_display_phone"] = metadata.get("display_phone_number")
+                        # The business number the message was sent TO.
+                        # The webhook drops anything not addressed to
+                        # our configured number (F-16).
+                        parsed["phone_number_id"] = (
+                            str(metadata.get("phone_number_id"))
+                            if metadata.get("phone_number_id") is not None else None
                         )
                         messages.append(parsed)
 
@@ -1235,6 +1283,12 @@ class WhatsAppService:
 # Singleton instance — env-var config only, kept for backward-compat with
 # existing callers that don't have a DB session in scope.
 _whatsapp_service: WhatsAppService | None = None
+
+
+def parse_webhook_messages(body: dict) -> list[dict]:
+    """Module-level alias of ``WhatsAppService.parse_webhook_message``
+    (the worker re-parses stored payloads without a configured service)."""
+    return WhatsAppService.parse_webhook_message(body)
 
 
 def get_whatsapp_service() -> WhatsAppService:

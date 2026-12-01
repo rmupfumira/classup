@@ -6,7 +6,7 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.jobs import for_each_tenant, scheduled
+from app.jobs import background, for_each_tenant, scheduled
 
 
 @scheduled("year_end", hour={2}, minute={0},
@@ -62,3 +62,25 @@ async def notifications_archive(ctx) -> dict:
         return {"archived": archived} if archived else None
 
     return await for_each_tenant("notifications_archive", one)
+
+
+@background("whatsapp_inbound", timeout=300,
+            description="Answer one stored inbound WhatsApp message (bot / AI)")
+async def whatsapp_inbound(ctx, inbound_id: str, lock_attempt: int = 0) -> None:
+    # Queued by the webhook after the message row is committed (F-13).
+    # Idempotent: a row already claimed (processed_at set) is skipped.
+    from app.api.v1.whatsapp import process_stored_inbound
+
+    await process_stored_inbound(inbound_id, lock_attempt=lock_attempt)
+
+
+@scheduled("whatsapp_retention", hour={3}, minute={15},
+           description="Delete WhatsApp message logs older than the retention period")
+async def whatsapp_retention(ctx) -> dict:
+    # Platform-wide (the logs aren't tenant-scoped). Idempotent: only
+    # rows older than WHATSAPP_RETENTION_DAYS (default 180) are touched.
+    from app.database import get_db_context
+    from app.services.whatsapp_log import purge_old_messages, retention_days
+
+    async with get_db_context() as db:
+        return await purge_old_messages(db, days=retention_days())

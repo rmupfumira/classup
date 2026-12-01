@@ -290,8 +290,8 @@ class TenantService:
     # immediately reusable on the platform.
     #
     # Rows with ``ondelete='SET NULL'`` on their tenant_id FK survive
-    # with the link anonymised — currently that's audit_logs,
-    # whatsapp_inbound/outbound, and ai_tool_calls. Preserved for
+    # with the link anonymised — currently that's audit_logs and
+    # ai_tool_calls (WhatsApp logs are deleted first). Preserved for
     # cross-tenant forensic + telemetry history.
 
     async def preview_tenant_deletion(
@@ -417,8 +417,8 @@ class TenantService:
           accounting, events, invitations, timetable, webhooks,
           subscriptions, notifications, i18n settings, ...
         - Tables with ``ondelete='SET NULL'`` keep their rows with
-          tenant_id = NULL: audit_logs, whatsapp_inbound/outbound,
-          ai_tool_calls. Preserves cross-tenant history.
+          tenant_id = NULL: audit_logs, ai_tool_calls (WhatsApp logs are
+          deleted first, see purge_for_tenant). Preserves cross-tenant history.
         - The tenant slug + every parent/staff email + phone become
           immediately reusable on the platform (no stale UNIQUE
           index entries, no soft-deleted tombstones to work around).
@@ -435,8 +435,16 @@ class TenantService:
         tenant_name = tenant.name
         tenant_slug = tenant.slug
 
+        # WhatsApp logs hold parents' numbers and messages; their FKs are
+        # SET NULL, so delete them explicitly while the user rows still
+        # tell us whose they are (F-15 / assessment F-08).
+        from app.services.whatsapp_log import purge_for_tenant
+
+        wa_purged = await purge_for_tenant(db, tenant_id)
+
         await db.delete(tenant)
         await db.commit()
+        logger.info("Purged WhatsApp logs for tenant %s: %s", tenant_id, wa_purged)
 
         logger.info(
             "Hard-deleted tenant %s (%s / %s) — all cascading children purged",

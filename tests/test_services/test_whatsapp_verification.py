@@ -144,6 +144,7 @@ def _body(from_phone: str, message: dict) -> bytes:
         "object": "whatsapp_business_account",
         "entry": [{"id": "waba", "changes": [{"field": "messages", "value": {
             "messaging_product": "whatsapp",
+            "metadata": {"phone_number_id": "1555000"},
             "messages": [{"from": from_phone, "id": f"wamid.T{uuid.uuid4().hex}",
                           "timestamp": "1700000000", **message}],
         }}]}],
@@ -157,7 +158,12 @@ async def _post(body: bytes) -> httpx.Response:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver",
     ) as c:
-        return await c.post(WEBHOOK, content=body, headers={"X-Hub-Signature-256": sig})
+        response = await c.post(WEBHOOK, content=body, headers={"X-Hub-Signature-256": sig})
+    # The bot work is queued; without Redis it runs in this process.
+    from app.jobs import drain_inline
+
+    await drain_inline()
+    return response
 
 
 async def _send_text(from_phone: str, text: str) -> httpx.Response:

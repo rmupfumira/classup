@@ -6,6 +6,7 @@ from enum import Enum
 
 from sqlalchemy import (
     Boolean,
+    Computed,
     DateTime,
     ForeignKey,
     Index,
@@ -53,6 +54,12 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
             "role",
             postgresql_where=text("deleted_at IS NULL"),
         ),
+        # Exact WhatsApp sender lookup (F-05): digits of whatsapp_phone.
+        Index(
+            "idx_users_whatsapp_phone_digits",
+            "whatsapp_phone_digits",
+            postgresql_where=text("whatsapp_phone_digits IS NOT NULL AND deleted_at IS NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -76,6 +83,13 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     language: Mapped[str] = mapped_column(String(5), nullable=False, default="en")
     whatsapp_phone: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # Digits of whatsapp_phone, kept by Postgres (generated column). The
+    # WhatsApp bot matches the sender on this exactly — no prefix swaps.
+    whatsapp_phone_digits: Mapped[str | None] = mapped_column(
+        String(50),
+        Computed("NULLIF(regexp_replace(whatsapp_phone, '[^0-9]', '', 'g'), '')", persisted=True),
+        nullable=True,
+    )
     whatsapp_opted_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # Proof the parent holds ``whatsapp_phone`` (F-02): set when they send
     # "LINK CLASSUP <code>" from it. Cleared whenever the number changes

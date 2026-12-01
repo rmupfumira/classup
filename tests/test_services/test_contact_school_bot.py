@@ -83,7 +83,9 @@ class TestMenuEntry:
         tess.whatsapp_verified_at = datetime.now(timezone.utc)
         await db.commit()
         _, reply = await _say(db, cschool, tess, button="menu:contact")
-        assert isinstance(reply, TextReply) and "isn't available" in reply.body
+        # Staff never reach the bot or Contact the school (F-05).
+        from app.services.whatsapp_identity import STAFF_TEXT
+        assert isinstance(reply, TextReply) and reply.body == STAFF_TEXT
 
     async def test_multi_child_picker_has_whole_family(self, db, cschool):
         _, reply = await _say(db, cschool, cschool["parent"], button="menu:contact")

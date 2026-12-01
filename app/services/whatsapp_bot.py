@@ -166,6 +166,17 @@ def _normalise_keyword(text: str | None) -> str:
     return " ".join(cleaned.split())
 
 
+def _all_rows(user: "User", all_users: "list[User] | None") -> "list[User]":
+    """``user`` plus every other account matched to the same number."""
+    rows = [user]
+    seen = {user.id}
+    for u in all_users or []:
+        if u.id not in seen:
+            seen.add(u.id)
+            rows.append(u)
+    return rows
+
+
 def _is_stop(text: str) -> bool:
     """True only when the whole message is a STOP keyword / phrase."""
     return _normalise_keyword(text) in STOP_PHRASES
@@ -177,9 +188,13 @@ def _is_start(text: str) -> bool:
 
 
 async def _handle_opt_out(
-    db: AsyncSession, user: "User"
+    db: AsyncSession, user: "User", all_users: "list[User] | None" = None,
 ) -> "MenuResponse":
     """Flip whatsapp_opted_in=False + confirm.
+
+    Applies to every account on the sending number (``all_users``), not
+    just the one the message was matched to (F-04): a parent at two
+    schools, or a shared family phone, says STOP once.
 
     Also clears any Redis AI session so a re-opt-in later starts clean.
     WhatsApp / TCPA-style policies require an immediate confirmation
@@ -187,18 +202,24 @@ async def _handle_opt_out(
     """
     from app.services.whatsapp_menu_bot import TextReply
 
-    user.whatsapp_opted_in = False
+    targets = _all_rows(user, all_users)
+    for u in targets:
+        u.whatsapp_opted_in = False
     await db.commit()
 
     # Best-effort: clear conversation history so a future re-opt-in
     # doesn't resurface stale tool_use blocks.
-    try:
-        from app.services.bot_session_store import get_bot_session_store
-        await get_bot_session_store().clear(user.id)
-    except Exception:
-        logger.exception("Failed to clear bot session for %s on opt-out", user.id)
+    for u in targets:
+        try:
+            from app.services.bot_session_store import get_bot_session_store
+            await get_bot_session_store().clear(u.id)
+        except Exception:
+            logger.exception("Failed to clear bot session for %s on opt-out", u.id)
 
-    logger.info("User %s opted out of WhatsApp via STOP", user.id)
+    logger.info(
+        "User %s opted out of WhatsApp via STOP (%d account(s) on the number)",
+        user.id, len(targets),
+    )
     return TextReply(
         body=(
             "You've been unsubscribed from ClassUp WhatsApp notifications. "
@@ -210,7 +231,7 @@ async def _handle_opt_out(
 
 
 async def _handle_opt_in(
-    db: AsyncSession, user: "User"
+    db: AsyncSession, user: "User", all_users: "list[User] | None" = None,
 ) -> "MenuResponse":
     """Flip whatsapp_opted_in=True + confirm.
 
@@ -221,11 +242,14 @@ async def _handle_opt_in(
     from app.services.whatsapp_menu_bot import TextReply
 
     was_opted_in = user.whatsapp_opted_in
-    user.whatsapp_opted_in = True
+    targets = _all_rows(user, all_users)
+    for u in targets:
+        u.whatsapp_opted_in = True
     await db.commit()
 
     logger.info(
-        "User %s opted in via START (was_opted_in=%s)", user.id, was_opted_in,
+        "User %s opted in via START (was_opted_in=%s, %d account(s) on the number)",
+        user.id, was_opted_in, len(targets),
     )
     return TextReply(
         body=(
@@ -245,6 +269,7 @@ async def handle_inbound_message(
     text: str | None,
     interactive_id: str | None,
     media: dict | None = None,
+    all_users: "list[User] | None" = None,
 ) -> "tuple[BotMode, MenuResponse | None]":
     """Dispatch an inbound WhatsApp message to the right mode handler.
 
@@ -328,9 +353,9 @@ async def handle_inbound_message(
             return mode, await contact_flow.cancel(db, user)
     if user is not None and message_text:
         if _is_stop(message_text):
-            return mode, await _handle_opt_out(db, user)
+            return mode, await _handle_opt_out(db, user, all_users)
         if _is_start(message_text):
-            return mode, await _handle_opt_in(db, user)
+            return mode, await _handle_opt_in(db, user, all_users)
 
     if mode is BotMode.OFF:
         return mode, None
@@ -339,6 +364,14 @@ async def handle_inbound_message(
     # can't tell whose data to fetch, so stay silent.
     if user is None:
         return BotMode.OFF, None
+
+    # The bot (children's data, PDFs, photos, Contact the school) is for
+    # parents only (F-05). Staff on this number get a neutral pointer.
+    if str(getattr(user, "role", "") or "").upper() != "PARENT":
+        from app.services.whatsapp_identity import STAFF_TEXT
+        from app.services.whatsapp_menu_bot import TextReply
+        logger.info("WhatsApp message from staff user %s — parent-only reply", user.id)
+        return mode, TextReply(body=STAFF_TEXT)
 
     # Opt-out gate — added 2026-10-08 (Principal AI review). Before
     # this check, an opted-out parent who texted in still got AI/MENU

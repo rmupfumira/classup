@@ -45,6 +45,23 @@ DEFAULT_MODEL = "claude-haiku-4-5"
 # unbounded by default.
 DEFAULT_TENANT_DAILY_CAP = 2000
 
+# Platform-wide AI ceilings per UTC day (F-14), across every school. Over
+# any of them the bot drops to MENU mode for everyone until midnight UTC.
+# System setting (ai_config row) wins, then the AI_GLOBAL_* env vars.
+DEFAULT_GLOBAL_DAILY_MESSAGE_CAP = 20000      # inbound messages answered by AI
+DEFAULT_GLOBAL_DAILY_MODEL_CALL_CAP = 100000  # Claude API calls (tool loops)
+DEFAULT_GLOBAL_DAILY_TOKEN_CAP = 50_000_000   # input + output tokens
+
+
+def _env_int(name: str, default: int) -> int:
+    import os as _os
+
+    try:
+        return int(_os.environ.get(name) or default)
+    except ValueError:
+        logger.warning("%s is not a number; using %d", name, default)
+        return default
+
 
 @dataclass(frozen=True)
 class AIConfig:
@@ -58,6 +75,9 @@ class AIConfig:
     # per day. Enforced in ``handle_ai_message`` — breach downgrades to
     # MENU for the rest of the day.
     daily_message_cap_per_tenant: int = DEFAULT_TENANT_DAILY_CAP
+    global_daily_message_cap: int = DEFAULT_GLOBAL_DAILY_MESSAGE_CAP
+    global_daily_model_call_cap: int = DEFAULT_GLOBAL_DAILY_MODEL_CALL_CAP
+    global_daily_token_cap: int = DEFAULT_GLOBAL_DAILY_TOKEN_CAP
 
     @property
     def configured(self) -> bool:
@@ -70,6 +90,9 @@ class AIConfig:
             "model": self.model,
             "daily_message_cap_per_user": self.daily_message_cap_per_user,
             "daily_message_cap_per_tenant": self.daily_message_cap_per_tenant,
+            "global_daily_message_cap": self.global_daily_message_cap,
+            "global_daily_model_call_cap": self.global_daily_model_call_cap,
+            "global_daily_token_cap": self.global_daily_token_cap,
             "max_conversation_turns": self.max_conversation_turns,
             "configured": self.configured,
         }
@@ -100,6 +123,18 @@ async def get_config(db: AsyncSession) -> AIConfig:
             v.get("daily_message_cap_per_tenant") or DEFAULT_TENANT_DAILY_CAP
         ),
         max_conversation_turns=int(v.get("max_conversation_turns") or 10),
+        global_daily_message_cap=int(
+            v.get("global_daily_message_cap")
+            or _env_int("AI_GLOBAL_DAILY_MESSAGE_CAP", DEFAULT_GLOBAL_DAILY_MESSAGE_CAP)
+        ),
+        global_daily_model_call_cap=int(
+            v.get("global_daily_model_call_cap")
+            or _env_int("AI_GLOBAL_DAILY_MODEL_CALL_CAP", DEFAULT_GLOBAL_DAILY_MODEL_CALL_CAP)
+        ),
+        global_daily_token_cap=int(
+            v.get("global_daily_token_cap")
+            or _env_int("AI_GLOBAL_DAILY_TOKEN_CAP", DEFAULT_GLOBAL_DAILY_TOKEN_CAP)
+        ),
     )
 
 
@@ -114,11 +149,17 @@ async def save_config(db: AsyncSession, updates: dict[str, Any]) -> AIConfig:
         "daily_message_cap_per_user",
         "daily_message_cap_per_tenant",
         "max_conversation_turns",
+        "global_daily_message_cap",
+        "global_daily_model_call_cap",
+        "global_daily_token_cap",
     }
     numeric_keys = {
         "daily_message_cap_per_user",
         "daily_message_cap_per_tenant",
         "max_conversation_turns",
+        "global_daily_message_cap",
+        "global_daily_model_call_cap",
+        "global_daily_token_cap",
     }
     clean: dict[str, Any] = {}
     for k, v in (updates or {}).items():
@@ -166,7 +207,7 @@ async def test_connection(cfg: AIConfig) -> tuple[bool, str]:
     try:
         from anthropic import AsyncAnthropic
 
-        client = AsyncAnthropic(api_key=cfg.api_key)
+        client = AsyncAnthropic(api_key=cfg.api_key, max_retries=1)
         resp = await client.messages.create(
             model=cfg.model,
             max_tokens=8,

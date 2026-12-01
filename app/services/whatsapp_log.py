@@ -121,3 +121,78 @@ def summarise_reply(reply: Any) -> tuple[str, str | None]:
                 titles.append(r.get("title", ""))
         return "interactive_list", f"{text}\n[list: {', '.join(titles)}]".strip()
     return "text", text or None
+
+
+# ---------------------------------------------------------------------------
+# Retention (F-15 / assessment F-08)
+# ---------------------------------------------------------------------------
+
+DEFAULT_RETENTION_DAYS = 180
+MIN_RETENTION_DAYS = 7
+
+
+def retention_days() -> int:
+    """Days WhatsApp message logs are kept: ``WHATSAPP_RETENTION_DAYS``
+    (default 180, never below 7)."""
+    import os
+
+    try:
+        days = int(os.environ.get("WHATSAPP_RETENTION_DAYS") or DEFAULT_RETENTION_DAYS)
+    except ValueError:
+        logger.warning("WHATSAPP_RETENTION_DAYS is not a number; using %d", DEFAULT_RETENTION_DAYS)
+        days = DEFAULT_RETENTION_DAYS
+    return max(days, MIN_RETENTION_DAYS)
+
+
+async def purge_old_messages(
+    db: AsyncSession, *, days: int, now=None,
+) -> dict[str, int]:
+    """Delete inbound + outbound WhatsApp rows (phone numbers, message
+    text, raw Meta payloads, outbound bodies) older than ``days``.
+    Rows younger than that are never touched; running it twice changes
+    nothing the second time. The caller commits."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import delete
+
+    from app.models import WhatsAppInboundMessage
+
+    days = max(int(days), MIN_RETENTION_DAYS)
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
+    outbound = await db.execute(
+        delete(WhatsAppOutboundMessage)
+        .where(WhatsAppOutboundMessage.created_at < cutoff)
+        .execution_options(synchronize_session=False)
+    )
+    inbound = await db.execute(
+        delete(WhatsAppInboundMessage)
+        .where(WhatsAppInboundMessage.created_at < cutoff)
+        .execution_options(synchronize_session=False)
+    )
+    stats = {"inbound": inbound.rowcount or 0, "outbound": outbound.rowcount or 0}
+    logger.info("WhatsApp retention (%d days): deleted %s", days, stats)
+    return stats
+
+
+async def purge_for_tenant(db: AsyncSession, tenant_id: uuid.UUID) -> dict[str, int]:
+    """Delete every WhatsApp log row tied to a school or its users — used
+    when the school is permanently deleted, so its parents' numbers and
+    messages don't outlive it. The caller commits."""
+    from sqlalchemy import delete, or_, select
+
+    from app.models import User, WhatsAppInboundMessage
+
+    user_ids = select(User.id).where(User.tenant_id == tenant_id)
+    outbound = await db.execute(
+        delete(WhatsAppOutboundMessage).where(or_(
+            WhatsAppOutboundMessage.tenant_id == tenant_id,
+            WhatsAppOutboundMessage.target_user_id.in_(user_ids),
+        )).execution_options(synchronize_session=False)
+    )
+    inbound = await db.execute(
+        delete(WhatsAppInboundMessage).where(or_(
+            WhatsAppInboundMessage.tenant_id == tenant_id,
+            WhatsAppInboundMessage.matched_user_id.in_(user_ids),
+        )).execution_options(synchronize_session=False)
+    )
+    return {"inbound": inbound.rowcount or 0, "outbound": outbound.rowcount or 0}

@@ -196,6 +196,70 @@ async def check_and_increment_tenant_quota(
 
 
 # ---------------------------------------------------------------------------
+# Platform-wide daily AI budget (F-14)
+# ---------------------------------------------------------------------------
+
+class AIBudgetExceeded(Exception):
+    """The platform's daily AI budget is used up — answer from MENU."""
+
+
+def _global_key(kind: str) -> str:
+    return f"ai:global:{kind}:{_today_utc()}"
+
+
+async def check_and_increment_global_messages(cap: int) -> _QuotaResult:
+    """One more AI-answered message across the whole platform today.
+    Always fails closed: without Redis the budget can't be enforced."""
+    return await _incr_and_check(
+        _global_key("messages"), cap, scope="global", fail_closed=True,
+    )
+
+
+async def check_model_call_budget(call_cap: int, token_cap: int) -> bool:
+    """Count one more Claude API call against today's platform budget and
+    check the token budget. False (stop, fall back to MENU) when either
+    is used up or Redis is unavailable."""
+    calls = await _incr_and_check(
+        _global_key("calls"), call_cap, scope="global-calls", fail_closed=True,
+    )
+    if not calls.allowed:
+        logger.warning(
+            "AI platform model-call budget reached (%d/%d)", calls.current, calls.cap,
+        )
+        return False
+    if token_cap and token_cap > 0:
+        client = await _redis_client()
+        if client is None:
+            return False
+        try:
+            used = int(await client.get(_global_key("tokens")) or 0)
+        except Exception:
+            logger.exception("Redis read failed for the AI token budget")
+            return False
+        if used >= token_cap:
+            logger.warning("AI platform token budget reached (%d/%d)", used, token_cap)
+            return False
+    return True
+
+
+async def record_model_tokens(input_tokens: int, output_tokens: int) -> None:
+    """Add one Claude call's tokens to today's platform total. Never raises."""
+    total = int(input_tokens or 0) + int(output_tokens or 0)
+    if total <= 0:
+        return
+    client = await _redis_client()
+    if client is None:
+        return
+    try:
+        key = _global_key("tokens")
+        current = int(await client.incrby(key, total))
+        if current == total:
+            await client.expire(key, _CAP_KEY_TTL_SECONDS)
+    except Exception:
+        logger.exception("Redis write failed for the AI token budget")
+
+
+# ---------------------------------------------------------------------------
 # Per-phone webhook rate limit
 # ---------------------------------------------------------------------------
 

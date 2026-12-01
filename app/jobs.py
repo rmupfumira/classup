@@ -198,12 +198,12 @@ async def _get_pool():
     return _pool
 
 
-async def enqueue(name: str, **kwargs: Any) -> str:
+async def enqueue(name: str, *, _defer_seconds: float | None = None, **kwargs: Any) -> str:
     """Queue a registered job for the worker. Returns "queued" or "inline".
 
     Without Redis, or if Redis can't be reached, the job runs in this
     process as a background task instead, so nothing is lost; that path
-    only fits short jobs.
+    only fits short jobs. ``_defer_seconds`` delays the start either way.
     """
     from app.config import settings
 
@@ -211,13 +211,18 @@ async def enqueue(name: str, **kwargs: Any) -> str:
     if settings.redis_url:
         try:
             pool = await _get_pool()
-            await pool.enqueue_job(name, **kwargs)
+            if _defer_seconds:
+                await pool.enqueue_job(name, _defer_by=_defer_seconds, **kwargs)
+            else:
+                await pool.enqueue_job(name, **kwargs)
             return "queued"
         except Exception:
             logger.exception("Could not queue job %s; running it in-process", name)
 
     async def _run_inline() -> None:
         try:
+            if _defer_seconds:
+                await asyncio.sleep(_defer_seconds)
             await job.func({}, **kwargs)
         except Exception:
             logger.exception("Inline job %s failed", name)
@@ -226,6 +231,21 @@ async def enqueue(name: str, **kwargs: Any) -> str:
     _inline_tasks.add(task)  # keep a reference until done
     task.add_done_callback(_inline_tasks.discard)
     return "inline"
+
+
+async def drain_inline(timeout: float = 30.0) -> None:
+    """Wait for jobs running in-process (no Redis) to finish — tests and
+    scripts that need the result of an ``enqueue``."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while _inline_tasks:
+        pending = [t for t in _inline_tasks if t.get_loop() is loop and not t.done()]
+        if not pending:
+            return
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise TimeoutError("inline jobs still running")
+        await asyncio.wait(pending, timeout=remaining)
 
 
 async def run_now(name: str, **kwargs: Any) -> Any:
