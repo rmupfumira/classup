@@ -24,6 +24,7 @@ from app.schemas.auth import (
     RegisterResponse,
     UserProfile,
 )
+from app.utils.rls import account_scope, rls_bypass, tenant_scope
 
 
 class MultipleTenantsException(Exception):
@@ -141,8 +142,9 @@ class AuthService:
                 Tenant.slug == slug,
                 Tenant.deleted_at.is_(None),
             )
-        result = await db.execute(stmt)
-        candidates = list(result.scalars().all())
+        with rls_bypass("auth: find sign-in accounts by email"):
+            result = await db.execute(stmt)
+            candidates = list(result.scalars().all())
 
         matches = [
             u for u in candidates
@@ -185,17 +187,18 @@ class AuthService:
                 continue
         if not slug or not uids:
             raise UnauthorizedException("Your sign-in expired. Please enter your password again.")
-        res = await db.execute(
-            select(User)
-            .join(Tenant, User.tenant_id == Tenant.id)
-            .where(
-                User.id.in_(uids),
-                User.deleted_at.is_(None),
-                Tenant.slug == slug,
-                Tenant.deleted_at.is_(None),
+        with rls_bypass("auth: school chooser after verified password"):
+            res = await db.execute(
+                select(User)
+                .join(Tenant, User.tenant_id == Tenant.id)
+                .where(
+                    User.id.in_(uids),
+                    User.deleted_at.is_(None),
+                    Tenant.slug == slug,
+                    Tenant.deleted_at.is_(None),
+                )
             )
-        )
-        user = res.scalars().first()
+            user = res.scalars().first()
         if user is None:
             raise UnauthorizedException("Pick one of the schools listed.")
         if not await _security_store.set(f"preauth:{payload['jti']}", "1", ttl=600, nx=True):
@@ -208,10 +211,11 @@ class AuthService:
         tenant_ids = [u.tenant_id for u in matches if u.tenant_id]
         tenant_rows = []
         if tenant_ids:
-            tres = await db.execute(
-                select(Tenant).where(Tenant.id.in_(tenant_ids))
-            )
-            tenant_rows = list(tres.scalars().all())
+            with rls_bypass("auth: school chooser after verified password"):
+                tres = await db.execute(
+                    select(Tenant).where(Tenant.id.in_(tenant_ids))
+                )
+                tenant_rows = list(tres.scalars().all())
         by_id = {t.id: t for t in tenant_rows}
         choices = sorted(
             (
@@ -257,7 +261,8 @@ class AuthService:
         except (TypeError, ValueError):
             raise MfaChallengeInvalid("Invalid MFA challenge.")
 
-        user = await db.get(User, user_id)
+        with rls_bypass("auth: load user for MFA challenge"):
+            user = await db.get(User, user_id)
         if (
             user is None
             or not user.is_active
@@ -301,8 +306,9 @@ class AuthService:
         self, db: AsyncSession, user: User, remember: bool = False,
     ) -> LoginResponse:
         """Mint an access + refresh pair for a fully authenticated user."""
-        user.last_login_at = datetime.utcnow()
-        await db.commit()
+        with account_scope(user.tenant_id, "auth: record super admin sign-in"):
+            user.last_login_at = datetime.utcnow()
+            await db.commit()
         return self._token_pair(user, remember)
 
     @staticmethod
@@ -347,12 +353,20 @@ class AuthService:
             ParentInvitation.email == request.email,
             ParentInvitation.status == InvitationStatus.PENDING.value,
         )
-        result = await db.execute(stmt)
-        invitation = result.scalar_one_or_none()
+        with rls_bypass("auth: find parent invitation by code"):
+            result = await db.execute(stmt)
+            invitation = result.scalar_one_or_none()
 
         if not invitation:
             raise ValidationException("Invalid invitation code or email")
 
+        # The invitation names the school: everything else is scoped to it.
+        with tenant_scope(invitation.tenant_id):
+            return await self._register_parent_for(db, request, invitation)
+
+    async def _register_parent_for(
+        self, db: AsyncSession, request: RegisterRequest, invitation: ParentInvitation,
+    ) -> RegisterResponse:
         if invitation.is_expired:
             invitation.mark_expired()
             await db.commit()
@@ -545,12 +559,17 @@ class AuthService:
             TeacherInvitation.email == request.email,
             TeacherInvitation.status == "PENDING",
         )
-        result = await db.execute(stmt)
-        invitation = result.scalar_one_or_none()
+        with rls_bypass("auth: find teacher invitation by code"):
+            result = await db.execute(stmt)
+            invitation = result.scalar_one_or_none()
 
         if not invitation:
             raise ValidationException("Invalid invitation code or email")
 
+        with tenant_scope(invitation.tenant_id):
+            return await self._register_teacher_for(db, request, invitation)
+
+    async def _register_teacher_for(self, db: AsyncSession, request, invitation) -> RegisterResponse:
         if invitation.is_expired:
             invitation.mark_expired()
             await db.commit()
@@ -679,8 +698,9 @@ class AuthService:
             raise UnauthorizedException("Invalid or expired refresh token")
 
         stmt = select(User).where(User.id == user_id, User.deleted_at.is_(None))
-        result = await db.execute(stmt)
-        user = result.scalar_one_or_none()
+        with rls_bypass("auth: load user for refresh token"):
+            result = await db.execute(stmt)
+            user = result.scalar_one_or_none()
 
         if not user:
             raise UnauthorizedException("User not found")
@@ -712,7 +732,8 @@ class AuthService:
             logger.warning(
                 "Refresh token reuse detected for user %s — revoking all sessions", user.id,
             )
-            await token_version.bump(db, user)
+            with account_scope(user.tenant_id, "auth: revoke super admin on refresh reuse"):
+                await token_version.bump(db, user)
             raise UnauthorizedException(
                 "This sign-in was ended for your security. Please sign in again."
             )
@@ -777,15 +798,17 @@ class AuthService:
             ParentInvitation.email == email,
             ParentInvitation.status == InvitationStatus.PENDING.value,
         )
-        result = await db.execute(stmt)
-        invitation = result.scalar_one_or_none()
+        with rls_bypass("auth: verify parent invitation code"):
+            result = await db.execute(stmt)
+            invitation = result.scalar_one_or_none()
 
         if not invitation:
             return False, None
 
         if invitation.is_expired:
             invitation.mark_expired()
-            await db.commit()
+            with tenant_scope(invitation.tenant_id):
+                await db.commit()
             return False, None
 
         return True, invitation

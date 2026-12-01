@@ -215,7 +215,16 @@ class AuditMiddleware(BaseHTTPMiddleware):
             details["query"] = snap.query[:500]
 
         # One session: denormalised name lookups (best-effort) + the write.
-        async with get_db_context() as db:
+        # Scoped to the request's school; requests with no school (sign-in
+        # attempts, super admin) write a platform-level row.
+        from app.utils.rls import account_scope
+
+        with account_scope(snap.tenant_id, "audit: platform-level audit row"):
+            await self._write(db_factory=get_db_context, service=service, snap=snap,
+                              action=action, details=details)
+
+    async def _write(self, db_factory, service, snap: _AuditSnapshot, action, details) -> None:
+        async with db_factory() as db:
             user_email = user_name = None
             tenant_name = snap.tenant_name
             try:

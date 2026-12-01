@@ -44,15 +44,18 @@ def _key(user_id: uuid.UUID | str) -> str:
 async def _load_from_db(user_id: uuid.UUID) -> int:
     from app.database import get_db_context
     from app.models.user import User
+    from app.utils.rls import rls_bypass
 
-    async with get_db_context() as db:
-        row = (
-            await db.execute(
-                select(User.token_version, User.is_active, User.deleted_at).where(
-                    User.id == user_id
+    # Runs in AuthMiddleware before the tenant is known (one row by id).
+    with rls_bypass("auth: token version check"):
+        async with get_db_context() as db:
+            row = (
+                await db.execute(
+                    select(User.token_version, User.is_active, User.deleted_at).where(
+                        User.id == user_id
+                    )
                 )
-            )
-        ).first()
+            ).first()
     if row is None or not row.is_active or row.deleted_at is not None:
         return REVOKED
     return int(row.token_version or 0)

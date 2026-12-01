@@ -136,7 +136,7 @@ class BillingInvoice(TenantScopedModel):
 
     student_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("students.id", ondelete="CASCADE"),
+        ForeignKey("students.id", ondelete="NO ACTION"),  # F-20: never cascade
         nullable=False,
     )
     invoice_number: Mapped[str] = mapped_column(String(30), nullable=False)
@@ -161,7 +161,7 @@ class BillingInvoice(TenantScopedModel):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("users.id", ondelete="NO ACTION"),  # F-20: keep financial rows
         nullable=False,
     )
     sent_at: Mapped[datetime | None] = mapped_column(
@@ -184,7 +184,10 @@ class BillingInvoice(TenantScopedModel):
         "BillingPayment",
         back_populates="invoice",
         lazy="selectin",
-        cascade="all, delete-orphan",
+        # F-20: payments never go with an invoice (the ORM must not delete
+        # them either; the FK refuses a hard invoice delete).
+        cascade="save-update, merge",
+        passive_deletes="all",
     )
 
 
@@ -250,12 +253,12 @@ class BillingPayment(TenantScopedModel):
 
     invoice_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("billing_invoices.id", ondelete="CASCADE"),
+        ForeignKey("billing_invoices.id", ondelete="NO ACTION"),  # F-20: never cascade
         nullable=False,
     )
     student_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("students.id", ondelete="CASCADE"),
+        ForeignKey("students.id", ondelete="NO ACTION"),  # F-20: never cascade
         nullable=False,
     )
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
@@ -273,7 +276,7 @@ class BillingPayment(TenantScopedModel):
     )
     recorded_by: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("users.id", ondelete="NO ACTION"),  # F-20: keep financial rows
         nullable=False,
     )
 

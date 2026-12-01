@@ -45,6 +45,7 @@ from app.database import get_db, get_db_context
 from app.models import Tenant, User, WhatsAppInboundMessage
 from app.services import whatsapp_identity as wa_identity
 from app.services import whatsapp_verification as wa_verify
+from app.utils.rls import rls_bypass, tenant_scope, without_bypass
 from app.services.whatsapp_bot import BotMode, _is_start, _is_stop, handle_inbound_message
 from app.services.whatsapp_menu_bot import (
     ButtonReply, DocumentReply, ImageReply, ListReply, MultiReply, TextReply,
@@ -224,6 +225,12 @@ async def ingest_inbound_message(msg: dict, raw_body: dict) -> uuid.UUID | None:
 
     key = dedupe_key(msg)
     text = msg.get("text") or ""
+    # The sender's school isn't known yet (the row's tenant_id is NULL).
+    with rls_bypass("whatsapp: store inbound message"):
+        return await _store_inbound(msg, raw_body, from_phone, key, text)
+
+
+async def _store_inbound(msg: dict, raw_body: dict, from_phone: str, key, text: str):
     async with get_db_context() as db:
         if key:
             existing = (await db.execute(
@@ -277,6 +284,14 @@ async def process_stored_inbound(inbound_id, *, lock_attempt: int = 0) -> None:
     every unanswered message from that number up to and including this
     one, oldest first. Safe to run twice (claimed rows are skipped)."""
     inbound_id = uuid.UUID(str(inbound_id))
+    # The inbound pipeline (message log, sender matching across schools) is
+    # platform-level; the bot itself runs scoped to the parent's school
+    # (see _process_one).
+    with rls_bypass("whatsapp: inbound pipeline (message log, sender matching)"):
+        await _process_stored(inbound_id, lock_attempt)
+
+
+async def _process_stored(inbound_id: uuid.UUID, lock_attempt: int) -> None:
     async with get_db_context() as db:
         record = await db.get(WhatsAppInboundMessage, inbound_id)
         if record is None or record.processed_at is not None:
@@ -482,16 +497,20 @@ async def _process_one(inbound_id: uuid.UUID) -> None:
             else:
                 if user.tenant_id:
                     tenant = await db.get(Tenant, user.tenant_id)
-                mode, reply = await handle_inbound_message(
-                    db=db,
-                    tenant=tenant,
-                    user=user,
-                    from_phone=from_phone,
-                    text=text,
-                    interactive_id=resolution.interactive_id or interactive_id,
-                    media=msg.get("media"),
-                    all_users=users,
-                )
+                # Store the match now (bypassed); the bot then runs with RLS
+                # scoped to this parent's school, like a request would.
+                await db.flush()
+                with without_bypass(), tenant_scope(user.tenant_id):
+                    mode, reply = await handle_inbound_message(
+                        db=db,
+                        tenant=tenant,
+                        user=user,
+                        from_phone=from_phone,
+                        text=text,
+                        interactive_id=resolution.interactive_id or interactive_id,
+                        media=msg.get("media"),
+                        all_users=users,
+                    )
                 if mode is BotMode.OFF and not keyword:
                     reply = None
         except Exception as e:

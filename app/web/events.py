@@ -150,7 +150,10 @@ async def rsvp_click(
     # Load event to check tenant + cancelled state. We can't use
     # get_event's tenant_id filter here because this route isn't
     # authenticated — the sig is the whole authorisation. Load directly.
-    event = await db.get(SchoolEvent, event_id)
+    from app.utils.rls import rls_bypass, tenant_scope
+
+    with rls_bypass("events: signed RSVP link (load event)"):
+        event = await db.get(SchoolEvent, event_id)
     if event is None or event.deleted_at is not None:
         return templates.TemplateResponse(
             "events/rsvp_landing.html",
@@ -168,10 +171,11 @@ async def rsvp_click(
         )
 
     try:
-        await event_service.set_rsvp(
-            db, event_id=event_id, user_id=u, response=response,
-        )
-        await db.commit()
+        with tenant_scope(event.tenant_id):
+            await event_service.set_rsvp(
+                db, event_id=event_id, user_id=u, response=response,
+            )
+            await db.commit()
     except Exception:
         logger.exception("Failed to record RSVP from email link: event=%s user=%s", event_id, u)
         return templates.TemplateResponse(

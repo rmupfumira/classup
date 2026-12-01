@@ -175,15 +175,26 @@ async def _resolve_unsubscribe_user_id(email: str) -> "_uuid.UUID | None":
         from app.models.user import User
         from app.utils.tenant_context import get_tenant_id_or_none
 
+        from contextlib import nullcontext
+
+        from app.utils.rls import rls_bypass
+
         tenant_id = get_tenant_id_or_none()
-        async with get_db_context() as db:
-            stmt = select(User.id).where(
-                User.email == normalised, User.deleted_at.is_(None),
-            )
-            if tenant_id is not None:
-                stmt = stmt.where(User.tenant_id == tenant_id)
-            stmt = stmt.order_by(User.created_at.asc()).limit(1)
-            return (await db.execute(stmt)).scalar_one_or_none()
+        stmt = select(User.id).where(
+            User.email == normalised, User.deleted_at.is_(None),
+        )
+        if tenant_id is not None:
+            stmt = stmt.where(User.tenant_id == tenant_id)
+        stmt = stmt.order_by(User.created_at.asc()).limit(1)
+        # Mail sent before a school is known (password reset) still gets
+        # its unsubscribe link: one id by exact email.
+        scope = (
+            rls_bypass("email: recipient id for List-Unsubscribe")
+            if tenant_id is None else nullcontext()
+        )
+        with scope:
+            async with get_db_context() as db:
+                return (await db.execute(stmt)).scalar_one_or_none()
     except Exception:
         logger.exception("Could not resolve unsubscribe user for outgoing mail")
         return None

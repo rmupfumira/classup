@@ -258,6 +258,8 @@ async def register_page(
     if code:
         from app.services.invitation_service import get_invitation_service
         inv_service = get_invitation_service()
+        from app.utils.rls import tenant_scope
+
         invitation = await inv_service.get_invitation_by_code(db, code)
         if invitation and invitation.status == "PENDING":
             first_name = invitation.first_name or ""
@@ -267,8 +269,9 @@ async def register_page(
             suggest_whatsapp = bool(invitation.suggest_whatsapp_opt_in)
             # Load student + tenant names for the welcome header.
             from app.models import Student, Tenant
-            student = await db.get(Student, invitation.student_id)
-            tenant = await db.get(Tenant, invitation.tenant_id)
+            with tenant_scope(invitation.tenant_id):
+                student = await db.get(Student, invitation.student_id)
+                tenant = await db.get(Tenant, invitation.tenant_id)
             if student:
                 student_name = f"{student.first_name} {student.last_name}".strip()
             if tenant:
@@ -553,7 +556,10 @@ async def _render_tenant_landing(
         raise HTTPException(status_code=404, detail="Not Found")
 
     tenant_service = get_tenant_service()
-    tenant = await tenant_service.get_tenant_by_slug(db, slug_clean)
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("public school landing page by slug"):
+        tenant = await tenant_service.get_tenant_by_slug(db, slug_clean)
     if not tenant or not tenant.is_active or tenant.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Not Found")
 

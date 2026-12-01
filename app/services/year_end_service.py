@@ -1341,18 +1341,20 @@ async def run_due_year_ends(
     still runs. Returns {tenant_id: "ran" | "failed"} for schools touched.
     """
     from app.database import async_session_factory
+    from app.utils.rls import rls_bypass
     from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
 
     factory = session_factory or async_session_factory
     today = today or date.today()
-    async with factory() as db:
-        query = select(Tenant.id).where(
-            Tenant.is_active.is_(True), Tenant.deleted_at.is_(None),
-            Tenant.settings["year_end"]["students"].astext == AUTO,
-        )
-        if only is not None:
-            query = query.where(Tenant.id.in_(list(only)))
-        tenant_ids = list((await db.execute(query)).scalars().all())
+    query = select(Tenant.id).where(
+        Tenant.is_active.is_(True), Tenant.deleted_at.is_(None),
+        Tenant.settings["year_end"]["students"].astext == AUTO,
+    )
+    if only is not None:
+        query = query.where(Tenant.id.in_(list(only)))
+    with rls_bypass("jobs: list schools for year end"):
+        async with factory() as db:
+            tenant_ids = list((await db.execute(query)).scalars().all())
 
     results: dict[uuid.UUID, str] = {}
     for tenant_id in tenant_ids:

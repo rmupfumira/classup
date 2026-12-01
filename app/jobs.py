@@ -147,14 +147,16 @@ async def for_each_tenant(
 
     from app.database import async_session_factory
     from app.models import Tenant
+    from app.utils.rls import rls_bypass
     from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
 
     factory = session_factory or async_session_factory
-    async with factory() as db:
-        query = select(Tenant.id).where(Tenant.is_active.is_(True), Tenant.deleted_at.is_(None))
-        if feature:
-            query = query.where(Tenant.settings["features"][feature].astext == "true")
-        tenant_ids: list[uuid.UUID] = list((await db.execute(query)).scalars().all())
+    query = select(Tenant.id).where(Tenant.is_active.is_(True), Tenant.deleted_at.is_(None))
+    if feature:
+        query = query.where(Tenant.settings["features"][feature].astext == "true")
+    with rls_bypass("jobs: list schools to run for"):
+        async with factory() as db:
+            tenant_ids: list[uuid.UUID] = list((await db.execute(query)).scalars().all())
 
     results: dict[str, Any] = {}
     for tenant_id in tenant_ids:

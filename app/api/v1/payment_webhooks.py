@@ -50,8 +50,13 @@ async def _handle_webhook(provider_id: str, request: Request, db: AsyncSession):
         raise HTTPException(status_code=401, detail="Invalid signature")
 
     event = provider.parse_webhook_event(body)
-    invoice = await gateway_service.apply_payment_event(db, event, provider_id=provider_id)
-    await db.commit()
+    # Signature verified: platform billing; the invoice reference names the
+    # school, and payment_events rows may have none.
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("payments: verified gateway webhook"):
+        invoice = await gateway_service.apply_payment_event(db, event, provider_id=provider_id)
+        await db.commit()
 
     # Always 200 once verified: a duplicate or a rejected (amount mismatch)
     # event is logged in payment_events, and retrying it changes nothing.

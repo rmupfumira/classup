@@ -231,6 +231,8 @@
                 <strong id="purge-name"></strong>. This cannot be undone.
             </p>
 
+            <div id="purge-blocked" class="hidden bg-amber-50 border border-amber-200 rounded-lg p-4 text-sm text-amber-900" role="alert"></div>
+
             <div class="bg-red-50 border border-red-200 rounded-lg p-4">
                 <p class="text-xs font-semibold text-red-800 uppercase tracking-wide mb-2">Will be deleted</p>
                 <ul id="purge-destroy-list" class="text-sm text-red-900 space-y-1"></ul>
@@ -404,8 +406,6 @@ document.addEventListener('DOMContentLoaded', function() {
 const PURGE_LABELS = {
     attendance_records:    'attendance records',
     reports:               'reports',
-    invoices:              'invoices',
-    payments:              'payment records',
     pending_invitations:   'pending parent invitations',
     photos_shared:         'photo shares',
     documents_shared:      'document shares',
@@ -505,8 +505,13 @@ function renderPurgePreview(data) {
     btn.disabled = true;
     const norm = (s) => (s || '').trim().replace(/\s+/g, ' ').toLowerCase();
     const target = norm(studentName);
+    // Invoices/payments are never purged: the server refuses (409).
+    const blocked = document.getElementById('purge-blocked');
+    blocked.textContent = data.blocked_reason || '';
+    blocked.classList.toggle('hidden', !data.blocked_reason);
+    input.disabled = !!data.blocked_reason;
     input.oninput = () => {
-        btn.disabled = norm(input.value) !== target;
+        btn.disabled = !!data.blocked_reason || norm(input.value) !== target;
     };
     btn.onclick = () => runPurge();
 

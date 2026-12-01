@@ -76,6 +76,12 @@ def create_engine() -> AsyncEngine:
 # Global engine instance
 engine = create_engine()
 
+# F-08: per-transaction app.tenant_id / app.bypass_rls (a no-op unless
+# DB_RLS_ENFORCE is on).
+from app.utils import rls as _rls  # noqa: E402
+
+_rls.install(engine)
+
 
 # ---------------------------------------------------------------------------
 # Per-request database timing (feeds the Server-Timing header).

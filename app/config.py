@@ -165,6 +165,14 @@ class Settings(BaseSettings):
     database_worker_statement_timeout_ms: int = 300_000
     database_lock_timeout_ms: int = 10_000
     database_idle_in_transaction_timeout_ms: int = 60_000
+    # Row-level security (F-08). True: every transaction sets
+    # app.tenant_id / app.bypass_rls (app/utils/rls.py), so the RLS policies
+    # bind once DATABASE_URL is the restricted classup_app role. Flip both
+    # together (docs/deploy-checklist.md).
+    db_rls_enforce: bool = False
+    # Owner connection for Alembic when DATABASE_URL is the restricted role
+    # (DDL needs the owner). Unset: Alembic uses DATABASE_URL.
+    database_migration_url: str | None = None
 
     # Redis (optional for local dev)
     redis_url: str | None = None
@@ -314,8 +322,11 @@ class Settings(BaseSettings):
 
     @property
     def sync_database_url(self) -> str:
-        """Get database URL with psycopg2 driver for sync operations (Alembic)."""
-        url = self.database_url
+        """Get database URL with psycopg2 driver for sync operations (Alembic).
+
+        Uses DATABASE_MIGRATION_URL (the table owner) when set.
+        """
+        url = self.database_migration_url or self.database_url
         # Convert to standard postgresql:// format
         if url.startswith("postgres://"):
             url = url.replace("postgres://", "postgresql://", 1)

@@ -230,7 +230,7 @@ class PlatformInvoice(Base, TimestampMixin):
     )
     subscription_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("tenant_subscriptions.id", ondelete="CASCADE"),
+        ForeignKey("tenant_subscriptions.id", ondelete="NO ACTION"),  # F-20: never cascade
         nullable=False,
     )
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)

@@ -48,7 +48,10 @@ def _parse_signed_user(u: str | None, sig: str | None) -> uuid.UUID | None:
 
 async def _opt_out_user(db: AsyncSession, user_id: uuid.UUID) -> None:
     """Turn off bulk email + WhatsApp for exactly this user."""
-    user = await db.get(User, user_id)
+    from app.utils.rls import account_scope, rls_bypass
+
+    with rls_bypass("unsubscribe: signed link (load user)"):
+        user = await db.get(User, user_id)
     if user is None or user.deleted_at is not None:
         return
     user.email_opted_in = False
@@ -56,7 +59,8 @@ async def _opt_out_user(db: AsyncSession, user_id: uuid.UUID) -> None:
     # email almost always means "stop all bulk nudges" rather than
     # "just stop email". They can re-opt-in from Profile.
     user.whatsapp_opted_in = False
-    await db.commit()
+    with account_scope(user.tenant_id, "unsubscribe: super admin account"):
+        await db.commit()
     logger.info("Opt-out via List-Unsubscribe applied to user %s", user_id)
 
 

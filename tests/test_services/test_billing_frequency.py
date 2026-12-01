@@ -85,6 +85,10 @@ class TestSubscriptionActivationOnPaidInvoice:
             yield {"sub": sub, "invoice": invoice}
         finally:
             await db.rollback()
+            # F-20: platform invoices no longer cascade from the subscription.
+            from sqlalchemy import delete as _sa_delete
+            from app.models.subscription import PlatformInvoice as _PlatformInvoice
+            await db.execute(_sa_delete(_PlatformInvoice).where(_PlatformInvoice.subscription_id == sub_id))
             await db.execute(delete(TenantSubscription).where(TenantSubscription.id == sub_id))
             await db.execute(delete(SubscriptionPlan).where(SubscriptionPlan.id == plan_id))
             await db.commit()

@@ -924,6 +924,10 @@ class StudentService:
         counts["parents_kept"] = len(parents_kept)
 
         return {
+            # F-20: invoices and payments are never purged with a student.
+            "blocked_reason": self._financial_block_reason(
+                counts["invoices"], counts["payments"]
+            ),
             "student": {
                 "id": str(student.id),
                 "name": f"{student.first_name} {student.last_name}".strip(),
@@ -936,6 +940,46 @@ class StudentService:
             "parents_kept": parents_kept,
         }
 
+    @staticmethod
+    def _financial_block_reason(invoices: int, payments: int) -> str | None:
+        """Why a student can't be purged, or None (F-20).
+
+        Invoices and payments are financial records with their own
+        retention rules, so they never vanish with the student (the FKs
+        refuse it too). Such a student is set to Inactive instead.
+        """
+        if not invoices and not payments:
+            return None
+        parts = []
+        if invoices:
+            parts.append(f"{invoices} invoice{'s' if invoices != 1 else ''}")
+        if payments:
+            parts.append(f"{payments} payment{'s' if payments != 1 else ''}")
+        return (
+            f"This student has {' and '.join(parts)} on record. Financial "
+            "records are kept, so the student can't be permanently deleted. "
+            "Set the student to Inactive instead."
+        )
+
+    async def _financial_record_counts(
+        self, db: AsyncSession, student_id: uuid.UUID,
+    ) -> tuple[int, int]:
+        """Invoices and payments for the student, soft-deleted ones included
+        (the foreign keys still point at the student)."""
+        from app.models import BillingInvoice, BillingPayment
+
+        invoices = (await db.execute(
+            select(func.count(BillingInvoice.id)).where(
+                BillingInvoice.student_id == student_id,
+            )
+        )).scalar() or 0
+        payments = (await db.execute(
+            select(func.count(BillingPayment.id)).where(
+                BillingPayment.student_id == student_id,
+            )
+        )).scalar() or 0
+        return int(invoices), int(payments)
+
     async def hard_delete_student(
         self, db: AsyncSession, student_id: uuid.UUID,
     ) -> dict:
@@ -946,6 +990,9 @@ class StudentService:
         log + the toast the admin sees. The DB does most of the work
         via ON DELETE CASCADE; this method just orchestrates and
         handles the pieces the DB can't infer (orphan parents, files).
+
+        Refused (ConflictException, 409) when the student has any invoice
+        or payment: financial records are never purged (F-20).
 
         **Irreversible** — the row and every ``ondelete='CASCADE'``
         descendant are gone. Rows with ``ondelete='SET NULL'`` on their
@@ -966,6 +1013,12 @@ class StudentService:
             raise ValueError(f"Student {student_id} not found")
         tenant_id = student.tenant_id
         student_name = f"{student.first_name} {student.last_name}".strip()
+
+        reason = self._financial_block_reason(
+            *(await self._financial_record_counts(db, student_id))
+        )
+        if reason:
+            raise ConflictException(reason)
 
         # Snapshot parent IDs BEFORE delete — the parent_students rows
         # vanish with the student (CASCADE) so we can't query them after.
@@ -1010,9 +1063,9 @@ class StudentService:
         )
 
         # The main event — physical DELETE of the student. DB cascades
-        # take care of attendance_records, daily_reports,
-        # billing_invoices (+ items + payments), parent_students,
-        # photo_share_recipients, document_share_recipients.
+        # take care of attendance_records, daily_reports, parent_students,
+        # photo_share_recipients, document_share_recipients. Billing rows
+        # never cascade (F-20); checked above.
         await db.delete(student)
         await db.flush()
 

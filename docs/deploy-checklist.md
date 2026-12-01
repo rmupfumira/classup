@@ -94,6 +94,92 @@ Server-side timeouts (asyncpg `server_settings`, milliseconds, 0 = off):
 
 Migrations run through Alembic's own engine and are not subject to these.
 
+## Row-level security (F-08)
+
+Migration `20261202_000101` puts a `tenant_isolation` policy on every table
+with a `tenant_id` (and on `tenants`) and enables RLS. Policies never bind
+the table owner or a superuser, and Railway's default `DATABASE_URL` user
+(`postgres`) is both, so **deploying the migration changes nothing**. RLS
+starts working only when the app connects as a restricted role with
+`DB_RLS_ENFORCE=true`. Do the switch as a separate step, staging first.
+
+### 1. Create the app role (once)
+
+Railway -> Postgres service -> Data -> Query (or `railway connect Postgres`):
+
+```sql
+-- the owner of the tables (normally postgres); use it below
+SELECT tableowner FROM pg_tables WHERE tablename = 'students';
+
+CREATE ROLE classup_app LOGIN PASSWORD '<long random password>'
+  NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+GRANT CONNECT ON DATABASE railway TO classup_app;   -- your PGDATABASE
+GRANT USAGE ON SCHEMA public TO classup_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO classup_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO classup_app;
+-- tables / sequences created by future migrations (run as the owner):
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO classup_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO classup_app;
+```
+
+Check: `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'classup_app';`
+must return `f, f`.
+
+### 2. Switch (web AND worker, same deploy)
+
+| Variable | Web | Worker |
+|---|---|---|
+| `DATABASE_MIGRATION_URL` | the current owner URL (`${{Postgres.DATABASE_URL}}`) | not needed (no migrations) |
+| `DATABASE_URL` | `postgresql://classup_app:<password>@${{Postgres.PGHOST}}:${{Postgres.PGPORT}}/${{Postgres.PGDATABASE}}` | same |
+| `DB_RLS_ENFORCE` | `true` | `true` |
+
+`startup.py` takes the migration lock and runs Alembic over
+`DATABASE_MIGRATION_URL`; the app itself uses `DATABASE_URL`.
+
+### 3. Verify
+
+- Deploy log: `Row-level security: role=classup_app enforce=True bound=True`.
+  A WARNING (`... not applied`) means the role is still the owner/superuser;
+  an ERROR (`every tenant table will look empty`) means `DB_RLS_ENFORCE` is
+  off while connected as `classup_app` — fix before promoting.
+- Sign in as a school admin, a teacher and a parent; dashboards show data.
+- Super admin console lists every school.
+- Accept a parent invitation, tap an event RSVP link, send a WhatsApp test
+  message to the bot, wait for one `event_reminders` cron tick.
+- Run scripts other than `create_super_admin.py` (seed, ci_seed, fix-ups)
+  with `DATABASE_URL` = the owner URL and `DB_RLS_ENFORCE=false`.
+
+### Rollback
+
+Set `DATABASE_URL` back to the owner URL **and** `DB_RLS_ENFORCE=false` on
+web and worker, then redeploy. Always change the two together: the
+restricted role with enforcement off sees no rows at all. The policies can
+stay (they don't bind the owner). Removing them for good means
+`alembic downgrade 20261202_000101` with a reviewed plan; that is not needed
+to roll back.
+
+### Adding tables / bypasses
+
+- A new table with `tenant_id` needs `enable_tenant_rls("<table>")` (from
+  the `20261202_000101` migration) in its migration; `tests/test_rls.py`
+  fails until it has one.
+- Code that must look across schools before one is known uses
+  `with rls_bypass("<reason>"):` (`app/utils/rls.py`) around that lookup
+  only, then `tenant_scope(...)` for the rest. Every call site is listed in
+  `tests/test_rls.py::ALLOWED_BYPASSES`. Super admin requests bypass by role.
+
+## Financial records (F-20)
+
+Migration `20261202_000102` turns the cascading deletes on
+`billing_invoices` (student, created_by), `billing_payments` (invoice,
+student, recorded_by) and `platform_invoices.subscription_id` into
+`NO ACTION`: deleting a student, user, invoice or subscription that still
+has financial rows is refused by the database. "Delete student" now answers
+409 for a student with any invoice or payment (set them Inactive instead).
+Deleting a whole school (super admin) still removes its financial rows.
+
 ## Before each deploy
 
 1. CI is green on the branch (`.github/workflows/ci.yml`).

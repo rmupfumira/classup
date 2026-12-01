@@ -120,6 +120,10 @@ async def active_sub(db: AsyncSession, test_tenant: Tenant):
         audit_service.invalidate_config_cache()
         await db.rollback()
         await db.execute(delete(AuditLog).where(AuditLog.tenant_id == tenant_id))
+        # F-20: platform invoices no longer cascade from the subscription.
+        from sqlalchemy import delete as _sa_delete
+        from app.models.subscription import PlatformInvoice as _PlatformInvoice
+        await db.execute(_sa_delete(_PlatformInvoice).where(_PlatformInvoice.subscription_id == sub_id))
         await db.execute(delete(TenantSubscription).where(TenantSubscription.id == sub_id))
         await db.execute(delete(SubscriptionPlan).where(SubscriptionPlan.id == plan_id))
         await db.commit()

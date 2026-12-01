@@ -84,8 +84,18 @@ async def create_super_admin(
         if not last_name:
             last_name = "Admin"
 
-    # Create the user
-    async with async_session_factory() as session:
+    # Create the user. Super admin rows have no tenant, so this runs with
+    # the RLS bypass (startup.py runs it as the app role).
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("script: create super admin"):
+        return await _create(session_factory=async_session_factory, email=email,
+                             password=password, first_name=first_name,
+                             last_name=last_name, interactive=interactive)
+
+
+async def _create(*, session_factory, email, password, first_name, last_name, interactive) -> bool:
+    async with session_factory() as session:
         # Check if super admin already exists
         result = await session.execute(
             select(User).where(

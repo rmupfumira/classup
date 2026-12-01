@@ -162,13 +162,25 @@ def create_app() -> FastAPI:
         try:
             from app.database import get_db_context
             from app.services.audit_service import get_audit_service
-            async with get_db_context() as db:
-                deleted = await get_audit_service().purge_old(db)
-                await db.commit()
-                if deleted:
-                    logger.info(f"Startup audit purge removed {deleted} old rows")
+            from app.utils.rls import rls_bypass
+
+            with rls_bypass("startup: platform audit log purge"):
+                async with get_db_context() as db:
+                    deleted = await get_audit_service().purge_old(db)
+                    await db.commit()
+            if deleted:
+                logger.info(f"Startup audit purge removed {deleted} old rows")
         except Exception:
             logger.exception("Startup audit purge failed (non-fatal)")
+
+        # F-08: say loudly when DB_RLS_ENFORCE and the DB role disagree.
+        try:
+            from app.database import engine as _engine
+            from app.utils.rls import log_role_status
+
+            await log_role_status(_engine)
+        except Exception:
+            logger.exception("RLS role check failed (non-fatal)")
 
         yield
         logger.info(f"Shutting down {settings.app_name}")

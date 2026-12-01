@@ -217,6 +217,10 @@ async def school(db: AsyncSession, test_tenant: Tenant):
         audit_service.invalidate_config_cache()
         await db.rollback()
         # Tenant teardown (conftest) cascades the rest.
+        # F-20: platform invoices no longer cascade from the subscription.
+        from sqlalchemy import delete as _sa_delete
+        from app.models.subscription import PlatformInvoice as _PlatformInvoice
+        await db.execute(_sa_delete(_PlatformInvoice).where(_PlatformInvoice.subscription_id == sub.id))
         await db.execute(delete(TenantSubscription).where(TenantSubscription.id == sub.id))
         await db.execute(delete(SubscriptionPlan).where(SubscriptionPlan.id == plan.id))
         await db.commit()

@@ -137,10 +137,13 @@ class InvitationService:
         code: str,
     ) -> ParentInvitation | None:
         """Get an invitation by code (no tenant context required)."""
-        result = await db.execute(
-            select(ParentInvitation).where(ParentInvitation.invitation_code == code.upper())
-        )
-        return result.scalar_one_or_none()
+        from app.utils.rls import rls_bypass
+
+        with rls_bypass("invitation: look up parent invitation by code"):
+            result = await db.execute(
+                select(ParentInvitation).where(ParentInvitation.invitation_code == code.upper())
+            )
+            return result.scalar_one_or_none()
 
     async def verify_invitation(
         self,
@@ -149,11 +152,17 @@ class InvitationService:
         email: str,
     ) -> dict:
         """Verify an invitation code and email match."""
+        from app.utils.rls import tenant_scope
+
         invitation = await self.get_invitation_by_code(db, code)
 
         if not invitation:
             return {"valid": False, "message": "Invalid invitation code"}
 
+        with tenant_scope(invitation.tenant_id):
+            return await self._verify_found(db, invitation, email)
+
+    async def _verify_found(self, db: AsyncSession, invitation: ParentInvitation, email: str) -> dict:
         if invitation.email.lower() != email.lower():
             return {"valid": False, "message": "Email does not match invitation"}
 

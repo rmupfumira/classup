@@ -50,10 +50,38 @@ def _isolate_auth_rate_state():
     yield
 
 
+def _fixture_session_factory():
+    """Sessions for test setup/teardown.
+
+    Normally the app's own factory. With CLASSUP_TEST_OWNER_DATABASE_URL
+    set (the table owner) while DATABASE_URL is the restricted app role and
+    DB_RLS_ENFORCE=true, fixtures seed as the owner and the app under test
+    runs bound by row-level security (F-08 rehearsal run).
+    """
+    import os
+
+    owner_url = os.environ.get("CLASSUP_TEST_OWNER_DATABASE_URL")
+    if not owner_url:
+        return async_session_factory
+    global _owner_factory
+    if _owner_factory is None:
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.pool import NullPool
+
+        _owner_factory = async_sessionmaker(
+            create_async_engine(owner_url, poolclass=NullPool),
+            class_=AsyncSession, expire_on_commit=False, autoflush=False,
+        )
+    return _owner_factory
+
+
+_owner_factory = None
+
+
 @pytest_asyncio.fixture
 async def db() -> AsyncGenerator[AsyncSession, None]:
     """Provide a database session for each test."""
-    async with async_session_factory() as session:
+    async with _fixture_session_factory()() as session:
         try:
             yield session
         finally:

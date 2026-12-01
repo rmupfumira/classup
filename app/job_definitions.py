@@ -81,6 +81,8 @@ async def whatsapp_retention(ctx) -> dict:
     # rows older than WHATSAPP_RETENTION_DAYS (default 180) are touched.
     from app.database import get_db_context
     from app.services.whatsapp_log import purge_old_messages, retention_days
+    from app.utils.rls import rls_bypass
 
-    async with get_db_context() as db:
-        return await purge_old_messages(db, days=retention_days())
+    with rls_bypass("jobs: WhatsApp log retention (platform-wide)"):
+        async with get_db_context() as db:
+            return await purge_old_messages(db, days=retention_days())

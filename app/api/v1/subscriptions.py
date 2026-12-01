@@ -886,6 +886,15 @@ async def paystack_webhook(request: Request, db: AsyncSession = Depends(get_db))
 
     logger.info(f"Paystack webhook: {event}")
 
+    # Signature verified: platform billing across schools (the tenant comes
+    # from the event's metadata or the subscription it names).
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("payments: verified Paystack webhook"):
+        return await _paystack_event(db, event, data, body)
+
+
+async def _paystack_event(db: AsyncSession, event: str, data: dict, body: bytes) -> dict:
     service = get_subscription_service()
 
     def _tenant_from_metadata() -> uuid.UUID | None:
@@ -1105,39 +1114,13 @@ async def submit_eft_payment(
 
     await db.commit()
 
-    # Notify super admin(s) via notification service
+    # Notify super admin(s) via notification service. Their rows (users and
+    # these notifications) have no tenant: platform-level, so bypassed.
     try:
-        from app.services.notification_service import get_notification_service
-        from app.models.user import Role, User
-        from sqlalchemy import select
-        q = await db.execute(
-            select(User.id).where(
-                User.role == Role.SUPER_ADMIN.value,
-                User.is_active == True,  # noqa: E712
-                User.deleted_at.is_(None),
-            )
-        )
-        admin_ids = [row[0] for row in q.all()]
-        if admin_ids:
-            notif_service = get_notification_service()
-            # Super-admin notification — Notification.tenant_id is
-            # nullable for exactly this. Pass None explicitly so we
-            # don't fall back to the request's tenant contextvar
-            # (which would misattribute the row to the paying tenant).
-            await notif_service.create_bulk_notifications(
-                db=db,
-                user_ids=admin_ids,
-                title="EFT payment awaiting approval",
-                body=(
-                    f"A tenant submitted an EFT payment of {payment.currency} "
-                    f"{payment.amount:.2f} (ref: {payment.reference})."
-                ),
-                notification_type="PAYMENT_RECEIVED",
-                reference_type="eft_payment",
-                reference_id=payment.id,
-                tenant_id=None,
-            )
-            await db.commit()
+        from app.utils.rls import rls_bypass
+
+        with rls_bypass("platform: notify super admins of an EFT submission"):
+            await _notify_super_admins_of_eft(db, payment)
     except Exception:
         logger.exception("Failed to send super-admin notification for EFT submission")
 
@@ -1146,6 +1129,41 @@ async def submit_eft_payment(
         message="EFT payment submitted. We'll review and confirm within 1 business day.",
         data=_eft_payment_to_dict(payment),
     )
+
+
+async def _notify_super_admins_of_eft(db: AsyncSession, payment) -> None:
+    from app.services.notification_service import get_notification_service
+    from app.models.user import Role, User
+    from sqlalchemy import select
+
+    q = await db.execute(
+        select(User.id).where(
+            User.role == Role.SUPER_ADMIN.value,
+            User.is_active == True,  # noqa: E712
+            User.deleted_at.is_(None),
+        )
+    )
+    admin_ids = [row[0] for row in q.all()]
+    if admin_ids:
+        notif_service = get_notification_service()
+        # Super-admin notification — Notification.tenant_id is
+        # nullable for exactly this. Pass None explicitly so we
+        # don't fall back to the request's tenant contextvar
+        # (which would misattribute the row to the paying tenant).
+        await notif_service.create_bulk_notifications(
+            db=db,
+            user_ids=admin_ids,
+            title="EFT payment awaiting approval",
+            body=(
+                f"A tenant submitted an EFT payment of {payment.currency} "
+                f"{payment.amount:.2f} (ref: {payment.reference})."
+            ),
+            notification_type="PAYMENT_RECEIVED",
+            reference_type="eft_payment",
+            reference_id=payment.id,
+            tenant_id=None,
+        )
+        await db.commit()
 
 
 @router.get("/subscription/eft-payments")

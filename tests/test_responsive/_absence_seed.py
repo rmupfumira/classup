@@ -86,6 +86,10 @@ async def delete(tenant_id: str, plan_id: str) -> None:
     async with async_session_factory() as db:
         tid = uuid.UUID(tenant_id)
         await db.execute(sql_delete(AuditLog).where(AuditLog.tenant_id == tid))
+        # F-20: platform invoices no longer cascade from the subscription.
+        from sqlalchemy import delete as _sa_delete
+        from app.models.subscription import PlatformInvoice as _PlatformInvoice
+        await db.execute(_sa_delete(_PlatformInvoice).where(_PlatformInvoice.tenant_id == tid))
         await db.execute(sql_delete(TenantSubscription).where(TenantSubscription.tenant_id == tid))
         await db.execute(sql_delete(Tenant).where(Tenant.id == tid))
         await db.execute(sql_delete(SubscriptionPlan).where(SubscriptionPlan.id == uuid.UUID(plan_id)))

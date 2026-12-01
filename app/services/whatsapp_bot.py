@@ -205,7 +205,11 @@ async def _handle_opt_out(
     targets = _all_rows(user, all_users)
     for u in targets:
         u.whatsapp_opted_in = False
-    await db.commit()
+    from app.utils.rls import rls_bypass
+
+    # One number can belong to accounts at several schools.
+    with rls_bypass("whatsapp: STOP/START for every account on the number"):
+        await db.commit()
 
     # Best-effort: clear conversation history so a future re-opt-in
     # doesn't resurface stale tool_use blocks.
@@ -245,7 +249,11 @@ async def _handle_opt_in(
     targets = _all_rows(user, all_users)
     for u in targets:
         u.whatsapp_opted_in = True
-    await db.commit()
+    from app.utils.rls import rls_bypass
+
+    # One number can belong to accounts at several schools.
+    with rls_bypass("whatsapp: STOP/START for every account on the number"):
+        await db.commit()
 
     logger.info(
         "User %s opted in via START (was_opted_in=%s, %d account(s) on the number)",

@@ -250,7 +250,10 @@ async def forgot_password(
             User.is_active == True,  # noqa: E712
         )
     )
-    rows = (await db.execute(stmt)).all()
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("auth: forgot password by email"):
+        rows = (await db.execute(stmt)).all()
     several = len(rows) > 1
 
     email_service = get_email_service()
@@ -300,16 +303,20 @@ async def reset_password(
     except (KeyError, TypeError, ValueError):
         raise UnauthorizedException("Invalid or expired reset token")
 
+    from app.utils.rls import account_scope, rls_bypass
+
     stmt = select(User).where(User.id == user_id, User.deleted_at.is_(None))
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+    with rls_bypass("auth: load user for password reset"):
+        result = await db.execute(stmt)
+        user = result.scalar_one_or_none()
 
     if not user or not user.is_active or not reset_token_matches(payload, user.password_hash):
         raise UnauthorizedException("Invalid or expired reset token")
 
     # token_version is bumped by the ORM hook (password_hash changed).
-    user.password_hash = hash_password(body.password)
-    await db.commit()
+    with account_scope(user.tenant_id, "auth: super admin password reset"):
+        user.password_hash = hash_password(body.password)
+        await db.commit()
 
     return APIResponse(message="Password reset successfully. You can now log in.")
 
@@ -612,7 +619,10 @@ async def trial_signup(
         User.is_active == True,
         User.deleted_at.is_(None),
     )
-    result = await db.execute(stmt)
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("trial signup: find super admin emails"):
+        result = await db.execute(stmt)
     # Several super admins (or one email at several rows) must not 500.
     super_admins = list(result.scalars().all())
 
