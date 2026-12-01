@@ -487,7 +487,16 @@ def test_forwarded_allow_ips_setting_parses():
 def test_access_token_lifetime_is_clamped_outside_development():
     from app.config import Settings
 
-    assert Settings(app_env="production", jwt_access_token_expire_minutes=1440).jwt_access_token_expire_minutes == 60
+    # Production refuses weak or shared secrets, so pass distinct strong ones.
+    import secrets as _secrets
+
+    secrets = {
+        "app_secret_key": _secrets.token_hex(32),
+        "jwt_secret_key": _secrets.token_hex(32),
+    }
+    assert Settings(
+        app_env="production", jwt_access_token_expire_minutes=1440, **secrets
+    ).jwt_access_token_expire_minutes == 60
     assert Settings(app_env="development", jwt_access_token_expire_minutes=1440).jwt_access_token_expire_minutes == 1440
 
 
