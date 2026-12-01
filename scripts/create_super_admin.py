@@ -6,11 +6,15 @@ Usage (interactive):
     python scripts/create_super_admin.py
 
 Usage (non-interactive, for Railway):
-    python scripts/create_super_admin.py --email admin@example.com --password yourpassword --first-name John --last-name Doe
+    SUPER_ADMIN_PASSWORD=... python scripts/create_super_admin.py --email admin@example.com --password-from-env --first-name John --last-name Doe
+
+--password still works for local use, but it shows up in the process
+list; scripts/startup.py always uses --password-from-env.
 """
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -141,7 +145,11 @@ async def main():
     """Main entry point."""
     parser = argparse.ArgumentParser(description="Create a ClassUp super admin user")
     parser.add_argument("--email", "-e", help="Admin email address")
-    parser.add_argument("--password", "-p", help="Admin password (min 8 chars)")
+    parser.add_argument("--password", "-p",
+                        help="Admin password (min 8 chars); visible in the process list, "
+                             "prefer --password-from-env")
+    parser.add_argument("--password-from-env", action="store_true",
+                        help="Read the password from the SUPER_ADMIN_PASSWORD environment variable")
     parser.add_argument("--first-name", "-f", help="First name", default="Super")
     parser.add_argument("--last-name", "-l", help="Last name", default="Admin")
     parser.add_argument("--force", action="store_true", help="Force creation even if super admin exists")
@@ -149,6 +157,9 @@ async def main():
     args = parser.parse_args()
 
     # Determine if running interactively
+    if args.password_from_env and not args.password:
+        args.password = os.environ.get("SUPER_ADMIN_PASSWORD", "").strip() or None
+
     interactive = not (args.email and args.password)
 
     try:

@@ -15,23 +15,40 @@ RUN python scripts/build_css.py \
     && test -s app/static/css/tailwind.css
 
 # ---------------------------------------------------------------------------
-# Stage 2 — the app.
+# Stage 2 — Python dependencies, installed into a venv in their own stage
+# so the compiler toolchain (gcc, libpq-dev) never reaches the runtime
+# image. Every pinned package ships a manylinux wheel for 3.12; the
+# toolchain is only a fallback for a future pin without one.
+# Only requirements.txt: dev/test tools (requirements-dev.txt) stay out.
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim AS deps
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+
+# ---------------------------------------------------------------------------
+# Stage 3 — the app (runtime libraries only).
 # ---------------------------------------------------------------------------
 FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install system dependencies.
+# Runtime system libraries.
 #
-# WeasyPrint runtime deps (libpango, libharfbuzz, libpangoft2) are what
-# lets us render report PDFs from the actual HTML template — same look
-# as the web view. fonts-liberation provides the default sans/serif
-# faces WeasyPrint falls back to when the template doesn't declare a
-# custom font.
+# libmagic1 backs python-magic's upload checks. WeasyPrint runtime deps
+# (libpango, libharfbuzz, libpangoft2) are what lets us render report PDFs
+# from the actual HTML template — same look as the web view.
+# fonts-liberation provides the default sans/serif faces WeasyPrint falls
+# back to when the template doesn't declare a custom font.
+# psycopg2-binary and asyncpg wheels bundle what they need (no libpq-dev).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libmagic1 \
-    libpq-dev \
-    gcc \
     libpango-1.0-0 \
     libpangoft2-1.0-0 \
     libharfbuzz0b \
@@ -40,11 +57,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     shared-mime-info \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements first for better caching
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=deps /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1
 
-# Copy application code
+# Copy application code (.dockerignore keeps tests, docs, spreadsheets and
+# seed scripts out of the runtime image).
 COPY . .
 
 # Prebuilt, content-hashed Tailwind stylesheet from the css stage
@@ -56,4 +74,4 @@ RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 USER appuser
 
 # Default command (Railway overrides this with startCommand)
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "scripts/startup.py"]

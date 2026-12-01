@@ -3,8 +3,12 @@ builder = "dockerfile"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-healthcheckPath = "/health"
-healthcheckTimeout = 30
+# Readiness: 200 only when Postgres (and Redis, if configured) answer.
+# /health stays a cheap liveness probe.
+healthcheckPath = "/health/ready"
+# startup.py migrates (under an advisory lock) before uvicorn listens;
+# a failed migration exits non-zero and the deploy is not promoted.
+healthcheckTimeout = 120
 startCommand = "python scripts/startup.py"
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 3

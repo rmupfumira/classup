@@ -41,17 +41,17 @@ httpcore==1.0.7
 h11==0.14.0
 
 # Email
-aiosmtplib>=3.0.0
-resend>=2.0.0
+aiosmtplib==5.1.0
+resend==2.21.0
 
 # Web Push notifications (PWA)
 # pywebpush handles the encryption + delivery to FCM / APNs / Mozilla.
 # py_vapid is its dependency for VAPID signing — we use Vapid02 directly
 # because pywebpush.webpush() mishandles PEM strings (treats them as raw
 # base64url bytes). cryptography provides the EC key primitives.
-pywebpush>=2.0.0
-py_vapid>=1.9.0
-cryptography>=43.0.0
+pywebpush==2.3.0
+py_vapid==1.9.4
+cryptography==48.0.0
 
 # File Storage (S3/R2)
 boto3==1.35.86
@@ -59,12 +59,12 @@ botocore==1.35.86
 s3transfer==0.10.4
 
 # PDF Generation
-fpdf2>=2.8.0
+fpdf2==2.8.7
 
 # CSV Processing
 pandas==2.2.3
 numpy==2.2.1
-openpyxl>=3.1.0
+openpyxl==3.1.5
 
 # Internationalization
 babel==2.16.0
@@ -72,7 +72,7 @@ babel==2.16.0
 # UUID support (using Python's built-in uuid module)
 
 # Image processing
-Pillow>=10.0.0
+Pillow==12.1.1
 
 # File type detection
 python-magic==0.4.27
@@ -85,25 +85,22 @@ anthropic==0.42.0
 
 # WeasyPrint — renders report HTML → PDF for WhatsApp delivery.
 # Requires libpango + libharfbuzz system libs (installed in Dockerfile).
-weasyprint>=62.0,<64.0
+weasyprint==63.1
 
 # Multipart form handling
 python-multipart==0.0.19
 
 # Rate limiting
-slowapi>=0.1.9
+slowapi==0.1.9
 
 # Async utilities
 aiofiles==24.1.0
 anyio==4.7.0
 
-# Development dependencies
-pytest==8.3.4
-pytest-asyncio==0.25.2
-pytest-cov==6.0.0
-factory-boy==3.3.1
-ruff==0.8.4
-mypy==1.14.1
+# Error tracking (only active when SENTRY_DSN is set)
+sentry-sdk==2.77.0
+
+# Dev / test / CI tools live in requirements-dev.txt (not in the image).
 
 # Additional dependencies
 click==8.1.8

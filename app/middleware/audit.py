@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 # Paths we never audit (too noisy / static / healthchecks)
 NEVER_AUDIT_EXACT = {
     "/health",
+    "/health/ready",
     "/favicon.ico",
     "/robots.txt",
 }

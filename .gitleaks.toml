@@ -1,0 +1,17 @@
+# Secret scan config for CI (.github/workflows/ci.yml). Default gitleaks
+# rules, plus an allowlist for files that only hold placeholders or
+# throwaway test values.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Placeholders, test fixtures and CI-only throwaway values"
+paths = [
+  '''^\.env\.example$''',
+  '''^tests/''',
+  '''^docs/''',
+]
+regexes = [
+  '''ci-only-not-a-secret[-a-z0-9]*''',
+  '''ci-dummy-[a-z]+''',
+]

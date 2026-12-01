@@ -50,6 +50,7 @@ EXEMPT_PATHS = {
     "/reset-password",
     "/profile",
     "/health",
+    "/health/ready",
     "/subscription",
     "/api/docs",
     "/api/redoc",

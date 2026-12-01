@@ -1,10 +1,63 @@
 """Application configuration using pydantic-settings."""
 
+import logging
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+MIN_SECRET_LENGTH = 32
+
+# Values copied from docs / .env.example / tutorials. Matched as
+# lowercase substrings.
+_PLACEHOLDER_MARKERS = (
+    "change-this",
+    "change_this",
+    "changeme",
+    "change-me",
+    "your-random",
+    "your-secret",
+    "your_secret",
+    "placeholder",
+    "replace-me",
+    "example",
+    "dev-secret",
+    "test-secret",
+    "insecure",
+)
+
+
+class UnsafeConfigError(RuntimeError):
+    """Raised at import time when a deployed instance is misconfigured.
+
+    Deliberately not a ValueError: pydantic would wrap that in a
+    ValidationError whose message echoes the input values (secrets and the
+    database URL) into the deploy logs."""
+
+
+def is_placeholder_secret(value: str) -> bool:
+    lowered = value.strip().lower()
+    if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+        return True
+    # "aaaa…", "0000…" and the like
+    return len(set(lowered)) <= 2
+
+
+def check_secrets(app_secret: str | None, jwt_secret: str | None) -> list[str]:
+    """Problems with APP_SECRET_KEY / JWT_SECRET_KEY for a deployed instance
+    (empty list = fine). Never includes the values themselves."""
+    problems: list[str] = []
+    for name, value in (("APP_SECRET_KEY", app_secret), ("JWT_SECRET_KEY", jwt_secret)):
+        if not value or not value.strip():
+            problems.append(f"{name} is missing")
+        elif len(value.strip()) < MIN_SECRET_LENGTH:
+            problems.append(f"{name} is shorter than {MIN_SECRET_LENGTH} characters")
+        elif is_placeholder_secret(value):
+            problems.append(f"{name} is a placeholder value")
+    if app_secret and jwt_secret and app_secret.strip() == jwt_secret.strip():
+        problems.append("JWT_SECRET_KEY must differ from APP_SECRET_KEY")
+    return problems
 
 
 class Settings(BaseSettings):
@@ -82,10 +135,36 @@ class Settings(BaseSettings):
             return v.strip().upper()
         return v
 
+    # Observability
+    # "text" = key=value lines; "json" = one JSON object per line.
+    log_format: Literal["text", "json"] = "text"
+    # Sentry is only switched on when a DSN is set.
+    sentry_dsn: str | None = None
+    sentry_traces_sample_rate: float = 0.0
+    # Set by Railway on every deployed service; used to refuse a deployed
+    # start without an explicit APP_ENV.
+    railway_environment: str | None = None
+
+    @field_validator("log_format", mode="before")
+    @classmethod
+    def _normalize_log_format(cls, v):
+        return v.strip().lower() if isinstance(v, str) else v
+
     # Database
     database_url: str
-    database_pool_size: int = 20
-    database_max_overflow: int = 10
+    # Per process. Web runs WEB_CONCURRENCY (2) uvicorn workers, each with its
+    # own pool: 2 x (10 + 5) = 30 connections, plus the worker's 15, stays
+    # well under Railway Postgres' default max_connections=100.
+    database_pool_size: int = 10
+    database_max_overflow: int = 5
+    database_pool_timeout: int = 10  # seconds to wait for a free connection
+    database_pool_recycle: int = 1800  # seconds; drop connections older than this
+    # Server-side timeouts (milliseconds, 0 = off), sent as asyncpg
+    # server_settings on every connection.
+    database_statement_timeout_ms: int = 30_000
+    database_worker_statement_timeout_ms: int = 300_000
+    database_lock_timeout_ms: int = 10_000
+    database_idle_in_transaction_timeout_ms: int = 60_000
 
     # Redis (optional for local dev)
     redis_url: str | None = None
@@ -165,6 +244,52 @@ class Settings(BaseSettings):
     supported_languages: str = "en,af"
     max_upload_size_mb: int = 10
     invitation_code_expiry_days: int = 7
+
+    @model_validator(mode="after")
+    def _fail_safe_for_deployed(self):
+        """Refuse to start a deployed instance with unsafe settings.
+
+        "Deployed" = APP_ENV production/staging, or running on Railway.
+        Local development and the test suite (APP_ENV=development, no
+        RAILWAY_ENVIRONMENT) are unaffected.
+        """
+        if self.railway_environment and "app_env" not in self.model_fields_set:
+            raise UnsafeConfigError(
+                "APP_ENV is not set but RAILWAY_ENVIRONMENT is: set APP_ENV=production "
+                "(or staging) on this Railway service. Refusing to start with "
+                "development defaults on a deployed service."
+            )
+        if not self.is_deployed:
+            return self
+
+        problems = check_secrets(self.app_secret_key, self.jwt_secret_key)
+        if problems:
+            raise UnsafeConfigError(
+                f"Unsafe secrets for APP_ENV={self.app_env}: " + "; ".join(problems)
+                + ". Generate each with: python -c \"import secrets; "
+                "print(secrets.token_hex(32))\""
+            )
+        if self.app_debug and self.app_env in ("production", "staging"):
+            logging.getLogger("app.config").warning(
+                "APP_DEBUG=true ignored: debug is forced off when APP_ENV=%s", self.app_env
+            )
+            self.app_debug = False
+        return self
+
+    @property
+    def is_deployed(self) -> bool:
+        """Production, staging, or any Railway service."""
+        return self.app_env in ("production", "staging") or bool(self.railway_environment)
+
+    @property
+    def docs_enabled(self) -> bool:
+        """/api/docs, /api/redoc, /api/openapi.json: debug only, never deployed."""
+        return self.app_debug and not self.is_deployed
+
+    @property
+    def sql_echo(self) -> bool:
+        """SQL statement echo: debug only, never deployed."""
+        return self.app_debug and not self.is_deployed
 
     @property
     def effective_jwt_secret(self) -> str:

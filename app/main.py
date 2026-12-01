@@ -23,6 +23,7 @@ from app.exceptions import (
     ValidationException,
     create_exception_handlers,
 )
+from app.observability import RequestIDMiddleware, configure_logging, init_sentry
 from app.rate_limit import limiter, rate_limit_exceeded_handler
 from app.templates_config import templates
 
@@ -33,14 +34,13 @@ log_level = (
     if settings.app_debug
     else getattr(logging, settings.app_log_level, logging.INFO)
 )
-logging.basicConfig(
-    level=log_level,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    force=True,  # Override any existing configuration
-)
-logging.getLogger("app").setLevel(log_level)
+# Every record carries request_id / tenant_id / user_id (app.observability);
+# LOG_FORMAT=json switches to one JSON object per line.
+configure_logging(log_level, settings.log_format)
 logger = logging.getLogger(__name__)
-logger.info(f"Logging configured at level: {logging.getLevelName(log_level)}")
+logger.info("Logging configured at level: %s", logging.getLevelName(log_level))
+# Sentry only when SENTRY_DSN is set (PII scrubbed in before_send).
+init_sentry(settings.sentry_dsn, settings.app_env, settings.sentry_traces_sample_rate)
 
 # Base paths
 BASE_DIR = Path(__file__).resolve().parent
@@ -178,9 +178,10 @@ def create_app() -> FastAPI:
         title=settings.app_name,
         description="Multi-tenant SaaS platform for managing schools and daycare centers",
         version="2.0.0",
-        docs_url="/api/docs" if settings.app_debug else None,
-        redoc_url="/api/redoc" if settings.app_debug else None,
-        openapi_url="/api/openapi.json" if settings.app_debug else None,
+        # Debug-only and never on a deployed instance (settings.docs_enabled).
+        docs_url="/api/docs" if settings.docs_enabled else None,
+        redoc_url="/api/redoc" if settings.docs_enabled else None,
+        openapi_url="/api/openapi.json" if settings.docs_enabled else None,
         lifespan=lifespan,
     )
 
@@ -255,6 +256,8 @@ def create_app() -> FastAPI:
     #   → Auth → Tenant → Audit → Subscription → … → GZip → handler
     app.add_middleware(PrefetchGuardMiddleware)
     app.add_middleware(ResponseHeadersMiddleware)
+    # Outermost: every request (and every log line it causes) gets an ID.
+    app.add_middleware(RequestIDMiddleware)
 
     # Mount static files. Content-hashed URLs (asset_url(), ?v=<sha256[:12]>)
     # get a one-year immutable Cache-Control; everything else revalidates.
@@ -283,8 +286,19 @@ def register_routers(app: FastAPI):
     # otherwise shadow /health and make Railway's healthcheck fail.
     @app.get("/health", tags=["Health"])
     async def health_check():
-        """Health check endpoint for load balancers and monitoring."""
-        return {"status": "healthy", "app": settings.app_name, "env": settings.app_env}
+        """Liveness: cheap, no I/O. Deliberately does not reveal the
+        environment name."""
+        return {"status": "healthy"}
+
+    @app.get("/health/ready", tags=["Health"])
+    async def readiness_check():
+        """Readiness: Postgres (and Redis when configured), 2s timeout each.
+        200 when all pass, 503 otherwise (Railway's healthcheckPath)."""
+        from app.health import readiness
+
+        status_code, body = await readiness()
+        return JSONResponse(body, status_code=status_code,
+                            headers={"Cache-Control": "no-store"})
 
     # ------------------------------------------------------------------
     # PWA routes — must also dodge the /{slug} catch-all.

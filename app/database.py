@@ -1,5 +1,7 @@
 """Database configuration and session management."""
 
+import os
+import sys
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -17,24 +19,58 @@ from sqlalchemy.pool import NullPool
 from app.config import settings
 
 
-def create_engine() -> AsyncEngine:
-    """Create the async database engine."""
-    # Use NullPool in development for easier debugging
-    pool_class = NullPool if settings.is_development else None
+def is_worker_process(argv: list[str] | None = None, environ=None) -> bool:
+    """The arq worker (``startup.py worker`` execs ``arq``), WORKER_MODE=true,
+    or CLASSUP_PROCESS=worker. Workers get the longer statement timeout."""
+    environ = os.environ if environ is None else environ
+    argv = sys.argv if argv is None else argv
+    if environ.get("CLASSUP_PROCESS", "").strip().lower() == "worker":
+        return True
+    if environ.get("WORKER_MODE", "").strip().lower() == "true":
+        return True
+    prog = os.path.basename(argv[0]).lower() if argv else ""
+    return prog in ("arq", "arq.exe")
 
-    engine_kwargs = {
-        "echo": settings.app_debug,
-        "future": True,
+
+def server_settings(cfg=settings, worker: bool | None = None) -> dict[str, str]:
+    """Postgres session settings sent on every new connection (asyncpg
+    ``server_settings``). A 0 disables that timeout."""
+    worker = is_worker_process() if worker is None else worker
+    statement_ms = (
+        cfg.database_worker_statement_timeout_ms if worker else cfg.database_statement_timeout_ms
+    )
+    return {
+        "application_name": "classup-worker" if worker else "classup-web",
+        "statement_timeout": str(int(statement_ms)),
+        "lock_timeout": str(int(cfg.database_lock_timeout_ms)),
+        "idle_in_transaction_session_timeout": str(int(cfg.database_idle_in_transaction_timeout_ms)),
     }
 
-    if pool_class:
-        engine_kwargs["poolclass"] = pool_class
-    else:
-        engine_kwargs["pool_size"] = settings.database_pool_size
-        engine_kwargs["max_overflow"] = settings.database_max_overflow
-        engine_kwargs["pool_pre_ping"] = True
 
-    return create_async_engine(settings.async_database_url, **engine_kwargs)
+def engine_kwargs(cfg=settings, worker: bool | None = None) -> dict:
+    """Keyword arguments for ``create_async_engine`` (split out for tests)."""
+    kwargs: dict = {
+        # SQL echo only for local debugging, never on a deployed instance.
+        "echo": cfg.sql_echo,
+        "future": True,
+        "connect_args": {"server_settings": server_settings(cfg, worker)},
+    }
+    if cfg.is_development and not cfg.is_deployed:
+        # NullPool locally for easier debugging (each session opens its own
+        # connection, so server_settings still apply).
+        kwargs["poolclass"] = NullPool
+    else:
+        kwargs["pool_size"] = cfg.database_pool_size
+        kwargs["max_overflow"] = cfg.database_max_overflow
+        kwargs["pool_timeout"] = cfg.database_pool_timeout
+        kwargs["pool_recycle"] = cfg.database_pool_recycle
+        kwargs["pool_pre_ping"] = True
+    return kwargs
+
+
+def create_engine() -> AsyncEngine:
+    """Create the async database engine."""
+    return create_async_engine(settings.async_database_url, **engine_kwargs())
 
 
 # Global engine instance

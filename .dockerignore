@@ -48,6 +48,29 @@ logs/
 .DS_Store
 Thumbs.db
 
+# Not needed at runtime (F-26): tests, docs, CI config, spreadsheets, dev
+# requirements, and seed / one-off scripts (seed.py carries a test
+# password). scripts/startup.py, build_css.py, create_super_admin.py and
+# generate_vapid_keys.py stay: startup runs the first and third, the CSS
+# stage the second, operators the last.
+tests/
+docs/
+.github/
+.gitleaks.toml
+*.xlsx
+requirements-dev.txt
+=3.1.0
+*.stackdump
+scripts/seed.py
+scripts/ci_seed.py
+scripts/generate_test_cases_xlsx.py
+scripts/start.sh
+scripts/check_super_admin.py
+scripts/reset_super_admin_pw.py
+scripts/setup_combined_tenant.py
+scripts/*.sql
+**/*.sql
+
 # Tailwind standalone binary cache + local CSS build (rebuilt in the image)
 .tailwind/
 app/static/css/tailwind.css

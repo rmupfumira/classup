@@ -176,6 +176,12 @@ async def for_each_tenant(
             _tenant_id.reset(tokens[0])
             _current_user_id.reset(tokens[1])
             _current_user_role.reset(tokens[2])
+
+    # One summary line per run; any failed school is logged at ERROR (and
+    # sent to Sentry when configured) so alerts catch it.
+    from app.observability import report_job_failures
+
+    report_job_failures(job_name, results)
     return results
 
 
