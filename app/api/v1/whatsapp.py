@@ -65,6 +65,12 @@ INBOUND_JOB = "whatsapp_inbound"
 # Earlier unanswered messages from the same number that a job also
 # handles (in order) before its own — older ones are left alone.
 CATCH_UP_WINDOW = timedelta(hours=1)
+# Catching up on a backlog answers only the newest message; older ones
+# that are just menu taps / greetings are marked skipped with this reason.
+SUPERSEDED = "superseded by a newer message"
+# A reply this much later than the parent's message opens with an apology.
+SLOW_REPLY_AFTER = timedelta(minutes=2)
+SLOW_REPLY_TEXT = "Sorry for the slow reply."
 # A job that can't get the sender lock is queued again this many times.
 MAX_LOCK_RETRIES = 5
 LOCK_RETRY_DEFER_SECONDS = 5.0
@@ -316,9 +322,24 @@ async def _process_stored(inbound_id: uuid.UUID, lock_attempt: int) -> None:
                     )
                     .order_by(WhatsAppInboundMessage.created_at, WhatsAppInboundMessage.id)
                 )).scalars().all()
+                skip = await _superseded_ids(db, from_phone, ids)
+                if skip:
+                    now = datetime.now(timezone.utc)
+                    for row in (await db.execute(
+                        select(WhatsAppInboundMessage).where(WhatsAppInboundMessage.id.in_(skip))
+                    )).scalars():
+                        row.processed_at = now
+                        row.auto_reply_error = SUPERSEDED
+                    await db.commit()
+                    logger.info(
+                        "WhatsApp backlog from %s: %d older message(s) skipped, answering the newest",
+                        mask_phone(from_phone), len(skip),
+                    )
             for row_id in ids:
+                if row_id in skip:
+                    continue
                 try:
-                    await _process_one(row_id)
+                    await _process_one(row_id, caught_up=bool(skip) and row_id == ids[-1])
                 except Exception:
                     logger.exception("WhatsApp inbound %s failed", row_id)
     except wa_identity.SenderBusy:
@@ -374,12 +395,74 @@ def _redact_link_code(record: WhatsAppInboundMessage) -> None:
     record.raw_payload = raw
 
 
-async def _process_one(inbound_id: uuid.UUID) -> None:
-    """Answer one stored message. Caller holds the sender lock."""
+async def _superseded_ids(
+    db: AsyncSession, from_phone: str, ids: list[uuid.UUID],
+) -> set[uuid.UUID]:
+    """Of a sender's unanswered backlog (oldest first), the older messages
+    that can be skipped so only the newest gets an answer.
+
+    Never skipped: system events, link codes, STOP/START, photos and
+    files, and anything belonging to "Contact the school". If the parent
+    is part-way through writing to the school, nothing is skipped — those
+    messages must all reach the school, in order.
+    """
+    if len(ids) < 2:
+        return set()
+    from app.services import whatsapp_contact_flow as contact
+
+    for user in await wa_identity.find_users_by_whatsapp_phone(db, from_phone):
+        if await contact.has_session(user.id):
+            return set()
+
+    rows = {
+        r.id: r for r in (await db.execute(
+            select(WhatsAppInboundMessage).where(WhatsAppInboundMessage.id.in_(ids[:-1]))
+        )).scalars()
+    }
+    skip: set[uuid.UUID] = set()
+    for row_id in ids[:-1]:
+        row = rows.get(row_id)
+        if row is None:
+            continue
+        msg = _parsed_message(row)
+        text = (msg.get("text") or "").strip()
+        message_type = msg.get("message_type") or row.message_type
+        if contact.owns_interactive_id(msg.get("interactive_id")):
+            return set()  # a contact-the-school step: keep the whole backlog
+        if (
+            message_type not in ("text", "interactive", "button")
+            or msg.get("media")
+            or wa_verify.parse_link_message(text) is not None
+            or (text and (_is_stop(text) or _is_start(text)))
+        ):
+            continue
+        skip.add(row_id)
+    return skip
+
+
+def _with_apology(reply):
+    """Open a late reply with a short apology, sent just before it."""
+    if isinstance(reply, MultiReply):
+        return MultiReply(parts=[TextReply(body=SLOW_REPLY_TEXT), *reply.parts])
+    return MultiReply(parts=[TextReply(body=SLOW_REPLY_TEXT), reply])
+
+
+async def _process_one(inbound_id: uuid.UUID, *, caught_up: bool = False) -> None:
+    """Answer one stored message. Caller holds the sender lock.
+
+    ``caught_up``: older messages from this sender were just skipped, so
+    the reply opens with an apology (as it does for any reply sent more
+    than ``SLOW_REPLY_AFTER`` after the parent wrote)."""
     async with get_db_context() as db:
         record = await db.get(WhatsAppInboundMessage, inbound_id)
         if record is None or record.processed_at is not None:
             return
+        created = record.created_at
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        late = caught_up or (
+            created is not None and datetime.now(timezone.utc) - created > SLOW_REPLY_AFTER
+        )
         # Claim first: a crash below leaves the row answered at most once.
         record.processed_at = datetime.now(timezone.utc)
         await db.commit()
@@ -522,6 +605,8 @@ async def _process_one(inbound_id: uuid.UUID) -> None:
             reply = None
 
         if reply is not None:
+            if late:
+                reply = _with_apology(reply)
             result = await _send_reply(
                 svc, from_phone, reply,
                 db=db,
