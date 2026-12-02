@@ -128,6 +128,10 @@ async def test_enqueue_uses_the_queue_when_redis_is_up(monkeypatch):
     queued = []
 
     class Pool:
+        async def exists(self, key):
+            assert key == "arq:queue:health-check"
+            return 1  # a worker is alive
+
         async def enqueue_job(self, name, **kw):
             queued.append((name, kw))
 
@@ -142,6 +146,36 @@ async def test_enqueue_uses_the_queue_when_redis_is_up(monkeypatch):
     monkeypatch.setitem(jobs._REGISTRY, "test_queued", jobs.Job("test_queued", job))
     assert await jobs.enqueue("test_queued", x=1) == "queued"
     assert queued == [("test_queued", {"x": 1})]
+
+
+async def test_enqueue_runs_inline_when_no_worker_is_running(monkeypatch):
+    """Redis is up but no worker refreshes its health key: queueing would
+    leave the job waiting forever, so it runs in-process instead."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "redis_url", "redis://example:6379")
+    queued = []
+
+    class Pool:
+        async def exists(self, key):
+            return 0
+
+        async def enqueue_job(self, name, **kw):
+            queued.append(name)
+
+    async def pool():
+        return Pool()
+
+    monkeypatch.setattr(jobs, "_get_pool", pool)
+    done = asyncio.Event()
+
+    async def job(ctx, x):
+        done.set()
+
+    monkeypatch.setitem(jobs._REGISTRY, "test_noworker", jobs.Job("test_noworker", job))
+    assert await jobs.enqueue("test_noworker", x=1) == "inline"
+    await asyncio.wait_for(done.wait(), 5)
+    assert queued == []
 
 
 # ---------------------------------------------------------------------------

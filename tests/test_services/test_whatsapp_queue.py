@@ -300,6 +300,9 @@ class TestQueue:
         queued = []
 
         class Pool:
+            async def exists(self, key):
+                return 1  # a worker is alive
+
             async def enqueue_job(self, name, **kw):
                 queued.append((name, kw))
 
