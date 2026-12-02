@@ -198,6 +198,19 @@ async def _get_pool():
     return _pool
 
 
+async def _worker_alive(pool) -> bool:
+    """True when an arq worker is running against this Redis.
+
+    A live worker refreshes ``<queue>:health-check`` every
+    ``health_check_interval`` seconds (see app/worker.py) and the key
+    expires shortly after, so a missing key means nobody would pick the
+    job up — e.g. the worker service hasn't been created on Railway yet.
+    """
+    from arq.constants import default_queue_name, health_check_key_suffix
+
+    return bool(await pool.exists(default_queue_name + health_check_key_suffix))
+
+
 async def enqueue(name: str, *, _defer_seconds: float | None = None, **kwargs: Any) -> str:
     """Queue a registered job for the worker. Returns "queued" or "inline".
 
@@ -211,11 +224,13 @@ async def enqueue(name: str, *, _defer_seconds: float | None = None, **kwargs: A
     if settings.redis_url:
         try:
             pool = await _get_pool()
-            if _defer_seconds:
-                await pool.enqueue_job(name, _defer_by=_defer_seconds, **kwargs)
-            else:
-                await pool.enqueue_job(name, **kwargs)
-            return "queued"
+            if await _worker_alive(pool):
+                if _defer_seconds:
+                    await pool.enqueue_job(name, _defer_by=_defer_seconds, **kwargs)
+                else:
+                    await pool.enqueue_job(name, **kwargs)
+                return "queued"
+            logger.warning("No background worker is running; running job %s in-process", name)
         except Exception:
             logger.exception("Could not queue job %s; running it in-process", name)
 
