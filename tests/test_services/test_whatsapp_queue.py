@@ -440,11 +440,113 @@ class TestSenderLock:
             active["now"] -= 1
             return BotMode.MENU, TextReply(body="ok")
 
-        with patch("app.api.v1.whatsapp.handle_inbound_message", new=_bot):
+        async def _keep_all(*a, **k):
+            return set()
+
+        with patch("app.api.v1.whatsapp.handle_inbound_message", new=_bot), \
+                patch("app.api.v1.whatsapp._superseded_ids", new=_keep_all):
             # Started newest first: the lock holder still answers in order.
             await asyncio.gather(*[wa_api.process_stored_inbound(i) for i in reversed(ids)])
         assert active["max"] == 1
         assert order == ["first", "second", "third"]
+
+
+async def _store(phone: str, text: str, *, ago: timedelta | None = None) -> uuid.UUID:
+    """Store an unanswered text from ``phone`` (optionally backdated)."""
+    inbound_id = await wa_api.ingest_inbound_message(
+        {"from_phone": _digits(phone), "text": text, "message_type": "text",
+         "message_id": f"wamid.B{uuid.uuid4().hex}"},
+        json.loads(_text(phone, text)),
+    )
+    if ago is not None:
+        async with get_db_context() as s:
+            row = await s.get(WhatsAppInboundMessage, inbound_id)
+            row.created_at = datetime.now(timezone.utc) - ago
+            await s.commit()
+    return inbound_id
+
+
+class TestBacklogCatchUp:
+    """A sender's backlog (e.g. messages stuck while no worker ran) gets one
+    answer — to the newest message — opened with an apology."""
+
+    async def test_only_the_newest_is_answered_with_an_apology(self, world, wa_svc):
+        t = await world.tenant()
+        phone = _phone()
+        await world.user(t, phone)
+        await _store(phone, "hi", ago=timedelta(minutes=30))
+        await _store(phone, "1", ago=timedelta(minutes=20))
+        newest = await _store(phone, "balance")
+        calls, spy = _bot_spy()
+        with spy:
+            await wa_api.process_stored_inbound(newest)
+
+        assert [c["text"] for c in calls] == ["balance"]
+        assert wa_svc["svc"].sent[0] == ("text", wa_api.SLOW_REPLY_TEXT)
+        assert len(wa_svc["svc"].sent) == 2
+        rows = await _rows(phone)
+        assert all(r.processed_at is not None for r in rows)
+        assert [r.auto_reply_error for r in rows[:2]] == [wa_api.SUPERSEDED] * 2
+
+    async def test_stop_in_the_backlog_is_still_handled(self, world, wa_svc):
+        t = await world.tenant()
+        phone = _phone()
+        await world.user(t, phone)
+        await _store(phone, "hi", ago=timedelta(minutes=10))
+        await _store(phone, "STOP", ago=timedelta(minutes=5))
+        newest = await _store(phone, "menu")
+        calls, spy = _bot_spy()
+        with spy:
+            await wa_api.process_stored_inbound(newest)
+
+        assert [c["text"] for c in calls] == ["STOP", "menu"]
+        rows = await _rows(phone)
+        assert rows[0].auto_reply_error == wa_api.SUPERSEDED
+        assert rows[1].auto_reply_error != wa_api.SUPERSEDED
+
+    async def test_nothing_is_skipped_while_writing_to_the_school(
+        self, world, wa_svc, monkeypatch,
+    ):
+        from app.services import whatsapp_contact_flow
+
+        t = await world.tenant()
+        phone = _phone()
+        await world.user(t, phone)
+        await _store(phone, "Thabo was sick", ago=timedelta(minutes=10))
+        newest = await _store(phone, "he is better now")
+
+        async def _in_session(_user_id):
+            return True
+
+        monkeypatch.setattr(whatsapp_contact_flow, "has_session", _in_session)
+        calls, spy = _bot_spy()
+        with spy:
+            await wa_api.process_stored_inbound(newest)
+
+        assert [c["text"] for c in calls] == ["Thabo was sick", "he is better now"]
+        assert all(r.auto_reply_error != wa_api.SUPERSEDED for r in await _rows(phone))
+
+    async def test_a_prompt_reply_has_no_apology(self, world, wa_svc):
+        t = await world.tenant()
+        phone = _phone()
+        await world.user(t, phone)
+        newest = await _store(phone, "hi")
+        _, spy = _bot_spy()
+        with spy:
+            await wa_api.process_stored_inbound(newest)
+        assert [kind for kind, _ in wa_svc["svc"].sent] == ["text"]
+        assert wa_svc["svc"].sent[0][1] != wa_api.SLOW_REPLY_TEXT
+
+    async def test_a_late_single_reply_opens_with_an_apology(self, world, wa_svc):
+        t = await world.tenant()
+        phone = _phone()
+        await world.user(t, phone)
+        late = await _store(phone, "hi", ago=timedelta(minutes=10))
+        _, spy = _bot_spy()
+        with spy:
+            await wa_api.process_stored_inbound(late)
+        assert wa_svc["svc"].sent[0] == ("text", wa_api.SLOW_REPLY_TEXT)
+        assert len(wa_svc["svc"].sent) == 2
 
     async def test_redis_lock_blocks_a_second_holder(self):
         class FakeRedis:
