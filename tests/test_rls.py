@@ -479,6 +479,7 @@ ALLOWED_BYPASSES = {
     ("app/jobs.py", "jobs: list schools to run for"),
     ("app/main.py", "startup: platform audit log purge"),
     ("app/middleware/audit.py", "audit: platform-level audit row"),
+    ("app/services/notification_outbox_service.py", "outbox: find schools with notifications due"),
     ("app/services/auth_service.py", "auth: find sign-in accounts by email"),
     ("app/services/auth_service.py", "auth: school chooser after verified password"),
     ("app/services/auth_service.py", "auth: load user for MFA challenge"),

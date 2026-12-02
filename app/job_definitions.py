@@ -111,3 +111,77 @@ async def whatsapp_retention(ctx) -> dict:
     with rls_bypass("jobs: WhatsApp log retention (platform-wide)"):
         async with get_db_context() as db:
             return await purge_old_messages(db, days=retention_days())
+
+
+# Follow-ups already waiting in this process (inline mode only), so many
+# kicks for one school don't stack up parallel retry chains.
+_outbox_followups: set[tuple[str, str]] = set()
+
+
+@background("notification_outbox", timeout=600, max_attempts=1,
+            description="Send due parent notifications (email / WhatsApp) for one school")
+async def notification_outbox(ctx, tenant_id: str, channel: str) -> dict:
+    # Queued right after an attendance save commits. Idempotent: rows are
+    # claimed with SKIP LOCKED, so overlapping runs never double-send.
+    # No job-level retries: the outbox row carries its own retry schedule.
+    from app.jobs import enqueue
+    from app.services.notification_outbox_service import dispatch_until_idle, next_due_in
+
+    tid = uuid.UUID(tenant_id)
+    counts = await dispatch_until_idle(tid, channel)
+    # Without a worker there is no per-minute sweep: schedule this school's
+    # next retry here (in-process, deferred).
+    if ctx.get("redis") is None:
+        key = (tenant_id, channel)
+        wait = await next_due_in(tid, channel)
+        if wait is not None and key not in _outbox_followups:
+            _outbox_followups.add(key)
+            try:
+                await enqueue("notification_outbox_followup", _defer_seconds=wait + 1,
+                              tenant_id=tenant_id, channel=channel)
+            except Exception:
+                _outbox_followups.discard(key)
+                raise
+    return counts
+
+
+@background("notification_outbox_followup", timeout=600, max_attempts=1,
+            description="Retry a school's waiting notifications (used when no worker runs)")
+async def notification_outbox_followup(ctx, tenant_id: str, channel: str) -> dict:
+    _outbox_followups.discard((tenant_id, channel))
+    return await notification_outbox(ctx, tenant_id=tenant_id, channel=channel)
+
+
+@scheduled("notification_outbox_sweep", minute=set(range(60)),
+           description="Send any parent notifications that are due (safety net + retries)")
+async def notification_outbox_sweep(ctx) -> dict:
+    # Every minute. Postgres is the record of what is owed, so anything a
+    # lost kick, crashed worker or provider outage left behind goes out here.
+    import logging
+
+    from app.services.notification_outbox_service import dispatch_until_idle, schools_with_due
+
+    results: dict = {}
+    for tenant_id, channel in await schools_with_due():
+        try:
+            counts = await dispatch_until_idle(tenant_id, channel)
+            results[f"{tenant_id}:{channel}"] = counts
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "outbox sweep failed for tenant %s %s", tenant_id, channel)
+            results[f"{tenant_id}:{channel}"] = "failed"
+    return results
+
+
+@background("notification_outbox_school", timeout=600, max_attempts=1,
+            description="Send whatever is due for one school (register page-load safety net)")
+async def notification_outbox_school(ctx, tenant_id: str) -> dict:
+    from app.database import async_session_factory
+    from app.services.notification_outbox_service import dispatch_until_idle, has_due
+    from app.utils.rls import tenant_scope
+
+    tid = uuid.UUID(tenant_id)
+    with tenant_scope(tid):
+        async with async_session_factory() as db:
+            channels = await has_due(db, tid)
+    return {ch: await dispatch_until_idle(tid, ch) for ch in channels}

@@ -206,6 +206,13 @@ async def attendance_daily(
         elif classes:
             class_id = classes[0].id
 
+    # Safety net (like /billing overdue, /events reminders): parent
+    # notifications a lost kick or a restart left in the outbox go out.
+    # Queued, throttled per school; adds no query to this page.
+    from app.services.notification_outbox_service import page_load_safety_net
+
+    await page_load_safety_net(get_tenant_id())
+
     # Get attendance data for the selected class and date
     attendance_data = None
     if class_id:

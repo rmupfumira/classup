@@ -53,6 +53,10 @@ EMAIL_CONFIG_KEY = "email_config"
 # are the remaining pieces, and have to happen outside the code.
 
 
+class EmailNotConfigured(Exception):
+    """Email is switched off or has no provider settings."""
+
+
 class _HtmlToTextParser(HTMLParser):
     """Minimal HTML→plain-text converter for the text/plain MIME part.
 
@@ -440,6 +444,7 @@ class EmailService:
         bcc: list[str] | None = None,
         from_name: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        raise_errors: bool = False,
     ) -> str | None:
         """Send an email using a Jinja2 template.
 
@@ -447,12 +452,18 @@ class EmailService:
             from_name: Override the sender display name (e.g. tenant name).
                        Falls back to the configured from_name, then the app default.
             attachments: List of dicts with 'filename' (str) and 'content' (bytes).
+            raise_errors: Raise instead of returning None — ``EmailNotConfigured``
+                       when email is off, else the provider's exception — so a
+                       caller with retries (the notification outbox) can tell
+                       a retryable failure from a permanent one.
 
         Returns a message ID string if successful, None if failed or not configured.
         """
         config = await _load_email_config()
         if not config:
             logger.warning("Email not configured or disabled — skipping send")
+            if raise_errors:
+                raise EmailNotConfigured("Email is not configured")
             return None
 
         provider = config.get("provider", "smtp")
@@ -507,6 +518,8 @@ class EmailService:
 
         except Exception as e:
             logger.error(f"Failed to send email via {provider} to {to}: {e}")
+            if raise_errors:
+                raise
             return None
 
     async def send_welcome_email(
@@ -649,6 +662,7 @@ class EmailService:
         date: str,
         tenant_name: str,
         notes: str | None = None,
+        raise_errors: bool = False,
     ) -> str | None:
         """Send an attendance alert to parents."""
         if status in ("ABSENT", "LATE"):
@@ -669,6 +683,7 @@ class EmailService:
                 "app_name": settings.app_name,
             },
             from_name=tenant_name,
+            raise_errors=raise_errors,
         )
 
     async def send_absence_receipt(
@@ -709,6 +724,7 @@ class EmailService:
         checkout_time: str,
         date: str,
         tenant_name: str,
+        raise_errors: bool = False,
     ) -> str | None:
         """Send a pick-up alert to parents when a student is checked out."""
         return await self.send(
@@ -724,6 +740,7 @@ class EmailService:
                 "app_name": settings.app_name,
             },
             from_name=tenant_name,
+            raise_errors=raise_errors,
         )
 
     async def send_admin_notification(

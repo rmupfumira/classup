@@ -2,19 +2,16 @@
 
 import logging
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import func, select, and_
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, selectinload
 
-from app.config import get_settings
-from app.exceptions import ConflictException, ForbiddenException, NotFoundException, ValidationException
-from app.models import AttendanceRecord, SchoolClass, Student, TeacherClass, Tenant, User
+from app.exceptions import ConflictException, NotFoundException, ValidationException
+from app.models import AttendanceRecord, SchoolClass, Student, Tenant
 from app.models.attendance import AttendanceStatus
 from app.models.user import Role
-from app.models.parent_access import live_parent_ids
-from app.models.student import ParentStudent
 from app.schemas.attendance import (
     AttendanceRecordCreate,
     AttendanceRecordUpdate,
@@ -25,10 +22,21 @@ from app.schemas.attendance import (
 )
 from app.utils.access_scope import scope_to_viewer, teacher_class_ids
 from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
+from app.utils import tenant_dates
 from app.utils.tenant_dates import tenant_today
-from app.services.absence_service import apply_report_to_record, get_absence_service
+from app.services.absence_service import get_absence_service
 
 logger = logging.getLogger(__name__)
+
+# Event ids for an Idempotency-Key bulk save: uuid5(namespace, tenant:key:student).
+_BULK_NAMESPACE = uuid.UUID("6f1b8f8e-2a4c-4f0e-9d39-1c5a8a0f7b21")
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    """Times without a timezone from older clients are taken as UTC."""
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 def attendance_rate(present_days: int, late_days: int, total_days: int) -> float:
@@ -167,7 +175,7 @@ class AttendanceService:
     ) -> AttendanceRecord:
         """Create a single attendance record."""
         tenant_id = get_tenant_id()
-        user_id = get_current_user_id()
+        get_current_user_id()
 
         # Verify student exists and belongs to tenant
         student = await self._get_student(db, data.student_id)
@@ -189,31 +197,49 @@ class AttendanceService:
         if existing:
             raise ConflictException("Attendance record already exists for this student on this date")
 
-        record = AttendanceRecord(
-            tenant_id=tenant_id,
-            student_id=data.student_id,
-            class_id=data.class_id,
-            date=data.date,
-            status=data.status.value,
-            check_in_time=data.check_in_time,
-            check_out_time=data.check_out_time,
-            notes=data.notes,
-            recorded_by=user_id,
-        )
-        report = (await get_absence_service().active_reports_covering(
-            db, [data.student_id], data.date)).get(data.student_id)
-        apply_report_to_record(record, report, record.status)
+        # Applied through the attendance engine (events + outbox), like
+        # every other way of taking attendance.
+        from app.services.attendance_events_service import AttendanceCommand
 
-        db.add(record)
-        await db.flush()
+        now = tenant_dates.now_utc()
+        commands = [AttendanceCommand(
+            event_id=uuid.uuid4(), student_id=data.student_id, class_id=data.class_id,
+            attendance_date=data.date, action="MARK", status=data.status.value,
+            occurred_at=_aware(data.check_in_time) or now, note=data.notes,
+        )]
+        if data.check_out_time is not None:
+            commands.append(AttendanceCommand(
+                event_id=uuid.uuid4(), student_id=data.student_id, class_id=data.class_id,
+                attendance_date=data.date, action="CHECK_OUT",
+                occurred_at=_aware(data.check_out_time),
+            ))
+        results = await self._apply_events(db, commands)
+        self._raise_for(results[0])
+        record = await self._get_existing_record(db, data.student_id, data.date)
         await db.refresh(record)
-
-        # Notify parents of attendance status — except an Excused that
-        # just confirms the parent's own report (no echo).
-        if not (report is not None and record.status == AttendanceStatus.EXCUSED.value):
-            await self._notify_parents_attendance(db, student, record.status, record.date)
-
         return record
+
+    async def _apply_events(self, db: AsyncSession, commands) -> list:
+        from app.services.attendance_events_service import get_attendance_events_service
+
+        outcome = await get_attendance_events_service().process(db, commands, device_id="api")
+        return outcome.results
+
+    @staticmethod
+    def _raise_for(result) -> None:
+        """Older single-record endpoints answer with HTTP errors."""
+        from app.services.attendance_events_service import SyncStatus
+
+        if result.status == SyncStatus.REJECTED:
+            if result.reason in ("Student not found",):
+                raise NotFoundException("Student")
+            if result.reason == "Class not found":
+                raise NotFoundException("Class")
+            raise ValidationException(result.reason or "Invalid attendance")
+        if result.status == SyncStatus.CONFLICT:
+            raise ConflictException(result.reason or "Attendance conflict")
+        if result.status == SyncStatus.RETRY:
+            raise ConflictException("Attendance is busy, please try again")
 
     async def update_attendance_record(
         self,
@@ -223,34 +249,36 @@ class AttendanceService:
     ) -> AttendanceRecord:
         """Update an attendance record."""
         record = await self.get_attendance_record(db, record_id)
+        from app.services.attendance_events_service import AttendanceCommand
 
-        # Detect check-out transition (None → value)
-        had_checkout = record.check_out_time is not None
-
-        # Update fields
+        # Status, notes and check-out go through the attendance engine
+        # (audit events + outbox notifications). A corrected check-in time
+        # is a plain edit, logged below.
         update_data = data.model_dump(exclude_unset=True)
-        for field, value in update_data.items():
-            if field == "status" and value:
-                setattr(record, field, value.value)
-                # Source fix: only an Excused kept from a parent's report
-                # stays "parent reported".
-                apply_report_to_record(record, None, value.value)
-            else:
-                setattr(record, field, value)
-
+        now = tenant_dates.now_utc()
+        base = dict(student_id=record.student_id, class_id=record.class_id,
+                    attendance_date=record.date)
+        commands = []
+        if update_data.get("status"):
+            commands.append(AttendanceCommand(event_id=uuid.uuid4(), action="MARK",
+                                              status=update_data["status"].value,
+                                              occurred_at=now, **base))
+        if "notes" in update_data:
+            commands.append(AttendanceCommand(event_id=uuid.uuid4(), action="NOTE",
+                                              note=update_data["notes"] or "",
+                                              occurred_at=now, **base))
+        if update_data.get("check_out_time"):
+            commands.append(AttendanceCommand(event_id=uuid.uuid4(), action="CHECK_OUT",
+                                              occurred_at=_aware(update_data["check_out_time"]),
+                                              **base))
+        if commands:
+            for result in await self._apply_events(db, commands):
+                self._raise_for(result)
+        if "check_in_time" in update_data:
+            logger.info("attendance %s: check-in time edited by %s", record.id, get_current_user_id())
+            record.check_in_time = update_data["check_in_time"]
         await db.flush()
         await db.refresh(record)
-
-        # Notify parents if student was just checked out
-        if not had_checkout and record.check_out_time is not None:
-            try:
-                student = await self._get_student(db, record.student_id)
-                await self._notify_parents_pickup(
-                    db, student, record.check_out_time, record.date
-                )
-            except Exception as e:
-                logger.error(f"Failed to send pickup notification for student {record.student_id}: {e}")
-
         return record
 
     def _validate_attendance_date(
@@ -300,122 +328,46 @@ class AttendanceService:
         self,
         db: AsyncSession,
         data: BulkAttendanceCreate,
+        *,
+        idempotency_key: str | None = None,
     ) -> BulkAttendanceResponse:
-        """Record attendance for multiple students at once."""
-        tenant_id = get_tenant_id()
-        user_id = get_current_user_id()
+        """Record attendance for multiple students at once.
 
-        # Future-date check runs once up-front — it's not per-student.
-        # "Today" is the school's date (N-12), not the server's.
-        tenant = await db.get(Tenant, tenant_id)
-        today = tenant_today(tenant)
-        if data.date > today:
+        Each row becomes a MARK event in the attendance engine, so a re-save
+        that changes nothing is a no-op (no repeat alerts to parents) and
+        notifications go through the outbox. With ``idempotency_key`` the
+        event ids are derived from it, so a retried request is recognised.
+        """
+        from app.services.attendance_events_service import AttendanceCommand, SyncStatus
+
+        # Future-date and class checks fail the whole request, as before.
+        tenant = await db.get(Tenant, get_tenant_id())
+        if data.date > tenant_today(tenant):
             raise ValidationException("Cannot record attendance for a future date")
-
-        # Verify class exists
         await self._get_class(db, data.class_id)
 
-        # Pre-load every student in the batch. The
-        # per-student weekend check moves INSIDE the loop so a MIXED
-        # tenant's class (day scholars + boarders in the same room)
-        # doesn't fail wholesale on a Saturday — only the day
-        # scholars reject.
-        school_type = tenant.school_type if tenant else None
-        student_ids = [r.student_id for r in data.records]
-        students_by_id: dict = {}
-        if student_ids:
-            rows = (await db.execute(scope_to_viewer(
-                select(Student).where(
-                    Student.id.in_(student_ids),
-                    Student.tenant_id == tenant_id,
-                    Student.deleted_at.is_(None),
-                ),
-                student_col=Student.id, class_col=Student.class_id,
-            ))).scalars().all()
-            students_by_id = {s.id: s for s in rows}
-        # Parents' ACTIVE absence reports covering this day (P-ATT-03).
-        reports = await get_absence_service().active_reports_covering(
-            db, list(students_by_id), data.date,
-        )
+        now = tenant_dates.now_utc()
+        commands = []
+        for row in data.records:
+            event_id = (
+                uuid.uuid5(_BULK_NAMESPACE, f"{get_tenant_id()}:{idempotency_key}:{row.student_id}")
+                if idempotency_key else uuid.uuid4()
+            )
+            commands.append(AttendanceCommand(
+                event_id=event_id, student_id=row.student_id, class_id=data.class_id,
+                attendance_date=data.date, action="MARK", status=row.status.value,
+                occurred_at=now, note=row.notes, server_time=True,
+            ))
+        results = await self._apply_events(db, commands)
 
-        success_count = 0
-        error_count = 0
-        errors = []
-        notify_student_ids = []  # Students to notify parents
-
-        for record_data in data.records:
-            try:
-                # Per-student weekend check.
-                student = students_by_id.get(record_data.student_id)
-                if student is None:
-                    raise NotFoundException("Student")
-                residence = student.effective_residence(school_type)
-                self._validate_attendance_date(data.date, residence=residence, today=today)
-
-                # Check for existing record
-                existing = await self._get_existing_record(db, record_data.student_id, data.date)
-                report = reports.get(record_data.student_id)
-                status_value = record_data.status.value
-
-                if existing:
-                    # Update existing record
-                    existing.status = status_value
-                    existing.check_in_time = record_data.check_in_time
-                    existing.notes = record_data.notes
-                    existing.recorded_by = user_id
-                    target = existing
-                else:
-                    # Create new record
-                    target = AttendanceRecord(
-                        tenant_id=tenant_id,
-                        student_id=record_data.student_id,
-                        class_id=data.class_id,
-                        date=data.date,
-                        status=status_value,
-                        check_in_time=record_data.check_in_time,
-                        notes=record_data.notes,
-                        recorded_by=user_id,
-                    )
-                    db.add(target)
-                # The teacher's save is the decision (Q-A1); the badge
-                # only survives an Excused kept from the parent's report.
-                apply_report_to_record(target, report, status_value)
-
-                success_count += 1
-
-                # Track students for parent notification. An Excused that
-                # confirms the parent's own report isn't echoed back.
-                if not (report is not None and status_value == AttendanceStatus.EXCUSED.value):
-                    notify_student_ids.append((record_data.student_id, status_value))
-
-            except Exception as e:
-                error_count += 1
-                # ValidationException's str() is just "Validation failed";
-                # surface the real reason so the teacher knows what to fix.
-                reason = str(e)
-                field_errors = getattr(e, "errors", None)
-                if isinstance(field_errors, list) and field_errors:
-                    reason = field_errors[0].get("message") or reason
-                elif getattr(e, "message", None):
-                    reason = e.message
-                errors.append({
-                    "student_id": str(record_data.student_id),
-                    "error": reason,
-                })
-
-        await db.flush()
-
-        # Send notifications to parents for all students
-        for student_id, status in notify_student_ids:
-            try:
-                student = await self._get_student(db, student_id)
-                await self._notify_parents_attendance(db, student, status, data.date)
-            except Exception as e:
-                logger.error(f"Failed to notify parents for student {student_id}: {e}")
-
+        ok = {SyncStatus.ACCEPTED, SyncStatus.ALREADY_PROCESSED, SyncStatus.DUPLICATE}
+        errors = [
+            {"student_id": str(cmd.student_id), "error": res.reason or res.status.value}
+            for cmd, res in zip(commands, results) if res.status not in ok
+        ]
         return BulkAttendanceResponse(
-            success_count=success_count,
-            error_count=error_count,
+            success_count=len(results) - len(errors),
+            error_count=len(errors),
             errors=errors,
         )
 
@@ -686,161 +638,6 @@ class AttendanceService:
             db, student_id=student_id, start_date=absence_date, end_date=absence_date,
             reason_code=code, note=text or None,
         )
-
-    async def _notify_parents_attendance(
-        self,
-        db: AsyncSession,
-        student: Student,
-        status: str,
-        attendance_date: date,
-        notes: str | None = None,  # noqa: ARG002 — accepted, never sent
-    ) -> None:
-        """Send email and in-app notifications to parents for attendance updates.
-
-        The teacher's register note is staff-only (Q-N05): ``notes`` is
-        accepted for old callers but never passed to the parent's email.
-
-        Spec (CLAUDE.md attendance module): external channels (email +
-        WhatsApp) fire only on ABSENT / LATE / EXCUSED. A daily "your
-        child was PRESENT" email is spam — the parent sees check-in in
-        the in-app feed instead. Previous behaviour emailed on every
-        status, including PRESENT; 2026-11-18 tester reported this as
-        notification fatigue.
-        """
-        from app.services.email_service import get_email_service
-        from app.services.notification_service import get_notification_service
-        from app.services import parent_notifier
-
-        if not student.parent_students:
-            logger.info(f"No parents linked to student {student.id} — skipping attendance alert")
-            return
-
-        settings = get_settings()
-        tenant = await db.get(Tenant, student.tenant_id)
-        tenant_name = tenant.name if tenant else settings.app_name
-        student_name = student.full_name
-        date_str = attendance_date.strftime("%B %d, %Y")
-
-        # External channels only fire on exceptional statuses. PRESENT
-        # stays in-app so the parent still sees check-in in the feed.
-        send_external = str(status).upper() in {"ABSENT", "LATE", "EXCUSED"}
-
-        email_service = get_email_service()
-        notification_service = get_notification_service()
-
-        live = await live_parent_ids(db, student.id)
-        parent_ids = []
-        for ps in student.parent_students:
-            parent = ps.parent
-            if not parent or not parent.is_active or parent.id not in live:
-                continue
-            parent_ids.append(parent.id)
-
-            if send_external and parent_notifier.can_notify_email(parent, event="attendance"):
-                try:
-                    await email_service.send_attendance_alert(
-                        to=parent.email,
-                        parent_name=parent.first_name,
-                        student_name=student_name,
-                        status=status,
-                        date=date_str,
-                        tenant_name=tenant_name,
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"Failed to email attendance alert to {parent.email} "
-                        f"for student {student.id}: {e}"
-                    )
-
-            # WhatsApp mirror — silent no-op if parent hasn't opted in
-            # or tenant hasn't enabled WhatsApp. Never blocks the email.
-            if send_external:
-                await parent_notifier.notify_attendance_alert(
-                    db, parent,
-                    student_name=student_name, status=status,
-                    tenant_name=tenant_name,
-                )
-
-        if parent_ids:
-            try:
-                await notification_service.notify_attendance_marked(
-                    db=db,
-                    parent_ids=parent_ids,
-                    student_name=student_name,
-                    status=status,
-                    student_id=student.id,
-                )
-            except Exception as e:
-                logger.error(
-                    f"Failed to create attendance notifications for student {student.id}: {e}"
-                )
-
-    async def _notify_parents_pickup(
-        self,
-        db: AsyncSession,
-        student: Student,
-        checkout_time: datetime,
-        attendance_date: date,
-    ) -> None:
-        """Send email and in-app notifications to parents when a student is checked out."""
-        from app.services.email_service import get_email_service
-        from app.services.notification_service import get_notification_service
-
-        if not student.parent_students:
-            logger.info(f"No parents linked to student {student.id} — skipping pickup alert")
-            return
-
-        settings = get_settings()
-        tenant = await db.get(Tenant, student.tenant_id)
-        tenant_name = tenant.name if tenant else settings.app_name
-        student_name = student.full_name
-        date_str = attendance_date.strftime("%B %d, %Y")
-        time_str = checkout_time.strftime("%H:%M")
-
-        email_service = get_email_service()
-        notification_service = get_notification_service()
-
-        live = await live_parent_ids(db, student.id)
-        parent_ids = []
-        for ps in student.parent_students:
-            parent = ps.parent
-            if not parent or not parent.is_active or parent.id not in live:
-                continue
-            parent_ids.append(parent.id)
-            try:
-                await email_service.send_pickup_alert(
-                    to=parent.email,
-                    parent_name=parent.first_name,
-                    student_name=student_name,
-                    checkout_time=time_str,
-                    date=date_str,
-                    tenant_name=tenant_name,
-                )
-            except Exception as e:
-                logger.error(
-                    f"Failed to email pickup alert to {parent.email} "
-                    f"for student {student.id}: {e}"
-                )
-            from app.services import parent_notifier
-            await parent_notifier.notify_pickup_alert(
-                db, parent,
-                tenant_name=tenant_name, student_name=student_name,
-                time_str=time_str,
-            )
-
-        if parent_ids:
-            try:
-                await notification_service.notify_pickup(
-                    db=db,
-                    parent_ids=parent_ids,
-                    student_name=student_name,
-                    checkout_time=time_str,
-                    student_id=student.id,
-                )
-            except Exception as e:
-                logger.error(
-                    f"Failed to create pickup notifications for student {student.id}: {e}"
-                )
 
     async def _get_student(
         self, db: AsyncSession, student_id: uuid.UUID, *, light: bool = False,

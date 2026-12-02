@@ -75,16 +75,40 @@ def _reset(tokens):
 # Attendance
 # ---------------------------------------------------------------------------
 
+def _last_school_day() -> date:
+    """A past weekday (the fixture already marks today)."""
+    d = date.today() - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+async def _attendance(db, w, student, action, status=None, *, at=None):
+    """Apply one action through the attendance engine, as the admin."""
+    from app.services.attendance_events_service import AttendanceCommand, get_attendance_events_service
+
+    tokens = _as(w["admin"])
+    try:
+        outcome = await get_attendance_events_service().process(db, [AttendanceCommand(
+            event_id=uuid.uuid4(), student_id=student.id, class_id=student.class_id,
+            attendance_date=_last_school_day(), action=action, status=status,
+            occurred_at=at or datetime.now(timezone.utc) - timedelta(minutes=1),
+        )])
+        await db.commit()
+    finally:
+        _reset(tokens)
+    return outcome.results[0]
+
+
 class TestAttendance:
     @pytest.mark.parametrize("status,ntype", [
         ("ABSENT", "ATTENDANCE_ABSENT"), ("LATE", "ATTENDANCE_LATE"),
         ("EXCUSED", "ATTENDANCE_EXCUSED"),
     ])
     async def test_exception_creates_counted_row_with_student(self, db, w, status, ntype):
-        from app.services.attendance_service import AttendanceService
-
-        leo = await _student(db, w["leo"].id)
-        await AttendanceService()._notify_parents_attendance(db, leo, status, date.today())
+        leo = w["leo"]
+        res = await _attendance(db, w, leo, "MARK", status)
+        assert res.status.value == "ACCEPTED", res.reason
         rows = await _rows(db, w["parent"].id, ntype)
         assert len(rows) == 1
         row = rows[0]
@@ -96,22 +120,25 @@ class TestAttendance:
         assert count == 1
 
     async def test_present_creates_quiet_row(self, db, w):
-        from app.services.attendance_service import AttendanceService
+        from app.models import NotificationOutbox
 
-        leo = await _student(db, w["leo"].id)
-        await AttendanceService()._notify_parents_attendance(db, leo, "PRESENT", date.today())
+        leo = w["leo"]
+        await _attendance(db, w, leo, "MARK", "PRESENT")
         rows = await _rows(db, w["parent"].id, "ATTENDANCE_MARKED")
         assert len(rows) == 1 and rows[0].student_id == leo.id and rows[0].is_quiet
         assert await get_notification_service().get_unread_count(db, w["parent"].id) == 0
-        w["email_send"].assert_not_called()  # no email for a routine "present"
+        # No email / WhatsApp queued for a routine "present".
+        queued = (await db.execute(select(NotificationOutbox).where(
+            NotificationOutbox.tenant_id == w["tenant"].id))).scalars().all()
+        assert queued == []
+        w["email_send"].assert_not_called()
 
     async def test_pickup_creates_quiet_row(self, db, w):
-        from app.services.attendance_service import AttendanceService
-
-        leo = await _student(db, w["leo"].id)
-        await AttendanceService()._notify_parents_pickup(
-            db, leo, datetime.now(timezone.utc), date.today(),
-        )
+        leo = w["leo"]
+        now = datetime.now(timezone.utc)
+        await _attendance(db, w, leo, "CHECK_IN", at=now - timedelta(hours=3))
+        res = await _attendance(db, w, leo, "CHECK_OUT", at=now - timedelta(minutes=1))
+        assert res.status.value == "ACCEPTED", res.reason
         rows = await _rows(db, w["parent"].id, "ATTENDANCE_CHECKED_OUT")
         assert len(rows) == 1 and rows[0].student_id == leo.id and rows[0].is_quiet
         assert await get_notification_service().get_unread_count(db, w["parent"].id) == 0

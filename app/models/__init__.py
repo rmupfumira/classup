@@ -5,7 +5,7 @@ from app.models.tenant import Tenant, EducationType, get_default_tenant_settings
 from app.models.user import User, Role
 from app.models.student import Student, ParentStudent, Gender, AgeGroup
 from app.models.school_class import SchoolClass, TeacherClass
-from app.models.attendance import AttendanceRecord, AttendanceStatus
+from app.models.attendance import AttendanceEvent, AttendanceRecord, AttendanceStatus
 from app.models.absence_report import AbsenceReport, AbsenceReportStatus, AbsenceReason
 from app.models.report import (
     DailyReport,
@@ -88,6 +88,7 @@ from app.models.whatsapp_outbound import WhatsAppOutboundMessage
 from app.models.whatsapp_link_code import WhatsAppLinkCode
 from app.models.ai_tool_calls import AIToolCall
 from app.models.job_dead_letter import JobDeadLetter
+from app.models.notification_outbox import NotificationOutbox
 from app.models.school_event import (
     SchoolEvent, EventRsvp, EventType, EventScope, RsvpResponse,
 )
@@ -130,6 +131,7 @@ __all__ = [
     "TeacherClass",
     # Attendance
     "AttendanceRecord",
+    "AttendanceEvent",
     "AttendanceStatus",
     "AbsenceReport",
     "AbsenceReportStatus",
@@ -238,6 +240,7 @@ __all__ = [
     "WhatsAppLinkCode",
     "AIToolCall",
     "JobDeadLetter",
+    "NotificationOutbox",
     # School events
     "SchoolEvent",
     "EventRsvp",

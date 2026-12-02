@@ -167,3 +167,45 @@ class AbsenceReportCreate(BaseModel):
     end_date: date_type | None = None
     reason_code: AbsenceReasonCode = AbsenceReasonCode.OTHER
     note: str | None = Field(None, max_length=500)
+
+
+# ---------------------------------------------------------------------------
+# Offline-first sync (POST /api/v1/attendance/events/sync)
+# ---------------------------------------------------------------------------
+
+class AttendanceEventIn(BaseModel):
+    """One attendance action captured on a device.
+
+    ``event_id`` is made once on the device and reused on every retry.
+    Action / status / source / time are validated per event by the server
+    (a bad one is REJECTED on its own instead of failing the batch).
+    """
+
+    event_id: uuid.UUID
+    student_id: uuid.UUID
+    class_id: uuid.UUID | None = None
+    attendance_date: date_type
+    action: str = Field(..., max_length=20, description="MARK | CHECK_IN | CHECK_OUT | NOTE")
+    status: str | None = Field(None, max_length=20, description="PRESENT | LATE | ABSENT | EXCUSED | EXEAT")
+    occurred_at: datetime = Field(..., description="Device time of the action, with timezone")
+    source: str = Field("MANUAL", max_length=20)
+    offline: bool = False
+    note: str | None = Field(None, max_length=1000)
+
+
+class AttendanceSyncRequest(BaseModel):
+    device_id: str = Field(..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_.:-]+$")
+    events: list[AttendanceEventIn] = Field(..., min_length=1, max_length=200)
+
+
+class AttendanceEventResult(BaseModel):
+    event_id: uuid.UUID
+    status: str  # ACCEPTED | ALREADY_PROCESSED | DUPLICATE | CONFLICT | REJECTED | RETRY
+    reason: str | None = None
+    record_id: uuid.UUID | None = None
+    record: dict | None = None
+
+
+class AttendanceSyncResponse(BaseModel):
+    results: list[AttendanceEventResult]
+    server_time: datetime

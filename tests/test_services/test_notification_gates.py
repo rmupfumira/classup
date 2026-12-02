@@ -1,9 +1,9 @@
 """Tests for 2026-11-18 parent-notification correctness fixes.
 
 Covers:
-  - attendance_service._notify_parents_attendance only emails/WhatsApps
-    for exceptional statuses (ABSENT / LATE / EXCUSED). PRESENT stays
-    in-app only.
+  - (attendance: email / WhatsApp only for ABSENT / LATE / EXCUSED now lives in
+    the attendance engine; see tests/test_services/test_attendance_events.py
+    and test_notification_writers.py)
   - announcement_service._send_notifications only emails/WhatsApps for
     URGENT / EMERGENCY severities (or when the tenant opts in to
     low-severity external channels).
@@ -16,100 +16,10 @@ Each assertion uses patched callables to verify which channels fired.
 from __future__ import annotations
 
 import uuid
-from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-
-class _AttendanceStudent:
-    """Plain stand-in for Student + relationships used by the notifier."""
-
-    def __init__(self, tenant_id, parent):
-        self.id = uuid.uuid4()
-        self.tenant_id = tenant_id
-        self.full_name = "Sam Smith"
-        self.parent_students = [SimpleNamespace(parent=parent)]
-
-
-@pytest.mark.asyncio
-async def test_attendance_present_skips_external_channels():
-    """A PRESENT mark fires in-app but NOT email or WhatsApp. Previously
-    the notifier blasted all three channels on every roll-call."""
-    from app.services.attendance_service import AttendanceService
-
-    parent = SimpleNamespace(
-        id=uuid.uuid4(), is_active=True, first_name="Ada",
-        email="ada@example.com", email_opted_in=True,
-        deleted_at=None,
-    )
-    tenant_id = uuid.uuid4()
-    student = _AttendanceStudent(tenant_id, parent)
-
-    svc = AttendanceService()
-
-    tenant = SimpleNamespace(name="Demo School")
-    with patch("app.services.email_service.get_email_service") as get_email, \
-         patch("app.services.notification_service.get_notification_service") as get_notif, \
-         patch("app.services.attendance_service.live_parent_ids", AsyncMock(return_value=[parent.id])), \
-         patch("app.services.parent_notifier.notify_attendance_alert", new_callable=AsyncMock) as notify_wa, \
-         patch("app.services.attendance_service.AsyncSession", MagicMock()):
-        email_mock = MagicMock()
-        email_mock.send_attendance_alert = AsyncMock()
-        get_email.return_value = email_mock
-        notif_mock = MagicMock()
-        notif_mock.notify_attendance_marked = AsyncMock()
-        get_notif.return_value = notif_mock
-
-        db = AsyncMock()
-        db.get = AsyncMock(return_value=tenant)
-
-        await svc._notify_parents_attendance(
-            db, student, "PRESENT", date(2026, 11, 18), notes=None,
-        )
-
-        email_mock.send_attendance_alert.assert_not_called()
-        notify_wa.assert_not_called()
-        # In-app still fires
-        notif_mock.notify_attendance_marked.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_attendance_absent_fires_external_channels():
-    """ABSENT must still fire email + WhatsApp — the spam fix must not
-    starve the exceptional status that the parent actually wants."""
-    from app.services.attendance_service import AttendanceService
-
-    parent = SimpleNamespace(
-        id=uuid.uuid4(), is_active=True, first_name="Ada",
-        email="ada@example.com", email_opted_in=True,
-        deleted_at=None,
-    )
-    student = _AttendanceStudent(uuid.uuid4(), parent)
-    svc = AttendanceService()
-
-    tenant = SimpleNamespace(name="Demo School")
-    with patch("app.services.email_service.get_email_service") as get_email, \
-         patch("app.services.notification_service.get_notification_service") as get_notif, \
-         patch("app.services.attendance_service.live_parent_ids", AsyncMock(return_value=[parent.id])), \
-         patch("app.services.parent_notifier.notify_attendance_alert", new_callable=AsyncMock) as notify_wa:
-        email_mock = MagicMock()
-        email_mock.send_attendance_alert = AsyncMock()
-        get_email.return_value = email_mock
-        notif_mock = MagicMock()
-        notif_mock.notify_attendance_marked = AsyncMock()
-        get_notif.return_value = notif_mock
-
-        db = AsyncMock()
-        db.get = AsyncMock(return_value=tenant)
-
-        await svc._notify_parents_attendance(
-            db, student, "ABSENT", date(2026, 11, 18), notes=None,
-        )
-
-        email_mock.send_attendance_alert.assert_called_once()
-        notify_wa.assert_called_once()
 
 
 @pytest.mark.asyncio

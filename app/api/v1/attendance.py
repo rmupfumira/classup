@@ -1,9 +1,9 @@
 """Attendance API endpoints."""
 
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -18,12 +18,16 @@ from app.schemas.attendance import (
     BulkAttendanceResponse,
     ClassAttendanceForDate,
     AbsenceReportCreate,
+    AttendanceSyncRequest,
+    AttendanceSyncResponse,
     ParentAbsenceReport,
     StudentAttendanceSummary,
 )
 from app.schemas.common import APIResponse, PaginationMeta
 from app.services.absence_service import get_absence_service
+from app.services.attendance_events_service import AttendanceCommand, get_attendance_events_service
 from app.services.attendance_service import get_attendance_service
+from app.services.notification_outbox_service import kick_pending
 from app.utils.permissions import require_role
 from app.utils.tenant_context import get_current_user_role
 
@@ -109,6 +113,7 @@ async def create_attendance(
     service = get_attendance_service()
     record = await service.create_attendance_record(db, data)
     await db.commit()
+    await kick_pending(db)
 
     # Refresh to load relationships
     await db.refresh(record)
@@ -124,20 +129,69 @@ async def create_attendance(
 async def bulk_attendance(
     data: BulkAttendanceCreate,
     db: AsyncSession = Depends(get_db),
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key", max_length=100),
 ):
-    """Record attendance for multiple students at once.
+    """Record attendance for multiple students at once (whole-register save).
 
-    This is the primary endpoint for daily attendance taking.
-    If a record already exists for a student on the given date, it will be updated.
+    Kept for older clients; the register now syncs through
+    ``POST /events/sync``. Each row becomes a MARK event in the same
+    engine. With an ``Idempotency-Key`` header a retried request is
+    recognised per child (ALREADY_PROCESSED) and the same key with other
+    data is reported as an error for that child.
     """
     service = get_attendance_service()
-    result = await service.record_bulk_attendance(db, data)
+    result = await service.record_bulk_attendance(db, data, idempotency_key=idempotency_key)
     await db.commit()
+    await kick_pending(db)
 
     return APIResponse(
         data=result,
         message=f"Attendance recorded: {result.success_count} successful, {result.error_count} errors",
     )
+
+
+@router.post("/events/sync", response_model=APIResponse[AttendanceSyncResponse])
+@require_role(Role.SCHOOL_ADMIN, Role.TEACHER)
+async def sync_attendance_events(
+    data: AttendanceSyncRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Apply a batch of attendance events from a device (offline-first sync).
+
+    Every event gets its own result; one bad event never fails the batch.
+    The device removes an event from its queue for every status except
+    RETRY, and shows CONFLICT / REJECTED to the teacher:
+
+    * ACCEPTED: applied.
+    * ALREADY_PROCESSED: this event id was processed before (a retry);
+      the original outcome is in ``reason``.
+    * DUPLICATE: the day already says this (e.g. another device).
+    * CONFLICT: not applied: a newer change is on the register, the
+      transition is impossible, or the event id was reused with other data.
+    * REJECTED: not applied: unknown child / class, not your class,
+      invalid date or time.
+    * RETRY: a server-side problem with this event; send it again.
+
+    ``record`` is the child's day as the server now has it. Parent
+    notifications for accepted events are queued in the same transaction
+    and sent after commit.
+    """
+    commands = [
+        AttendanceCommand(
+            event_id=e.event_id, student_id=e.student_id, class_id=e.class_id,
+            attendance_date=e.attendance_date, action=e.action.upper(),
+            status=e.status.upper() if e.status else None, occurred_at=e.occurred_at,
+            source=e.source.upper(), offline=e.offline, note=e.note,
+        )
+        for e in data.events
+    ]
+    outcome = await get_attendance_events_service().process(db, commands, device_id=data.device_id)
+    await db.commit()
+    await kick_pending(db)
+    return APIResponse(data=AttendanceSyncResponse(
+        results=[r.as_dict() for r in outcome.results],
+        server_time=datetime.now(timezone.utc),
+    ))
 
 
 @router.get("/class/{class_id}/date/{target_date}", response_model=APIResponse[dict])
@@ -325,6 +379,7 @@ async def update_attendance(
     service = get_attendance_service()
     record = await service.update_attendance_record(db, record_id, data)
     await db.commit()
+    await kick_pending(db)
 
     # Refresh to load relationships
     await db.refresh(record)

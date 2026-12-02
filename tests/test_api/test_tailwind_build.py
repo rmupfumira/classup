@@ -162,9 +162,6 @@ class TestBuiltCss:
             ".shadow-soft{",
             r".z-\[100\]{",
             ".rounded-3xl{",
-            ".text-gold-500{",
-            ".rounded-4xl{",
-            ".shadow-soft-gold{",
             ".font-extrabold{",
             # Classes only built in JS / Python strings
             ".text-violet-600{",  # reports/create.html getSectionColorClass

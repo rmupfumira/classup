@@ -191,6 +191,9 @@ class WhatsAppService:
     # Why the last send failed (None after a success). Read by the bot's
     # reply funnel so the inbound / outbound log rows record it.
     last_send_error: str | None = None
+    # True when the last failed send was a timeout, connection error, 429
+    # or 5xx: worth retrying later (the notification outbox reads it).
+    last_send_retryable: bool = False
 
     def __init__(self, config: WhatsAppConfig | None = None):
         """Initialize the WhatsApp service. Pass a WhatsAppConfig to use DB
@@ -806,6 +809,7 @@ class WhatsAppService:
         to_phone = str(payload.get("to") or "")
         msg_kind = _describe_payload(payload)
         self.last_send_error = None
+        self.last_send_retryable = False
 
         # Bounded retry (F-13): timeouts, connection errors, 429 and 5xx
         # are retried with backoff; any other 4xx is final (retrying a
@@ -863,6 +867,7 @@ class WhatsAppService:
                     except (TypeError, ValueError):
                         delay_hint = None
             if not transient or attempt == attempts - 1:
+                self.last_send_retryable = transient
                 return None
             delay = self.SEND_RETRY_DELAYS[attempt]
             if delay_hint is not None:

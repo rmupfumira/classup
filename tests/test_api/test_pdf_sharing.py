@@ -780,7 +780,6 @@ class TestLapsedLeaverEverywhere:
         from types import SimpleNamespace as NS
         from app.models import Announcement, SchoolEvent
         from app.services import event_service, whatsapp_bot_tools as bot
-        from app.services.attendance_service import get_attendance_service
         from app.services.document_service import get_document_service
         from app.services.message_service import get_message_service
         from app.services.photo_service import get_photo_service
@@ -810,9 +809,11 @@ class TestLapsedLeaverEverywhere:
                 db, NS(class_id=uuid.uuid4(), tags=tags, shared_by=uuid.uuid4()))
             invited = [u.id for u in await event_service.resolve_audience(
                 db, SchoolEvent(tenant_id=tid, scope="STUDENT", student_id=kid))]
-            student = await get_student_service().get_student(db, kid)
-            await get_attendance_service()._notify_parents_attendance(db, student, "ABSENT", date.today())
-            await get_attendance_service()._notify_parents_pickup(db, student, datetime.now(), date.today())
+            from app.services.attendance_events_service import AttendanceCommand, AttendanceEventsService
+            ctx = await AttendanceEventsService()._load_context(db, [AttendanceCommand(
+                event_id=uuid.uuid4(), student_id=kid, attendance_date=date.today(), action="MARK",
+                status="ABSENT", occurred_at=datetime.now(timezone.utc))], None)
+            told = [p.id for p in ctx.parents.get(kid, [])]  # who attendance alerts go to
             admin_list = [u.id for u, _ in await get_student_service().get_student_parents(db, kid)]
         with viewing_as(w["teacher"]):
             try:
@@ -827,8 +828,8 @@ class TestLapsedLeaverEverywhere:
         news = [a.title for a in await bot.get_recent_announcements(db, parent)]
         return {
             "documents": parent in docs, "photos": parent in photos, "events": parent in invited,
-            "attendance": email.send_attendance_alert.await_count == 1,
-            "pickup": email.send_pickup_alert.await_count == 1, "message": message,
+            "attendance": parent in told,
+            "pickup": parent in told, "message": message,
             "bot children": bool(await bot.get_my_children(db, parent)),
             "class history": in_class is not None, "bot announcements": "Class news" in news,
         }

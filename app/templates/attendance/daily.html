@@ -10,6 +10,13 @@
     .status-btn.bg-amber-500, .status-btn.bg-amber-500:hover { background-color: #f59e0b; color: #fff; }
     .status-btn.bg-red-600, .status-btn.bg-red-600:hover { background-color: #dc2626; color: #fff; }
     .status-btn.bg-neutral-600, .status-btn.bg-neutral-600:hover { background-color: #475569; color: #fff; }
+    /* The list's divide-y colour also paints the left edge of every row but
+       the first; keep each row's status colour there. */
+    #attendance-form [data-student-id].border-l-green-500 { border-left-color: #22c55e; }
+    #attendance-form [data-student-id].border-l-amber-500 { border-left-color: #f59e0b; }
+    #attendance-form [data-student-id].border-l-red-500 { border-left-color: #ef4444; }
+    #attendance-form [data-student-id].border-l-neutral-400 { border-left-color: #a3a3a3; }
+    #attendance-form [data-student-id].border-l-transparent { border-left-color: transparent; }
     /* Small phones (320–379px): keep all four status labels on one line. */
     @media (max-width: 379px) {
         .status-btn { font-size: 0.75rem; padding-left: 0.125rem; padding-right: 0.125rem; letter-spacing: -0.01em; }
@@ -92,19 +99,19 @@
         </div>
         <div class="cu-stat-tile">
             <div class="flex items-start justify-between gap-2"><p class="cu-stat-tile-label">Present</p><div class="w-9 h-9 shrink-0 rounded-2xl flex items-center justify-center bg-emerald-50 text-emerald-600"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg></div></div>
-            <p class="cu-stat-tile-value !mt-2">{{ attendance_data.stats.present_count }}</p>
+            <p class="cu-stat-tile-value !mt-2" data-stat="present">{{ attendance_data.stats.present_count }}</p>
         </div>
         <div class="cu-stat-tile">
             <div class="flex items-start justify-between gap-2"><p class="cu-stat-tile-label">Absent</p><div class="w-9 h-9 shrink-0 rounded-2xl flex items-center justify-center bg-rose-50 text-rose-600"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg></div></div>
-            <p class="cu-stat-tile-value !mt-2">{{ attendance_data.stats.absent_count }}</p>
+            <p class="cu-stat-tile-value !mt-2" data-stat="absent">{{ attendance_data.stats.absent_count }}</p>
         </div>
         <div class="cu-stat-tile">
             <div class="flex items-start justify-between gap-2"><p class="cu-stat-tile-label">Late</p><div class="w-9 h-9 shrink-0 rounded-2xl flex items-center justify-center bg-gold-50 text-gold-600"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg></div></div>
-            <p class="cu-stat-tile-value !mt-2">{{ attendance_data.stats.late_count }}</p>
+            <p class="cu-stat-tile-value !mt-2" data-stat="late">{{ attendance_data.stats.late_count }}</p>
         </div>
         <div class="cu-stat-tile">
             <div class="flex items-start justify-between gap-2"><p class="cu-stat-tile-label">Excused</p><div class="w-9 h-9 shrink-0 rounded-2xl flex items-center justify-center bg-navy-50 text-navy-500"><svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg></div></div>
-            <p class="cu-stat-tile-value !mt-2">{{ attendance_data.stats.excused_count }}</p>
+            <p class="cu-stat-tile-value !mt-2" data-stat="excused">{{ attendance_data.stats.excused_count }}</p>
         </div>
     </div>
 
@@ -133,18 +140,19 @@
             {% endif %}
         </div>
         <div class="flex flex-wrap items-center gap-x-4 gap-y-1 mt-2 text-xs text-neutral-500">
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-green-500"></span> Present<span class="sm:hidden font-semibold text-navy-700 tabular-nums">{{ attendance_data.stats.present_count }}</span></span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-amber-400"></span> Late<span class="sm:hidden font-semibold text-navy-700 tabular-nums">{{ attendance_data.stats.late_count }}</span></span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-red-500"></span> Absent<span class="sm:hidden font-semibold text-navy-700 tabular-nums">{{ attendance_data.stats.absent_count }}</span></span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-neutral-400"></span> Excused<span class="sm:hidden font-semibold text-navy-700 tabular-nums">{{ attendance_data.stats.excused_count }}</span></span>
+            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-green-500"></span> Present<span class="sm:hidden font-semibold text-navy-700 tabular-nums" data-stat="present">{{ attendance_data.stats.present_count }}</span></span>
+            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-amber-400"></span> Late<span class="sm:hidden font-semibold text-navy-700 tabular-nums" data-stat="late">{{ attendance_data.stats.late_count }}</span></span>
+            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-red-500"></span> Absent<span class="sm:hidden font-semibold text-navy-700 tabular-nums" data-stat="absent">{{ attendance_data.stats.absent_count }}</span></span>
+            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-neutral-400"></span> Excused<span class="sm:hidden font-semibold text-navy-700 tabular-nums" data-stat="excused">{{ attendance_data.stats.excused_count }}</span></span>
         </div>
     </div>
     {% endif %}
 
     <!-- Attendance Form -->
-    <form id="attendance-form" class="cu-card">
+    <form id="attendance-form" class="cu-card" data-attendance-register
+          data-class-id="{{ current_class_id or '' }}" data-date="{{ target_date.isoformat() }}">
         <!-- Form Header -->
-        <div class="p-4 border-b border-neutral-200 flex items-center justify-between">
+        <div class="p-4 border-b border-neutral-200 flex items-center justify-between gap-3">
             <div>
                 <h2 class="text-lg font-medium text-neutral-900">{{ attendance_data.class_name }}</h2>
                 <p class="text-sm text-neutral-500">{{ attendance_data.students | length }} student{{ 's' if attendance_data.students | length != 1 else '' }}</p>
@@ -153,13 +161,22 @@
                 <p class="text-sm font-medium text-amber-700" data-reported-count>{{ _rc }} {{ 'pupil' if _rc == 1 else 'pupils' }} reported absent by parents {{ 'today' if target_date == today else 'on this day' }}</p>
                 {% endif %}
             </div>
-            <button type="button" data-onclick="saveAttendance()" data-save-attendance
-                    class="cu-btn-primary hidden sm:inline-flex">
-                <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
-                </svg>
-                Save All
-            </button>
+            <div class="flex items-center gap-3">
+                {# Each tap is saved on this device straight away and synced in
+                   the background; this says where things stand. #}
+                <p id="register-sync-status" role="status" aria-live="polite"
+                   class="hidden sm:flex items-center gap-1.5 text-xs font-medium text-neutral-500"></p>
+                <button type="button" data-onclick="submitRegister()" data-save-attendance
+                        class="cu-btn-primary hidden sm:inline-flex">
+                    <svg class="w-5 h-5 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
+                    </svg>
+                    Submit register
+                </button>
+            </div>
+        </div>
+        <div id="register-storage-warning" class="hidden px-4 py-2 text-sm text-amber-800 bg-amber-50 border-b border-amber-200">
+            This browser can't keep marks on the device. Keep this page open until every mark shows as saved.
         </div>
 
         {% if attendance_data.students %}
@@ -191,6 +208,7 @@
                         <div class="ml-3 sm:ml-4 min-w-0">
                             <div class="flex items-center gap-2 flex-wrap">
                                 <p class="text-sm font-medium text-neutral-900 truncate">{{ student.student_name }}</p>
+                                <span data-sync-badge class="hidden text-[11px] font-medium rounded-full px-2 py-0.5"></span>
                                 {# P-ATT-03: the parent's absence report for this day. Excused is
                                    pre-selected while the day is unmarked; the teacher's save decides.
                                    Tap the badge for the parent's note. #}
@@ -258,18 +276,16 @@
                             Excused
                         </button>
 
-                        {% if student.record_id and student.status in ('PRESENT', 'LATE') %}
-                            {% if student.check_out_time %}
-                            <span class="col-span-4 sm:col-span-1 text-center px-3 py-2.5 rounded-lg text-sm font-medium bg-blue-100 text-blue-700">
-                                Checked Out
-                            </span>
-                            {% else %}
-                            <button type="button" data-onclick="checkOutStudent('{{ student.record_id }}')"
-                                    class="col-span-4 sm:col-span-1 min-h-[2.75rem] px-3 py-2.5 rounded-xl sm:rounded-lg text-sm font-medium bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
-                                Check Out
-                            </button>
-                            {% endif %}
-                        {% endif %}
+                        {# Shown once the child is Present / Late (here or on this device). #}
+                        {% set _in = student.status in ('PRESENT', 'LATE') %}
+                        <span data-checked-out
+                              class="{{ '' if (_in and student.check_out_time) else 'hidden ' }}col-span-4 sm:col-span-1 text-center px-3 py-2.5 rounded-lg text-sm font-medium bg-blue-100 text-blue-700">
+                            Checked out
+                        </span>
+                        <button type="button" data-checkout data-onclick="checkOutStudent('{{ student.student_id }}')"
+                                class="{{ '' if (_in and not student.check_out_time) else 'hidden ' }}col-span-4 sm:col-span-1 min-h-[2.75rem] px-3 py-2.5 rounded-xl sm:rounded-lg text-sm font-medium bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
+                            Check out
+                        </button>
                     </div>
                 </div>
 
@@ -277,6 +293,8 @@
                 <div class="mt-2.5 sm:mt-3 sm:ml-16">
                     <input type="text" placeholder="Staff note (not shown to parents)"
                            data-notes="{{ student.student_id }}"
+                           data-onchange="noteChanged(this)"
+                           maxlength="1000"
                            value="{{ student.notes or '' }}"
                            aria-label="Staff note for {{ student.student_name }} (not shown to parents)"
                            class="w-full min-h-[2.75rem] px-3 py-2 text-sm border border-neutral-200 rounded-lg focus:ring-primary-500 focus:border-primary-500">
@@ -288,9 +306,10 @@
         <!-- Save Button (Mobile Fixed) — floats ABOVE the mobile bottom tab bar -->
         <div class="sm:hidden fixed cu-above-tabbar left-3 right-3 mb-2 p-2 bg-white/95 backdrop-blur rounded-2xl shadow-lg ring-1 ring-navy-100 z-30 flex items-center gap-3">
             <span class="pl-2 text-xs font-semibold text-navy-700 tabular-nums whitespace-nowrap" id="attendance-marked-mobile" aria-live="polite"></span>
-            <button type="button" data-onclick="saveAttendance()" data-save-attendance
+            <span class="text-[11px] font-medium text-neutral-500 whitespace-nowrap" id="register-sync-status-mobile" aria-hidden="true"></span>
+            <button type="button" data-onclick="submitRegister()" data-save-attendance
                     class="cu-btn-primary flex-1 !py-3 !rounded-xl">
-                Save attendance
+                Submit register
             </button>
         </div>
         {% else %}
@@ -383,21 +402,33 @@ function toggleAbsenceDetail(btn) {
     btn.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
 
-// Store attendance data
-const attendanceData = {};
+// ---------------------------------------------------------------------------
+// Register state. Every tap is saved on this device first (IndexedDB, via
+// attendance-sync.js) and synced to the server in batches in the background;
+// "Submit register" syncs straight away. Nothing waits on the network.
+// ---------------------------------------------------------------------------
+const REGISTER = document.querySelector('[data-attendance-register]');
+const CLASS_ID = REGISTER ? REGISTER.dataset.classId : '';
+const REGISTER_DATE = REGISTER ? REGISTER.dataset.date : '';
 
-// Initialize from existing data
+// Per child: status shown, whether it is on the server or queued here,
+// the staff note, check-out state.
+const attendanceData = {};
 {% if attendance_data and attendance_data.students %}
 {% for student in attendance_data.students %}
 attendanceData['{{ student.student_id }}'] = {
-    // An unmarked day a parent reported starts as Excused (P-ATT-03).
+    // An unmarked day a parent reported starts as Excused (P-ATT-03); it
+    // is only recorded when the teacher taps it or submits the register.
     status: {{ (student.status or student.suggested_status or '') | tojson }},
-    notes: {{ (student.notes or '') | tojson }}
+    recorded: {{ 'true' if student.status else 'false' }},
+    notes: {{ (student.notes or '') | tojson }},
+    checkedOut: {{ 'true' if student.check_out_time else 'false' }},
+    sync: null,        // null | 'pending' | 'synced' | 'attention'
+    reason: null,
 };
 {% endfor %}
 {% endif %}
 
-// Border color map for status
 const borderColorMap = {
     PRESENT: 'border-l-green-500',
     LATE: 'border-l-amber-500',
@@ -405,8 +436,6 @@ const borderColorMap = {
     EXCUSED: 'border-l-neutral-400'
 };
 const allBorderColors = ['border-l-green-500', 'border-l-amber-500', 'border-l-red-500', 'border-l-neutral-400', 'border-l-transparent'];
-
-// Active button styles
 const activeStyleMap = {
     PRESENT: ['bg-green-600', 'text-white', 'shadow-sm', 'shadow-green-200'],
     LATE: ['bg-amber-500', 'text-white', 'shadow-sm', 'shadow-amber-200'],
@@ -415,142 +444,284 @@ const activeStyleMap = {
 };
 const inactiveStyles = ['bg-neutral-100', 'text-neutral-700'];
 const allActiveStyles = ['bg-green-600', 'bg-amber-500', 'bg-red-600', 'bg-neutral-600', 'text-white', 'shadow-sm', 'shadow-green-200', 'shadow-amber-200', 'shadow-red-200', 'shadow-neutral-200'];
+const badgeStyles = {
+    pending: ['bg-amber-50', 'text-amber-800', 'border', 'border-amber-200'],
+    synced: ['bg-emerald-50', 'text-emerald-700', 'border', 'border-emerald-200'],
+    attention: ['bg-red-50', 'text-red-700', 'border', 'border-red-200'],
+};
+const allBadgeStyles = [...new Set(Object.values(badgeStyles).flat())];
 
-function setStatus(studentId, status) {
-    if (!attendanceData[studentId]) {
-        attendanceData[studentId] = {};
-    }
-    attendanceData[studentId].status = status;
+function rowFor(studentId) {
+    return document.querySelector(`[data-student-id="${studentId}"]`);
+}
 
-    const row = document.querySelector(`[data-student-id="${studentId}"]`);
-    const buttons = row.querySelectorAll('.status-btn');
+function paintRow(studentId, { pop = false } = {}) {
+    const row = rowFor(studentId);
+    const data = attendanceData[studentId];
+    if (!row || !data) return;
+    const status = data.status || '';
 
-    // Update left border
     row.classList.remove(...allBorderColors);
     row.classList.add(borderColorMap[status] || 'border-l-transparent');
-
-    // Update buttons
-    buttons.forEach(btn => {
-        const btnStatus = btn.dataset.status;
-        btn.classList.remove(...allActiveStyles);
-        btn.classList.remove(...inactiveStyles);
-
-        if (btnStatus === status) {
+    row.querySelectorAll('.status-btn').forEach(btn => {
+        btn.classList.remove(...allActiveStyles, ...inactiveStyles);
+        if (btn.dataset.status === status) {
             btn.classList.add(...activeStyleMap[status]);
-            // Scale pop animation
-            btn.classList.add('status-pop');
-            setTimeout(() => btn.classList.remove('status-pop'), 150);
+            btn.setAttribute('aria-pressed', 'true');
+            if (pop) {
+                btn.classList.add('status-pop');
+                setTimeout(() => btn.classList.remove('status-pop'), 150);
+            }
         } else {
             btn.classList.add(...inactiveStyles);
+            btn.setAttribute('aria-pressed', 'false');
         }
     });
-    updateMarkedCount();
-}
 
-// "8/12 marked" next to the mobile save button so the teacher can see what's left.
-function updateMarkedCount() {
-    const el = document.getElementById('attendance-marked-mobile');
-    if (!el) return;
-    const rows = document.querySelectorAll('[data-student-id]');
-    let marked = 0;
-    rows.forEach(r => { if ((attendanceData[r.dataset.studentId] || {}).status) marked += 1; });
-    el.textContent = `${marked}/${rows.length} marked`;
-}
-updateMarkedCount();
+    const inSchool = data.recorded && (status === 'PRESENT' || status === 'LATE');
+    const checkout = row.querySelector('[data-checkout]');
+    const checkedOut = row.querySelector('[data-checked-out]');
+    if (checkout) checkout.classList.toggle('hidden', !inSchool || data.checkedOut);
+    if (checkedOut) checkedOut.classList.toggle('hidden', !inSchool || !data.checkedOut);
 
-// The page reloads after a save, so carry the success toast across the reload.
-try {
-    const flash = sessionStorage.getItem('attendance-flash');
-    if (flash) {
-        sessionStorage.removeItem('attendance-flash');
-        let f;
-        try { f = JSON.parse(flash); } catch (_) { f = { msg: flash, type: 'success' }; }
-        ClassUp.toast(f.msg, f.type || 'success');
+    const badge = row.querySelector('[data-sync-badge]');
+    if (badge) {
+        badge.classList.remove(...allBadgeStyles);
+        const label = {
+            pending: navigator.onLine ? 'Saving…' : 'Saved on this device',
+            synced: 'Saved',
+            attention: data.reason ? `Not saved: ${data.reason}` : 'Not saved',
+        }[data.sync];
+        badge.textContent = label || '';
+        badge.title = data.sync === 'pending' ? 'Will sync when online' : '';
+        badge.classList.toggle('hidden', !label);
+        if (label) badge.classList.add(...badgeStyles[data.sync]);
     }
-} catch (_) { /* storage unavailable: no flash */ }
+}
 
-async function saveAttendance() {
-    const classId = '{{ current_class_id or '' }}';
-    const date = '{{ target_date.isoformat() }}';
+function updateCounts() {
+    const counts = { PRESENT: 0, LATE: 0, ABSENT: 0, EXCUSED: 0 };
+    let marked = 0;
+    const rows = document.querySelectorAll('[data-student-id]');
+    rows.forEach(r => {
+        const d = attendanceData[r.dataset.studentId] || {};
+        if (d.status && d.recorded) {
+            marked += 1;
+            if (counts[d.status] !== undefined) counts[d.status] += 1;
+        }
+    });
+    const el = document.getElementById('attendance-marked-mobile');
+    if (el) el.textContent = `${marked}/${rows.length} marked`;
+    const label = document.getElementById('attendance-progress-label');
+    if (label) label.textContent = `${marked}/${rows.length} recorded`;
+    for (const [key, n] of Object.entries(counts)) {
+        document.querySelectorAll(`[data-stat="${key.toLowerCase()}"]`).forEach(el => { el.textContent = n; });
+    }
+    // Overview bar segments, in template order: present, late, absent, excused.
+    const bar = document.getElementById('attendance-progress-bar');
+    if (bar && rows.length) {
+        ['PRESENT', 'LATE', 'ABSENT', 'EXCUSED'].forEach((key, i) => {
+            const seg = bar.children[i];
+            if (seg) seg.style.width = `${(counts[key] / rows.length * 100).toFixed(1)}%`;
+        });
+    }
+}
 
-    if (!classId) {
+async function recordEvent(studentId, action, extra = {}) {
+    if (!window.ClassUpAttendance) {
+        ClassUp.toast('Attendance could not start on this page. Reload and try again.', 'error');
+        return null;
+    }
+    const data = attendanceData[studentId];
+    data.sync = 'pending';
+    data.reason = null;
+    paintRow(studentId);
+    try {
+        return await ClassUpAttendance.record({
+            student_id: studentId, class_id: CLASS_ID, attendance_date: REGISTER_DATE,
+            action, ...extra,
+        });
+    } catch (err) {
+        console.error('Could not save attendance on this device', err);
+        data.sync = 'attention';
+        data.reason = 'could not save on this device';
+        paintRow(studentId);
+        return null;
+    }
+}
+
+// One tap = one saved event. No waiting for the server.
+function setStatus(studentId, status) {
+    const data = attendanceData[studentId] || (attendanceData[studentId] = {});
+    if (data.recorded && data.status === status && data.sync !== 'attention') {
+        paintRow(studentId, { pop: true });
+        return;
+    }
+    data.status = status;
+    data.recorded = true;
+    if (status !== 'PRESENT' && status !== 'LATE') data.checkedOut = false;
+    paintRow(studentId, { pop: true });
+    updateCounts();
+    const input = document.querySelector(`[data-notes="${studentId}"]`);
+    const note = input ? input.value : '';
+    const extra = { status };
+    if (note !== (data.notes || '')) {   // a note typed before the first tap rides along
+        extra.note = note;
+        data.notes = note;
+    }
+    recordEvent(studentId, 'MARK', extra);
+}
+
+function noteChanged(input) {
+    const studentId = input.dataset.notes;
+    const data = attendanceData[studentId];
+    if (!data || input.value === (data.notes || '')) return;
+    if (!data.recorded) return;  // sent with the first status tap
+    data.notes = input.value;
+    recordEvent(studentId, 'NOTE', { note: input.value });
+}
+
+async function checkOutStudent(studentId) {
+    const confirmed = await ClassUp.confirm('Check out this child? Parents will be told.');
+    if (!confirmed) return;
+    attendanceData[studentId].checkedOut = true;
+    paintRow(studentId);
+    recordEvent(studentId, 'CHECK_OUT');
+}
+
+// "Submit register": record any Excused pre-selected from a parent's report
+// that the teacher left as is, then sync everything now.
+async function submitRegister() {
+    if (!CLASS_ID) {
         ClassUp.toast('Please select a class first', 'warning');
         return;
     }
-
-    const records = [];
-    document.querySelectorAll('[data-student-id]').forEach(row => {
-        const studentId = row.dataset.studentId;
-        const notesInput = row.querySelector(`[data-notes="${studentId}"]`);
-        const data = attendanceData[studentId] || {};
-
-        if (data.status) {
-            records.push({
-                student_id: studentId,
-                status: data.status,
-                notes: notesInput ? notesInput.value : null,
-                check_in_time: (data.status === 'PRESENT' || data.status === 'LATE') ? new Date().toISOString() : null
-            });
+    for (const [studentId, data] of Object.entries(attendanceData)) {
+        if (data.status && !data.recorded) setStatus(studentId, data.status);
+    }
+    const unmarked = Object.values(attendanceData).filter(d => !d.status).length;
+    const buttons = document.querySelectorAll('[data-save-attendance]');
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+        await ClassUpAttendance.sync({ force: true });
+        const st = await ClassUpAttendance.status();
+        const mine = await registerEvents();
+        const waiting = mine.filter(e => e.state === 'pending').length;
+        const attention = mine.filter(e => e.state === 'attention').length;
+        if (attention) {
+            ClassUp.toast(`${attention} ${attention === 1 ? 'mark needs' : 'marks need'} your attention (see the red labels).`, 'warning', 8000);
+        } else if (waiting) {
+            ClassUp.toast(st.online
+                ? `${waiting} ${waiting === 1 ? 'mark is' : 'marks are'} still waiting; we'll keep trying.`
+                : `You're offline. ${waiting} ${waiting === 1 ? 'mark is' : 'marks are'} saved on this device and will sync when you're back online.`,
+                'warning', 8000);
+        } else {
+            ClassUp.toast(unmarked
+                ? `Register saved. ${unmarked} ${unmarked === 1 ? 'child is' : 'children are'} not marked yet.`
+                : 'Register saved.', unmarked ? 'warning' : 'success');
         }
-    });
+    } finally {
+        buttons.forEach(b => { b.disabled = false; });
+    }
+}
 
-    if (records.length === 0) {
-        ClassUp.toast('Please mark attendance for at least one student', 'warning');
+async function registerEvents() {
+    if (!window.ClassUpAttendance) return [];
+    return ClassUpAttendance.list({ class_id: CLASS_ID, attendance_date: REGISTER_DATE });
+}
+
+// Apply this device's queued / answered events for this register on top of
+// what the server rendered (after a reload, a restart, or while offline).
+async function restoreFromDevice() {
+    const events = await registerEvents();
+    for (const e of events) {
+        const data = attendanceData[e.student_id];
+        if (!data) continue;
+        if (e.state === 'synced' && e.result && e.result.record) {
+            applyServerRecord(e.student_id, e.result.record);
+            data.sync = 'synced';
+            continue;
+        }
+        if (e.state === 'pending') {
+            if (e.action === 'MARK') { data.status = e.status; data.recorded = true; }
+            if (e.action === 'CHECK_IN') { data.status = e.status || 'PRESENT'; data.recorded = true; }
+            if (e.action === 'CHECK_OUT') data.checkedOut = true;
+            if (e.note !== null && e.note !== undefined) {
+                data.notes = e.note;
+                const input = document.querySelector(`[data-notes="${e.student_id}"]`);
+                if (input) input.value = e.note;
+            }
+            data.sync = 'pending';
+        } else if (e.state === 'attention') {
+            data.sync = 'attention';
+            data.reason = e.result && e.result.reason;
+            if (e.result && e.result.record) applyServerRecord(e.student_id, e.result.record);
+        }
+    }
+    Object.keys(attendanceData).forEach(id => paintRow(id));
+    updateCounts();
+}
+
+function applyServerRecord(studentId, record) {
+    const data = attendanceData[studentId];
+    if (!data || !record) return;
+    data.status = record.status;
+    data.recorded = true;
+    data.checkedOut = !!record.check_out_time;
+}
+
+window.addEventListener('classup:attendance-results', (ev) => {
+    for (const { event, result } of ev.detail) {
+        if (event.class_id !== CLASS_ID || event.attendance_date !== REGISTER_DATE) continue;
+        const data = attendanceData[event.student_id];
+        if (!data) continue;
+        if (result.status === 'CONFLICT' || result.status === 'REJECTED') {
+            data.sync = 'attention';
+            data.reason = result.reason;
+            // The server's answer is the register: show what it holds.
+            if (result.record) applyServerRecord(event.student_id, result.record);
+        } else {
+            data.sync = 'synced';
+            data.reason = null;
+            if (result.record) applyServerRecord(event.student_id, result.record);
+        }
+        paintRow(event.student_id);
+    }
+    updateCounts();
+});
+
+function paintStatus(st) {
+    const el = document.getElementById('register-sync-status');
+    const mobile = document.getElementById('register-sync-status-mobile');
+    let text;
+    let tone = 'text-neutral-500';
+    if (st.syncing) text = 'Syncing…';
+    else if (st.authNeeded) { text = `${st.pending} waiting: sign in again to sync`; tone = 'text-red-700'; }
+    else if (st.pending && !st.online) { text = `Offline: ${st.pending} saved on this device`; tone = 'text-amber-700'; }
+    else if (st.pending) { text = `${st.pending} waiting to sync`; tone = 'text-amber-700'; }
+    else text = 'All changes saved';
+    for (const node of [el, mobile]) {
+        if (!node) continue;
+        node.textContent = text;
+        node.classList.remove('text-neutral-500', 'text-amber-700', 'text-red-700');
+        node.classList.add(tone);
+    }
+    const warning = document.getElementById('register-storage-warning');
+    if (warning) warning.classList.toggle('hidden', st.persistent !== false);
+}
+window.addEventListener('classup:attendance-status', (ev) => paintStatus(ev.detail));
+window.addEventListener('online', () => Object.keys(attendanceData).forEach(id => paintRow(id)));
+window.addEventListener('offline', () => Object.keys(attendanceData).forEach(id => paintRow(id)));
+
+document.addEventListener('DOMContentLoaded', async () => {
+    updateCounts();
+    if (!REGISTER) return;
+    if (!window.ClassUpAttendance) {
+        paintStatus({ pending: 0, online: navigator.onLine, persistent: false });
         return;
     }
-
-    const saveButtons = document.querySelectorAll('[data-save-attendance]');
-    saveButtons.forEach(b => { b.disabled = true; b.dataset.label = b.innerHTML; b.textContent = 'Saving…'; });
-    try {
-        const result = await ClassUp.fetch('/api/v1/attendance/bulk', {
-            method: 'POST',
-            body: JSON.stringify({
-                class_id: classId,
-                date: date,
-                records: records
-            })
-        });
-
-        // Report what actually happened: never claim success when rows failed.
-        const saved = result.data.success_count || 0;
-        const failed = result.data.error_count || 0;
-        const reason = (result.data.errors && result.data.errors[0] && result.data.errors[0].error) || '';
-        if (saved === 0) {
-            ClassUp.toast(`Attendance not saved. ${reason || 'Please try again.'}`, 'error', 8000);
-            saveButtons.forEach(b => { b.disabled = false; b.innerHTML = b.dataset.label; });
-            return;
-        }
-        const msg = failed
-            ? `Saved ${saved} of ${saved + failed}. ${failed} couldn't be saved: ${reason}`
-            : `Attendance saved for ${saved} ${saved === 1 ? 'student' : 'students'}.`;
-        ClassUp.toast(msg, failed ? 'warning' : 'success', failed ? 8000 : 4000);
-        try { sessionStorage.setItem('attendance-flash', JSON.stringify({ msg, type: failed ? 'warning' : 'success' })); } catch (_) {}
-        window.location.reload();
-    } catch (error) {
-        console.error('Error saving attendance:', error);
-        ClassUp.toast('Failed to save attendance. Please try again.', 'error');
-        saveButtons.forEach(b => { b.disabled = false; b.innerHTML = b.dataset.label; });
-    }
-}
-
-async function checkOutStudent(recordId) {
-    const confirmed = await ClassUp.confirm('Check out this student? Parents will be notified.');
-    if (!confirmed) return;
-
-    try {
-        await ClassUp.fetch(`/api/v1/attendance/${recordId}`, {
-            method: 'PUT',
-            body: JSON.stringify({
-                check_out_time: new Date().toISOString()
-            })
-        });
-
-        ClassUp.toast('Student checked out successfully.', 'success');
-        window.location.reload();
-    } catch (error) {
-        console.error('Error checking out student:', error);
-        ClassUp.toast('Failed to check out student. Please try again.', 'error');
-    }
-}
+    await restoreFromDevice();
+    paintStatus(await ClassUpAttendance.status());
+});
 </script>
 {% endblock %}

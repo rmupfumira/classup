@@ -462,6 +462,11 @@
     <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/search.js', 2) }}" defer></script>
     {# PDF download + direct file sharing (ClassUp.sharePdf / downloadPdf). #}
     <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/share.js', 2) }}" defer></script>
+    {% if user.role in ('TEACHER', 'SCHOOL_ADMIN') %}
+    {# Offline-first attendance queue: sends register marks still waiting
+       on this device from any staff page (see attendance-sync.js). #}
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/attendance-sync.js', 1) }}" data-user-id="{{ user.id }}" defer></script>
+    {% endif %}
     {% endif %}
     <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
     // Last-resort fallback if app.js failed to load (e.g. network failure

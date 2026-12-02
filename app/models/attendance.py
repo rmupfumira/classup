@@ -123,6 +123,15 @@ class AttendanceRecord(Base, TimestampMixin):
     )
     parent_reason: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
+    # Attendance sync (2026-12-02): this row is the canonical attendance
+    # session for the child's day; ``attendance_events`` holds every action
+    # that shaped it. ``last_event_at`` is the device time of the newest
+    # applied status change, so an older offline event that arrives late
+    # can't overwrite a newer decision.
+    check_in_event_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    check_out_event_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    last_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     # Relationships
     student = relationship("Student", back_populates="attendance_records", lazy="selectin")
     school_class = relationship("SchoolClass", back_populates="attendance_records", lazy="selectin")
@@ -140,3 +149,92 @@ class AttendanceRecord(Base, TimestampMixin):
             return None
         delta = self.check_out_time - self.check_in_time
         return delta.total_seconds() / 3600
+
+
+class AttendanceAction(str, Enum):
+    """What an attendance event does to the child's day."""
+
+    MARK = "MARK"            # set the register status (PRESENT / LATE / ...)
+    CHECK_IN = "CHECK_IN"    # arrived (PRESENT unless a status says LATE)
+    CHECK_OUT = "CHECK_OUT"  # collected / went home
+    NOTE = "NOTE"            # staff-only register note
+
+
+class AttendanceEventSource(str, Enum):
+    """How the action was captured. Every source goes through the same
+    processing service (``attendance_events_service``); only MANUAL is
+    produced today, the rest are reserved for future devices."""
+
+    MANUAL = "MANUAL"
+    QR_CODE = "QR_CODE"
+    RFID = "RFID"
+    BIOMETRIC = "BIOMETRIC"
+    FACE_RECOGNITION = "FACE_RECOGNITION"
+
+
+class AttendanceEventOutcome(str, Enum):
+    ACCEPTED = "ACCEPTED"    # applied: the day changed
+    DUPLICATE = "DUPLICATE"  # a different event already got the day here
+    CONFLICT = "CONFLICT"    # not applied: stale or impossible transition
+    REJECTED = "REJECTED"    # not applied: invalid (kept for the audit trail)
+
+
+class AttendanceEvent(Base):
+    """One attendance action, as captured on a device. Never updated after
+    it is processed: corrections are new events, so history is kept.
+
+    ``event_id`` is the device's id for the action (stable across retries);
+    together with the tenant it is the idempotency key. ``payload_hash``
+    lets a retry with the same id be told apart from a reuse of the id
+    with different data.
+    """
+
+    __tablename__ = "attendance_events"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "event_id", name="uq_attendance_events_tenant_event"),
+        Index("idx_attendance_events_student_date", "student_id", "attendance_date"),
+        Index("idx_attendance_events_record", "attendance_record_id"),
+        Index("idx_attendance_events_tenant_received", "tenant_id", "received_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False,
+    )
+    event_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    student_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("students.id", ondelete="CASCADE"), nullable=False,
+    )
+    class_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("school_classes.id", ondelete="SET NULL"), nullable=True,
+    )
+    attendance_date: Mapped[date] = mapped_column(Date, nullable=False)
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default=AttendanceEventSource.MANUAL.value)
+
+    # Who / where / when
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    device_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()"),
+    )
+    # The row is written in the transaction that applies it, so it exists
+    # only if that transaction committed; processed_at is when it was applied.
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    offline: Mapped[bool] = mapped_column(nullable=False, default=False, server_default=text("false"))
+
+    # Result
+    outcome: Mapped[str] = mapped_column(String(20), nullable=False)
+    outcome_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    attendance_record_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("attendance_records.id", ondelete="SET NULL"), nullable=True,
+    )
+    previous_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    is_correction: Mapped[bool] = mapped_column(nullable=False, default=False, server_default=text("false"))
