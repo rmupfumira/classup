@@ -79,7 +79,6 @@ EXEMPT_PREFIXES = (
     "/api/v1/plans",    # Public plans listing
     "/api/v1/paystack", # Paystack webhooks
     "/help",            # User guides — always accessible
-    "/design-showcase", # Design prototypes — always accessible
 )
 
 
