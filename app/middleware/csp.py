@@ -75,8 +75,7 @@ def _tailwind_cdn_in_use() -> bool:
 
 def build_policy(nonce: str, host: str | None, path: str = "") -> str:
     script_src = ["'self'", f"'nonce-{nonce}'", *SCRIPT_HOSTS]
-    # The design-showcase prototypes always use the Tailwind CDN.
-    if _tailwind_cdn_in_use() or path.startswith("/design-showcase"):
+    if _tailwind_cdn_in_use():
         script_src.append(TAILWIND_CDN)
 
     connect_src = ["'self'"]
