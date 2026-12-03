@@ -7,8 +7,8 @@ import { defineRailway, github, project, service } from "railway/iac";
 // Railway does not read this file on deploy. To change the services:
 // railway login, railway link (project + environment), npm install, then
 // railway config plan and railway config apply (see docs/deploy-checklist.md).
-// Applied to staging on 2026-12-03 with healthcheck "/health" (the code
-// there had no /health/ready yet); apply again once this branch is live.
+// Applied to staging on 2026-12-03 (healthcheck /health/ready, 120 s:
+// 30 s failed the first deploy of this branch before migrations finished).
 export const partial = "app";
 
 export default defineRailway(() => {
@@ -19,7 +19,7 @@ export default defineRailway(() => {
     source: repo,
     start: "python scripts/startup.py",
     healthcheck: "/health/ready", // 503 while Postgres/Redis do not answer
-    healthcheckTimeout: 30,
+    healthcheckTimeout: 120, // migrations + super admin run before uvicorn listens
     deploy: { restartPolicyType: "ON_FAILURE", restartPolicyMaxRetries: 3 },
     replicas: { "us-west2": 1 },
   });
