@@ -35,10 +35,12 @@ thresholds come from ``scripts/eval_knowledge_search.py`` (numbers in the
 
 from __future__ import annotations
 
+import asyncio
 import calendar
 import io
 import logging
 import re
+import threading
 import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
@@ -54,7 +56,6 @@ from sqlalchemy import (
     literal_column,
     or_,
     select,
-    true,
     update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, TSQUERY, Range
@@ -97,6 +98,12 @@ _CANDIDATE_LIMIT = 20
 PDF_MAX_PAGES = 200
 PDF_MAX_BYTES = 10 * 1024 * 1024
 PDF_MAX_DRAFTS = 60
+# pypdf parsing is CPU-bound pure Python: it runs in a worker thread with a
+# deadline, and at most PDF_PARSE_CONCURRENCY parses run per process (a
+# parse that overruns keeps its slot until its thread really ends).
+PDF_PARSE_TIMEOUT_S = 60.0
+PDF_PARSE_CONCURRENCY = 2
+_pdf_parse_slots = threading.BoundedSemaphore(PDF_PARSE_CONCURRENCY)
 
 # Notification type for "articles need review" (string column).
 NOTIFICATION_TYPE = "KNOWLEDGE_REVIEW_DUE"
@@ -177,10 +184,15 @@ class SearchConfig:
 #       hit@3 0.943, answer precision 0.922, no-answer precision 0.850,
 #       no-answer recall 0.944
 #   af: dutch + accent folding + Afrikaans stop list + fuzzy, rank >= 0.75,
-#       coverage >= 0.34: hit@3 0.889, answer precision 0.940,
+#       coverage >= 0.34: hit@3 0.889, answer precision 0.920,
 #       no-answer precision 0.773, no-answer recall 0.944
 #   cross-tenant hits 0. Accent folding and trigram similarity run in the
 #   app, so neither the unaccent nor the pg_trgm extension is needed.
+# OPEN (tracker T6): no-answer precision (correct declines / all declines)
+#   is below 0.9 in both languages; the wrong declines are answerable
+#   questions with no hit (Afrikaans compounds, paraphrases), which
+#   thresholds cannot fix. Needs af compound splitting or pgvector, or an
+#   owner waiver.
 SEARCH_CONFIGS: dict[str, SearchConfig] = {
     "en": SearchConfig(
         ts_config="english", fold_accents=False, fuzzy=True,
@@ -442,6 +454,47 @@ def extract_pdf_pages(content: bytes) -> tuple[str | None, list[str]]:
             "field": "file", "message": "The PDF could not be read.",
         }]) from exc
     return title, pages
+
+
+def _extract_in_slot(content: bytes) -> tuple[str | None, list[str]]:
+    """Worker-thread body: parse, then give the parse slot back (also when
+    the caller has already given up on a parse that overran)."""
+    try:
+        return extract_pdf_pages(content)
+    finally:
+        _pdf_parse_slots.release()
+
+
+async def extract_pdf_pages_async(
+    content: bytes, *, timeout: float = PDF_PARSE_TIMEOUT_S,
+) -> tuple[str | None, list[str]]:
+    """``extract_pdf_pages`` off the event loop, with a deadline.
+
+    The parse runs in the default thread pool so the loop keeps serving
+    other requests (and the WhatsApp webhook) meanwhile. Too many parses
+    at once → ``ConflictException``; one that overruns ``timeout`` →
+    ``ValidationException`` ("too complex"). An overrun thread cannot be
+    killed, but it keeps its slot until it ends, so runaway parses can't
+    pile up beyond ``PDF_PARSE_CONCURRENCY``.
+    """
+    if not _pdf_parse_slots.acquire(blocking=False):
+        raise ConflictException(
+            "Another PDF is still being read. Try again in a minute.")
+    loop = asyncio.get_running_loop()
+    try:
+        future = loop.run_in_executor(None, _extract_in_slot, content)
+    except BaseException:
+        _pdf_parse_slots.release()  # never started, so the thread won't release
+        raise
+    try:
+        return await asyncio.wait_for(future, timeout=timeout)
+    except TimeoutError as exc:
+        logger.warning("knowledge: PDF parse overran %.0fs (%d bytes)", timeout, len(content))
+        raise ValidationException([{
+            "field": "file",
+            "message": "This PDF is too complex to read. Save it again as a simpler "
+                       "PDF or split it into smaller documents.",
+        }]) from exc
 
 
 def split_pdf_sections(
@@ -709,7 +762,7 @@ class KnowledgeService:
         the same article is archived in the same transaction."""
         tenant_id = get_tenant_id()
         approver_id = get_current_user_id()
-        article = await self._locked(db, article_id)
+        article = await self._locked(db, article_id, key_lock=True)
         if article.status != KnowledgeStatus.IN_REVIEW.value:
             raise ConflictException("Only an article in review can be approved.")
         if article.stale_reason in (KnowledgeStaleReason.SOURCE_DELETED.value,
@@ -727,6 +780,21 @@ class KnowledgeService:
                 KnowledgeArticle.deleted_at.is_(None),
             ).with_for_update().execution_options(populate_existing=True)
         )).scalars().all())
+        # Publishing archives the current version at once, but a version
+        # dated in the future is not served until its start date: approving
+        # it now would leave the article unanswered in between. (Keeping
+        # both PUBLISHED until the switch-over needs a schema change: the
+        # partial unique index allows one PUBLISHED row per key.)
+        published = next((s for s in siblings
+                          if s.status == KnowledgeStatus.PUBLISHED.value), None)
+        if published is not None:
+            today = tenant_today(await self._tenant(db, tenant_id))
+            if article.effective_from > today:
+                raise ConflictException(
+                    f"This version starts on {article.effective_from.isoformat()}. "
+                    f"Version {published.version} is still published and keeps answering "
+                    "until then: approve this version on or after its start date, or "
+                    "move its start date to today.")
         now = datetime.now(UTC)
         for sibling in siblings:
             if sibling.status == KnowledgeStatus.PUBLISHED.value:
@@ -760,7 +828,7 @@ class KnowledgeService:
         """A DRAFT copy of ``article_id`` as the next version. The source
         link is only kept while the source document is still current."""
         tenant_id = get_tenant_id()
-        source = await self._locked(db, article_id)
+        source = await self._locked(db, article_id, key_lock=True)
         if source.status not in (KnowledgeStatus.PUBLISHED.value, KnowledgeStatus.ARCHIVED.value):
             raise ConflictException("New versions are made from a published or archived article.")
         versions = list((await db.execute(
@@ -896,7 +964,7 @@ class KnowledgeService:
             if replaced_file is None:
                 raise NotFoundException("Source document")
 
-        doc_title, pages = extract_pdf_pages(content)
+        doc_title, pages = await extract_pdf_pages_async(content)
         stem = re.sub(r"\.pdf$", "", (filename or "document").rsplit("/", 1)[-1],
                       flags=re.IGNORECASE).replace("_", " ").strip()
         sections = split_pdf_sections(pages, doc_title or stem or "Document")
@@ -1012,35 +1080,30 @@ class KnowledgeService:
                 FileEntity.deleted_at.is_not(None),
             ),
         )
+        # Each UPDATE re-checks its whole condition and reports what it
+        # changed (RETURNING), so an admin's renew/archive committed between
+        # the job's start and its write is never overwritten.
         deleted_ids = list((await db.execute(
-            select(KnowledgeArticle.id).where(base, source_gone)
+            update(KnowledgeArticle)
+            .where(base, source_gone)
+            .values(stale_reason=KnowledgeStaleReason.SOURCE_DELETED.value, updated_at=now)
+            .returning(KnowledgeArticle.id)
+            .execution_options(synchronize_session=False)
         )).scalars().all())
-        if deleted_ids:
-            await db.execute(
-                update(KnowledgeArticle).where(KnowledgeArticle.id.in_(deleted_ids))
-                .values(stale_reason=KnowledgeStaleReason.SOURCE_DELETED.value, updated_at=now)
-                .execution_options(synchronize_session=False)
-            )
-        overdue = list((await db.execute(
-            select(KnowledgeArticle.id, KnowledgeArticle.title).where(
-                base, KnowledgeArticle.review_due_at < today,
-                KnowledgeArticle.id.not_in(deleted_ids) if deleted_ids else true(),
-            )
-        )).all())
-        if overdue:
-            await db.execute(
-                update(KnowledgeArticle)
-                .where(KnowledgeArticle.id.in_([r.id for r in overdue]))
-                .values(stale_reason=KnowledgeStaleReason.REVIEW_OVERDUE.value, updated_at=now)
-                .execution_options(synchronize_session=False)
-            )
-        total = len(deleted_ids) + len(overdue)
+        overdue_ids = list((await db.execute(
+            update(KnowledgeArticle)
+            .where(base, KnowledgeArticle.review_due_at < today)
+            .values(stale_reason=KnowledgeStaleReason.REVIEW_OVERDUE.value, updated_at=now)
+            .returning(KnowledgeArticle.id)
+            .execution_options(synchronize_session=False)
+        )).scalars().all())
+        total = len(deleted_ids) + len(overdue_ids)
         if not total:
             return None
         if notify:
             await self._notify_admins(db, tenant, total,
-                                      first_id=(overdue[0].id if overdue else deleted_ids[0]))
-        return {"review_overdue": len(overdue), "source_deleted": len(deleted_ids)}
+                                      first_id=(overdue_ids or deleted_ids)[0])
+        return {"review_overdue": len(overdue_ids), "source_deleted": len(deleted_ids)}
 
     async def _notify_admins(self, db: AsyncSession, tenant: Tenant, count: int,
                              first_id: uuid.UUID) -> None:
@@ -1335,8 +1398,27 @@ class KnowledgeService:
             raise NotFoundException("School")
         return tenant
 
-    async def _locked(self, db: AsyncSession, article_id: uuid.UUID) -> KnowledgeArticle:
+    async def _locked(self, db: AsyncSession, article_id: uuid.UUID, *,
+                      key_lock: bool = False) -> KnowledgeArticle:
+        """The article row, locked FOR UPDATE.
+
+        ``key_lock`` first takes the per-article advisory lock (every
+        version of the article), before any row lock, so callers that
+        touch several versions (approve, new_version) queue on the key in
+        one order and can't deadlock on each other's row locks.
+        """
         tenant_id = get_tenant_id()
+        if key_lock:
+            article_key = (await db.execute(
+                select(KnowledgeArticle.article_key).where(
+                    KnowledgeArticle.id == article_id,
+                    KnowledgeArticle.tenant_id == tenant_id,
+                    KnowledgeArticle.deleted_at.is_(None),
+                )
+            )).scalar_one_or_none()
+            if article_key is None:
+                raise NotFoundException("Article")
+            await self._lock_key(db, tenant_id, article_key)
         article = (await db.execute(
             select(KnowledgeArticle).where(
                 KnowledgeArticle.id == article_id,
@@ -1347,6 +1429,14 @@ class KnowledgeService:
         if article is None:
             raise NotFoundException("Article")
         return article
+
+    async def _lock_key(self, db: AsyncSession, tenant_id: uuid.UUID,
+                        article_key: uuid.UUID) -> None:
+        """Transaction-scoped advisory lock on one article (all versions)."""
+        await db.execute(
+            select(func.pg_advisory_xact_lock(
+                func.hashtextextended(f"knowledge:{tenant_id}:{article_key}", 0)))
+        )
 
     async def _active_admin_count(self, db: AsyncSession, tenant_id: uuid.UUID) -> int:
         return (await db.execute(

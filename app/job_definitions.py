@@ -85,7 +85,9 @@ async def knowledge_staleness(ctx) -> dict:
     async def one(db: AsyncSession, tenant_id: uuid.UUID):
         return await svc.run_staleness(db, tenant_id)
 
-    return await for_each_tenant("knowledge_staleness", one)
+    # Only schools with the AI assistant: the articles and the review page
+    # (behind require_feature) are part of it, so no nagging without it.
+    return await for_each_tenant("knowledge_staleness", one, feature="whatsapp_ai_enabled")
 
 
 @background("whatsapp_inbound", timeout=300,

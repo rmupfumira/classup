@@ -67,6 +67,14 @@ async def _publish(db, *, title, body, language="en", **kw) -> KnowledgeArticle:
     return await svc.approve(db, draft.id)
 
 
+async def _set_ai_feature(db, tenant_id, on: bool) -> None:
+    tenant = await db.get(Tenant, tenant_id)
+    settings = dict(tenant.settings or {})
+    settings["features"] = {**settings.get("features", {}), "whatsapp_ai_enabled": on}
+    tenant.settings = settings
+    await db.commit()
+
+
 async def _today(db, tenant_id) -> date:
     return tenant_today(await db.get(Tenant, tenant_id))
 
@@ -341,6 +349,10 @@ async def test_staleness_job_marks_and_notifies_once(db, test_tenant, test_admin
 
     token = jobs._only_tenant.set(test_tenant.id)
     try:
+        # Without the AI assistant the school is skipped: no marks, no nagging.
+        assert await jobs.run_now("knowledge_staleness") == {}
+        assert (await _fresh(overdue.id)).stale_reason is None
+        await _set_ai_feature(db, test_tenant.id, True)
         first = await jobs.run_now("knowledge_staleness")
         second = await jobs.run_now("knowledge_staleness")
     finally:
@@ -497,3 +509,154 @@ def test_trigram_similarity_matches_pg_trgm():
     assert ks.trigram_similarity("word", "words") == pytest.approx(4 / 7)
     assert ks.trigram_similarity("abc", "abc") == 1.0
     assert ks.trigram_similarity("abc", "xyz") == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: scheduling, concurrency, PDF parsing off the event loop
+# ---------------------------------------------------------------------------
+
+async def test_future_version_cannot_replace_the_published_one_early(db, test_tenant, test_admin):
+    today = await _today(db, test_tenant.id)
+    v1 = await _publish(db, title="Sick child policy",
+                        body="Children with a fever stay home for 24 hours.")
+    v2 = await svc.new_version(db, v1.id)
+    await svc.update_draft(db, v2.id, {"effective_from": today + timedelta(days=40),
+                                       "body": "Children with a fever stay home for 48 hours."})
+    await svc.submit_for_review(db, v2.id)
+    with pytest.raises(ConflictException, match="still published"):
+        await svc.approve(db, v2.id)
+    # Nothing changed: v1 still answers, v2 waits in review.
+    assert (await _fresh(v1.id)).status == "PUBLISHED"
+    assert (await _fresh(v2.id)).status == "IN_REVIEW"
+    hits = (await svc.search(db, test_tenant.id, "fever stay home", "en")).hits
+    assert [h.version for h in hits] == [1]
+
+    # Dated today it replaces v1 at once.
+    await svc.return_to_draft(db, v2.id)
+    await svc.update_draft(db, v2.id, {"effective_from": today})
+    await svc.submit_for_review(db, v2.id)
+    await svc.approve(db, v2.id)
+    statuses = {a.version: a.status for a in await svc.versions(db, v1.article_key)}
+    assert statuses == {1: "ARCHIVED", 2: "PUBLISHED"}
+
+
+async def test_first_version_may_be_approved_ahead_of_its_start_date(db, test_tenant, test_admin):
+    today = await _today(db, test_tenant.id)
+    article = await _publish(db, title="Winter uniform",
+                             body="Blazers are worn from the first winter term.",
+                             effective_from=today + timedelta(days=10))
+    assert (await _fresh(article.id)).status == "PUBLISHED"
+    assert (await svc.search(db, test_tenant.id, "winter blazers", "en")).no_answer
+
+
+async def test_concurrent_new_versions_of_one_article_are_serialised(db, test_tenant, test_admin):
+    """Two 'new version' clicks on different versions (archived v1 and
+    published v2) of one article: the second waits for the first and gets
+    a 409, never a unique-violation 500."""
+    import asyncio
+
+    v1 = await _publish(db, title="Late pickup", body="Late pickup costs R50 per quarter hour.")
+    v2 = await svc.new_version(db, v1.id)
+    await svc.submit_for_review(db, v2.id)
+    await svc.approve(db, v2.id)
+    assert (await _fresh(v1.id)).status == "ARCHIVED"
+
+    async with async_session_factory() as first, async_session_factory() as second:
+        # "First click" is mid-flight: it holds the article's key lock and has
+        # inserted v3, not yet committed.
+        await svc._lock_key(first, test_tenant.id, v1.article_key)
+        source = await first.get(KnowledgeArticle, v2.id)
+        first.add(KnowledgeArticle(
+            id=uuid.uuid4(), tenant_id=test_tenant.id, article_key=v1.article_key, version=3,
+            status="DRAFT", title=source.title, body=source.body, language="en",
+            effective_from=source.effective_from, review_due_at=source.review_due_at,
+            authored_by=test_admin.id))
+        await first.flush()
+
+        racer = asyncio.create_task(svc.new_version(second, v1.id))
+        await asyncio.sleep(0.5)
+        assert not racer.done()  # queued on the key, not racing ahead
+        await first.commit()
+        with pytest.raises(ConflictException, match="already being edited"):
+            await racer
+        await second.rollback()
+    versions = sorted(a.version for a in await svc.versions(db, v1.article_key))
+    assert versions == [1, 2, 3]
+
+
+async def test_staleness_does_not_overwrite_a_concurrent_renewal(db, test_tenant, test_admin):
+    """The admin renews an overdue article while the job runs: the job's
+    write waits on the row, re-checks its condition and leaves it alone."""
+    import asyncio
+
+    today = await _today(db, test_tenant.id)
+    article = await _publish(db, title="Head lice", body="Children with lice are treated first.")
+    await db.execute(update(KnowledgeArticle).where(KnowledgeArticle.id == article.id)
+                     .values(review_due_at=today - timedelta(days=1)))
+    await db.commit()
+
+    async with async_session_factory() as admin_tx, async_session_factory() as job_tx:
+        renewing = await svc._locked(admin_tx, article.id)  # FOR UPDATE, uncommitted
+        renewing.review_due_at = today + timedelta(days=365)
+        await admin_tx.flush()
+        job = asyncio.create_task(svc.run_staleness(job_tx, test_tenant.id))
+        await asyncio.sleep(0.5)
+        assert not job.done()  # blocked on the admin's row lock
+        await admin_tx.commit()
+        assert await job is None  # nothing marked, nobody notified
+        await job_tx.commit()
+    after = await _fresh(article.id)
+    assert after.stale_reason is None and after.review_due_at > today
+    async with async_session_factory() as s:
+        notes = (await s.execute(select(Notification).where(
+            Notification.tenant_id == test_tenant.id,
+            Notification.notification_type == ks.NOTIFICATION_TYPE))).scalars().all()
+    assert notes == []
+
+
+async def test_pdf_parse_runs_off_the_event_loop_with_a_deadline(monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    released = threading.Event()
+
+    def slow_parse(content):
+        time.sleep(0.6)  # pure-CPU stand-in: holds its thread, not the loop
+        released.set()
+        return None, ["text"]
+
+    monkeypatch.setattr(ks, "extract_pdf_pages", slow_parse)
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(ks, "_pdf_parse_slots", slots)
+
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.02)
+            ticks += 1
+
+    t = asyncio.create_task(ticker())
+    try:
+        with pytest.raises(ValidationException):
+            await ks.extract_pdf_pages_async(b"%PDF-x", timeout=0.2)
+        assert ticks >= 5  # the loop kept running during the parse
+        # The overrun parse still holds the only slot: no pile-up.
+        with pytest.raises(ConflictException):
+            await ks.extract_pdf_pages_async(b"%PDF-x", timeout=0.2)
+        await asyncio.to_thread(released.wait, 5)
+        for _ in range(50):  # the slot is given back once the thread ends
+            if slots.acquire(blocking=False):
+                slots.release()
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("parse slot was not released")
+        monkeypatch.setattr(ks, "extract_pdf_pages", lambda content: ("T", ["page"]))
+        assert await ks.extract_pdf_pages_async(b"%PDF-x", timeout=1) == ("T", ["page"])
+        assert slots.acquire(blocking=False)  # released after a normal parse too
+        slots.release()
+    finally:
+        t.cancel()

@@ -3,6 +3,7 @@ text labelling and caps, no-answer, citations and facts."""
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date
 
@@ -89,6 +90,18 @@ async def test_injection_text_comes_back_untrusted_and_capped(db, test_tenant, t
     assert [f.kind for f in facts] == [FactKind.UNTRUSTED_TEXT, FactKind.UNTRUSTED_TEXT]
     assert all(f.untrusted and f.child is None and f.source == "knowledge_search" for f in facts)
     assert facts[0].display == ex.excerpt and facts[1].display == ex.citation
+    # The values carry provenance (for the audit, never shown to the model):
+    # the exact version quoted, and the ref pairing excerpt and citation.
+    excerpt_value, citation_value = (json.loads(f.value) for f in facts)
+    assert excerpt_value == {
+        "ref": "k1", "part": "excerpt", "article_id": str(ex.article_id),
+        "title": ex.title, "version": ex.version, "language": "en",
+        "effective_from": "2026-02-01", "cross_language": False, "text": ex.excerpt,
+    }
+    assert citation_value["part"] == "citation" and citation_value["text"] == ex.citation
+    assert {k: v for k, v in citation_value.items() if k not in ("part", "text")} == {
+        k: v for k, v in excerpt_value.items() if k not in ("part", "text")}
+    assert all("value" not in f.model_view() for f in facts)
     assert {v["kind"] for v in (f.model_view() for f in facts)} == {"UNTRUSTED_TEXT"}
     assert len(table) == 2
 

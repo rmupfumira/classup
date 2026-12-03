@@ -25,7 +25,9 @@ effective date; source pages stay in the admin view.
 
 from __future__ import annotations
 
+import json
 import logging
+import uuid
 from datetime import date
 from typing import Literal
 
@@ -100,6 +102,7 @@ class KnowledgeExcerpt(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     ref: str                          # "k1", "k2" (order of relevance)
+    article_id: uuid.UUID             # the exact version quoted (audit)
     title: str                        # sanitised (untrusted)
     version: int
     language: Literal["en", "af"]
@@ -109,6 +112,23 @@ class KnowledgeExcerpt(BaseModel):
     untrusted: Literal[True] = True
     # The article is in the other language; the model translates and cites.
     cross_language: bool = False
+
+    def provenance(self, part: Literal["excerpt", "citation"]) -> str:
+        """The fact value for this excerpt's ``part``: canonical JSON naming
+        the exact article version, so an audit (TurnRecord, ai_tool_calls)
+        can tell which version a parent was quoted and pair each excerpt
+        with its citation by ``ref``. The model only sees ``display``."""
+        return json.dumps({
+            "ref": self.ref,
+            "part": part,
+            "article_id": str(self.article_id),
+            "title": self.title,
+            "version": self.version,
+            "language": self.language,
+            "effective_from": self.effective_from.isoformat(),
+            "cross_language": self.cross_language,
+            "text": self.excerpt if part == "excerpt" else self.citation,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 class KnowledgeSearchOutput(BaseModel):
@@ -131,7 +151,8 @@ class KnowledgeSearchOutput(BaseModel):
     def to_facts(self, table: FactTable) -> tuple[FactTable, tuple[Fact, ...]]:
         """Facts for this result, appended to ``table``.
 
-        Per excerpt: the excerpt and its citation, both UNTRUSTED_TEXT.
+        Per excerpt: the excerpt and its citation, both UNTRUSTED_TEXT;
+        ``display`` is the text, ``value`` its provenance (``provenance``).
         A no-answer is one NO_DATA fact. Knowledge is school-wide, so the
         facts carry no child handle.
         """
@@ -141,9 +162,11 @@ class KnowledgeSearchOutput(BaseModel):
                                     "no matching school information", NAME)
             return table, (fact,)
         for ex in self.excerpts:
-            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None, ex.excerpt, ex.excerpt, NAME)
+            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None,
+                                    ex.provenance("excerpt"), ex.excerpt, NAME)
             added.append(fact)
-            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None, ex.citation, ex.citation, NAME)
+            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None,
+                                    ex.provenance("citation"), ex.citation, NAME)
             added.append(fact)
         return table, tuple(added)
 
@@ -155,6 +178,7 @@ def build_output(result: KnowledgeSearchResult) -> KnowledgeSearchOutput:
     for i, hit in enumerate(result.hits[:MAX_HITS], start=1):
         excerpts.append(KnowledgeExcerpt(
             ref=f"k{i}",
+            article_id=hit.article_id,
             title=sanitize_untrusted(hit.title, 200),
             version=hit.version,
             language=normalise_language(hit.language),
