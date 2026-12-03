@@ -8,17 +8,33 @@ Generate secrets with `python -c "import secrets; print(secrets.token_hex(32))"`
 | Service | Config-as-code path | Start | Healthcheck |
 |---|---|---|---|
 | `classup-web` | `railway.toml` | `python scripts/startup.py` (migrate under advisory lock, then uvicorn) | `/health/ready` |
-| `classup-worker` | `railway.worker.toml` | `python scripts/startup.py worker` (arq, no migrations) | none (arq writes its own health key). Make sure no healthcheck path is set in the worker service's Railway Settings either |
+| `classup-worker` | none (set in the dashboard, see below) | `python scripts/startup.py worker` (arq, no migrations) | none (arq writes its own health key) |
+| PostgreSQL 16 | Railway plugin | | |
+| Redis 7 | Railway plugin | | |
 
 Railway ignores the Dockerfile `HEALTHCHECK`; it uses `healthcheckPath` from
 `railway.toml` (web only). The Dockerfile `HEALTHCHECK`
 (`scripts/healthcheck.py`: `/health` on `$PORT`, always healthy in a worker
 container) is for plain Docker / compose.
-| PostgreSQL 16 | Railway plugin | | |
-| Redis 7 | Railway plugin | | |
 
-The worker is a separate Railway service built from the same repo. In its
-Settings set "Config-as-code path" to `railway.worker.toml`.
+Railway deprecated config-as-code (existing files work until 2027-01-01;
+services that never used it cannot opt in since 2026-08-28), so the worker is
+set up by hand. It is a separate service built from the same repo and branch
+as the web service. In its Settings:
+
+- Builder: Dockerfile (detected from the repo).
+- Custom Start Command: `python scripts/startup.py worker`.
+- Restart Policy: Always.
+- Healthcheck Path: empty (a path would keep the deploy from going healthy).
+- No public domain.
+- Variables: references to the web service's values, e.g.
+  `DATABASE_URL=${{classup.DATABASE_URL}}`, for `DATABASE_URL`, `REDIS_URL`,
+  `APP_ENV`, `APP_SECRET_KEY`, `JWT_SECRET_KEY`, `SETTINGS_ENCRYPTION_KEY`,
+  `APP_BASE_URL`, `R2_*` and whatever else below is marked "web + worker".
+  Not `SUPER_ADMIN_*`.
+
+`railway.worker.toml` records the same settings; move both services to
+Railway's Infrastructure as Code before 2027-01-01.
 
 ## Required on web AND worker (the app refuses to start without them)
 
