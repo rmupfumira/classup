@@ -7,17 +7,16 @@ Here Redis is an in-memory fake that loses its data between two turns
 Expected:
 - the next turn still runs and answers correctly (nothing depends on
   Redis to be *safe*) — PASS today;
-- (design §11.2–11.3, Phase 4 / WS-D) the context survives: the AI text
-  history is rebuilt from the inbound/outbound logs, and a pending
-  clarification lives in ``whatsapp_conversations``. WS-D is not built,
-  so these are strict xfails:
-  - WA-QA-19a: after Redis is cleared, the model no longer sees the
-    previous exchange;
+- (design §11.2–11.3, WS-D) the context survives: the AI text history
+  is rebuilt from the inbound/outbound logs when the Redis key is gone
+  (WA-QA-19a, fixed by WS-D), and a pending clarification lives in
+  ``whatsapp_conversations``. Still a strict xfail:
   - WA-QA-19b: answering a CHILD_CHOICE clarification loses the
     original question even with Redis healthy — a clarification turn
     never saves history (``AIEngine.run`` saves only when the reply
-    starts with text), and ``TurnContext.pending`` is always None, so
-    the model receives only "[I mean Thabo.]".
+    starts with text), and the pending clarification WS-D stores is used
+    only to remap the button, so the model receives only
+    "[I mean Thabo.]".
 """
 
 from __future__ import annotations
@@ -81,15 +80,18 @@ async def test_turn_still_answered_after_redis_is_cleared(world, v2, ai_runtime,
     assert len(texts) == 2 and "2,000.00" in texts[-1] and "{f" not in texts[-1]
 
 
-@pytest.mark.xfail(strict=True, reason="WA-QA-19a: AI history lives only in Redis; not "
-                   "rebuilt from the message logs after Redis loses it (WS-D)")
 async def test_history_survives_redis_being_cleared(world, v2, ai_runtime, monkeypatch):
     school, second, seen = await _two_turns(world, monkeypatch, flush=True)
-    assert QUESTION in json.dumps(seen[0]["messages"])
+    # Redis was flushed, so the earlier exchange can only come from the
+    # message logs: the parent's question and the answer actually delivered.
+    history = json.dumps(seen[0]["messages"])
+    assert QUESTION in history
+    assert "2,000.00" in history
 
 
 @pytest.mark.xfail(strict=True, reason="WA-QA-19b: a CHILD_CHOICE answer loses the original "
-                   "question (clarification turns save no history; pending is never stored)")
+                   "question (the clarification turn saves no history and the stored pending "
+                   "request is not handed to the model)")
 async def test_clarification_answer_keeps_the_question(world, v2, ai_runtime, monkeypatch):
     wf.use_redis(monkeypatch, wf.MemoryRedis())             # Redis healthy throughout
     school = await world.school(ai=True, n_children=2)
