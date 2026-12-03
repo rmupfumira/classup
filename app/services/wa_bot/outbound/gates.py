@@ -40,6 +40,8 @@ _REASONS: Final[tuple[tuple[str, str], ...]] = (
     ("verified", "NOT_VERIFIED"),
     ("tenant_ok", "TENANT_BLOCKED"),
 )
+# A media part planned with no recipient user: nobody to authorise it for.
+REASON_NO_RECIPIENT: Final[str] = "NO_RECIPIENT"
 
 
 @dataclass(frozen=True)
@@ -120,10 +122,11 @@ def send_block_reason(
     ``strict`` (media parts): every gate must hold now. Otherwise only a
     gate that held at planning and has since failed cancels the part; with
     no snapshot (a part planned outside insert_planned_parts) every gate
-    counts as having held.
+    counts as having held. With no recipient user (``now`` is None) a text
+    part may go (an unknown sender's reply); a strict part never does.
     """
     if now is None:
-        return None
+        return REASON_NO_RECIPIENT if strict else None
     for name, reason in _REASONS:
         if getattr(now, name):
             continue

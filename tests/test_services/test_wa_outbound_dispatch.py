@@ -233,15 +233,16 @@ class World:
             await s.commit()
         return ids
 
-    def dispatcher(self, **kw) -> OutboundDispatcher:
+    def dispatcher(self, *, handler=None, **kw) -> OutboundDispatcher:
         meta = self.meta
+        transport_handler = handler or meta.handler
 
         async def _svc(_session):
             svc = WhatsAppService(WhatsAppConfig(
                 phone_number_id="1555000", business_account_id="9", access_token="t",
                 verify_token="v", app_secret="s",
             ))
-            svc.http_transport = httpx.MockTransport(meta.handler)
+            svc.http_transport = httpx.MockTransport(transport_handler)
             return svc
 
         return OutboundDispatcher(service_factory=_svc, clock=self.clock,
@@ -501,8 +502,127 @@ async def test_lease_lost_before_any_call_is_released(world):
     disp = world.dispatcher()
     await world.run(disp, phone)
     [part] = await parts_of(inbound)
-    assert part.state == "ACCEPTED"   # recovered as not-sent, then sent in the same pass
+    # Recovered as not sent; the lost claim used up an attempt.
+    assert part.state == "RETRY_WAIT" and part.attempts == 1
+    assert world.meta.messages == []
+    world.clock.advance(10)
+    await world.run(disp, phone)
+    [part] = await parts_of(inbound)
+    assert part.state == "ACCEPTED" and part.attempts == 2
     assert len(world.meta.messages) == 1
+    assert [(a.outcome, a.error_class) for a in await attempts_of(pid)][0] == (
+        "NOT_SENT", "PRECALL_LEASE_EXPIRED")
+
+
+async def _expire_claim(part_id: uuid.UUID, now: datetime) -> None:
+    async with async_session_factory() as s:
+        await s.execute(update(WhatsAppOutboundMessage)
+                        .where(WhatsAppOutboundMessage.id == part_id)
+                        .values(state="SENDING", claim_id=uuid.uuid4(), next_attempt_at=None,
+                                lease_until=now - timedelta(seconds=1)))
+        await s.commit()
+
+
+async def test_lease_lost_before_the_call_every_time_fails_and_frees_the_queue(world):
+    # A part whose worker dies before the call (e.g. OOM while rendering)
+    # must not hold its recipient's queue until it goes stale.
+    _, phone, _, inbound, [first, second] = await text_world(
+        world, text_part("one", "p0"), text_part("two", "p1"))
+    disp = world.dispatcher()
+    for _ in range(3):
+        await _expire_claim(first, world.clock.now)
+        await disp._recover_expired([phone], world.clock.now)
+        world.clock.advance(40)
+    one, two = await parts_of(inbound)
+    assert (one.state, one.failure_reason, one.attempts) == ("FAILED", "ATTEMPTS_EXHAUSTED", 3)
+    assert world.meta.messages == []
+    await world.run(disp, phone)
+    assert [m["text"]["body"] for m in world.meta.messages] == ["two"]
+
+
+async def test_precall_overrun_uses_attempts_then_corrects(world, monkeypatch):
+    from app.services.wa_bot.outbound import recipes
+
+    _, phone, _, inbound, [text_id, doc_id] = await _invoice_world(world)
+
+    async def hang(*_a, **_k):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(recipes, "render", hang)
+    disp = world.dispatcher()
+    real_budget = disp._precall_budget
+    disp._precall_budget = lambda claim: 3.0 if claim.kind == "document" else real_budget(claim)
+    await world.run(disp, phone, passes=2)       # text sent, doc times out
+    _, doc = await parts_of(inbound)
+    assert (doc.state, doc.attempts) == ("RETRY_WAIT", 1)
+    for _ in range(2):
+        world.clock.advance(40)
+        await world.run(disp, phone)
+    text_p, doc, corr = await parts_of(inbound)
+    assert (doc.state, doc.failure_reason) == ("FAILED", "ATTEMPTS_EXHAUSTED")
+    assert [a.error_class for a in await attempts_of(doc_id)] == ["PRECALL_TIMEOUT"] * 3
+    assert world.meta.uploads == 0
+    await world.run(disp, phone)
+    text_p, doc, corr = await parts_of(inbound)
+    assert corr.kind == "correction" and corr.state == "ACCEPTED"
+    assert [m["type"] for m in world.meta.messages] == ["text", "text"]
+
+
+async def test_precall_exception_uses_an_attempt(world, monkeypatch):
+    from app.services.wa_bot.outbound import gates as gates_mod
+
+    _, phone, _, inbound, [pid] = await text_world(world)
+
+    async def broken(*_a, **_k):
+        raise RuntimeError("bad row")
+
+    monkeypatch.setattr(gates_mod, "evaluate", broken)
+    disp = world.dispatcher()
+    await world.run(disp, phone)
+    [part] = await parts_of(inbound)
+    assert (part.state, part.attempts) == ("RETRY_WAIT", 1)
+    [a] = await attempts_of(pid)
+    assert (a.outcome, a.error_class) == ("NOT_SENT", "PRECALL_ERROR")
+    assert world.meta.messages == []
+
+
+async def test_slow_preparation_does_not_cancel_the_call(world):
+    # The pre-call deadline covers preparation only: a call that starts
+    # near it is not cancelled mid-request.
+    _, phone, _, inbound, [pid] = await text_world(world)
+    meta = world.meta
+
+    async def slow(request):
+        await asyncio.sleep(3.0)
+        return meta.handler(request)
+
+    disp = world.dispatcher(handler=slow)
+    disp._precall_budget = lambda claim: 2.0
+    await world.run(disp, phone)
+    [part] = await parts_of(inbound)
+    assert part.state == "ACCEPTED" and part.meta_message_id == meta.wamid(1)
+    [a] = await attempts_of(pid)
+    assert a.outcome == "ACCEPTED"
+
+
+async def test_call_overrunning_its_bound_is_recorded_ambiguous(world, monkeypatch):
+    from app.services.wa_bot.outbound import dispatcher as dispatcher_mod
+
+    _, phone, _, inbound, [pid] = await text_world(world)
+    meta = world.meta
+
+    async def hang(request):
+        await asyncio.sleep(5)
+        return meta.handler(request)
+
+    monkeypatch.setattr(dispatcher_mod, "SEND_HTTP_TIMEOUT_S",
+                        0.3 - dispatcher_mod.PRE_CALL_MARGIN_S)
+    disp = world.dispatcher(handler=hang)
+    await world.run(disp, phone)
+    [part] = await parts_of(inbound)
+    assert part.state == "UNKNOWN" and part.reconcile_until is not None
+    [a] = await attempts_of(pid)
+    assert (a.outcome, a.error_class) == ("AMBIGUOUS", "CALL_TIMEOUT")
 
 
 # ---------------------------------------------------------------------------
@@ -865,3 +985,137 @@ async def test_legacy_row_gets_delivery_status_by_wamid(world):
         row = (await s.execute(select(WhatsAppOutboundMessage).where(
             WhatsAppOutboundMessage.meta_message_id == wamid))).scalar_one()
     assert row.delivery_status == "READ" and row.state == "ACCEPTED"
+
+
+# ---------------------------------------------------------------------------
+# Recipes are bound to the part's own recipient
+# ---------------------------------------------------------------------------
+
+async def test_recipe_for_another_parent_is_never_sent(world):
+    school = await world.school()
+    phone = world.phone()
+    owner = await world.parent(school, world.phone())      # the invoice's family
+    recipient = await world.parent(school, phone)          # verified for this number
+    invoice = await world.invoice(school, owner)
+    inbound = await world.inbound(phone)
+    doc = PlannedPart(kind="document", body=None, dedupe_suffix="p0",
+                      payload=invoice_pdf_recipe(student_id=school["parents"][owner],
+                                                 invoice_id=invoice, parent_id=owner,
+                                                 tenant_id=school["tenant_id"]))
+    await world.plan(inbound, phone, [doc], tenant_id=school["tenant_id"], user_id=recipient)
+    await world.run(world.dispatcher(), phone, passes=2)
+    [part] = await parts_of(inbound)
+    assert (part.state, part.failure_reason) == ("CANCELLED", "RECIPE_NOT_ALLOWED")
+    assert world.meta.messages == [] and world.meta.uploads == 0
+
+
+async def test_media_part_without_a_recipient_user_is_never_sent(world):
+    school = await world.school()
+    phone = world.phone()
+    owner = await world.parent(school, world.phone())
+    invoice = await world.invoice(school, owner)
+    inbound = await world.inbound(phone)
+    doc = PlannedPart(kind="document", body=None, dedupe_suffix="p1",
+                      payload=invoice_pdf_recipe(student_id=school["parents"][owner],
+                                                 invoice_id=invoice, parent_id=owner,
+                                                 tenant_id=school["tenant_id"]))
+    await world.plan(inbound, phone, [text_part("Here you go."), doc],
+                     tenant_id=school["tenant_id"], user_id=None)
+    await world.run(world.dispatcher(), phone, passes=3)
+    text_p, doc_p = (await parts_of(inbound))[:2]
+    assert text_p.state == "ACCEPTED"
+    assert (doc_p.state, doc_p.failure_reason) == ("CANCELLED", "NO_RECIPIENT")
+    assert world.meta.uploads == 0
+    assert [m["type"] for m in world.meta.messages] == ["text"]
+
+
+# ---------------------------------------------------------------------------
+# Corrections: folding past the cap, queue position
+# ---------------------------------------------------------------------------
+
+async def test_third_failed_attachment_is_folded_into_the_last_correction(world):
+    school = await world.school()
+    phone = world.phone()
+    parent = await world.parent(school, phone)
+    student = school["parents"][parent]
+    inv1 = await world.invoice(school, parent)
+    inv2 = await world.invoice(school, parent)
+    inbound = await world.inbound(phone)
+
+    def invoice_doc(iid, suffix):
+        return PlannedPart(kind="document", body=None, dedupe_suffix=suffix,
+                           payload=invoice_pdf_recipe(student_id=student, invoice_id=iid,
+                                                      parent_id=parent,
+                                                      tenant_id=school["tenant_id"]))
+
+    report = PlannedPart(kind="document", body=None, dedupe_suffix="p2",
+                         payload=report_pdf_recipe(student_id=student, report_id=uuid.uuid4(),
+                                                   parent_id=parent,
+                                                   tenant_id=school["tenant_id"]))
+    ids = await world.plan(inbound, phone,
+                           [text_part("Here are the documents."), invoice_doc(inv1, "p1"),
+                            report, invoice_doc(inv2, "p3")],
+                           tenant_id=school["tenant_id"], user_id=parent)
+    world.meta.script = ["ok", (400, 131053), (400, 131053)]
+    await world.run(world.dispatcher(), phone, passes=8)
+    parts = await parts_of(inbound)
+    assert [p.state for p in parts[:4]] == ["ACCEPTED", "FAILED", "FAILED", "FAILED"]
+    corrs = [p for p in parts if p.kind == "correction"]
+    assert len(corrs) == 2
+    first, last = corrs
+    assert first.correction_of_part_id == ids[1] and "invoice PDF" in first.body_text
+    assert last.correction_of_part_id == ids[2]
+    assert "report PDF" in last.body_text and "invoice PDF" in last.body_text
+    assert str(ids[3]) in last.payload["folded_part_ids"]
+    assert [c.state for c in corrs] == ["ACCEPTED", "ACCEPTED"]
+    # Reported again: nothing new, same correction.
+    async with async_session_factory() as s:
+        third = await s.get(WhatsAppOutboundMessage, ids[3])
+        assert await corrections.maybe_correct(s, third, now=world.clock.now) == last.id
+        await s.commit()
+    assert len(await parts_of(inbound)) == 6
+    bodies = [m["text"]["body"] for m in world.meta.messages if m["type"] == "text"]
+    assert bodies[-2:] == [first.body_text, last.body_text]
+
+
+async def test_correction_goes_before_a_later_inbounds_reply(world):
+    _, phone, parent, inbound, [text_id, doc_id] = await _invoice_world(world)
+    async with async_session_factory() as s:
+        tenant_id = (await s.get(User, parent)).tenant_id
+    later = await world.inbound(phone, age_s=1)
+    await world.plan(later, phone, [text_part("Anything else?", "p0")],
+                     tenant_id=tenant_id, user_id=parent)
+    world.meta.script = ["ok", (400, 131053)]
+    await world.run(world.dispatcher(), phone, passes=5)
+    texts = [m["text"]["body"] for m in world.meta.messages if m["type"] == "text"]
+    assert texts[0] == "Here is Lindi's invoice."
+    assert "invoice PDF" in texts[1]
+    assert texts[2] == "Anything else?"
+
+
+async def test_one_failing_receipt_does_not_stop_the_pass(world, monkeypatch):
+    _, phone, _, inbound, [pid] = await text_world(world)
+    disp = world.dispatcher()
+    await world.run(disp, phone)
+    [part] = await parts_of(inbound)
+    base = int(datetime.now(UTC).timestamp())
+    await receipts.ingest_status_payload(status_body(part.meta_message_id, "sent", ts=base))
+    await receipts.ingest_status_payload(status_body(part.meta_message_id, "delivered",
+                                                     ts=base + 1))
+    real = receipts._match_event
+    calls = {"n": 0}
+
+    async def flaky(session, event_id, phones, now):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("deadlock detected")
+        return await real(session, event_id, phones, now)
+
+    monkeypatch.setattr(receipts, "_match_event", flaky)
+    assert await receipts.process_unmatched([phone], now=world.clock.now) == 1
+    # The failed one is backed off, then matched.
+    assert await receipts.process_unmatched([phone], now=world.clock.now) == 0
+    assert await receipts.process_unmatched(
+        [phone], now=world.clock.now + timedelta(seconds=6)) == 1
+    [part] = await parts_of(inbound)
+    assert part.delivery_status == "DELIVERED"

@@ -50,6 +50,14 @@ REASON_UPLOAD_REJECTED = "UPLOAD_REJECTED"
 # attempt error_class for media that never reached a /messages call.
 ERROR_RENDER = "RENDER_FAILED"
 ERROR_LEASE_EXPIRED = "LEASE_EXPIRED"
+# A claim that ended before any /messages call: the lease expired with no
+# attempt row (worker died or hung), the pre-call phase overran its time,
+# or an unexpected error was raised before the call. Each one uses up an
+# attempt so a part that can never get to the call ends FAILED instead of
+# blocking its recipient's queue until it goes stale.
+ERROR_PRECALL_LEASE = "PRECALL_LEASE_EXPIRED"
+ERROR_PRECALL_TIMEOUT = "PRECALL_TIMEOUT"
+ERROR_PRECALL_EXCEPTION = "PRECALL_ERROR"
 
 # Media render failures: retried once, then FAILED (§15.4).
 MAX_RENDER_FAILURES = 2
@@ -141,6 +149,19 @@ def after_render_failure(
     )
 
 
+def after_precall_failure(
+    *, attempts: int, deliver_before: datetime | None, now: datetime,
+    rng: random.Random | None = None,
+) -> Transition:
+    """A claim ended before the ``/messages`` call (``attempts`` counts it):
+    retried after the normal part delay, ``FAILED`` /
+    ``ATTEMPTS_EXHAUSTED`` once the attempts are used up."""
+    return _retry_or_give_up(
+        attempts=attempts, deliver_before=deliver_before, now=now, rng=rng,
+        exhausted_reason=REASON_ATTEMPTS_EXHAUSTED,
+    )
+
+
 def after_upload_failure(
     *, permanent: bool, attempts: int, deliver_before: datetime | None,
     now: datetime, rng: random.Random | None = None,
@@ -202,6 +223,32 @@ async def insert_attempt(
     session.add(attempt)
     await session.flush()
     return attempt
+
+
+async def add_finished_attempt(
+    session: AsyncSession,
+    part: WhatsAppOutboundMessage,
+    *,
+    now: datetime,
+    error_class: str,
+) -> int:
+    """Count a claim that ended without a call on a part the caller holds
+    locked (lease recovery): bump ``attempts`` and add a finished
+    ``NOT_SENT`` attempt row. Returns the new attempt count."""
+    part.attempts = (part.attempts or 0) + 1
+    part.updated_at = now
+    session.add(WhatsAppOutboundAttempt(
+        id=uuid.uuid4(),
+        part_id=part.id,
+        attempt_no=part.attempts,
+        attempt_id=uuid.uuid4(),
+        started_at=now,
+        finished_at=now,
+        outcome=AttemptOutcome.NOT_SENT.value,
+        error_class=error_class[:32],
+    ))
+    await session.flush()
+    return part.attempts
 
 
 async def record_outcome(

@@ -5,7 +5,8 @@ One pass (``run_once``):
 1. **Lease recovery.** A part still ``SENDING`` after its lease expired was
    abandoned by a crashed or paused worker. If its attempt row exists (the
    call may have happened) it becomes ``UNKNOWN`` with a 120 s receipt
-   window; otherwise nothing was sent and it is released for a retry.
+   window; otherwise nothing was sent: the lost claim uses up an attempt
+   and the part waits the normal retry delay (FAILED once attempts run out).
 2. **Receipts.** Waiting delivery events are matched (``receipts``).
 3. **Reconciliation.** An ``UNKNOWN`` part whose window passed is settled by
    any receipt for its attempts, else retried once (duplicate-tolerant,
@@ -17,9 +18,12 @@ One pass (``run_once``):
 5. **Send.** For each claim: send-time re-checks (staleness, window, opt-in,
    active + verified for this number, school + subscription), render the
    recipe for media (re-authorising parent → child; an earlier upload's
-   media id is reused), a pre-call lease check, the attempt row committed
+   media id is reused; the recipe must be for this part's own recipient and
+   school), all bounded by the lease; then, outside that bound, a pre-call
+   lease check (renewing it), the attempt row committed
    **before** the HTTP call, one ``send_once`` call, then the classified
-   outcome applied under the claim (fenced on ``claim_id``).
+   outcome applied under the claim (fenced on ``claim_id``). The call has
+   its own bound; overrunning it is recorded as AMBIGUOUS, never dropped.
 
 No in-call retries, no transaction held across an HTTP call. Platform
 work runs under ``rls_bypass``; recipe rendering runs as the school.
@@ -59,6 +63,7 @@ from app.services.wa_bot.timing import (
     part_lease_s,
 )
 from app.services.whatsapp_service import (
+    SEND_AMBIGUOUS,
     SendOutcome,
     WhatsAppService,
     get_whatsapp_service_from_db,
@@ -89,6 +94,15 @@ class PartClaim:
     to_phone: str
     kind: str | None
     lease_until: datetime
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """A claimed part ready for its one call."""
+
+    snapshot: dict[str, Any]
+    meta_payload: dict
+    media_id: str | None
 
 
 class _ClaimLostError(Exception):
@@ -229,45 +243,65 @@ class OutboundDispatcher:
             ids = list((await s.execute(q.limit(CLAIM_BATCH * 5))).scalars().all())
         changed = 0
         for part_id in ids:
-            async with self._sessions() as s:
-                part = (await s.execute(
-                    select(WhatsAppOutboundMessage)
-                    .where(
-                        WhatsAppOutboundMessage.id == part_id,
-                        WhatsAppOutboundMessage.state == PartState.SENDING.value,
-                        WhatsAppOutboundMessage.lease_until < now,
-                    )
-                    .with_for_update(skip_locked=True)
-                )).scalar_one_or_none()
-                if part is None:
-                    continue
-                pending = (await s.execute(
-                    select(WhatsAppOutboundAttempt).where(
-                        WhatsAppOutboundAttempt.part_id == part.id,
-                        WhatsAppOutboundAttempt.outcome == AttemptOutcome.PENDING.value,
-                    )
-                )).scalars().all()
-                part.claim_id = None
-                part.lease_until = None
-                part.updated_at = now
-                if pending:
-                    # The call may have reached Meta: wait for a receipt.
-                    for a in pending:
-                        a.outcome = AttemptOutcome.AMBIGUOUS.value
-                        a.error_class = att.ERROR_LEASE_EXPIRED
-                        a.finished_at = now
-                    part.state = PartState.UNKNOWN.value
-                    part.reconcile_until = now + timedelta(seconds=UNKNOWN_RECONCILE_S)
-                    logger.warning("wa-out: part %s lease expired mid-send -> UNKNOWN", part.id)
-                else:
-                    # No attempt row: Meta was never called for this claim.
-                    part.state = PartState.RETRY_WAIT.value
-                    part.next_attempt_at = now
-                    logger.warning("wa-out: part %s lease expired before sending -> RETRY_WAIT",
-                                   part.id)
-                await s.commit()
-                changed += 1
+            try:
+                if await self._recover_one(part_id, now):
+                    changed += 1
+            except Exception:
+                # One bad row must not stop the pass (its transaction rolled
+                # back with the session); it is retried on the next pass.
+                logger.exception("wa-out: lease recovery failed for part %s", part_id)
         return changed
+
+    async def _recover_one(self, part_id: uuid.UUID, now: datetime) -> bool:
+        async with self._sessions() as s:
+            part = (await s.execute(
+                select(WhatsAppOutboundMessage)
+                .where(
+                    WhatsAppOutboundMessage.id == part_id,
+                    WhatsAppOutboundMessage.state == PartState.SENDING.value,
+                    WhatsAppOutboundMessage.lease_until < now,
+                )
+                .with_for_update(skip_locked=True)
+            )).scalar_one_or_none()
+            if part is None:
+                return False
+            pending = (await s.execute(
+                select(WhatsAppOutboundAttempt).where(
+                    WhatsAppOutboundAttempt.part_id == part.id,
+                    WhatsAppOutboundAttempt.outcome == AttemptOutcome.PENDING.value,
+                )
+            )).scalars().all()
+            part.claim_id = None
+            part.lease_until = None
+            part.updated_at = now
+            if pending:
+                # The call may have reached Meta: wait for a receipt.
+                for a in pending:
+                    a.outcome = AttemptOutcome.AMBIGUOUS.value
+                    a.error_class = att.ERROR_LEASE_EXPIRED
+                    a.finished_at = now
+                part.state = PartState.UNKNOWN.value
+                part.reconcile_until = now + timedelta(seconds=UNKNOWN_RECONCILE_S)
+                logger.warning("wa-out: part %s lease expired mid-send -> UNKNOWN", part.id)
+            else:
+                # No attempt row: Meta was never called for this claim. The
+                # lost claim still uses up an attempt, so a part that keeps
+                # killing or hanging its worker before the call ends FAILED.
+                attempts = await att.add_finished_attempt(
+                    s, part, now=now, error_class=att.ERROR_PRECALL_LEASE,
+                )
+                tr = att.after_precall_failure(
+                    attempts=attempts, deliver_before=part.deliver_before, now=now,
+                    rng=self._rng,
+                )
+                self._apply(part, tr, now)
+                await s.flush()
+                logger.warning("wa-out: part %s lease expired before sending -> %s %s",
+                               part.id, tr.state, tr.failure_reason or "")
+                await corrections.maybe_correct(s, part, now=now)
+                await refresh_turn_summary(s, part.inbound_message_id)
+            await s.commit()
+        return True
 
     # ------------------------------------------------------------------
     # 3. UNKNOWN reconciliation
@@ -284,43 +318,50 @@ class OutboundDispatcher:
             ids = list((await s.execute(q.limit(CLAIM_BATCH * 5))).scalars().all())
         changed = 0
         for part_id in ids:
-            async with self._sessions() as s:
-                part = (await s.execute(
-                    select(WhatsAppOutboundMessage)
-                    .where(
-                        WhatsAppOutboundMessage.id == part_id,
-                        WhatsAppOutboundMessage.state == PartState.UNKNOWN.value,
-                        WhatsAppOutboundMessage.reconcile_until <= now,
-                    )
-                    .with_for_update(skip_locked=True)
-                )).scalar_one_or_none()
-                if part is None:
-                    continue
-                proof = await receipts.evidence_attempt(s, part.id)
-                if proof is not None:
-                    attempt, wamid = proof
-                    await att.accept_from_evidence(s, part, attempt, wamid, now=now)
-                else:
-                    ambiguous = await att.count_attempts(
-                        s, part.id, outcome=AttemptOutcome.AMBIGUOUS.value,
-                    )
-                    tr = att.after_reconcile_window(
-                        duplicate_tolerant=part.duplicate_tolerant,
-                        ambiguous_count=ambiguous,
-                        attempts=part.attempts,
-                        deliver_before=part.deliver_before,
-                        now=now,
-                        rng=self._rng,
-                    )
-                    self._apply(part, tr, now)
-                    logger.info("wa-out: part %s UNKNOWN with no receipt -> %s %s",
-                                part.id, tr.state, tr.failure_reason or "")
-                    await s.flush()
-                    await corrections.maybe_correct(s, part, now=now)
-                await refresh_turn_summary(s, part.inbound_message_id)
-                await s.commit()
-                changed += 1
+            try:
+                if await self._reconcile_one(part_id, now):
+                    changed += 1
+            except Exception:
+                logger.exception("wa-out: reconciling UNKNOWN part %s failed", part_id)
         return changed
+
+    async def _reconcile_one(self, part_id: uuid.UUID, now: datetime) -> bool:
+        async with self._sessions() as s:
+            part = (await s.execute(
+                select(WhatsAppOutboundMessage)
+                .where(
+                    WhatsAppOutboundMessage.id == part_id,
+                    WhatsAppOutboundMessage.state == PartState.UNKNOWN.value,
+                    WhatsAppOutboundMessage.reconcile_until <= now,
+                )
+                .with_for_update(skip_locked=True)
+            )).scalar_one_or_none()
+            if part is None:
+                return False
+            proof = await receipts.evidence_attempt(s, part.id)
+            if proof is not None:
+                attempt, wamid = proof
+                await att.accept_from_evidence(s, part, attempt, wamid, now=now)
+            else:
+                ambiguous = await att.count_attempts(
+                    s, part.id, outcome=AttemptOutcome.AMBIGUOUS.value,
+                )
+                tr = att.after_reconcile_window(
+                    duplicate_tolerant=part.duplicate_tolerant,
+                    ambiguous_count=ambiguous,
+                    attempts=part.attempts,
+                    deliver_before=part.deliver_before,
+                    now=now,
+                    rng=self._rng,
+                )
+                self._apply(part, tr, now)
+                logger.info("wa-out: part %s UNKNOWN with no receipt -> %s %s",
+                            part.id, tr.state, tr.failure_reason or "")
+                await s.flush()
+                await corrections.maybe_correct(s, part, now=now)
+            await refresh_turn_summary(s, part.inbound_message_id)
+            await s.commit()
+        return True
 
     # ------------------------------------------------------------------
     # 4. Claims (head of line per recipient)
@@ -443,56 +484,108 @@ class OutboundDispatcher:
             await refresh_turn_summary(s, part.inbound_message_id)
             await s.commit()
 
-    async def _release(self, claim: PartClaim) -> None:
-        """Give the part back untouched (a transient problem before any
-        call): ready again after the shortest retry delay."""
+    async def _give_back(self, claim: PartClaim, error_class: str) -> None:
+        """The claim ended before any ``/messages`` call (pre-call phase
+        overran its time, or raised). The claim uses up an attempt (a
+        finished ``NOT_SENT`` row) and the part waits the normal retry
+        delay, or ends ``FAILED`` / ``ATTEMPTS_EXHAUSTED`` (corrected like
+        any failed media part) so it stops blocking its recipient."""
         now = self._clock()
         async with self._sessions() as s:
-            await s.execute(
-                update(WhatsAppOutboundMessage)
-                .where(
-                    WhatsAppOutboundMessage.id == claim.part_id,
-                    WhatsAppOutboundMessage.claim_id == claim.claim_id,
-                    WhatsAppOutboundMessage.state == PartState.SENDING.value,
-                )
-                .values(state=PartState.RETRY_WAIT.value, claim_id=None, lease_until=None,
-                        next_attempt_at=now + timedelta(seconds=POLL_INTERVAL_S), updated_at=now)
+            attempt = await att.insert_attempt(
+                s, claim.part_id, claim.claim_id, now=now,
+                outcome=AttemptOutcome.NOT_SENT.value, error_class=error_class[:32],
+                require_live_lease=False,
             )
+            if attempt is None:
+                raise _ClaimLostError()
+            part = await self._load_claimed(s, claim)
+            tr = att.after_precall_failure(
+                attempts=attempt.attempt_no, deliver_before=part.deliver_before, now=now,
+                rng=self._rng,
+            )
+            self._apply(part, tr, now)
+            await s.flush()
+            logger.warning("wa-out: part %s claim ended before the call (%s) -> %s %s",
+                           part.id, error_class, tr.state, tr.failure_reason or "")
+            await corrections.maybe_correct(s, part, now=now)
+            await refresh_turn_summary(s, part.inbound_message_id)
             await s.commit()
 
-    async def _send_claimed(self, claim: PartClaim) -> None:
+    async def _give_back_safely(self, claim: PartClaim, error_class: str) -> None:
+        """``_give_back`` from an error path: if that fails too (database
+        down), lease recovery counts the claim when the lease expires."""
         try:
-            await asyncio.wait_for(
-                self._deliver(claim),
-                timeout=part_lease_s(claim.kind in MEDIA_KINDS),
+            await self._give_back(claim, error_class)
+        except _ClaimLostError:
+            logger.warning("wa-out: lost the claim on part %s; another worker owns it",
+                           claim.part_id)
+        except Exception:
+            logger.exception("wa-out: could not give back part %s; lease recovery will",
+                             claim.part_id)
+
+    def _precall_budget(self, claim: PartClaim) -> float:
+        """Time the pre-call phase may take: what is left of the lease minus
+        the margin, so the claim is still ours when it is given back."""
+        left = (claim.lease_until - self._clock()).total_seconds()
+        return max(1.0, left - PRE_CALL_MARGIN_S)
+
+    async def _send_claimed(self, claim: PartClaim) -> None:
+        # Phase 1 (no call yet): re-checks, render, upload, payload. Bounded
+        # by the claim's lease; overrunning it uses up an attempt.
+        try:
+            prepared = await asyncio.wait_for(
+                self._prepare(claim), timeout=self._precall_budget(claim),
             )
         except _ClaimLostError:
             logger.warning("wa-out: lost the claim on part %s; another worker owns it",
                            claim.part_id)
+            return
         except TimeoutError:
-            # The lease is over: lease recovery decides (UNKNOWN if the call
-            # may have happened, otherwise a retry).
-            logger.error("wa-out: part %s exceeded its lease while sending", claim.part_id)
+            logger.error("wa-out: part %s took too long to prepare", claim.part_id)
+            await self._give_back_safely(claim, att.ERROR_PRECALL_TIMEOUT)
+            return
+        except Exception:
+            logger.exception("wa-out: preparing part %s failed unexpectedly", claim.part_id)
+            await self._give_back_safely(claim, att.ERROR_PRECALL_EXCEPTION)
+            return
+        if prepared is None:
+            return
+        # Phase 2: lease check, attempt row, exactly one call, outcome. Never
+        # cancelled by the claim's deadline between the attempt row and the
+        # recorded outcome (the call has its own bound in ``_call``).
+        try:
+            await self._call(claim, prepared)
+        except _ClaimLostError:
+            logger.warning("wa-out: lost the claim on part %s; another worker owns it",
+                           claim.part_id)
         except Exception:
             logger.exception("wa-out: sending part %s failed unexpectedly", claim.part_id)
-            await self._release_if_not_called(claim)
+            await self._give_back_if_not_called(claim)
 
-    async def _release_if_not_called(self, claim: PartClaim) -> None:
-        """After an unexpected error: release the part when no attempt is
-        pending for it; otherwise lease recovery treats the call as
-        possibly made (UNKNOWN)."""
-        async with self._sessions() as s:
-            pending = (await s.execute(
-                select(WhatsAppOutboundAttempt.id).where(
-                    WhatsAppOutboundAttempt.part_id == claim.part_id,
-                    WhatsAppOutboundAttempt.outcome == AttemptOutcome.PENDING.value,
-                ).limit(1)
-            )).scalar_one_or_none()
+    async def _give_back_if_not_called(self, claim: PartClaim) -> None:
+        """After an unexpected error in phase 2: give the part back when no
+        attempt is pending for it; otherwise the call may have happened and
+        lease recovery treats it as such (UNKNOWN)."""
+        try:
+            async with self._sessions() as s:
+                pending = (await s.execute(
+                    select(WhatsAppOutboundAttempt.id).where(
+                        WhatsAppOutboundAttempt.part_id == claim.part_id,
+                        WhatsAppOutboundAttempt.outcome == AttemptOutcome.PENDING.value,
+                    ).limit(1)
+                )).scalar_one_or_none()
+        except Exception:
+            logger.exception("wa-out: could not check part %s; lease recovery will",
+                             claim.part_id)
+            return
         if pending is None:
-            await self._release(claim)
+            await self._give_back_safely(claim, att.ERROR_PRECALL_EXCEPTION)
 
-    async def _deliver(self, claim: PartClaim) -> None:
-        # --- Re-checks and payload (no call yet) ---
+    async def _prepare(self, claim: PartClaim) -> _Prepared | None:
+        """Re-checks and the Meta payload (media rendered and uploaded).
+        None when the part was finished here (cancelled, expired, failed,
+        waiting for a retry)."""
         async with self._sessions() as s:
             part = await self._load_claimed(s, claim)
             snapshot = {
@@ -506,25 +599,28 @@ class OutboundDispatcher:
         blocked = await self._recheck(snapshot, now)
         if blocked is not None:
             await self._finish(claim, blocked, log="send-time re-check")
-            return
+            return None
 
-        is_media = snapshot["kind"] in MEDIA_KINDS
-        media_id: str | None = None
-        if is_media:
+        if snapshot["kind"] in MEDIA_KINDS:
             prepared = await self._prepare_media(claim, snapshot)
             if prepared is None:
-                return
+                return None
             media_id, meta_payload = prepared
-        else:
-            try:
-                meta_payload = self._message_payload(snapshot)
-            except (ValueError, KeyError, TypeError):
-                logger.error("wa-out: part %s has an unsendable payload", claim.part_id)
-                await self._finish(
-                    claim, att.Transition(PartState.FAILED.value, att.REASON_INVALID_PART),
-                    log="invalid payload",
-                )
-                return
+            return _Prepared(snapshot, meta_payload, media_id)
+        try:
+            meta_payload = self._message_payload(snapshot)
+        except (ValueError, KeyError, TypeError):
+            logger.error("wa-out: part %s has an unsendable payload", claim.part_id)
+            await self._finish(
+                claim, att.Transition(PartState.FAILED.value, att.REASON_INVALID_PART),
+                log="invalid payload",
+            )
+            return None
+        return _Prepared(snapshot, meta_payload, None)
+
+    async def _call(self, claim: PartClaim, prep: _Prepared) -> None:
+        async with self._sessions() as s:
+            svc = await self._service_factory(s)
 
         # --- Pre-call lease check, then the attempt row, committed ---
         now = self._clock()
@@ -532,7 +628,7 @@ class OutboundDispatcher:
             if not await self._ensure_lease(s, claim, now):
                 raise _ClaimLostError()
             attempt = await att.insert_attempt(
-                s, claim.part_id, claim.claim_id, now=now, media_id=media_id,
+                s, claim.part_id, claim.claim_id, now=now, media_id=prep.media_id,
             )
             if attempt is None:
                 raise _ClaimLostError()
@@ -540,11 +636,21 @@ class OutboundDispatcher:
             attempts_now = attempt.attempt_no
             await s.commit()
 
-        # --- Exactly one call ---
-        async with self._sessions() as s:
-            svc = await self._service_factory(s)
-        outcome = await svc.send_once(meta_payload, biz_opaque_callback_data=str(attempt_id))
-        await self._record(claim, attempt_id, attempts_now, snapshot, outcome)
+        # --- Exactly one call; whatever happens, its outcome is recorded ---
+        try:
+            outcome = await asyncio.wait_for(
+                svc.send_once(prep.meta_payload, biz_opaque_callback_data=str(attempt_id)),
+                timeout=SEND_HTTP_TIMEOUT_S + PRE_CALL_MARGIN_S,
+            )
+        except TimeoutError:
+            logger.error("wa-out: part %s call overran its bound; outcome ambiguous",
+                         claim.part_id)
+            outcome = SendOutcome(SEND_AMBIGUOUS, error_class="CALL_TIMEOUT")
+        except Exception as exc:
+            # The request may have been written: never treat it as not sent.
+            logger.exception("wa-out: part %s call raised; outcome ambiguous", claim.part_id)
+            outcome = SendOutcome(SEND_AMBIGUOUS, error_class=type(exc).__name__[:32])
+        await self._record(claim, attempt_id, attempts_now, prep.snapshot, outcome)
 
     async def _recheck(self, snap: dict[str, Any], now: datetime) -> att.Transition | None:
         """Send-time re-checks (§15.8, §15.9). A transition, or None to send."""
@@ -624,6 +730,13 @@ class OutboundDispatcher:
         now = self._clock()
         media: recipes.RenderedMedia | None = None
         try:
+            # The recipe must be for this part's own recipient and school:
+            # a child's document only ever goes to the parent it was
+            # authorised for, at the number that parent verified (the
+            # strict send-time gates checked that for target_user_id).
+            recipes.check_recipient(
+                recipes.parse(payload), user_id=snap["user_id"], tenant_id=snap["tenant_id"],
+            )
             async with self._sessions() as s:
                 reuse = await att.reusable_media_id(s, claim.part_id, now=now)
                 if not rendered_meta:
@@ -731,12 +844,15 @@ class OutboundDispatcher:
         evidence applied: a 200 proves the attempt reached Meta."""
         now = self._clock()
         async with self._sessions() as s:
-            attempt = await att.record_outcome(s, attempt_id, outcome, now=now)
+            # Lock order: part, then attempt (as receipt matching does), so
+            # a receipt matched while this outcome is recorded cannot
+            # deadlock with it.
             part = (await s.execute(
                 select(WhatsAppOutboundMessage)
                 .where(WhatsAppOutboundMessage.id == claim.part_id)
                 .with_for_update()
             )).scalar_one()
+            attempt = await att.record_outcome(s, attempt_id, outcome, now=now)
             owned = part.claim_id == claim.claim_id and part.state == PartState.SENDING.value
             if attempt is not None and attempt.outcome == AttemptOutcome.ACCEPTED.value \
                     and not outcome.accepted:

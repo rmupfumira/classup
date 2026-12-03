@@ -253,6 +253,54 @@ class TestTransitions:
         assert att.after_upload_failure(permanent=False, attempts=1, deliver_before=self.later,
                                         now=NOW).state == PartState.RETRY_WAIT.value
 
+    def test_precall_failure_uses_attempts_then_fails(self):
+        rng = random.Random(3)
+        for n in range(1, PART_MAX_ATTEMPTS):
+            tr = att.after_precall_failure(attempts=n, deliver_before=self.later, now=NOW,
+                                           rng=rng)
+            assert tr.state == PartState.RETRY_WAIT.value
+            assert NOW <= tr.next_attempt_at <= NOW + timedelta(seconds=30)
+        tr = att.after_precall_failure(attempts=PART_MAX_ATTEMPTS, deliver_before=self.later,
+                                       now=NOW)
+        assert (tr.state, tr.failure_reason) == (PartState.FAILED.value, "ATTEMPTS_EXHAUSTED")
+        tr = att.after_precall_failure(attempts=1, deliver_before=NOW, now=NOW)
+        assert (tr.state, tr.failure_reason) == (PartState.EXPIRED.value, "STALE")
+
+
+def test_recipe_must_belong_to_the_recipient():
+    from app.services.wa_bot.errors import CapabilityError, ErrorCode
+    from app.services.wa_bot.outbound.recipes import RecipeRef, check_recipient
+
+    parent, other, school = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    ref = RecipeRef("invoice_pdf", uuid.uuid4(), parent, school, uuid.uuid4())
+    check_recipient(ref, user_id=parent, tenant_id=school)
+    for user_id, tenant_id in ((other, school), (None, school), (parent, uuid.uuid4()),
+                               (parent, None)):
+        with pytest.raises(CapabilityError) as exc:
+            check_recipient(ref, user_id=user_id, tenant_id=tenant_id)
+        assert exc.value.code is ErrorCode.NOT_ALLOWED
+
+
+def test_unmatched_receipt_backoff():
+    from app.services.wa_bot.outbound.receipts import _MatchBackoff
+
+    b = _MatchBackoff(first_s=5, max_s=20)
+    ev = uuid.uuid4()
+    assert b.due(ev, NOW)
+    delays = []
+    t = NOW
+    for _ in range(4):
+        b.missed(ev, t)
+        nxt = next(s for s in range(0, 100) if b.due(ev, t + timedelta(seconds=s)))
+        delays.append(nxt)
+        t += timedelta(seconds=nxt)
+    assert delays == [5, 10, 20, 20]
+    b.forget(ev)
+    assert b.due(ev, NOW) and len(b) == 0
+    b.missed(ev, NOW)
+    b.prune(NOW + timedelta(hours=1))
+    assert len(b) == 0
+
 
 # ---------------------------------------------------------------------------
 # Delivery status derivation (property test over every order)
@@ -374,6 +422,7 @@ def test_gate_rules():
     blocked = gates.GateState(True, True, True, False)
     assert gates.send_block_reason(ALL, blocked, strict=False) == "TENANT_BLOCKED"
     assert gates.send_block_reason(None, blocked, strict=False) == "TENANT_BLOCKED"
-    assert gates.send_block_reason(ALL, None, strict=True) is None
+    assert gates.send_block_reason(ALL, None, strict=True) == "NO_RECIPIENT"
+    assert gates.send_block_reason(None, None, strict=False) is None
     assert gates.GateState.from_json(ALL.as_json()) == ALL
     assert gates.GateState.from_json({"opted_in": True}) is None

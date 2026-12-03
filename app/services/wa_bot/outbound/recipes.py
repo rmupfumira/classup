@@ -92,6 +92,18 @@ def parse(recipe: Mapping[str, Any]) -> RecipeRef:
     )
 
 
+def check_recipient(
+    ref: RecipeRef, *, user_id: uuid.UUID | None, tenant_id: uuid.UUID | None,
+) -> None:
+    """The recipe's parent and school must be the part's recipient and
+    school. Raises ``CapabilityError`` (``NOT_ALLOWED``) otherwise, so a
+    recipe for one family can never be sent to another family's number."""
+    if user_id is None or ref.parent_id != user_id:
+        raise CapabilityError(ErrorCode.NOT_ALLOWED, "recipe parent is not the recipient")
+    if tenant_id is None or ref.tenant_id != tenant_id:
+        raise CapabilityError(ErrorCode.NOT_ALLOWED, "recipe school is not the part's school")
+
+
 async def _check_parent(session: AsyncSession, ref: RecipeRef) -> None:
     from app.services.whatsapp_bot_tools import _verify_parent_owns_child
 

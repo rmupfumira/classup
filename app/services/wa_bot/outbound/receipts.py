@@ -23,7 +23,8 @@ only once it is ``RECEIPT_SETTLE_S`` old, so positive evidence that arrives
 just after it is already there. (An UNKNOWN part is still settled at once
 by any event for its attempt, failed included: a failed receipt proves Meta
 accepted the message.) Unmatched events are retried for
-``UNMATCHED_EVENT_RETRY_S``, then kept for diagnosis.
+``UNMATCHED_EVENT_RETRY_S`` (newest first, each with a doubling per-process
+backoff), then kept for diagnosis.
 """
 
 from __future__ import annotations
@@ -192,16 +193,69 @@ async def process_unmatched(
                 if not phones:
                     return 0
                 q = q.where(cond)
+            # Newest first: a backlog of events that never match (receipts
+            # for sends we never logged) cannot starve fresh receipts.
             ids = list((await session.execute(
-                q.order_by(WhatsAppDeliveryEvent.received_at).limit(limit)
+                q.order_by(WhatsAppDeliveryEvent.received_at.desc())
+                .limit(limit + min(len(_backoff), 5 * limit))
             )).scalars().all())
+        _backoff.prune(now)
+        due = [i for i in ids if _backoff.due(i, now)][:limit]
         matched = 0
-        for event_id in ids:
-            async with factory() as session:
-                if await _match_event(session, event_id, phones, now):
-                    matched += 1
-                await session.commit()
+        for event_id in due:
+            try:
+                async with factory() as session:
+                    hit = await _match_event(session, event_id, phones, now)
+                    await session.commit()
+            except Exception:
+                # One bad event must not stop the pass; it is retried later.
+                logger.exception("wa-out: matching delivery event %s failed", event_id)
+                _backoff.missed(event_id, now)
+                continue
+            if hit:
+                matched += 1
+                _backoff.forget(event_id)
+            else:
+                _backoff.missed(event_id, now)
     return matched
+
+
+class _MatchBackoff:
+    """Per-process backoff for receipts that did not match yet (a receipt
+    can arrive before its wamid is stored, so it is retried, but one that
+    never matches is not re-scanned every pass for the whole retry window).
+
+    Delays double from ``first_s`` up to ``max_s``. Entries are dropped
+    once the event is past ``UNMATCHED_EVENT_RETRY_S`` (no longer selected).
+    """
+
+    def __init__(self, first_s: float = 5.0, max_s: float = 60.0) -> None:
+        self._first = first_s
+        self._max = max_s
+        self._state: dict[uuid.UUID, tuple[int, datetime, datetime]] = {}
+
+    def __len__(self) -> int:
+        return len(self._state)
+
+    def due(self, event_id: uuid.UUID, now: datetime) -> bool:
+        entry = self._state.get(event_id)
+        return entry is None or entry[1] <= now
+
+    def missed(self, event_id: uuid.UUID, now: datetime) -> None:
+        tries, _next, first_seen = self._state.get(event_id, (0, now, now))
+        delay = min(self._max, self._first * (2 ** tries))
+        self._state[event_id] = (tries + 1, now + timedelta(seconds=delay), first_seen)
+
+    def forget(self, event_id: uuid.UUID) -> None:
+        self._state.pop(event_id, None)
+
+    def prune(self, now: datetime) -> None:
+        horizon = now - timedelta(seconds=UNMATCHED_EVENT_RETRY_S)
+        for event_id in [k for k, v in self._state.items() if v[2] < horizon]:
+            del self._state[event_id]
+
+
+_backoff = _MatchBackoff()
 
 
 async def _find_target(
