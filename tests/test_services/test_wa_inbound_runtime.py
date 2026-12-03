@@ -14,7 +14,6 @@ import asyncio
 import importlib.util
 import random
 import sys
-import types
 from pathlib import Path
 
 import asyncpg
@@ -235,6 +234,7 @@ class TestDevLifespan:
     async def test_dev_dispatchers_start_and_stop(self, monkeypatch):
         from app import main
         from app.services.wa_bot import inbound_dispatcher
+        from app.services.wa_bot.outbound import dispatcher as outbound_dispatcher
 
         started = asyncio.Event()
         outbound_started = asyncio.Event()
@@ -243,25 +243,14 @@ class TestDevLifespan:
             started.set()
             await asyncio.Event().wait()
 
-        # Never start a real (unscoped) outbound dispatcher against the
-        # shared test database: replace the module whether or not WS-B's
-        # real one is importable.
-        class _FakeOutbound:
-            async def run_forever(self):
-                outbound_started.set()
-                await asyncio.Event().wait()
+        # Never run a real (unscoped) dispatcher loop against the shared
+        # test database.
+        async def _fake_outbound_run(self):
+            outbound_started.set()
+            await asyncio.Event().wait()
 
-        fake = types.ModuleType("app.services.wa_bot.outbound.dispatcher")
-        fake.OutboundDispatcher = _FakeOutbound
-        try:
-            import app.services.wa_bot.outbound as outbound_pkg
-        except ModuleNotFoundError:
-            outbound_pkg = types.ModuleType("app.services.wa_bot.outbound")
-            outbound_pkg.__path__ = []
-            monkeypatch.setitem(sys.modules, "app.services.wa_bot.outbound", outbound_pkg)
-        monkeypatch.setitem(sys.modules, "app.services.wa_bot.outbound.dispatcher", fake)
-        monkeypatch.setattr(outbound_pkg, "dispatcher", fake, raising=False)
-
+        monkeypatch.setattr(outbound_dispatcher.OutboundDispatcher, "run_forever",
+                            _fake_outbound_run)
         monkeypatch.setattr(inbound_dispatcher.InboundDispatcher, "run_forever", _fake_run)
         tasks = main.start_dev_dispatchers()
         await asyncio.wait_for(started.wait(), 5)

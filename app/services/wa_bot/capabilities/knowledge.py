@@ -29,7 +29,7 @@ import json
 import logging
 import uuid
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -48,6 +48,7 @@ from app.services.wa_bot.capabilities.registry import (
     CapabilityKind,
     CapabilitySpec,
 )
+from app.services.wa_bot.capabilities.runtime import CapabilityResult, FactSpec
 from app.services.wa_bot.errors import CapabilityError, ErrorCode
 from app.services.wa_bot.facts import Fact, FactKind, FactTable
 
@@ -131,7 +132,7 @@ class KnowledgeExcerpt(BaseModel):
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-class KnowledgeSearchOutput(BaseModel):
+class KnowledgeSearchOutput(CapabilityResult):
     model_config = ConfigDict(frozen=True)
 
     query_language: Literal["en", "af"]
@@ -147,6 +148,30 @@ class KnowledgeSearchOutput(BaseModel):
     def hit_count(self) -> int:
         """For ``TurnRecord.knowledge_hits``."""
         return len(self.excerpts)
+
+    def facts(self, locale: str) -> tuple[FactSpec, ...]:
+        """The capability runtime's facts (same content and order as
+        ``to_facts``): per excerpt the excerpt and its citation, both
+        UNTRUSTED_TEXT; a no-answer is one NO_DATA fact. The citation is
+        already in the parent's language, so ``locale`` is not used."""
+        if not self.excerpts:
+            return (FactSpec(FactKind.NO_DATA, None, "no matching school information",
+                             "school_information_not_found"),)
+        out: list[FactSpec] = []
+        for ex in self.excerpts:
+            out.append(FactSpec(FactKind.UNTRUSTED_TEXT, ex.provenance("excerpt"), ex.excerpt,
+                                f"school_article_excerpt_{ex.ref}"))
+            out.append(FactSpec(FactKind.UNTRUSTED_TEXT, ex.provenance("citation"), ex.citation,
+                                f"school_article_citation_{ex.ref}"))
+        return tuple(out)
+
+    def model_summary(self) -> dict[str, Any]:
+        """Value-free context for the model: how many excerpts, or that
+        nothing matched (answer with no_answer KNOWLEDGE_NOT_FOUND)."""
+        if self.no_answer is not None:
+            return {"no_answer": self.no_answer}
+        return {"excerpts": self.hit_count,
+                "cross_language": any(ex.cross_language for ex in self.excerpts)}
 
     def to_facts(self, table: FactTable) -> tuple[FactTable, tuple[Fact, ...]]:
         """Facts for this result, appended to ``table``.

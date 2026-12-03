@@ -7,6 +7,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from slowapi.errors import RateLimitExceeded
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -14,13 +15,9 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from slowapi.errors import RateLimitExceeded
-
 from app.config import settings
 from app.database import close_db, start_db_stats, stop_db_stats
 from app.exceptions import (
-    ClassUpException,
-    ValidationException,
     create_exception_handlers,
 )
 from app.observability import RequestIDMiddleware, configure_logging, init_sentry
@@ -158,15 +155,12 @@ def start_dev_dispatchers() -> list:
     import asyncio
 
     from app.services.wa_bot.inbound_dispatcher import InboundDispatcher
+    from app.services.wa_bot.outbound.dispatcher import OutboundDispatcher
 
-    tasks = [asyncio.create_task(InboundDispatcher().run_forever(), name="wa-inbound")]
-    try:
-        from app.services.wa_bot.outbound.dispatcher import OutboundDispatcher
-    except ImportError:
-        logger.exception("WA_DISPATCH_IN_WEB: outbound dispatcher unavailable; "
-                         "planned replies will not be delivered by this process")
-    else:
-        tasks.append(asyncio.create_task(OutboundDispatcher().run_forever(), name="wa-outbound"))
+    tasks = [
+        asyncio.create_task(InboundDispatcher().run_forever(), name="wa-inbound"),
+        asyncio.create_task(OutboundDispatcher().run_forever(), name="wa-outbound"),
+    ]
     logger.warning("WA_DISPATCH_IN_WEB: WhatsApp dispatchers running in the web process "
                    "(development only)")
     return tasks
@@ -367,7 +361,7 @@ def register_routers(app: FastAPI):
     # rarely change, and there's an HTTP cache header for the SW that
     # browsers respect.
     # ------------------------------------------------------------------
-    from fastapi.responses import FileResponse, Response
+    from fastapi.responses import FileResponse
 
     @app.get("/manifest.webmanifest", include_in_schema=False)
     async def pwa_manifest():
@@ -420,6 +414,7 @@ def register_routers(app: FastAPI):
     async def root(request: Request):
         """Redirect root to login or dashboard based on auth status."""
         from fastapi.responses import RedirectResponse
+
         from app.utils.security import decode_access_token
 
         # Check if user is authenticated with a valid token

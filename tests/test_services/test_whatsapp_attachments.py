@@ -17,14 +17,16 @@ MultiReply all reach the right send method.
 
 from __future__ import annotations
 
-import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from app.services.whatsapp_menu_bot import (
-    DocumentReply, ImageReply, MultiReply, TextReply,
+    DocumentReply,
+    ImageReply,
+    MultiReply,
+    TextReply,
 )
 from app.services.whatsapp_service import WhatsAppService
 
@@ -216,3 +218,73 @@ class TestWebhookDispatch:
         # Text + image still sent even though doc failed.
         svc.send_text_message.assert_awaited_once()
         svc.send_image_from_bytes.assert_awaited_once()
+
+
+class TestLegacyCorrection:
+    """Phase 0: when the intro text reached the parent but the attachment
+    did not, one correction follows (the legacy ``_send_reply``)."""
+
+    @staticmethod
+    def _svc(*, doc_ok: bool, image_ok: bool = True):
+        sent: list[tuple[str, str | None]] = []
+
+        async def text(**kw):
+            sent.append(("text", kw["body"]))
+            return {"messages": [{"id": f"wamid.t{len(sent)}"}]}
+
+        async def doc(**kw):
+            sent.append(("doc", None))
+            return {"messages": [{"id": "wamid.d"}]} if doc_ok else {"error": "x"}
+
+        async def image(**kw):
+            sent.append(("image", None))
+            return {"messages": [{"id": "wamid.i"}]} if image_ok else {"error": "x"}
+
+        svc = SimpleNamespace(send_text_message=text, send_document_from_bytes=doc,
+                              send_image_from_bytes=image, last_send_error=None)
+        return svc, sent
+
+    @staticmethod
+    def _multi(*extra):
+        return MultiReply(parts=[
+            TextReply(body="Here's Sarah's invoice"),
+            DocumentReply(file_bytes=b"pdf", mime_type="application/pdf",
+                          filename="INV.pdf", caption=None),
+            *extra,
+        ])
+
+    async def test_failed_document_after_text_sends_one_correction(self):
+        from app.api.v1 import whatsapp as wa_api
+
+        svc, sent = self._svc(doc_ok=False)
+        result = await wa_api._send_reply(svc, "27821234567", self._multi())
+        assert [k for k, _ in sent] == ["text", "doc", "text"]
+        assert "couldn't send the document" in sent[-1][1]
+        assert result.sent and result.failed_media == ["document"]
+
+    async def test_one_correction_names_every_failed_attachment(self):
+        from app.api.v1 import whatsapp as wa_api
+
+        svc, sent = self._svc(doc_ok=False, image_ok=False)
+        await wa_api._send_reply(svc, "27821234567", self._multi(
+            ImageReply(image_bytes=b"jpg", mime_type="image/jpeg"),
+        ))
+        corrections = [body for k, body in sent if k == "text"][1:]
+        assert len(corrections) == 1
+        assert "the document and the picture" in corrections[0]
+
+    async def test_no_correction_when_the_attachment_was_sent(self):
+        from app.api.v1 import whatsapp as wa_api
+
+        svc, sent = self._svc(doc_ok=True)
+        await wa_api._send_reply(svc, "27821234567", self._multi())
+        assert [k for k, _ in sent] == ["text", "doc"]
+
+    async def test_no_correction_when_nothing_got_through(self):
+        from app.api.v1 import whatsapp as wa_api
+
+        svc, sent = self._svc(doc_ok=False)
+        reply = DocumentReply(file_bytes=b"pdf", mime_type="application/pdf",
+                              filename="INV.pdf", caption=None)
+        await wa_api._send_reply(svc, "27821234567", reply)
+        assert [k for k, _ in sent] == ["doc"]

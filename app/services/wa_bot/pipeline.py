@@ -230,6 +230,7 @@ class _Turn:
             elif self.late:
                 parts = (PlannedPart(PartKind.TEXT.value, SLOW_REPLY_TEXT, freeze({}), "late"),
                          *parts)
+        knowledge_hits, knowledge_no_answer = _knowledge_stats(ledger)
         record = TurnRecord(
             outcome=outcome, reason=reason, mode=self.mode, route=self.route,
             intents=ledger.intents() if ledger else (),
@@ -242,6 +243,8 @@ class _Turn:
             capability_errors=ledger.errors if ledger else 0,
             respond_rejections=getattr(ai, "respond_rejections", 0),
             prose_check_failed=bool(getattr(ai, "prose_check_failed", False)),
+            knowledge_hits=knowledge_hits,
+            knowledge_no_answer=knowledge_no_answer,
             queue_lag_ms=self.queue_lag_ms,
             llm_ms=getattr(ai, "llm_ms", None) if ai else None,
             capabilities_ms=ledger.capabilities_ms if ledger else None,
@@ -250,6 +253,21 @@ class _Turn:
         )
         return Plan(parts=parts, turn=record, conversation=None, tenant_id=self.tenant_id,
                     user_id=self.user_id, to_phone=self.to_phone)
+
+
+def _knowledge_stats(ledger: TurnLedger | None) -> tuple[int, bool]:
+    """(excerpts returned, any search found nothing) over this turn's
+    ``knowledge_search`` calls, for ``whatsapp_bot_turns``."""
+    if ledger is None:
+        return 0, False
+    from app.services.wa_bot.capabilities.knowledge import NAME, KnowledgeSearchOutput
+
+    hits, no_answer = 0, False
+    for outcome in ledger.outcomes:
+        if outcome.capability == NAME and isinstance(outcome.result, KnowledgeSearchOutput):
+            hits += outcome.result.hit_count
+            no_answer = no_answer or outcome.result.no_answer is not None
+    return hits, no_answer
 
 
 def _prompt_version() -> str:

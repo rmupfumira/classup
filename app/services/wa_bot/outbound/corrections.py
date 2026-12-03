@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -109,13 +110,16 @@ def correction_text(failed: list[str], language: str | None) -> str:
     return _TEMPLATE[lang].format(things=joined, keyword=keyword, url=url)
 
 
-def legacy_correction_reply(failed_kind: str, locale: str | None):
+def legacy_correction_reply(failed_kind: str | Sequence[str], locale: str | None):
     """Phase 0: the correction the legacy ``_send_reply`` sends after a
     document or image part failed. ``failed_kind``: ``document`` / ``image``
-    (the legacy reply kinds) or a recipe name. Returns a ``TextReply``."""
+    (the legacy reply kinds) or a recipe name, or several of them (one
+    correction names every failed attachment of a reply). Returns a
+    ``TextReply``."""
     from app.services.whatsapp_menu_bot import TextReply
 
-    return TextReply(body=correction_text([failed_kind], locale))
+    failed = [failed_kind] if isinstance(failed_kind, str) else list(failed_kind)
+    return TextReply(body=correction_text(failed, locale))
 
 
 def correction_dedupe_key(failed_part_id: uuid.UUID) -> str:

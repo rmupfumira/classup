@@ -54,6 +54,9 @@ ONBOARDING_TEXT = (
     "4. Message us again — I'll be ready to help!"
 )
 ONBOARDING_DEDUPE_TTL_S = 24 * 60 * 60
+# auto_reply_error of an older backlog message skipped because a newer
+# one from the same number is answered instead (both pipelines).
+SUPERSEDED = "superseded by a newer message"
 ONBOARDING_ROUTE = "onboarding"     # whatsapp_bot_turns.route of the prompt
 REDACTED_LINK_TEXT = "LINK CLASSUP ******"
 _REDACTED_SQUASHED = re.sub(r"\s+", "", REDACTED_LINK_TEXT).upper()

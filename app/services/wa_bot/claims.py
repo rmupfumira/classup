@@ -57,6 +57,8 @@ from app.models.whatsapp_inbound import InboundStatus
 from app.services.wa_bot import timing
 from app.services.wa_bot._frozen import freeze
 from app.services.wa_bot.notify import WA_SEND, WA_WORK, notify
+from app.services.wa_bot.outbound import parts as outbound_parts
+from app.services.wa_bot.outbound import window as outbound_window
 from app.services.wa_bot.plan import PartKind, Plan, PlannedPart, TurnRecord
 
 logger = logging.getLogger(__name__)
@@ -77,8 +79,6 @@ ERR_INTERNAL: Final[str] = "INTERNAL"
 ERR_DB: Final[str] = "DB_ERROR"
 ERR_STALE: Final[str] = "STALE"
 
-_OUTBOUND_PARTS_MODULE: Final[str] = "app.services.wa_bot.outbound.parts"
-_OUTBOUND_WINDOW_MODULE: Final[str] = "app.services.wa_bot.outbound.window"
 _CONVERSATION_MODULE: Final[str] = "app.services.wa_bot.conversation"
 
 
@@ -356,15 +356,15 @@ async def heartbeat(claim: Claim) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Contract dependencies (other workstreams), imported when used
+# Contract dependencies (other workstreams)
 # ---------------------------------------------------------------------------
 
 def _outbound_parts():
-    return importlib.import_module(_OUTBOUND_PARTS_MODULE)
+    return outbound_parts
 
 
 def _outbound_window():
-    return importlib.import_module(_OUTBOUND_WINDOW_MODULE)
+    return outbound_window
 
 
 def _conversation_module():

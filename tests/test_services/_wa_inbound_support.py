@@ -5,30 +5,23 @@ random phone numbers, scopes every claim with ``only_phones`` and deletes
 the platform rows it made (inbound, outbound parts, turns, dead letters,
 tool calls) by phone or id.
 
-``outbound_stub`` stands in for WS-B's ``outbound.parts`` / ``outbound.window``
-modules ONLY when they are not importable (this branch is built in
-parallel with WS-B). Production code always calls the contract functions.
+``outbound_stub`` is a no-op kept for the tests that request it; WS-B's
+real ``outbound.parts`` / ``outbound.window`` modules are always used.
 """
 
 from __future__ import annotations
 
-import importlib
 import json
 import random
-import sys
-import types
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import select, text
 
 from app.database import get_db_context
 from app.models import WhatsAppInboundMessage, WhatsAppOutboundMessage
-from app.services.wa_bot import timing
-from app.services.wa_bot.plan import Plan
 from app.utils.rls import rls_bypass
 
 NUMBER_ID = "1555000"
@@ -179,57 +172,12 @@ async def phones():
         await cleanup(made)
 
 
-# ---------------------------------------------------------------------------
-# WS-B stand-ins (only when WS-B's modules are absent)
-# ---------------------------------------------------------------------------
-
-async def _stub_insert_planned_parts(session, inbound_id, claim_version, plan: Plan,
-                                     window_closes_at) -> list[uuid.UUID]:
-    ids = []
-    for seq, part in enumerate(plan.parts):
-        stmt = pg_insert(WhatsAppOutboundMessage).values(
-            id=uuid.uuid4(), tenant_id=plan.tenant_id, target_user_id=plan.user_id,
-            to_phone=plan.to_phone, message_type=part.kind, body_text=part.body,
-            inbound_message_id=inbound_id, state="PENDING", part_seq=seq, kind=part.kind,
-            dedupe_key=part.dedupe_key(inbound_id), payload=part.payload_json(),
-            duplicate_tolerant=part.duplicate_tolerant, deliver_before=window_closes_at,
-            planned_claim_version=claim_version, created_at=datetime.now(UTC),
-        ).on_conflict_do_nothing(
-            index_elements=["dedupe_key"], index_where=text("dedupe_key IS NOT NULL"),
-        ).returning(WhatsAppOutboundMessage.id)
-        new_id = (await session.execute(stmt)).scalar_one_or_none()
-        if new_id is not None:
-            ids.append(new_id)
-    return ids
-
-
-async def _stub_window_closes_at(session, phone):
-    latest = (await session.execute(
-        select(func.max(WhatsAppInboundMessage.provider_ts))
-        .where(WhatsAppInboundMessage.from_phone == phone)
-    )).scalar_one_or_none()
-    return None if latest is None else latest + timedelta(seconds=timing.WINDOW_S)
-
 
 @pytest.fixture(name="outbound_stub")
-def outbound_stub(monkeypatch):
-    """WS-B's parts/window modules, or test stand-ins if absent."""
-    try:
-        importlib.import_module("app.services.wa_bot.outbound.parts")
-        importlib.import_module("app.services.wa_bot.outbound.window")
-        return "real"
-    except ModuleNotFoundError:
-        pass
-    pkg = types.ModuleType("app.services.wa_bot.outbound")
-    pkg.__path__ = []
-    parts = types.ModuleType("app.services.wa_bot.outbound.parts")
-    parts.insert_planned_parts = _stub_insert_planned_parts
-    window = types.ModuleType("app.services.wa_bot.outbound.window")
-    window.window_closes_at = _stub_window_closes_at
-    monkeypatch.setitem(sys.modules, "app.services.wa_bot.outbound", pkg)
-    monkeypatch.setitem(sys.modules, "app.services.wa_bot.outbound.parts", parts)
-    monkeypatch.setitem(sys.modules, "app.services.wa_bot.outbound.window", window)
-    return "stub"
+def outbound_stub():
+    """Kept for the tests that request it: WS-B's real ``outbound.parts`` /
+    ``outbound.window`` are always used now that they are integrated."""
+    return "real"
 
 
 def dumps(obj) -> str:

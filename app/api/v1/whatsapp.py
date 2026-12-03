@@ -40,8 +40,8 @@ import hmac
 import json
 import logging
 import uuid
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import or_, select
@@ -53,14 +53,18 @@ from app.database import get_db, get_db_context
 from app.models import Tenant, User, WhatsAppInboundMessage
 from app.models.whatsapp_inbound import InboundStatus
 from app.services import whatsapp_identity as wa_identity
-from app.services.wa_bot import claims as wa_claims
-from app.services.wa_bot import notify as wa_notify
 from app.services import whatsapp_verification as wa_verify
+from app.services.wa_bot import claims as wa_claims
 from app.services.wa_bot import inbound_steps as wa_steps
-from app.utils.rls import rls_bypass, tenant_scope, without_bypass
+from app.services.wa_bot import notify as wa_notify
 from app.services.whatsapp_bot import BotMode, handle_inbound_message
 from app.services.whatsapp_menu_bot import (
-    ButtonReply, DocumentReply, ImageReply, ListReply, MultiReply, TextReply,
+    ButtonReply,
+    DocumentReply,
+    ImageReply,
+    ListReply,
+    MultiReply,
+    TextReply,
 )
 from app.services.whatsapp_service import (
     get_config,
@@ -68,6 +72,7 @@ from app.services.whatsapp_service import (
     mask_phone,
     parse_webhook_messages,  # noqa: F401 (re-exported for scripts and tests)
 )
+from app.utils.rls import rls_bypass, tenant_scope, without_bypass
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +84,7 @@ INBOUND_JOB = "whatsapp_inbound"
 CATCH_UP_WINDOW = timedelta(hours=1)
 # Catching up on a backlog answers only the newest message; older ones
 # that are just menu taps / greetings are marked skipped with this reason.
-SUPERSEDED = "superseded by a newer message"
+SUPERSEDED = wa_steps.SUPERSEDED
 # A reply this much later than the parent's message opens with an apology.
 SLOW_REPLY_AFTER = timedelta(minutes=2)
 SLOW_REPLY_TEXT = "Sorry for the slow reply."
@@ -269,7 +274,7 @@ def provider_timestamp(msg: dict) -> datetime | None:
     if seconds <= 0:
         return None
     try:
-        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        return datetime.fromtimestamp(seconds, tz=UTC)
     except (OverflowError, OSError, ValueError):
         return None
 
@@ -338,7 +343,7 @@ async def _store_inbound(msg: dict, raw_body: dict, from_phone: str, key, text: 
                     key, mask_phone(from_phone),
                 )
                 return None
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         record = WhatsAppInboundMessage(
             id=uuid.uuid4(),
             from_phone=from_phone,
@@ -433,7 +438,7 @@ async def _process_stored(inbound_id: uuid.UUID, lock_attempt: int) -> None:
                 )).scalars().all()
                 skip = await _superseded_ids(db, from_phone, ids)
                 if skip:
-                    now = datetime.now(timezone.utc)
+                    now = datetime.now(UTC)
                     for row in (await db.execute(
                         select(WhatsAppInboundMessage).where(WhatsAppInboundMessage.id.in_(skip))
                     )).scalars():
@@ -555,12 +560,12 @@ async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
             return
         created = record.created_at
         if created is not None and created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
+            created = created.replace(tzinfo=UTC)
         late = caught_up or (
-            created is not None and datetime.now(timezone.utc) - created > SLOW_REPLY_AFTER
+            created is not None and datetime.now(UTC) - created > SLOW_REPLY_AFTER
         )
         # Claim first: a crash below leaves the row answered at most once.
-        record.processed_at = datetime.now(timezone.utc)
+        record.processed_at = datetime.now(UTC)
         record.status = InboundStatus.DONE.value
         await db.commit()
 
@@ -711,11 +716,14 @@ class SendResult:
 
     sent: bool = False
     error: str | None = None
+    # Kinds (``document`` / ``image``) of attachments Meta did not accept.
+    failed_media: list[str] = field(default_factory=list)
 
     def merge(self, other: "SendResult") -> None:
         self.sent = self.sent or other.sent
         if self.error is None:
             self.error = other.error
+        self.failed_media.extend(other.failed_media)
 
 
 def _record_result(record: WhatsAppInboundMessage, result: "SendResult") -> None:
@@ -744,6 +752,61 @@ def _send_error(svc, response) -> str:
 
 
 async def _send_reply(
+    svc,
+    from_phone: str,
+    reply,
+    *,
+    db=None,
+    tenant_id=None,
+    target_user_id=None,
+    inbound_message_id=None,
+) -> SendResult:
+    """Send one bot reply (``_send_parts``). When a document or image part
+    is not accepted but another part of the reply was (the parent has the
+    "here's the invoice" intro), follow up with one short correction
+    naming what could not be sent (design Phase 0), so the parent is not
+    left waiting for an attachment that never arrives. When nothing got
+    through, no correction is attempted. Never raises."""
+    result = await _send_parts(
+        svc, from_phone, reply, db=db, tenant_id=tenant_id,
+        target_user_id=target_user_id, inbound_message_id=inbound_message_id,
+    )
+    if not result.failed_media or not result.sent:
+        return result
+    from app.services.wa_bot.outbound.corrections import legacy_correction_reply
+
+    try:
+        language = await _reply_language(db, tenant_id, target_user_id)
+    except Exception:
+        logger.exception("Correction language lookup failed for %s", mask_phone(from_phone))
+        language = None
+    correction = legacy_correction_reply(result.failed_media, language)
+    logger.info("Sending a correction to %s for %d failed attachment(s)",
+                mask_phone(from_phone), len(result.failed_media))
+    followup = await _send_parts(
+        svc, from_phone, correction, db=db, tenant_id=tenant_id,
+        target_user_id=target_user_id, inbound_message_id=inbound_message_id,
+    )
+    result.sent = result.sent or followup.sent
+    return result
+
+
+async def _reply_language(db, tenant_id, target_user_id) -> str | None:
+    """The parent's language, else the school's, else None (English)."""
+    if db is None:
+        return None
+    if target_user_id is not None:
+        user = await db.get(User, target_user_id)
+        if user is not None and user.language:
+            return user.language
+    if tenant_id is not None:
+        tenant = await db.get(Tenant, tenant_id)
+        if tenant is not None:
+            return (tenant.settings or {}).get("language")
+    return None
+
+
+async def _send_parts(
     svc,
     from_phone: str,
     reply,
@@ -816,7 +879,7 @@ async def _send_reply(
             ),
         )
     if isinstance(reply, DocumentReply):
-        return await _call(
+        result = await _call(
             "document",
             f"[document: {reply.filename}]{(' — ' + reply.caption) if reply.caption else ''}",
             lambda: svc.send_document_from_bytes(
@@ -824,8 +887,11 @@ async def _send_reply(
                 mime_type=reply.mime_type, filename=reply.filename, caption=reply.caption,
             ),
         )
+        if not result.sent:
+            result.failed_media.append("document")
+        return result
     if isinstance(reply, ImageReply):
-        return await _call(
+        result = await _call(
             "image",
             f"[image]{(' — ' + reply.caption) if reply.caption else ''}",
             lambda: svc.send_image_from_bytes(
@@ -833,12 +899,15 @@ async def _send_reply(
                 mime_type=reply.mime_type, caption=reply.caption,
             ),
         )
+        if not result.sent:
+            result.failed_media.append("image")
+        return result
     if isinstance(reply, MultiReply):
         # Send each part in sequence — order matters (text intro → doc).
         # If one part fails the others still go out.
         result = SendResult()
         for part in reply.parts:
-            result.merge(await _send_reply(
+            result.merge(await _send_parts(
                 svc, from_phone, part,
                 db=db, tenant_id=tenant_id,
                 target_user_id=target_user_id,

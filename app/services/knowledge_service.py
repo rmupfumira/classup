@@ -1181,6 +1181,23 @@ class KnowledgeService:
         return KnowledgeSearchResult(query_language=lang, searched_languages=tuple(searched),
                                      empty_query=not any_words)
 
+    async def has_servable_articles(
+        self, db: AsyncSession, tenant_id: uuid.UUID, *, today: date | None = None,
+    ) -> bool:
+        """True when search could return anything for this school today:
+        at least one article, in any language, that ``search`` serves
+        (published, in effect, reviewed, not stale). The WhatsApp AI is
+        offered the knowledge tool only then."""
+        self._check_tenant(tenant_id)
+        if today is None:
+            today = tenant_today(await self._tenant(db, tenant_id))
+        found = (await db.execute(
+            select(KnowledgeArticle.id)
+            .where(or_(*(self._eligible(tenant_id, lang, today) for lang in LANGUAGES)))
+            .limit(1)
+        )).first()
+        return found is not None
+
     async def search_candidates(
         self,
         db: AsyncSession,

@@ -41,6 +41,28 @@ logger = logging.getLogger(__name__)
 
 MAX_TOOL_CALLS: Final = 12
 
+# Capabilities the model is offered only when the school has content for
+# them this turn (``available_content``): a knowledge tool with no
+# published article would only ever answer "not found".
+KNOWLEDGE_CAPABILITY: Final = "knowledge_search"
+CONTENT_GATED: Final[frozenset[str]] = frozenset({KNOWLEDGE_CAPABILITY})
+
+
+async def available_content(context: TurnContext, session: AsyncSession) -> frozenset[str]:
+    """The content-gated capabilities this school can serve today."""
+    catalogue.load()
+    try:
+        spec = registry.get(KNOWLEDGE_CAPABILITY)
+    except registry.UnknownCapabilityError:
+        return frozenset()
+    if spec.requires_features - context.features:
+        return frozenset()
+    from app.services.knowledge_service import get_knowledge_service
+
+    if await get_knowledge_service().has_servable_articles(session, context.tenant_id):
+        return frozenset({KNOWLEDGE_CAPABILITY})
+    return frozenset()
+
 
 @dataclass(frozen=True, slots=True)
 class AIToolSpec:
@@ -124,8 +146,12 @@ class AIAdapter:
     """One turn's tool surface for the model."""
 
     def __init__(self, context: TurnContext, session: AsyncSession, ledger: TurnLedger, *,
-                 deadline: float | None = None, model: str | None = None) -> None:
+                 deadline: float | None = None, model: str | None = None,
+                 content: frozenset[str] = frozenset()) -> None:
+        """``content``: the content-gated capabilities to offer (from
+        ``available_content``); the others in ``CONTENT_GATED`` are hidden."""
         catalogue.load()
+        self.content = content
         self.context = context
         self.session = session
         self.ledger = ledger
@@ -145,6 +171,8 @@ class AIAdapter:
                 continue
             if spec.requires_features - self.context.features:
                 continue          # the school doesn't use it: the model never sees it
+            if spec.name in CONTENT_GATED and spec.name not in self.content:
+                continue          # nothing published to search
             if spec.child_scoped and not self.context.children:
                 continue
             out[tool.tool_name] = (tool, spec)

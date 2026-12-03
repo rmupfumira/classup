@@ -7,7 +7,7 @@ notification or a dropped LISTEN connection). Redis plays no part.
 
 For each claim (at most ``TURN_CONCURRENCY`` at once, one per sender):
 
-1. Backlog rules (parity with the legacy ``_superseded_ids``): an older
+1. Backlog rules (``pipeline.is_supersedable``, the legacy rule): an older
    menu tap / greeting / question with a newer message from the same
    sender within ``CATCH_UP_WINDOW_S`` is SKIPPED, unless the backlog
    holds a "Contact the school" step or the parent is mid-way through
@@ -29,18 +29,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
+from app.database import async_session_factory
+from app.models import WhatsAppInboundMessage
 from app.models.whatsapp_bot_turn import TurnOutcome
-from app.services.wa_bot import claims, timing
+from app.services import whatsapp_verification as wa_verify
+from app.services.wa_bot import claims, pipeline, timing
+from app.services.wa_bot import inbound_steps as wa_steps
 from app.services.wa_bot.claims import Claim
 from app.services.wa_bot.errors import CapabilityError, ErrorCode
 from app.services.wa_bot.notify import WA_WORK, PgListener
 from app.services.wa_bot.plan import Plan, TurnRecord
+from app.services.whatsapp_bot import _is_start, _is_stop
 from app.services.whatsapp_service import mask_phone
 
 logger = logging.getLogger(__name__)
@@ -56,9 +62,10 @@ STALE_REASON = "STALE_BACKLOG"
 
 
 async def _default_turn_runner(claim: Claim) -> Plan:
-    from app.services.wa_bot import pipeline
-
     return await pipeline.run_turn(claim)
+
+
+SupersedeCheck = Callable[[uuid.UUID], Awaitable[bool]]
 
 
 def classify_error(exc: BaseException) -> str:
@@ -85,6 +92,7 @@ class InboundDispatcher:
         self,
         *,
         turn_runner: TurnRunner | None = None,
+        supersede_check: SupersedeCheck | None = None,
         concurrency: int = timing.TURN_CONCURRENCY,
         poll_interval_s: float = timing.POLL_INTERVAL_S,
         turn_deadline_s: float = timing.TURN_DEADLINE_S,
@@ -99,6 +107,7 @@ class InboundDispatcher:
         if concurrency < 1:
             raise ValueError("concurrency must be >= 1")
         self.turn_runner: TurnRunner = turn_runner or _default_turn_runner
+        self.supersede_check: SupersedeCheck = supersede_check or pipeline.is_supersedable
         self.concurrency = concurrency
         self.poll_interval_s = poll_interval_s
         self.turn_deadline_s = turn_deadline_s
@@ -212,9 +221,7 @@ class InboundDispatcher:
             await self._fail(claim, exc)
             return
         if verdict == "skip":
-            from app.api.v1.whatsapp import SUPERSEDED
-
-            await claims.mark_skipped(claim, SUPERSEDED)
+            await claims.mark_skipped(claim, wa_steps.SUPERSEDED)
             return
         if verdict == "stale":
             plan = Plan(
@@ -309,58 +316,36 @@ class InboundDispatcher:
             confirmed_until = time.monotonic() + self.lease_s
 
     async def _backlog_verdict(self, claim: Claim) -> str:
-        """``skip`` / ``stale`` / ``run`` for the claimed head (design §14.3,
-        same rules as the legacy job's ``_superseded_ids``)."""
-        from app.api.v1 import whatsapp as legacy
-        from app.database import async_session_factory
-        from app.models import WhatsAppInboundMessage
-        from app.services import whatsapp_verification as wa_verify
+        """``skip`` / ``stale`` / ``run`` for the claimed head (design §14.3).
 
+        Supersede is ``pipeline.is_supersedable`` (the legacy backlog rule
+        plus late-delivered chit-chat behind an answered message)."""
+        if await self.supersede_check(claim.inbound_id):
+            logger.info(
+                "WhatsApp backlog from %s: %s superseded by a newer message",
+                mask_phone(claim.from_phone), claim.inbound_id,
+            )
+            return "skip"
+        age = datetime.now(UTC) - claim.ordering_ts
+        if age <= timedelta(seconds=timing.STALE_REPLY_S):
+            return "run"
+        # Design §14.5: stale backlog beyond 6 h is answered with nothing,
+        # whatever it is (a menu tap, a contact step, a photo, a link code).
+        # Only STOP / START still apply: an opt-out must take effect
+        # however late.
         with claims._platform():
             async with async_session_factory() as db:
                 row = await db.get(WhatsAppInboundMessage, claim.inbound_id)
                 if row is None:
                     return "run"
-                newer = list((await db.execute(text("""
-                    SELECT id FROM whatsapp_inbound_messages
-                     WHERE from_phone = :phone AND id <> :id
-                       AND status IN ('RECEIVED', 'PROCESSING', 'RETRY_WAIT', 'DONE')
-                       AND (COALESCE(provider_ts, created_at), created_at, id)
-                           > (CAST(:ts AS timestamptz), CAST(:created AS timestamptz), :id)
-                       AND COALESCE(provider_ts, created_at) <= CAST(:until AS timestamptz)
-                     ORDER BY COALESCE(provider_ts, created_at), created_at, id
-                """), {
-                    "phone": claim.from_phone, "id": claim.inbound_id,
-                    "ts": claim.ordering_ts, "created": row.created_at,
-                    "until": claim.ordering_ts + timedelta(seconds=timing.CATCH_UP_WINDOW_S),
-                })).scalars().all())
-                if newer:
-                    skip = await legacy._superseded_ids(
-                        db, claim.from_phone, [claim.inbound_id, *newer],
-                    )
+                body = (wa_steps.parsed_message(row).get("text") or "").strip()
+                if body and (_is_stop(body) or _is_start(body)):
+                    return "run"
+                if wa_verify.parse_link_message(body) is not None:
+                    # Never leave an unredeemed code in the log.
+                    wa_steps.redact_link_code(row)
                     await db.commit()
-                    if claim.inbound_id in skip:
-                        logger.info(
-                            "WhatsApp backlog from %s: %s superseded by a newer message",
-                            mask_phone(claim.from_phone), claim.inbound_id,
-                        )
-                        return "skip"
-                age = datetime.now(UTC) - claim.ordering_ts
-                if age > timedelta(seconds=timing.STALE_REPLY_S):
-                    # Design §14.5: stale backlog beyond 6 h is answered with
-                    # nothing, whatever it is (a menu tap, a contact step, a
-                    # photo, a link code). Only STOP / START still apply:
-                    # an opt-out must take effect however late.
-                    msg = legacy._parsed_message(row)
-                    body = (msg.get("text") or "").strip()
-                    if not (body and (legacy._is_stop(body) or legacy._is_start(body))):
-                        if wa_verify.parse_link_message(body) is not None:
-                            # Never leave an unredeemed code in the log.
-                            legacy._redact_link_code(row)
-                        await db.commit()
-                        return "stale"
-                await db.commit()
-        return "run"
+        return "stale"
 
 
 def _current_task_cancelling() -> bool:
