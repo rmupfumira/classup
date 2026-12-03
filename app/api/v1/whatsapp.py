@@ -36,7 +36,6 @@ Inbound flow — the webhook only acknowledges; the worker answers (F-13):
      when Meta returned a message id.
 """
 
-import hashlib
 import hmac
 import json
 import logging
@@ -57,8 +56,9 @@ from app.services import whatsapp_identity as wa_identity
 from app.services.wa_bot import claims as wa_claims
 from app.services.wa_bot import notify as wa_notify
 from app.services import whatsapp_verification as wa_verify
+from app.services.wa_bot import inbound_steps as wa_steps
 from app.utils.rls import rls_bypass, tenant_scope, without_bypass
-from app.services.whatsapp_bot import BotMode, _is_start, _is_stop, handle_inbound_message
+from app.services.whatsapp_bot import BotMode, handle_inbound_message
 from app.services.whatsapp_menu_bot import (
     ButtonReply, DocumentReply, ImageReply, ListReply, MultiReply, TextReply,
 )
@@ -66,7 +66,7 @@ from app.services.whatsapp_service import (
     get_config,
     get_whatsapp_service_from_db,
     mask_phone,
-    parse_webhook_messages,
+    parse_webhook_messages,  # noqa: F401 (re-exported for scripts and tests)
 )
 
 logger = logging.getLogger(__name__)
@@ -292,16 +292,7 @@ def _addressed_to_us(msg: dict, configured_id: str | None) -> bool:
 # Step 1: store (in the request)
 # ---------------------------------------------------------------------------
 
-def dedupe_key(msg: dict) -> str | None:
-    """Meta's message id, or — when Meta sent none — a stable hash of
-    (sender digits, timestamp, text) so a retry is still recognised."""
-    if msg.get("message_id"):
-        return str(msg["message_id"])[:128]
-    digits = wa_identity.phone_digits(msg.get("from_phone"))
-    if not digits:
-        return None
-    raw = f"{digits}|{msg.get('timestamp') or ''}|{msg.get('text') or ''}"
-    return "local:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:48]
+dedupe_key = wa_steps.dedupe_key
 
 
 async def ingest_inbound_message(msg: dict, raw_body: dict) -> uuid.UUID | None:
@@ -480,38 +471,8 @@ async def _process_stored(inbound_id: uuid.UUID, lock_attempt: int) -> None:
         )
 
 
-def _parsed_message(record: WhatsAppInboundMessage) -> dict:
-    """The parsed form of a stored message (re-parsed from raw_payload,
-    matched on the stored dedupe key); falls back to the stored columns."""
-    try:
-        for msg in parse_webhook_messages(record.raw_payload or {}):
-            if dedupe_key(msg) == record.meta_message_id:
-                return msg
-    except Exception:
-        logger.exception("Could not re-parse stored WhatsApp message %s", record.id)
-    return {
-        "from_phone": record.from_phone,
-        "message_type": record.message_type,
-        "text": record.text,
-        "message_id": record.meta_message_id,
-        "interactive_id": None,
-    }
-
-
-def _redact_link_code(record: WhatsAppInboundMessage) -> None:
-    """Drop the LINK CLASSUP code from the stored text and raw payload."""
-    record.text = "LINK CLASSUP ******"
-    raw = record.raw_payload
-    if not isinstance(raw, dict):
-        return
-    raw = json.loads(json.dumps(raw))
-    for entry in raw.get("entry") or []:
-        for change in entry.get("changes") or []:
-            for m in (change.get("value") or {}).get("messages") or []:
-                body = (m.get("text") or {}).get("body")
-                if body and wa_verify.parse_link_message(body) is not None:
-                    m["text"]["body"] = "LINK CLASSUP ******"
-    record.raw_payload = raw
+_parsed_message = wa_steps.parsed_message
+_redact_link_code = wa_steps.redact_link_code
 
 
 async def _superseded_ids(
@@ -527,11 +488,8 @@ async def _superseded_ids(
     """
     if len(ids) < 2:
         return set()
-    from app.services import whatsapp_contact_flow as contact
-
-    for user in await wa_identity.find_users_by_whatsapp_phone(db, from_phone):
-        if await contact.has_session(user.id):
-            return set()
+    if await wa_steps.sender_in_contact_flow(db, from_phone):
+        return set()
 
     rows = {
         r.id: r for r in (await db.execute(
@@ -563,16 +521,9 @@ def backlog_kind(row: WhatsAppInboundMessage) -> str:
     from app.services import whatsapp_contact_flow as contact
 
     msg = _parsed_message(row)
-    text = (msg.get("text") or "").strip()
-    message_type = msg.get("message_type") or row.message_type
     if contact.owns_interactive_id(msg.get("interactive_id")):
         return BACKLOG_CONTACT
-    if (
-        message_type not in ("text", "interactive", "button")
-        or msg.get("media")
-        or wa_verify.parse_link_message(text) is not None
-        or (text and (_is_stop(text) or _is_start(text)))
-    ):
+    if wa_steps.is_flow_critical(msg, row.message_type):
         return BACKLOG_KEEP
     return BACKLOG_SKIPPABLE
 
@@ -626,14 +577,7 @@ async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
         # Meta system events (number / identity changed): end the link
         # for every user on the old number. Never dispatched to the bot.
         if message_type == "system":
-            system = msg.get("system") or {}
-            if system.get("type") in wa_verify.NUMBER_CHANGE_TYPES:
-                users = await wa_identity.find_users_by_whatsapp_phone(
-                    db, from_phone, include_inactive=True,
-                )
-                await wa_verify.handle_number_change(
-                    db, from_phone, system.get("type"), users,
-                )
+            await wa_steps.handle_system_event(db, from_phone, msg)
             await db.commit()
             return
 
@@ -645,12 +589,13 @@ async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
         link_code = wa_verify.parse_link_message(text)
         if link_code is not None:
             _redact_link_code(record)
-            linked = await wa_verify.redeem(db, from_phone, link_code)
+            outcome = await wa_steps.handle_link(db, from_phone, link_code)
+            linked = outcome.linked
             if linked is not None:
                 record.matched_user_id = linked.id
                 record.tenant_id = linked.tenant_id
             await db.commit()
-            body = wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT
+            body = outcome.reply_text
             result = await _send_reply(
                 svc, from_phone, TextReply(body=body), db=db,
                 tenant_id=(linked.tenant_id if linked else None),
@@ -681,23 +626,17 @@ async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
                     )
                     record.auto_reply_error = str(e)[:500]
             else:
-                logger.info(
-                    "WhatsApp bot dispatch: tenant=- user=- mode=OFF "
-                    "off_reason=no-tenant-match"
-                )
+                wa_steps.log_no_match()
             await db.commit()
             return
 
-        resolution = await wa_identity.resolve_sender(
+        match = await wa_steps.match_sender(
             db, users, from_phone, text=text, interactive_id=interactive_id,
         )
-        user = resolution.user
-        keyword = bool(text.strip()) and (_is_stop(text) or _is_start(text))
-        if user is None and keyword:
-            # STOP / START work for anyone matched to the number.
-            user = next((u for u in users if wa_identity._is_parent(u)), users[0])
-        record.matched_user_id = (user or users[0]).id
-        record.tenant_id = (user or users[0]).tenant_id
+        user = match.user
+        keyword = match.keyword
+        record.matched_user_id = match.matched.id
+        record.tenant_id = match.matched.tenant_id
 
         # Second rate bucket keyed on the matched user, so a sender can't
         # dodge the per-phone cap by varying how the number is spelt.
@@ -715,13 +654,10 @@ async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
         reply = None
         tenant = None
         try:
-            if user is None and resolution.kind == "picker":
-                reply = resolution.reply
+            if user is None and match.kind == "picker":
+                reply = match.reply
             elif user is None:
-                logger.info(
-                    "WhatsApp message from staff number %s — parent-only reply",
-                    mask_phone(from_phone),
-                )
+                wa_steps.log_staff_number(from_phone)
                 reply = TextReply(body=wa_identity.STAFF_TEXT)
             else:
                 if user.tenant_id:
@@ -736,7 +672,7 @@ async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
                         user=user,
                         from_phone=from_phone,
                         text=text,
-                        interactive_id=resolution.interactive_id or interactive_id,
+                        interactive_id=match.interactive_id or interactive_id,
                         media=msg.get("media"),
                         all_users=users,
                     )
@@ -917,82 +853,10 @@ async def _send_reply(
 # Onboarding (regular phone matches, WhatsApp number not set)
 # ---------------------------------------------------------------------------
 
-def _digits(s: str | None) -> str:
-    return "".join(ch for ch in (s or "") if ch.isdigit())
-
-
-async def _remember_business_number(db: AsyncSession, display: str | None) -> None:
-    """Store Meta's display number for the business line the first time
-    we see it (or when it changes). Best-effort."""
-    if not display or not _digits(display):
-        return
-    try:
-        from app.services.whatsapp_service import save_config
-
-        cfg = await get_config(db)
-        if _digits(cfg.display_phone_number) != _digits(display):
-            await save_config(db, {"display_phone_number": display})
-    except Exception:
-        logger.exception("Could not store the WhatsApp business display number")
-
-
-def _same_number(a: str | None, b: str | None) -> bool:
-    """Loose phone equality (digits + ZA/ZW local-vs-international swap).
-    ONLY for the onboarding prompt, which reveals nothing — never used to
-    pick whose data the bot serves."""
-    da, db_ = _digits(a), _digits(b)
-    if not da or not db_:
-        return False
-    if da == db_:
-        return True
-    # ZA
-    if da.startswith("0") and db_.startswith("27") and da[1:] == db_[2:]:
-        return True
-    if db_.startswith("0") and da.startswith("27") and db_[1:] == da[2:]:
-        return True
-    # ZW
-    if da.startswith("0") and db_.startswith("263") and da[1:] == db_[3:]:
-        return True
-    if db_.startswith("0") and da.startswith("263") and db_[1:] == da[3:]:
-        return True
-    return False
-
-
-async def _find_user_by_regular_phone(
-    db: AsyncSession, from_phone: str
-) -> User | None:
-    """Onboarding lookup: does this WhatsApp number match ANY user's regular
-    ``phone`` field? Loose matching is fine here — the only thing it can
-    trigger is the neutral "connect your number" prompt.
-
-    Never returns a user who ALSO has a different whatsapp_phone — that
-    would mean they deliberately chose a different number.
-    """
-    incoming_digits = _digits(from_phone)
-    if not incoming_digits:
-        return None
-
-    # Narrow the scan with a suffix match so unmatched inbound messages
-    # don't pull the whole users table into Python.
-    suffix = incoming_digits[-9:] if len(incoming_digits) >= 9 else incoming_digits[-7:]
-    result = await db.execute(
-        select(User).where(
-            User.phone.is_not(None),
-            User.phone.like(f"%{suffix}%"),
-            User.is_active.is_(True),
-            User.deleted_at.is_(None),
-        )
-        .order_by(User.created_at, User.id)
-        .limit(20)
-    )
-    for u in result.scalars().all():
-        if not _same_number(u.phone, from_phone):
-            continue
-        # Don't shadow an explicit whatsapp_phone the user picked.
-        if u.whatsapp_phone and not _same_number(u.whatsapp_phone, from_phone):
-            continue
-        return u
-    return None
+_digits = wa_steps.digits
+_remember_business_number = wa_steps.remember_business_number
+_same_number = wa_steps.same_number
+_find_user_by_regular_phone = wa_steps.find_user_by_regular_phone
 
 
 async def _send_onboarding_if_new(
@@ -1005,42 +869,15 @@ async def _send_onboarding_if_new(
     stay silent). Returns True if we tried to send, False if suppressed.
     The send outcome is recorded on ``record`` when given.
     """
-    normalized = _digits(from_phone)
-    dedupe_key_ = f"whatsapp:onboard-sent:{normalized}"
-
-    # Check Redis first.
-    redis_client = None
-    try:
-        import redis.asyncio as aioredis
-        from app.config import get_settings as _get_settings
-        if _get_settings().redis_url:
-            redis_client = aioredis.from_url(
-                _get_settings().redis_url,
-                encoding="utf-8", decode_responses=True,
-            )
-            already = await redis_client.get(dedupe_key_)
-            if already:
-                logger.info(
-                    "Onboarding prompt already sent to %s in the last 24h",
-                    mask_phone(from_phone),
-                )
-                return False
-    except Exception:
-        logger.exception("Redis check failed for onboarding dedupe — proceeding")
+    if await wa_steps.onboarding_already_sent(from_phone):
+        logger.info(
+            "Onboarding prompt already sent to %s in the last 24h",
+            mask_phone(from_phone),
+        )
+        return False
 
     svc = await get_whatsapp_service_from_db(db)
-    # Neutral greeting: no name. Whoever holds this number (it may be a
-    # recycled SIM) must not learn who the account belongs to.
-    body = (
-        "Hi 👋\n\n"
-        "This WhatsApp number is linked to a ClassUp account, but "
-        "WhatsApp chat isn't turned on for it yet.\n\n"
-        "To use ClassUp on WhatsApp:\n"
-        "1. Log in at https://classup.co.za\n"
-        "2. Go to *Profile → WhatsApp → Connect*\n"
-        "3. Send the code it gives you from this number\n"
-        "4. Message us again — I'll be ready to help!"
-    )
+    body = wa_steps.ONBOARDING_TEXT
     if record is not None:
         result = await _send_reply(
             svc, from_phone, TextReply(body=body), db=db,
@@ -1052,11 +889,7 @@ async def _send_onboarding_if_new(
         await svc.send_text_message(to_phone=from_phone, body=body)
 
     # Mark as sent so we don't repeat.
-    if redis_client is not None:
-        try:
-            await redis_client.set(dedupe_key_, "1", ex=24 * 60 * 60)
-        except Exception:
-            logger.exception("Redis write failed for onboarding dedupe")
+    await wa_steps.mark_onboarding_sent(from_phone)
 
     logger.info(
         "Sent onboarding prompt to %s (user %s)",

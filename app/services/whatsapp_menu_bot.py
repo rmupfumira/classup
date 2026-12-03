@@ -31,8 +31,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass, field
-from decimal import Decimal
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -88,6 +87,9 @@ class DocumentReply:
     mime_type: str
     filename: str
     caption: str | None = None
+    # v2 pipeline (WA_PIPELINE_V2): a render recipe (wa_bot.plan) instead
+    # of bytes; the outbound dispatcher renders it at send time.
+    recipe: Any = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,8 @@ class ImageReply:
     image_bytes: bytes
     mime_type: str
     caption: str | None = None
+    # v2 pipeline: a ``photo`` recipe instead of bytes (see DocumentReply).
+    recipe: Any = None
 
 
 @dataclass(frozen=True)
@@ -103,7 +107,7 @@ class MultiReply:
     """Send multiple replies in sequence — e.g. a text intro + a PDF,
     or a caption + a batch of images. The dispatcher sends each in order.
     """
-    parts: list["MenuResponse"]
+    parts: list[MenuResponse]
 
 
 MenuResponse = (
@@ -186,7 +190,12 @@ async def _dispatch(
 # ---------------------------------------------------------------------------
 
 async def _main_menu(db: AsyncSession, user: User) -> MenuResponse:
-    greeting = f"Hi {user.first_name}! 👋"
+    return main_menu_reply(user.first_name, await _contact_available(db, user))
+
+
+def main_menu_reply(first_name: str, contact_available: bool) -> MenuResponse:
+    """The main menu (shared with the v2 MENU engine)."""
+    greeting = f"Hi {first_name}! 👋"
     body = (
         f"{greeting}\n\n"
         "What would you like to check?"
@@ -211,7 +220,7 @@ async def _main_menu(db: AsyncSession, user: User) -> MenuResponse:
                 "rows": [
                     *([{"id": "menu:contact", "title": "✉️ Contact the school",
                          "description": "Message the head & class teacher"}]
-                      if await _contact_available(db, user) else []),
+                      if contact_available else []),
                     {"id": "menu:announcements", "title": "Announcements", "description": "Recent school news"},
                     {"id": "menu:help",          "title": "Help",          "description": "What this bot can do"},
                 ],
@@ -227,6 +236,11 @@ async def _contact_available(db: AsyncSession, user: User) -> bool:
     from app.models import Tenant
     from app.services.contact_service import whatsapp_contact_enabled
     return whatsapp_contact_enabled(await db.get(Tenant, user.tenant_id))
+
+
+def help_reply() -> MenuResponse:
+    """The Help text (shared with the v2 MENU engine)."""
+    return _help()
 
 
 def _help() -> MenuResponse:
@@ -257,15 +271,25 @@ async def _choose_child(
     """
     children = await tools.get_my_children(db, user.id)
     if not children:
-        return TextReply(
-            body=(
-                "You don't have any children linked to your ClassUp account "
-                "yet. Please contact the school to have your child added."
-            )
-        )
+        return TextReply(body=NO_CHILDREN_TEXT)
     if len(children) == 1:
         return await _answer_for_child(db, user, flow, children[0].id)
+    return child_picker_reply(flow, [
+        (f"pick:{flow}:{c.id}", c.first_name, c.class_name, c.teacher_name) for c in children
+    ])
 
+
+NO_CHILDREN_TEXT = (
+    "You don't have any children linked to your ClassUp account "
+    "yet. Please contact the school to have your child added."
+)
+
+
+def child_picker_reply(
+    flow: str, children: list[tuple[str, str, str | None, str | None]],
+) -> MenuResponse:
+    """The child picker for ``flow``. ``children``: (row id, first name,
+    class name, teacher name), in display order (shared with v2)."""
     prompt = {
         "balance":    "Whose balance would you like to see?",
         "attendance": "Whose attendance would you like to see?",
@@ -275,16 +299,16 @@ async def _choose_child(
 
     rows = [
         {
-            "id": f"pick:{flow}:{c.id}",
-            "title": c.first_name[:24],
+            "id": row_id,
+            "title": first_name[:24],
             "description": (
-                f"{c.class_name or 'No class'}"
-                + (f" · {c.teacher_name}" if c.teacher_name else "")
+                f"{class_name or 'No class'}"
+                + (f" · {teacher_name}" if teacher_name else "")
             )[:72],
         }
         # WhatsApp caps at 10 rows per list. Schools with >10 kids at one
         # parent are unheard of but we clamp anyway.
-        for c in children[:10]
+        for row_id, first_name, class_name, teacher_name in children[:10]
     ]
 
     return ListReply(
@@ -312,13 +336,9 @@ async def _answer_for_child(
         if flow == "reports":
             info = await tools.get_child_latest_report(db, user.id, child_id)
             if info is None:
+                from app.services.wa_bot import cards
                 child_name = await _child_first_name(db, user.id, child_id)
-                return TextReply(
-                    body=(
-                        f"There aren't any finalised reports for "
-                        f"{child_name} yet. Reply *menu* to go back."
-                    )
-                )
+                return TextReply(body=cards.no_report_card(child_name))
             return _format_report(info)
         if flow == "teacher":
             info = await tools.get_child_teacher(db, user.id, child_id)
@@ -351,28 +371,14 @@ async def _child_first_name(
 
 
 async def _announcements(db: AsyncSession, user: User) -> MenuResponse:
-    items = await tools.get_recent_announcements(db, user.id, limit=5)
-    if not items:
-        return TextReply(
-            body=(
-                "No recent announcements from the school. Reply *menu* to "
-                "go back."
-            )
-        )
-    lines = ["*Recent announcements*\n"]
-    for a in items:
-        prefix = "📌 " if a.is_pinned else "• "
-        scope = f" · {a.class_name}" if a.class_name else " · school-wide"
-        date_str = a.created_at.strftime("%d %b")
-        lines.append(f"{prefix}*{a.title}*  _{date_str}{scope}_")
-        # Keep it terse for a WhatsApp reply — first 240 chars of body.
-        snippet = (a.body or "").strip().replace("\n", " ")
-        if snippet:
-            lines.append(snippet[:240] + ("…" if len(snippet) > 240 else ""))
-        lines.append("")
+    from app.services.wa_bot import cards
 
-    lines.append("Reply *menu* to go back.")
-    return TextReply(body="\n".join(lines))
+    items = await tools.get_recent_announcements(db, user.id, limit=5)
+    return TextReply(body=cards.announcements_card([
+        cards.AnnouncementLine(title=a.title, body=a.body, is_pinned=a.is_pinned,
+                               created_at=a.created_at, class_name=a.class_name)
+        for a in items
+    ]))
 
 
 # ---------------------------------------------------------------------------
@@ -380,104 +386,34 @@ async def _announcements(db: AsyncSession, user: User) -> MenuResponse:
 # ---------------------------------------------------------------------------
 
 def _format_balance(info: tools.BalanceInfo) -> MenuResponse:
-    if info.total_outstanding <= Decimal("0"):
-        return TextReply(
-            body=(
-                f"✅ *{info.child_name}* is fully paid up — nothing "
-                "outstanding.\n\nReply *menu* to go back."
-            )
-        )
-
-    lines = [
-        f"*{info.child_name} — balance*",
-        f"Total outstanding: *{info.currency} {info.total_outstanding:,.2f}*",
-        "",
-    ]
-    for inv in info.unpaid_invoices[:5]:
-        due = inv["due_date"].strftime("%d %b %Y") if inv.get("due_date") else "no due date"
-        overdue = ""
-        if inv["status"] == "OVERDUE":
-            overdue = "  ⚠️ *overdue*"
-        lines.append(
-            f"• *{inv['number']}* — {info.currency} {inv['balance']:,.2f}  _(due {due}){overdue}_"
-        )
-    if len(info.unpaid_invoices) > 5:
-        lines.append(f"…and {len(info.unpaid_invoices) - 5} more.")
-    lines.append("")
-    lines.append("Reply *menu* to go back.")
-    return TextReply(body="\n".join(lines))
+    from app.services.wa_bot import cards
+    return TextReply(body=cards.balance_card(
+        info.child_name, info.currency, info.total_outstanding,
+        [cards.InvoiceLine(number=inv["number"], due_date=inv.get("due_date"),
+                           balance=inv["balance"], status=inv["status"])
+         for inv in info.unpaid_invoices],
+    ))
 
 
 def _format_attendance(info: tools.AttendanceSummary) -> MenuResponse:
-    if not info.records:
-        return TextReply(
-            body=(
-                f"No attendance records for *{info.child_name}* in the "
-                f"last {info.days_shown} days.\n\nReply *menu* to go back."
-            )
-        )
-    icons = {
-        "PRESENT":  "✅",
-        "LATE":     "⏰",
-        "ABSENT":   "❌",
-        "EXCUSED":  "📝",
-    }
-    lines = [f"*{info.child_name} — last {info.days_shown} days*", ""]
-    # Records come back with most recent first from the service; show them
-    # that way — matches how people scan a WhatsApp reply.
-    for r in info.records:
-        icon = icons.get(r.status, "•")
-        date_str = r.date.strftime("%a %d %b")
-        line = f"{icon} {date_str} — *{r.status.title()}*"
-        if r.check_in_time:
-            line += f"  _(in {r.check_in_time.strftime('%H:%M')})_"
-        lines.append(line)
-        if r.notes:
-            note = r.notes.strip().replace("\n", " ")[:120]
-            lines.append(f"   _{note}_")
-    lines.append("")
-    lines.append("Reply *menu* to go back.")
-    return TextReply(body="\n".join(lines))
+    from app.services.wa_bot import cards
+    return TextReply(body=cards.attendance_card(
+        info.child_name, info.days_shown,
+        [cards.AttendanceLine(date=r.date, status=r.status, check_in_time=r.check_in_time,
+                              notes=r.notes)
+         for r in info.records],
+    ))
 
 
 def _format_report(info: tools.ReportSummary) -> MenuResponse:
-    when = info.report_date.strftime("%A %d %B %Y")
-    return TextReply(
-        body=(
-            f"📄 *Latest report for {info.child_name}*\n"
-            f"For: {when}\n\n"
-            f"View it here:\n{info.url}\n\n"
-            "Reply *menu* to go back."
-        )
-    )
+    from app.services.wa_bot import cards
+    return TextReply(body=cards.report_card(info.child_name, info.report_date, info.url))
 
 
 def _format_teacher(info: tools.TeacherInfo) -> MenuResponse:
-    if info.teacher_name is None and info.class_name is None:
-        return TextReply(
-            body=(
-                f"*{info.child_name}* isn't assigned to a class yet. "
-                "Please contact the school for details.\n\n"
-                "Reply *menu* to go back."
-            )
-        )
-    if info.teacher_name is None:
-        return TextReply(
-            body=(
-                f"*{info.child_name}* is in *{info.class_name}*, but no "
-                "teacher has been assigned yet.\n\n"
-                "Reply *menu* to go back."
-            )
-        )
     from app.config import get_settings
-    base_url = get_settings().app_base_url.rstrip("/")
-    return TextReply(
-        body=(
-            f"👩‍🏫 *{info.child_name}'s teacher*\n"
-            f"*{info.teacher_name}*\n"
-            f"Class: {info.class_name or '(unassigned)'}\n\n"
-            f"To message the teacher directly, log in at "
-            f"{base_url} and open Messages.\n\n"
-            "Reply *menu* to go back."
-        )
-    )
+    from app.services.wa_bot import cards
+    return TextReply(body=cards.teacher_card(
+        info.child_name, info.teacher_name, info.class_name,
+        get_settings().app_base_url.rstrip("/"),
+    ))

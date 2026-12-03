@@ -502,6 +502,9 @@ ALLOWED_BYPASSES = {
     ("app/services/wa_bot/outbound/parts.py", "whatsapp: plan outbound parts"),
     ("app/services/wa_bot/outbound/dispatcher.py", "whatsapp: outbound part delivery"),
     ("app/services/wa_bot/outbound/receipts.py", "whatsapp: delivery receipts"),
+    # v2 turn: load the claimed inbound row and match the sender across
+    # schools; the bot then runs under tenant_scope (wa_bot.pipeline).
+    ("app/services/wa_bot/pipeline.py", "whatsapp: v2 turn (message log, sender matching)"),
     ("app/services/year_end_service.py", "jobs: list schools for year end"),
     ("app/web/auth.py", "public school landing page by slug"),
     ("app/web/events.py", "events: signed RSVP link (load event)"),

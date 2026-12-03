@@ -176,8 +176,19 @@ class ParentDashboard:
 # (we log + skip rather than crash the whole dashboard).
 # ---------------------------------------------------------------------------
 
+async def load_children(
+    db: AsyncSession, parent_id: uuid.UUID, tenant_id: uuid.UUID, *,
+    live_only: bool = False,
+) -> list[ChildCard]:
+    """Public form of ``_load_children`` (the WhatsApp bot builds its
+    child handles from it). ``live_only`` also drops lapsed links
+    (``link_is_live``), as the bot must."""
+    return await _load_children(db, parent_id, tenant_id, live_only=live_only)
+
+
 async def _load_children(
-    db: AsyncSession, parent_id: uuid.UUID, tenant_id: uuid.UUID,
+    db: AsyncSession, parent_id: uuid.UUID, tenant_id: uuid.UUID, *,
+    live_only: bool = False,
 ) -> list[ChildCard]:
     """All non-deleted children linked to this parent at this tenant."""
     # Plain columns: Student entities would drag in their eager graph.
@@ -197,6 +208,9 @@ async def _load_children(
         )
         .order_by(Student.first_name, Student.last_name)
     )
+    if live_only:
+        from app.models.parent_access import link_is_live
+        stmt = stmt.where(link_is_live())
     rows = list({r.id: r for r in (await db.execute(stmt)).all()}.values())
     # Canonical parent-portal order (same key as app/web/_parent_context).
     rows = sorted(rows, key=lambda s: (
