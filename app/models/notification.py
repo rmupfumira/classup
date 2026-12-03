@@ -237,6 +237,7 @@ class Notification(Base, TimestampMixin):
             "message_thread": f"/messages/thread/{rid}",
             "invoice": f"/billing/invoices/{rid}",
             "event": f"/events/{rid}",
+            "knowledge_article": f"/settings/knowledge/{rid}",
         }
 
         return url_map.get(self.reference_type)

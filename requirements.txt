@@ -61,6 +61,9 @@ s3transfer==0.10.4
 # PDF Generation
 fpdf2==2.8.7
 
+# PDF text extraction — school knowledge articles drafted from policy PDFs
+pypdf==6.8.0
+
 # CSV Processing
 pandas==2.2.3
 numpy==2.2.1

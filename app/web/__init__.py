@@ -18,6 +18,7 @@ from app.web import (
     help as help_web,
     imports,
     invitations,
+    knowledge,
     messages,
     mis,
     notifications,
@@ -87,6 +88,10 @@ web_router.include_router(
 web_router.include_router(
     accounting.router,
     dependencies=[Depends(require_feature("accounting"))],
+)
+web_router.include_router(
+    knowledge.router,
+    dependencies=[Depends(require_feature("whatsapp_ai_enabled"))],
 )
 # MIS / Analytics — the web route checks the feature flag internally
 # so it can show a clean "upgrade to see this" state rather than a

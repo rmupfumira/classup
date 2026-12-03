@@ -36,6 +36,7 @@ def test_worker_schedules_every_registered_job():
         "billing_overdue": ({4}, {0}),
         "notifications_archive": ({3}, {30}),
         "whatsapp_retention": ({3}, {15}),
+        "knowledge_staleness": ({1}, {45}),
         "notification_outbox_sweep": (None, set(range(60))),
     }
     assert {j.name for j in jobs.all_jobs() if j.scheduled} == set(crons)

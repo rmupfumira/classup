@@ -521,6 +521,12 @@ class FileService:
             await self._audit_admin_delete(db, file_entity, user_id, role, tenant_id)
 
         file_entity.deleted_at = datetime.utcnow()
+        # Knowledge articles drawn from this document stop being served.
+        from app.models.knowledge_article import KnowledgeStaleReason
+        from app.services.knowledge_service import get_knowledge_service
+
+        await get_knowledge_service().mark_source_stale(
+            db, file_entity.id, KnowledgeStaleReason.SOURCE_DELETED)
         return True
 
     async def _audit_admin_delete(

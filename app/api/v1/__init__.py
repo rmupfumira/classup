@@ -19,6 +19,7 @@ from app.api.v1 import (
     grade_levels,
     imports,
     invitations,
+    knowledge,
     messages,
     mis,
     notifications,
@@ -104,6 +105,11 @@ api_router.include_router(
     prefix="/accounting",
     tags=["Accounting"],
     dependencies=[Depends(require_feature("accounting"))],
+)
+# School knowledge articles for the WhatsApp AI assistant (prefix in module)
+api_router.include_router(
+    knowledge.router,
+    dependencies=[Depends(require_feature("whatsapp_ai_enabled"))],
 )
 # MIS & Academic Analytics — Phase 1 Executive Dashboard. The
 # endpoint uses its own require_feature("mis") so a tenant whose

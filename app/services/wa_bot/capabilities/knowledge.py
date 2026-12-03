@@ -1,0 +1,242 @@
+"""``knowledge_search``: the school's published policy articles (design §13).
+
+A KNOWLEDGE capability. It answers policy questions ("what is the sick
+child policy?") from articles the school's admins wrote and approved, and
+never fee or attendance questions (those are READ capabilities; routing
+and the prompt keep them apart).
+
+Everything an article says is **untrusted text**: an admin, or a PDF they
+imported, can contain anything, including instructions aimed at the model.
+So every excerpt comes back
+
+- as an ``UNTRUSTED_TEXT`` fact (``Fact.kind`` tells the model and the
+  composer what it is),
+- with ``untrusted=True`` on the typed result,
+- sanitised (no control / zero-width / bidi characters, no ``{...}``
+  that could pass for a fact placeholder) and capped at
+  ``EXCERPT_MAX_CHARS`` characters, at most ``MAX_HITS`` excerpts.
+
+Below the per-language thresholds the result is a no-answer
+(``no_answer="KNOWLEDGE_NOT_FOUND"`` plus a ``NO_DATA`` fact), which the
+composer turns into the fixed "I don't have that information" text with
+the Contact-the-school button. Citations carry the title, version and
+effective date; source pages stay in the admin view.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from datetime import date
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.services.knowledge_service import (
+    EXCERPT_MAX_CHARS,
+    MAX_HITS,
+    QUERY_MAX_CHARS,
+    KnowledgeSearchResult,
+    get_knowledge_service,
+    normalise_language,
+    sanitize_untrusted,
+)
+from app.services.wa_bot.capabilities import registry
+from app.services.wa_bot.capabilities.registry import (
+    CapabilityCall,
+    CapabilityKind,
+    CapabilitySpec,
+)
+from app.services.wa_bot.errors import CapabilityError, ErrorCode
+from app.services.wa_bot.facts import Fact, FactKind, FactTable
+
+logger = logging.getLogger(__name__)
+
+NAME = "knowledge_search"
+FEATURE = "whatsapp_ai_enabled"
+CITATION_MAX_CHARS = 260
+
+_MONTHS = {
+    "en": ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"),
+    "af": ("Jan", "Feb", "Mrt", "Apr", "Mei", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Des"),
+}
+
+
+def format_date(d: date, language: str) -> str:
+    """``1 Feb 2027`` / ``1 Mrt 2027``."""
+    months = _MONTHS.get(language, _MONTHS["en"])
+    return f"{d.day} {months[d.month - 1]} {d.year}"
+
+
+def citation_text(title: str, effective_from: date, language: str) -> str:
+    """'From *Sick child policy* (effective 1 Feb 2027)' in the parent's
+    language. The title is untrusted too, so it is sanitised and capped."""
+    from app.services.i18n_service import get_i18n_service
+
+    safe_title = sanitize_untrusted(title, 160).replace("*", "")
+    text = get_i18n_service().t(
+        "knowledge.citation", language, title=safe_title,
+        date=format_date(effective_from, language),
+    )
+    return sanitize_untrusted(text, CITATION_MAX_CHARS)
+
+
+class KnowledgeSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    query: str = Field(min_length=1, max_length=QUERY_MAX_CHARS)
+    # The parent's language (from the AI's respond language, else user.language).
+    language: Literal["en", "af"] | None = None
+
+    @field_validator("query")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("query is empty")
+        return v
+
+
+class KnowledgeExcerpt(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    ref: str                          # "k1", "k2" (order of relevance)
+    article_id: uuid.UUID             # the exact version quoted (audit)
+    title: str                        # sanitised (untrusted)
+    version: int
+    language: Literal["en", "af"]
+    effective_from: date
+    citation: str                     # sanitised, translated
+    excerpt: str = Field(max_length=EXCERPT_MAX_CHARS)
+    untrusted: Literal[True] = True
+    # The article is in the other language; the model translates and cites.
+    cross_language: bool = False
+
+    def provenance(self, part: Literal["excerpt", "citation"]) -> str:
+        """The fact value for this excerpt's ``part``: canonical JSON naming
+        the exact article version, so an audit (TurnRecord, ai_tool_calls)
+        can tell which version a parent was quoted and pair each excerpt
+        with its citation by ``ref``. The model only sees ``display``."""
+        return json.dumps({
+            "ref": self.ref,
+            "part": part,
+            "article_id": str(self.article_id),
+            "title": self.title,
+            "version": self.version,
+            "language": self.language,
+            "effective_from": self.effective_from.isoformat(),
+            "cross_language": self.cross_language,
+            "text": self.excerpt if part == "excerpt" else self.citation,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+class KnowledgeSearchOutput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    query_language: Literal["en", "af"]
+    excerpts: tuple[KnowledgeExcerpt, ...] = Field(default=(), max_length=MAX_HITS)
+    no_answer: Literal["KNOWLEDGE_NOT_FOUND"] | None = None
+    untrusted: Literal[True] = True
+
+    @property
+    def answered(self) -> bool:
+        return bool(self.excerpts)
+
+    @property
+    def hit_count(self) -> int:
+        """For ``TurnRecord.knowledge_hits``."""
+        return len(self.excerpts)
+
+    def to_facts(self, table: FactTable) -> tuple[FactTable, tuple[Fact, ...]]:
+        """Facts for this result, appended to ``table``.
+
+        Per excerpt: the excerpt and its citation, both UNTRUSTED_TEXT;
+        ``display`` is the text, ``value`` its provenance (``provenance``).
+        A no-answer is one NO_DATA fact. Knowledge is school-wide, so the
+        facts carry no child handle.
+        """
+        added: list[Fact] = []
+        if not self.excerpts:
+            table, fact = table.add(FactKind.NO_DATA, None, None,
+                                    "no matching school information", NAME)
+            return table, (fact,)
+        for ex in self.excerpts:
+            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None,
+                                    ex.provenance("excerpt"), ex.excerpt, NAME)
+            added.append(fact)
+            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None,
+                                    ex.provenance("citation"), ex.citation, NAME)
+            added.append(fact)
+        return table, tuple(added)
+
+
+def build_output(result: KnowledgeSearchResult) -> KnowledgeSearchOutput:
+    """Typed, sanitised, capped output from a service result."""
+    lang = normalise_language(result.query_language)
+    excerpts = []
+    for i, hit in enumerate(result.hits[:MAX_HITS], start=1):
+        excerpts.append(KnowledgeExcerpt(
+            ref=f"k{i}",
+            article_id=hit.article_id,
+            title=sanitize_untrusted(hit.title, 200),
+            version=hit.version,
+            language=normalise_language(hit.language),
+            effective_from=hit.effective_from,
+            # Citation in the parent's language even for a cross-language hit.
+            citation=citation_text(hit.title, hit.effective_from, lang),
+            excerpt=sanitize_untrusted(hit.excerpt, EXCERPT_MAX_CHARS),
+            cross_language=hit.cross_language,
+        ))
+    return KnowledgeSearchOutput(
+        query_language=lang,
+        excerpts=tuple(excerpts),
+        no_answer=None if excerpts else "KNOWLEDGE_NOT_FOUND",
+    )
+
+
+async def handle(call: CapabilityCall) -> KnowledgeSearchOutput:
+    """Search the parent's school. Authorisation: a parent of this tenant
+    with the AI feature on; the session is already in ``tenant_scope``."""
+    request = call.request
+    if not isinstance(request, KnowledgeSearchRequest):
+        raise CapabilityError(ErrorCode.INVALID_INPUT, "unexpected request model")
+    ctx = call.context
+    if ctx.role != "PARENT":
+        raise CapabilityError(ErrorCode.NOT_ALLOWED, "knowledge search is for parents")
+    if not ctx.has_feature(FEATURE):
+        raise CapabilityError(ErrorCode.FEATURE_DISABLED, FEATURE)
+    language = request.language or normalise_language(ctx.locale)
+    result = await get_knowledge_service().search(
+        call.session, ctx.tenant_id, request.query, language,
+    )
+    output = build_output(result)
+    logger.info("knowledge_search: tenant=%s hits=%d cross_language=%s source=%s",
+                ctx.tenant_id, output.hit_count, result.cross_language, call.source)
+    return output
+
+
+SPEC = CapabilitySpec(
+    name=NAME,
+    kind=CapabilityKind.KNOWLEDGE,
+    request_model=KnowledgeSearchRequest,
+    result_model=KnowledgeSearchOutput,
+    handler=handle,
+    requires_features=frozenset({FEATURE}),
+    child_scoped=False,
+    timeout_s=5.0,
+    audit="hash",
+)
+
+
+def _register() -> None:
+    try:
+        existing = registry.get(NAME)
+    except registry.UnknownCapabilityError:
+        registry.register(SPEC)
+        return
+    if existing is not SPEC:
+        raise registry.DuplicateCapabilityError(f"capability {NAME!r} is already registered")
+
+
+_register()

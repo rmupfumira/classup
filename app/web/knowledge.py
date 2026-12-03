@@ -1,0 +1,116 @@
+"""School knowledge pages (Settings → School knowledge; SCHOOL_ADMIN only).
+
+Thin wrappers: every action goes through ``/api/v1/knowledge``. Gated on
+the ``whatsapp_ai_enabled`` feature at the router include.
+"""
+
+import uuid
+from urllib.parse import quote
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.exceptions import NotFoundException
+from app.models.knowledge_article import KnowledgeStatus
+from app.models.tenant import Tenant
+from app.models.user import Role
+from app.services.auth_service import get_auth_service
+from app.services.knowledge_service import LANGUAGES, get_knowledge_service, pages_tuple
+from app.templates_config import templates
+from app.utils.tenant_context import (
+    get_current_language,
+    get_current_user_id_or_none,
+    get_current_user_role,
+    get_tenant_id,
+)
+
+router = APIRouter(prefix="/settings/knowledge", tags=["knowledge"])
+
+_FILTERS = ("ALL", *[s.value for s in KnowledgeStatus], "STALE")
+
+
+def _require_auth(request: Request):
+    """Login redirect that keeps ``?next=`` (deep links survive login)."""
+    if get_current_user_id_or_none():
+        return None
+    next_url = request.url.path
+    if request.url.query:
+        next_url += "?" + request.url.query
+    response = RedirectResponse(url=f"/login?next={quote(next_url, safe='/?&=')}",
+                                status_code=302)
+    response.delete_cookie("access_token")
+    return response
+
+
+async def _context(request: Request, db: AsyncSession) -> dict:
+    user = await get_auth_service().get_current_user(db, get_current_user_id_or_none())
+    return {
+        "request": request,
+        "user": user,
+        "tenant": await db.get(Tenant, get_tenant_id()),
+        "current_language": get_current_language(),
+        "languages": LANGUAGES,
+        "active_tab": "knowledge",
+    }
+
+
+@router.get("", response_class=HTMLResponse)
+async def knowledge_index(request: Request, status: str = "ALL",
+                          db: AsyncSession = Depends(get_db)):
+    if (redirect := _require_auth(request)) is not None:
+        return redirect
+    if get_current_user_role() not in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
+        return RedirectResponse(url="/dashboard", status_code=302)
+    status = status if status in _FILTERS else "ALL"
+    svc = get_knowledge_service()
+    if status == "ALL":
+        articles = await svc.list_articles(db)
+    elif status == "STALE":
+        articles = await svc.list_articles(db, status=KnowledgeStatus.PUBLISHED.value,
+                                           stale_only=True)
+    else:
+        articles = await svc.list_articles(db, status=status)
+    ctx = await _context(request, db)
+    ctx.update({
+        "articles": articles,
+        "status_filter": status,
+        "filters": _FILTERS,
+        "counts": await svc.counts(db),
+        "approval": await svc.approval_rule(db),
+    })
+    return templates.TemplateResponse("knowledge/index.html", ctx)
+
+
+@router.get("/new", response_class=HTMLResponse)
+async def knowledge_new(request: Request, db: AsyncSession = Depends(get_db)):
+    if (redirect := _require_auth(request)) is not None:
+        return redirect
+    if get_current_user_role() not in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
+        return RedirectResponse(url="/dashboard", status_code=302)
+    ctx = await _context(request, db)
+    ctx.update({"article": None, "versions": [], "approval": None})
+    return templates.TemplateResponse("knowledge/edit.html", ctx)
+
+
+@router.get("/{article_id}", response_class=HTMLResponse)
+async def knowledge_detail(article_id: uuid.UUID, request: Request,
+                           db: AsyncSession = Depends(get_db)):
+    if (redirect := _require_auth(request)) is not None:
+        return redirect
+    if get_current_user_role() not in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
+        return RedirectResponse(url="/dashboard", status_code=302)
+    svc = get_knowledge_service()
+    try:
+        article = await svc.get_article(db, article_id)
+    except NotFoundException:
+        return RedirectResponse(url="/settings/knowledge", status_code=302)
+    ctx = await _context(request, db)
+    ctx.update({
+        "article": article,
+        "pages": pages_tuple(article.source_pages),
+        "versions": await svc.versions(db, article.article_key),
+        "approval": await svc.approval_rule(db),
+    })
+    return templates.TemplateResponse("knowledge/edit.html", ctx)
