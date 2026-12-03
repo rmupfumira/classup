@@ -341,4 +341,42 @@ async def maybe_correct(
     await session.execute(NOTIFY_SEND_SQL)
     logger.info("wa-out: correction %s planned for failed part %s (inbound %s)",
                 inserted, failed_part.id, inbound_id)
+    await _record_retry_shortcut(session, failed_part, closes_at=closes_at, now=now)
     return inserted
+
+
+# The DELIVERABLE capability a failed recipe is retried with ("Reply
+# *invoice* to try again", design §15.7).
+_RETRY_CAPABILITY: dict[str, str] = {
+    "invoice_pdf": "invoice_pdf",
+    "report_pdf": "report_pdf",
+    "photo": "photos",
+}
+
+
+async def _record_retry_shortcut(session: AsyncSession, failed_part: WhatsAppOutboundMessage,
+                                 *, closes_at: datetime | None, now: datetime) -> None:
+    """Store the correction's retry keyword as the parent's pending state
+    (``conversation.record_retry_shortcut``). In a savepoint: the
+    correction itself matters more than the shortcut, so a failure here
+    is logged and the correction still commits."""
+    from app.services.wa_bot import conversation
+    from app.services.wa_bot.claims import log_failure
+
+    payload = failed_part.payload or {}
+    capability = _RETRY_CAPABILITY.get(str(payload.get("recipe")))
+    student_id = payload.get("student_id")
+    if (capability is None or student_id is None or failed_part.tenant_id is None
+            or failed_part.target_user_id is None):
+        return
+    keywords = {things[str(payload["recipe"])][1] for things in _THINGS.values()}
+    try:
+        async with session.begin_nested():
+            await conversation.record_retry_shortcut(
+                session, tenant_id=failed_part.tenant_id, user_id=failed_part.target_user_id,
+                capability=capability, student_id=uuid.UUID(str(student_id)),
+                keywords=sorted(keywords), now=now, window_closes_at=closes_at,
+            )
+    except Exception as exc:
+        log_failure(logger, f"wa-out: retry shortcut for part {failed_part.id} not recorded",
+                    exc)

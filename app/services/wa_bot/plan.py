@@ -1,8 +1,9 @@
 """What a turn decided, committed atomically by the fenced plan commit.
 
 A turn (``pipeline.run_turn``) never sends anything. It returns a ``Plan``:
-the outbound parts to deliver, the turn record (``whatsapp_bot_turns``) and
-the conversation-state update. ``claims.commit_plan`` writes all of it in
+the outbound parts to deliver, the turn record (``whatsapp_bot_turns``),
+the conversation-state update and the flow-step effects (STOP / START,
+LINK redemption). ``claims.commit_plan`` writes all of it in
 one transaction with the inbound ``DONE`` transition; a stale worker's plan
 rolls back (design §14.2).
 
@@ -32,12 +33,15 @@ __all__ = [
     "PART_KINDS",
     "ConversationUpdate",
     "InvoicePdfRecipe",
+    "LinkRedemption",
+    "OptInChange",
     "PartKind",
     "PhotoRecipe",
     "Plan",
     "PlannedPart",
     "RECIPE_KINDS",
     "ReportPdfRecipe",
+    "TurnEffects",
     "TurnOutcome",
     "TurnRecord",
     "invoice_pdf_recipe",
@@ -315,6 +319,67 @@ class ConversationUpdate:
 
 
 @dataclass(frozen=True, slots=True)
+class OptInChange:
+    """STOP / START: ``whatsapp_opted_in`` for every account on the
+    sending number (F-04). Applied by the plan commit, under the fence,
+    only to accounts whose WhatsApp number is still the claimed sender's."""
+
+    user_ids: tuple[uuid.UUID, ...]
+    opted_in: bool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.user_ids, tuple) or not self.user_ids:
+            raise ValueError("user_ids must be a non-empty tuple")
+        if not all(isinstance(u, uuid.UUID) for u in self.user_ids):
+            raise TypeError("user_ids must be UUIDs")
+        if not isinstance(self.opted_in, bool):
+            raise TypeError("opted_in must be a bool")
+        ensure_immutable(self, "OptInChange")
+
+
+@dataclass(frozen=True, slots=True)
+class LinkRedemption:
+    """LINK CLASSUP <code>: redeemed by the plan commit, under the fence.
+
+    ``expected_user_id`` is who the turn's (read-only) check said the code
+    links (None: the code fails). The reply announces that outcome, so a
+    commit that finds a different one raises ``StateConflictError`` and
+    the turn re-runs. The code never appears in ``repr`` or logs."""
+
+    code: str = field(repr=False)
+    expected_user_id: uuid.UUID | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.code, str) or not self.code or len(self.code) > 32:
+            raise ValueError("invalid link code")
+        if self.expected_user_id is not None and not isinstance(self.expected_user_id, uuid.UUID):
+            raise TypeError("expected_user_id must be a UUID")
+        ensure_immutable(self, "LinkRedemption")
+
+
+@dataclass(frozen=True, slots=True)
+class TurnEffects:
+    """Domain effects a deterministic flow step decided (design §12),
+    written by ``claims.commit_plan`` in the plan's transaction and only
+    while the claim's fence holds: a stale worker's effects roll back
+    with its plan."""
+
+    opt_in: OptInChange | None = None
+    link: LinkRedemption | None = None
+    # Drop the LINK code from the stored inbound text and payload.
+    redact_link_code: bool = False
+
+    def __post_init__(self) -> None:
+        if self.link is not None and not self.redact_link_code:
+            raise ValueError("a LINK redemption always redacts the stored code")
+        ensure_immutable(self, "TurnEffects")
+
+    @property
+    def empty(self) -> bool:
+        return self.opt_in is None and self.link is None and not self.redact_link_code
+
+
+@dataclass(frozen=True, slots=True)
 class Plan:
     parts: tuple[PlannedPart, ...]
     turn: TurnRecord
@@ -324,6 +389,8 @@ class Plan:
     to_phone: str
     # Free-form metadata for logs (no PII).
     notes: tuple[str, ...] = field(default=())
+    # Flow-step effects (STOP / START, LINK), applied under the fence.
+    effects: TurnEffects | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.parts, tuple) or not all(
@@ -342,6 +409,14 @@ class Plan:
             raise ValueError("conversation update belongs to another tenant or user")
         if self.turn.outcome is TurnOutcome.NO_REPLY and self.parts:
             raise ValueError("a NO_REPLY turn has no parts")
+        if self.effects is not None:
+            if not isinstance(self.effects, TurnEffects):
+                raise TypeError("effects must be TurnEffects")
+            link = self.effects.link
+            if link is not None and link.expected_user_id is not None and (
+                link.expected_user_id != self.user_id
+            ):
+                raise ValueError("a LINK plan is for the user the code links")
         ensure_immutable(self, "Plan")
 
     @property

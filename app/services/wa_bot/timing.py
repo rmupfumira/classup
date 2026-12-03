@@ -51,6 +51,25 @@ CATCH_UP_WINDOW_S: Final[int] = 3600
 STALE_REPLY_S: Final[int] = 6 * 3600
 WINDOW_S: Final[int] = 24 * 3600
 
+# --- Conversation state (design §11.3, §12, §15.7) ---
+# A clarification the parent has not answered is dropped after this.
+CLARIFY_PENDING_TTL_S: Final[int] = 30 * 60
+# Contact the school: the same 30 minutes as the legacy Redis session.
+CONTACT_FLOW_TTL_S: Final[int] = 30 * 60
+# "Reply *invoice* to try again" after a correction (never past the window).
+RETRY_SHORTCUT_TTL_S: Final[int] = 24 * 3600
+# Conversation rows untouched this long are purged (retention job).
+CONVERSATION_IDLE_PURGE_S: Final[int] = 30 * 24 * 3600
+# A turn whose state changed under it (version conflict, LINK outcome
+# changed) is re-run after this (±20 %), not after the failure backoff.
+STATE_CONFLICT_RETRY_S: Final[float] = 2.0
+
+
+def state_conflict_retry_delay(rng: random.Random | None = None) -> float:
+    """Delay before re-running a turn that lost a state race (±20 %)."""
+    r = rng or random
+    return STATE_CONFLICT_RETRY_S * (1 + r.uniform(-INBOUND_JITTER, INBOUND_JITTER))
+
 
 def inbound_retry_delay(attempt: int, rng: random.Random | None = None) -> float:
     """Delay before re-claiming after failed ``attempt`` (1-based), ±20 %.

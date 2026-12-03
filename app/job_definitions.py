@@ -145,6 +145,10 @@ async def whatsapp_retention(ctx) -> dict:
         async with get_db_context() as db:
             stats = await purge_old_messages(db, days=retention_days())
             stats.update(await purge_delivery_records(db, days=retention_days()))
+            # Conversation state untouched for 30 days (design §11.3).
+            from app.services.wa_bot.conversation import purge_idle
+
+            stats.update(await purge_idle(db))
             return stats
 
 

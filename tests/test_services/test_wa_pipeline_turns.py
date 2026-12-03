@@ -332,12 +332,17 @@ async def _set(db, fam, **values):
 async def test_stop_and_start_flip_the_flag(db, fam, runtime):
     from app.models import User
 
-    _claim, plan = await turn(fam, s.text_msg("STOP"))
+    claim, plan = await turn(fam, s.text_msg("STOP"))
     assert plan.turn.outcome is TurnOutcome.REPLIED_FLOW and plan.turn.route == "stop"
     assert bodies(plan)[0].startswith("You've been unsubscribed")
+    # The flag changes with the plan commit, not during the turn.
+    assert plan.effects.opt_in.opted_in is False
+    assert (await db.get(User, fam.parent.id, populate_existing=True)).whatsapp_opted_in is True
+    assert await s.commit(claim, plan)
     assert (await db.get(User, fam.parent.id, populate_existing=True)).whatsapp_opted_in is False
-    _claim, plan = await turn(fam, s.text_msg("start"))
+    claim, plan = await turn(fam, s.text_msg("start"))
     assert plan.turn.route == "start" and bodies(plan)[0].startswith("You're subscribed")
+    assert await s.commit(claim, plan)
     assert (await db.get(User, fam.parent.id, populate_existing=True)).whatsapp_opted_in is True
 
 
@@ -419,6 +424,8 @@ async def test_link_code_is_redacted_and_answered_neutrally(db, fam, runtime):
 
     claim, plan = await turn(fam, s.text_msg("LINK CLASSUP 123456"))
     assert plan.turn.route == "link" and bodies(plan) == [wa_verify.LINK_FAIL_TEXT]
+    assert "123456" not in repr(plan)
+    assert await s.commit(claim, plan)
     row = await s.inbound_row(claim.inbound_id)
     assert row.text == "LINK CLASSUP ******" and "123456" not in str(row.raw_payload)
 
@@ -609,21 +616,43 @@ async def test_link_redeem_and_redaction_commit_together(db, fam, runtime):
     try:
         claim, plan = await turn(fam, s.text_msg(f"LINK CLASSUP {code}"))
         assert plan.turn.route == "link" and bodies(plan) == [wa_verify.LINK_OK_TEXT]
+        assert plan.user_id == fam.parent.id
+        # The turn only checked the code: nothing is redeemed or redacted yet.
+        user = await db.get(User, fam.parent.id, populate_existing=True)
+        assert user.whatsapp_verified_at is None
+        assert (await s.inbound_row(claim.inbound_id)).text == f"LINK CLASSUP {code}"
+
+        # A re-run before any commit plans the same outcome (reads only).
+        claim = await _reclaim(claim)
+        again = await pipeline.run_turn(claim)
+        assert bodies(again) == [wa_verify.LINK_OK_TEXT] and again.user_id == fam.parent.id
+
+        assert await s.commit(claim, again)
         row = await s.inbound_row(claim.inbound_id)
         assert row.text == "LINK CLASSUP ******" and code not in str(row.raw_payload)
-        assert row.matched_user_id == fam.parent.id
+        assert row.matched_user_id == fam.parent.id and row.status == "DONE"
         user = await db.get(User, fam.parent.id, populate_existing=True)
         assert wa_verify.is_verified_for(user, fam.phone)
-
-        # A re-run (the plan never committed): the stored text is redacted,
-        # yet the turn stays a LINK turn — never MENU / AI, never a second
-        # redemption — and answers from what the first run committed.
-        again = await pipeline.run_turn(await _reclaim(claim))
-        assert again.turn.route == "link" and again.turn.outcome is TurnOutcome.REPLIED_FLOW
-        assert bodies(again) == [wa_verify.LINK_OK_TEXT]
-        assert again.user_id == fam.parent.id
     finally:
         await _drop_link_codes(fam)
+
+
+async def test_redacted_link_rerun_answers_from_the_record(db, fam, runtime):
+    """A LINK message whose code is already redacted (stale-backlog
+    redaction, re-queued DEAD row) never redeems and never reaches MENU /
+    AI: it answers from the verification on record."""
+    from app.services import whatsapp_verification as wa_verify
+
+    from app.services.wa_bot import inbound_steps as steps
+
+    claim = await s.store_and_claim(fam.phone, s.text_msg("LINK CLASSUP 123456"))
+    row = await s.inbound_row(claim.inbound_id)
+    await _row_update(claim.inbound_id, text=steps.REDACTED_LINK_TEXT,
+                      raw_payload=steps.redacted_link_payload(row.raw_payload))
+    plan = await pipeline.run_turn(claim)
+    assert plan.turn.route == "link" and plan.effects is None
+    # Verified long before this message: not linked by it.
+    assert bodies(plan) == [wa_verify.LINK_FAIL_TEXT]
 
 
 async def test_link_rerun_after_a_failed_code_says_failed(db, fam, runtime):
@@ -647,28 +676,21 @@ async def test_redacted_link_stays_flow_critical(db, fam, runtime):
     assert await pipeline.is_supersedable(older.inbound_id) is False
 
 
-async def test_link_lost_claim_rolls_back_the_redemption(db, fam, runtime, monkeypatch):
+async def test_link_lost_claim_rolls_back_the_redemption(db, fam, runtime):
     from sqlalchemy import select
 
     from app.models import User, WhatsAppLinkCode
-    from app.services.wa_bot import inbound_steps as steps
 
     code = await _issue_link_code(db, fam)
     claim = await s.store_and_claim(fam.phone, s.text_msg(f"LINK CLASSUP {code}"))
-    real = steps.handle_link
-
-    async def handle_then_lose(session, phone, link_code):
-        outcome = await real(session, phone, link_code)
-        # Another worker re-claims the row while this one redeems.
-        await _row_update(claim.inbound_id, claim_id=uuid.uuid4())
-        return outcome
-
-    monkeypatch.setattr(steps, "handle_link", handle_then_lose)
     try:
         plan = await pipeline.run_turn(claim)
-        assert plan.turn.outcome is TurnOutcome.NO_REPLY and plan.turn.reason == "NOT_CLAIMED"
+        # Another worker re-claims the row before this plan commits.
+        await _row_update(claim.inbound_id, claim_id=uuid.uuid4())
+        assert await s.commit(claim, plan) is False
         user = await db.get(User, fam.parent.id, populate_existing=True)
-        assert user.whatsapp_verified_at is None            # redemption rolled back
+        assert user.whatsapp_verified_at is None            # nothing redeemed
+        assert (await s.inbound_row(claim.inbound_id)).text == f"LINK CLASSUP {code}"
         codes = (await db.execute(select(WhatsAppLinkCode).where(
             WhatsAppLinkCode.user_id == fam.parent.id).execution_options(
             populate_existing=True))).scalars().all()
@@ -680,17 +702,19 @@ async def test_link_lost_claim_rolls_back_the_redemption(db, fam, runtime, monke
 async def test_stale_link_code_is_still_redacted(db, fam, runtime):
     claim, plan = await turn(fam, s.text_msg("LINK CLASSUP 123456"), age=timedelta(hours=7))
     assert plan.turn.outcome is TurnOutcome.NO_REPLY and plan.turn.reason == "STALE"
+    assert plan.effects.redact_link_code and plan.effects.link is None
+    assert await s.commit(claim, plan)
     row = await s.inbound_row(claim.inbound_id)
     assert row.text == "LINK CLASSUP ******" and "123456" not in str(row.raw_payload)
 
 
-async def test_lost_claim_stops_before_stop_flips_the_flag(db, fam, runtime, monkeypatch):
+async def test_lost_claim_leaves_the_stop_flag_alone(db, fam, runtime):
     from app.models import User
 
-    monkeypatch.setattr(pipeline, "holds_claim", AsyncMock(return_value=False))
-    _claim, plan = await turn(fam, s.text_msg("STOP"))
-    assert plan.turn.outcome is TurnOutcome.NO_REPLY and plan.turn.reason == "NOT_CLAIMED"
-    assert plan.parts == ()
+    claim, plan = await turn(fam, s.text_msg("STOP"))
+    assert plan.turn.route == "stop" and plan.effects.opt_in is not None
+    await _row_update(claim.inbound_id, claim_id=uuid.uuid4())       # re-claimed elsewhere
+    assert await s.commit(claim, plan) is False
     assert (await db.get(User, fam.parent.id, populate_existing=True)).whatsapp_opted_in is True
 
 

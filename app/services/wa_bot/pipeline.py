@@ -8,25 +8,30 @@ same shared steps (``inbound_steps``, ``guards``), but never sends:
     rate limit → gate chain (tenant scope) → TurnContext → router →
     engine (flow / MENU / AI) → composer → Plan
 
-External effects are model calls and reads, plus the effects the shared
-flow steps have always had (STOP/START opt-in flags, LINK redemption,
-number-change events, Contact-the-school sessions and sends — design
-§12), ``ai_tool_calls`` audit rows (with ``claim_id``) and fenced
-metadata updates on the claimed inbound row (matched user, school, the
-LINK-code redaction). Parts, the turn row and the inbound ``DONE`` are
-committed by ``claims.commit_plan`` under the claim's fence.
+State: the parent's conversation (active child, pending clarification
+or retry shortcut, Contact-the-school flow) is loaded from Postgres
+(``conversation.load``) and the turn's changes travel in
+``Plan.conversation`` (``ConversationDraft.to_update``); Redis holds only
+caches.
+
+External effects are model calls and reads, ``ai_tool_calls`` audit rows
+(with ``claim_id``), fenced metadata updates on the claimed inbound row
+(matched user, school), number-change events, and the Contact-the-school
+steps (attachments, the thread itself — idempotent per inbound id). The
+flow-step effects STOP / START and LINK redemption / redaction are not
+applied here: they are ``Plan.effects`` and ``claims.commit_plan`` writes
+them with the parts, the turn row, the conversation update and the
+inbound ``DONE`` in one transaction under the claim's fence.
 
 Fencing (design §14.2): every write to the claimed row, and every
 domain effect, happens only while the claim still holds (``claim_id``,
-``status = PROCESSING``, lease not expired). LINK redemption and
-number-change events commit in the same transaction as a fenced update
-of the row, so they roll back when the claim is lost. The gates re-check
-the fence right before STOP / START and the Contact-the-school steps,
-and the AI engine before it runs. A lost claim ends the turn at once
-with ``NO_REPLY`` / ``NOT_CLAIMED`` (the plan commit would be fenced out
-anyway). A re-run of a LINK turn (its code already redacted) never
-redeems again and never reaches MENU / AI: it answers from the
-verification the first run committed.
+``status = PROCESSING``, lease not expired). Number-change events commit
+in the same transaction as a fenced update of the row. The gates
+re-check the fence right before the Contact-the-school steps, and the AI
+engine before it runs. A lost claim ends the turn at once with
+``NO_REPLY`` / ``NOT_CLAIMED`` (the plan commit would be fenced out
+anyway). A LINK message whose code is already redacted never redeems and
+never reaches MENU / AI: it answers from the verification on record.
 
 ``reply_to_parts`` maps the existing reply types onto planned parts;
 media replies must carry a recipe (never bytes).
@@ -49,11 +54,26 @@ from app.models import Tenant, User, WhatsAppInboundMessage
 from app.models.whatsapp_bot_turn import TurnOutcome
 from app.models.whatsapp_inbound import INBOUND_PENDING_STATUSES, InboundStatus
 from app.services.wa_bot import cards, guards, timing
+from app.services.wa_bot import conversation as conv_state
 from app.services.wa_bot import inbound_steps as steps
 from app.services.wa_bot._frozen import freeze
 from app.services.wa_bot.capabilities.runtime import TurnLedger, flush_audit
-from app.services.wa_bot.context import ChildRef, TurnContext, WindowState, child_handle
-from app.services.wa_bot.plan import PartKind, Plan, PlannedPart, TurnRecord
+from app.services.wa_bot.context import (
+    ChildRef,
+    TurnContext,
+    WindowState,
+    child_handle,
+)
+from app.services.wa_bot.conversation import ConversationDraft, ConversationState
+from app.services.wa_bot.plan import (
+    ConversationUpdate,
+    LinkRedemption,
+    PartKind,
+    Plan,
+    PlannedPart,
+    TurnEffects,
+    TurnRecord,
+)
 from app.services.whatsapp_menu_bot import (
     ButtonReply,
     DocumentReply,
@@ -178,9 +198,12 @@ def _terminology(tenant: Tenant | None) -> tuple[tuple[str, str], ...]:
 
 async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
                         tenant: Tenant | None, mode, plan_features,
-                        window: WindowState) -> TurnContext:
+                        window: WindowState,
+                        conversation: ConversationState | None = None) -> TurnContext:
     """The frozen context. Children are rebuilt from live parent links
-    (``parent_dashboard_service.load_children``), in portal order."""
+    (``parent_dashboard_service.load_children``), in portal order. The
+    conversation snapshot supplies the active child (else the only
+    child), the pending state, the last intents and the locale."""
     from app.services.parent_dashboard_service import load_children
     from app.services.whatsapp_ai_bot import _escape_name
 
@@ -191,13 +214,22 @@ async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
                  class_name=_escape_name(r.class_name, max_len=80) if r.class_name else None)
         for i, r in enumerate(rows)
     )
+    active = children[0].handle if len(children) == 1 else None
+    pending = None
+    last_intents: tuple[str, ...] = ()
+    locale = resolve_locale(user, tenant)
+    if conversation is not None:
+        active = conversation.active_handle(children) or active
+        pending = conversation.pending_state(children)
+        last_intents = conversation.last_intents
+        locale = conversation.locale
     return TurnContext(
         inbound_id=claim.inbound_id, claim_id=claim.claim_id,
         claim_version=claim.claim_version, tenant_id=user.tenant_id, user_id=user.id,
-        role=str(user.role), locale=resolve_locale(user, tenant), mode=mode,
+        role=str(user.role), locale=locale, mode=mode,
         features=resolve_features(tenant, plan_features), children=children,
-        active_child=children[0].handle if len(children) == 1 else None,
-        pending=None, window=window, terminology=_terminology(tenant),
+        active_child=active, pending=pending, window=window,
+        terminology=_terminology(tenant), last_intents=last_intents,
     )
 
 
@@ -221,7 +253,8 @@ class _Turn:
 
     def plan(self, outcome: TurnOutcome, reply: MenuResponse | None = None, *,
              reason: str | None = None, ledger: TurnLedger | None = None,
-             ai=None) -> Plan:
+             ai=None, conversation: ConversationUpdate | None = None,
+             effects: TurnEffects | None = None) -> Plan:
         parts: tuple[PlannedPart, ...] = ()
         if outcome is not TurnOutcome.NO_REPLY:
             parts = reply_to_parts(reply)
@@ -251,8 +284,9 @@ class _Turn:
             total_ms=int((time.monotonic() - self.started) * 1000),
             prompt_version=_prompt_version() if ai else None,
         )
-        return Plan(parts=parts, turn=record, conversation=None, tenant_id=self.tenant_id,
-                    user_id=self.user_id, to_phone=self.to_phone)
+        return Plan(parts=parts, turn=record, conversation=conversation,
+                    tenant_id=self.tenant_id, user_id=self.user_id, to_phone=self.to_phone,
+                    effects=effects if effects is not None and not effects.empty else None)
 
 
 def _knowledge_stats(ledger: TurnLedger | None) -> tuple[int, bool]:
@@ -407,13 +441,14 @@ async def _run(session: AsyncSession, turn: _Turn, *, llm, now: datetime) -> Pla
     # before staleness so the code is always redacted.
     if steps.is_link_text(text):
         turn.route = "link"
-        return await _link_turn(session, turn, record, from_phone, text, created,
+        return await _link_turn(session, turn, from_phone, text, created,
                                 no_reply_reason=no_reply_reason)
 
     if no_reply_reason is not None:
         if no_reply_reason == "STALE":
             turn.route = "stale"
-        return turn.plan(TurnOutcome.NO_REPLY, reason=no_reply_reason)
+        return turn.plan(TurnOutcome.NO_REPLY, reason=no_reply_reason,
+                         effects=await _late_opt_in(session, from_phone, text))
     turn.late = (now - sent_at) > SLOW_REPLY_AFTER or await _caught_up(session, record)
 
     from app.services import whatsapp_identity as wa_identity
@@ -470,85 +505,169 @@ async def _run(session: AsyncSession, turn: _Turn, *, llm, now: datetime) -> Pla
                                media=msg.get("media"), window=window, llm=llm, now=now)
 
 
-async def _link_turn(session: AsyncSession, turn: _Turn, record: WhatsAppInboundMessage,
+async def _late_opt_in(session: AsyncSession, from_phone: str, text: str) -> TurnEffects | None:
+    """STOP / START too old to answer still take effect (design §14.5):
+    the change, for every account on the number, with no reply."""
+    from app.services import whatsapp_identity as wa_identity
+    from app.services.whatsapp_bot import _is_start, _is_stop
+
+    body = (text or "").strip()
+    if not body or not (_is_stop(body) or _is_start(body)):
+        return None
+    users = await wa_identity.find_users_by_whatsapp_phone(session, from_phone)
+    if not users:
+        return None
+    change = guards.opt_in_change(users[0], users, opted_in=_is_start(body))
+    logger.info("Late %s from %s: applied with the plan, no reply",
+                "START" if change.opted_in else "STOP", mask_phone(from_phone))
+    return TurnEffects(opt_in=change)
+
+
+async def _link_turn(session: AsyncSession, turn: _Turn,
                      from_phone: str, text: str, received_at: datetime, *,
                      no_reply_reason: str | None) -> Plan:
-    """LINK CLASSUP: redact, redeem and record the match in ONE fenced
-    transaction (as the legacy path does in one commit). A re-run finds
-    the code already redacted: it answers from what the first run
-    committed and never redeems again, nor routes to MENU / AI."""
+    """LINK CLASSUP. The turn only reads: it checks what the code would
+    link (``preview_redeem``) and plans that reply. Redaction, redemption
+    and the match are plan effects, written by the fenced plan commit in
+    one transaction with the reply (a lost claim changes nothing; an
+    outcome that changed before the commit re-runs the turn). A message
+    whose code is already redacted (a re-run after the stale-backlog
+    redaction, or a re-queued DEAD message) never redeems: it answers from
+    the verification already on record, and never reaches MENU / AI."""
     from app.services import whatsapp_verification as wa_verify
 
-    claim = turn.claim
     code = wa_verify.parse_link_message(text)
-    values: dict[str, Any] = {}
-    if code is not None:
-        values.update(text=steps.REDACTED_LINK_TEXT,
-                      raw_payload=steps.redacted_link_payload(record.raw_payload))
     if no_reply_reason is not None:
         # Too old to answer, but the code never stays stored.
-        if values and not await _commit_fenced(session, claim, **values):
-            return _lost(turn)
-        return turn.plan(TurnOutcome.NO_REPLY, reason=no_reply_reason)
+        return turn.plan(TurnOutcome.NO_REPLY, reason=no_reply_reason,
+                         effects=TurnEffects(redact_link_code=code is not None))
 
+    effects = None
     if code is not None:
-        outcome = await steps.handle_link(session, from_phone, code)
-        linked, reply_text = outcome.linked, outcome.reply_text
+        linked = await wa_verify.preview_redeem(session, from_phone, code)
+        effects = TurnEffects(
+            link=LinkRedemption(code=code, expected_user_id=linked.id if linked else None),
+            redact_link_code=True,
+        )
     else:
         linked = await steps.linked_by_message(session, from_phone, received_at)
-        reply_text = wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT
         logger.info("v2 turn: LINK re-run for %s answered from the stored outcome",
                     mask_phone(from_phone))
+    reply_text = wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT
     if linked is not None:
         turn.tenant_id, turn.user_id = linked.tenant_id, linked.id
-        values.update(matched_user_id=linked.id, tenant_id=linked.tenant_id)
-    if not await _commit_fenced(session, claim, **values):
-        turn.tenant_id = turn.user_id = None
-        return _lost(turn)
-    return turn.plan(TurnOutcome.REPLIED_FLOW, TextReply(body=reply_text))
+    return turn.plan(TurnOutcome.REPLIED_FLOW, TextReply(body=reply_text), effects=effects)
 
 
 async def _bot_turn(session: AsyncSession, turn: _Turn, *, user: User, tenant: Tenant | None,
                     match: steps.SenderMatch, text: str, interactive_id: str | None,
                     media: dict | None, window: WindowState, llm, now: datetime) -> Plan:
+    from app.services import whatsapp_contact_flow as contact_flow
     from app.services.whatsapp_bot import BotMode
 
-    gate = await guards.run_gates(session, tenant, user, turn.to_phone, text, interactive_id,
-                                  media, match.users, before_effect=_effect_guard(turn.claim),
-                                  idempotency_key=str(turn.claim.inbound_id))
-    turn.mode = gate.mode.value
-    if not gate.passed:
-        turn.route = gate.gate[:16]
-        reply = gate.reply
-        if gate.mode is BotMode.OFF and not match.keyword:
-            reply = None
-        if reply is None:
-            return turn.plan(TurnOutcome.NO_REPLY, reason=f"GATE_{gate.gate.upper()}"[:40])
-        return turn.plan(TurnOutcome.REPLIED_FLOW, reply)
+    # Durable conversation state (design §11): Postgres, not Redis. The
+    # contact flow reads and writes it through the draft for this turn.
+    state = await conv_state.load(session, user.tenant_id, user.id, now=now)
+    draft = ConversationDraft(state)
+    with contact_flow.use_session_store(draft.flow_store()):
+        gate = await guards.run_gates(session, tenant, user, turn.to_phone, text, interactive_id,
+                                      media, match.users, before_effect=_effect_guard(turn.claim),
+                                      idempotency_key=str(turn.claim.inbound_id),
+                                      defer_effects=True)
+        turn.mode = gate.mode.value
+        if not gate.passed:
+            turn.route = gate.gate[:16]
+            effects = TurnEffects(opt_in=gate.opt_in) if gate.opt_in is not None else None
+            reply = gate.reply
+            if gate.mode is BotMode.OFF and not match.keyword:
+                reply = None
+            if reply is None:
+                return turn.plan(TurnOutcome.NO_REPLY, reason=f"GATE_{gate.gate.upper()}"[:40],
+                                 conversation=draft.to_update(), effects=effects)
+            return turn.plan(TurnOutcome.REPLIED_FLOW, reply, conversation=draft.to_update(),
+                             effects=effects)
 
-    # Snapshot what the engines need before any capability runs (a
-    # capability failure rolls the read session back, expiring ORM rows).
-    from app.services.wa_bot.composer import contact_available
+        # Snapshot what the engines need before any capability runs (a
+        # capability failure rolls the read session back, expiring ORM rows).
+        from app.services.wa_bot.composer import contact_available
 
-    first_name, last_name = user.first_name, user.last_name
-    tenant_name = tenant.name if tenant else "your school"
-    contact = contact_available(tenant)
-    claim = turn.claim
-    ctx = await build_context(session, claim=claim, user=user, tenant=tenant, mode=gate.mode,
-                              plan_features=gate.plan_features, window=window)
-    ledger = TurnLedger()
-    deadline = turn.started + timing.TURN_DEADLINE_S
-    try:
-        return await _engine_turn(session, turn, ctx, ledger, first_name=first_name,
-                                  last_name=last_name, tenant_name=tenant_name, contact=contact,
-                                  text=gate.text or "", interactive_id=interactive_id,
-                                  media=media, llm=llm, deadline=deadline, now=now)
-    finally:
-        await flush_audit(ledger, ctx.tenant_id)
+        first_name, last_name = user.first_name, user.last_name
+        tenant_name = tenant.name if tenant else "your school"
+        contact = contact_available(tenant)
+        claim = turn.claim
+        ctx = await build_context(session, claim=claim, user=user, tenant=tenant,
+                                  mode=gate.mode, plan_features=gate.plan_features,
+                                  window=window, conversation=state)
+        ledger = TurnLedger()
+        deadline = turn.started + timing.TURN_DEADLINE_S
+        try:
+            return await _engine_turn(session, turn, ctx, ledger, state=state, draft=draft,
+                                      first_name=first_name, last_name=last_name,
+                                      tenant_name=tenant_name, contact=contact,
+                                      text=gate.text or "", interactive_id=interactive_id,
+                                      media=media, llm=llm, deadline=deadline, now=now)
+        finally:
+            await flush_audit(ledger, ctx.tenant_id)
+
+
+def _clarify_answer(state: ConversationState, ctx: TurnContext,
+                    interactive_id: str | None) -> str | None:
+    """A ``clarify:child:<handle>`` answer names the handle shown when the
+    question was asked. Map it through the pending CHILD_CHOICE to this
+    turn's handle for the same child (links may have changed since);
+    a child no longer linked becomes an unknown handle (→ menu)."""
+    from app.services.wa_bot.composer import CLARIFY_PREFIX
+
+    key = (interactive_id or "").strip()
+    prefix = f"{CLARIFY_PREFIX}child:"
+    if not key.startswith(prefix):
+        return interactive_id
+    known, handle = state.resolve_clarify_child(key[len(prefix):], ctx.children)
+    if not known:
+        return interactive_id
+    return f"{prefix}{handle or '-'}"
+
+
+def _settle_conversation(draft: ConversationDraft, state: ConversationState, ctx: TurnContext,
+                         route, ledger: TurnLedger, ai=None, *,
+                         now: datetime) -> ConversationUpdate | None:
+    """The conversation after a routed turn (design §11–12):
+
+    - a clarification is answered (consumed) by the next routed turn, a
+      retry shortcut by its use; a pending state whose child is no longer
+      linked is dropped;
+    - a clarification the AI asked becomes the new pending state;
+    - the active child is the one the parent picked (clarification
+      answer), else the only child this turn's capabilities were about,
+      else unchanged."""
+    from app.services.wa_bot import router
+
+    if state.pending is not None and (
+        state.pending_kind in conv_state.CLARIFY_KINDS
+        or route.name == router.ROUTE_RETRY
+        or ctx.pending is None
+    ):
+        draft.clear_pending()
+    if ai is not None and ai.kind == "clarification" and ai.clarification_kind:
+        pending, expires = conv_state.clarification_pending(
+            ai.clarification_kind, options=ai.clarification_options, children=ctx.children,
+            request_ref=ctx.inbound_id, now=now)
+        draft.set_pending(pending, expires)
+    picked = route.active_child
+    if picked is None:
+        touched = {o.child for o in ledger.outcomes if o.ok and o.child}
+        if len(touched) == 1:
+            picked = touched.pop()
+    if picked is not None:
+        child = ctx.child(picked)
+        if child is not None:
+            draft.set_active_child(child.student_id)
+    return draft.to_update()
 
 
 async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, ledger: TurnLedger,
-                       *, first_name: str, last_name: str, tenant_name: str, contact: bool,
+                       *, state: ConversationState, draft: ConversationDraft,
+                       first_name: str, last_name: str, tenant_name: str, contact: bool,
                        text: str, interactive_id: str | None, media: dict | None, llm,
                        deadline: float, now: datetime) -> Plan:
     from app.services.ai_config import get_config as get_ai_config
@@ -560,40 +679,48 @@ async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, led
 
     ai_cfg = await get_ai_config(session) if ctx.mode is BotMode.AI else None
     ai_ready = bool(ai_cfg and ai_cfg.configured)
-    r = router.route(ctx, text=text, interactive_id=interactive_id, media=media,
-                     ai_ready=ai_ready, now=now)
+    r = router.route(ctx, text=text, interactive_id=_clarify_answer(state, ctx, interactive_id),
+                     media=media, ai_ready=ai_ready, now=now)
     turn.route = r.name
+    # The child the conversation was about, from the durable state (not
+    # this turn's pick, which the routed text already names).
+    hint = None if r.active_child else state.active_handle(ctx.children)
     if r.active_child:
         ctx = ctx.with_active_child(r.active_child)
     menu = MenuEngine(ctx, MenuSender(first_name=first_name, contact_available=contact),
                       session, ledger, deadline=deadline)
 
+    def done(outcome: TurnOutcome, reply: MenuResponse | None, *, reason: str | None = None,
+             ai=None) -> Plan:
+        update_ = _settle_conversation(draft, state, ctx, r, ledger, ai, now=now)
+        return turn.plan(outcome, reply, ledger=ledger, ai=ai, reason=reason,
+                         conversation=update_)
+
     if r.engine == "flow":
         reply = await retry_delivery(ctx, session, ledger, r.request_ref, deadline=deadline)
         if reply is None:
-            return turn.plan(TurnOutcome.REPLIED_MENU, menu.main_menu(), ledger=ledger,
-                             reason="RETRY_UNAVAILABLE")
-        return turn.plan(TurnOutcome.REPLIED_FLOW, reply, ledger=ledger)
+            return done(TurnOutcome.REPLIED_MENU, menu.main_menu(), reason="RETRY_UNAVAILABLE")
+        return done(TurnOutcome.REPLIED_FLOW, reply)
 
     if r.engine == "menu":
-        return turn.plan(TurnOutcome.REPLIED_MENU, await menu.handle(r.interactive_id),
-                         ledger=ledger)
+        return done(TurnOutcome.REPLIED_MENU, await menu.handle(r.interactive_id))
 
     # The AI run spends quota and model budget: only while the claim holds.
     await _effect_guard(turn.claim)()
     engine = AIEngine(ctx, AISender(first_name=first_name, last_name=last_name,
                                     tenant_name=tenant_name, contact_available=contact),
-                      session, ledger, cfg=ai_cfg, llm=llm, deadline=deadline)
+                      session, ledger, cfg=ai_cfg, llm=llm, deadline=deadline,
+                      active_child_hint=hint)
     result = await engine.run(r.text)
     if result.replies is not None:
         reply = MultiReply(parts=list(result.replies))
         outcome = TurnOutcome.FALLBACK_MENU if result.kind == "fallback" else TurnOutcome.REPLIED_AI
-        return turn.plan(outcome, reply, ledger=ledger, ai=result, reason=result.reason)
+        return done(outcome, reply, ai=result, reason=result.reason)
     if result.reason in ("AI_TIMEOUT",) or (result.reason or "").startswith("LLM_"):
         # A cancelled call may have left the read session mid-statement.
         await session.rollback()
-    return turn.plan(TurnOutcome.FALLBACK_MENU, await menu.handle(None), ledger=ledger,
-                     ai=result, reason=result.reason)
+    return done(TurnOutcome.FALLBACK_MENU, await menu.handle(None), ai=result,
+                reason=result.reason)
 
 
 async def is_supersedable(inbound_id: uuid.UUID) -> bool:
@@ -655,4 +782,10 @@ async def is_supersedable(inbound_id: uuid.UUID) -> bool:
             for other in newer:
                 if contact.owns_interactive_id(steps.parsed_message(other).get("interactive_id")):
                     return False
-            return not await steps.sender_in_contact_flow(session, row.from_phone)
+            if await steps.sender_in_contact_flow(session, row.from_phone):
+                return False
+            # The v2 flow state is durable (whatsapp_conversations.flow).
+            from app.services import whatsapp_identity as wa_identity
+
+            users = await wa_identity.find_users_by_whatsapp_phone(session, row.from_phone)
+            return not await conv_state.any_active_flow(session, [u.id for u in users])

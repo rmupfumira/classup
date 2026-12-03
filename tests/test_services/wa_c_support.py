@@ -210,6 +210,13 @@ async def cleanup(fam: Family) -> None:
                 "DELETE FROM ai_tool_calls WHERE tenant_id = :t OR user_id IN "
                 "(SELECT id FROM users WHERE tenant_id = :t)"), {"t": fam.tenant_id})
             await db.execute(sql_text(
+                "DELETE FROM whatsapp_bot_turns WHERE tenant_id = :t OR inbound_message_id IN "
+                "(SELECT id FROM whatsapp_inbound_messages WHERE from_phone = :p)"),
+                {"p": fam.phone, "t": fam.tenant_id})
+            await db.execute(sql_text(
+                "DELETE FROM whatsapp_outbound_messages WHERE to_phone = :p OR tenant_id = :t"),
+                {"p": fam.phone, "t": fam.tenant_id})
+            await db.execute(sql_text(
                 "DELETE FROM whatsapp_inbound_messages WHERE from_phone = :p OR tenant_id = :t"),
                 {"p": fam.phone, "t": fam.tenant_id})
             await db.execute(sql_text("DELETE FROM tenants WHERE id = :t"), {"t": fam.tenant_id})
@@ -302,6 +309,23 @@ async def store_and_claim(phone: str, message: dict, *, age: timedelta = timedel
             await db.commit()
     return FakeClaim(inbound_id=row.id, claim_id=claim_id, claim_version=1, from_phone=phone,
                      attempt=1, claimed_at=datetime.now(UTC))
+
+
+def real_claim(claim):
+    """A ``claims.Claim`` for a ``FakeClaim`` (what ``commit_plan`` takes)."""
+    from app.services.wa_bot import claims
+
+    return claims.Claim(inbound_id=claim.inbound_id, claim_id=claim.claim_id,
+                        claim_version=claim.claim_version, from_phone=claim.from_phone,
+                        attempt=claim.attempt, claimed_at=claim.claimed_at)
+
+
+async def commit(claim, plan) -> bool:
+    """``claims.commit_plan`` for a test claim (effects and conversation
+    state are written only here, under the fence)."""
+    from app.services.wa_bot import claims
+
+    return await claims.commit_plan(real_claim(claim), plan)
 
 
 async def inbound_row(inbound_id: uuid.UUID) -> WhatsAppInboundMessage:

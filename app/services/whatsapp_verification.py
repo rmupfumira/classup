@@ -321,6 +321,49 @@ async def issue_code(db: AsyncSession, user: User, phone: str) -> IssuedCode:
                       message=msg, wa_link=wa_link)
 
 
+async def _find_code(db: AsyncSession, digits: str, code: str,
+                     now: datetime) -> tuple[list[WhatsAppLinkCode], WhatsAppLinkCode | None]:
+    """The open codes for ``digits`` and the one ``code`` matches (if any)."""
+    rows = list((await db.execute(
+        select(WhatsAppLinkCode).where(
+            WhatsAppLinkCode.phone_digits == digits,
+            WhatsAppLinkCode.used_at.is_(None),
+            WhatsAppLinkCode.expires_at > now,
+            WhatsAppLinkCode.failed_attempts < MAX_FAILED_ATTEMPTS,
+        ).order_by(WhatsAppLinkCode.created_at.desc())
+    )).scalars())
+    for row in rows:
+        if hmac.compare_digest(row.code_hash, _hash(row.user_id, digits, code)):
+            return rows, row
+    return rows, None
+
+
+async def _linkable_user(db: AsyncSession, match: WhatsAppLinkCode) -> User | None:
+    user = await db.get(User, match.user_id)
+    if (
+        user is None
+        or user.tenant_id != match.tenant_id
+        or not user.is_active
+        or user.deleted_at is not None
+    ):
+        return None
+    return user
+
+
+async def preview_redeem(db: AsyncSession, from_phone: str, code: str) -> User | None:
+    """The user ``redeem`` would link for this code right now, without
+    changing anything (no code is used, no wrong guess is counted). The v2
+    pipeline plans its reply with it; the redemption itself runs in the
+    fenced plan commit, which re-checks the outcome."""
+    digits = phone_digits(from_phone)
+    if not digits or not code:
+        return None
+    _rows, match = await _find_code(db, digits, code, _now())
+    if match is None:
+        return None
+    return await _linkable_user(db, match)
+
+
 async def redeem(db: AsyncSession, from_phone: str, code: str) -> User | None:
     """Try ``code`` sent from ``from_phone``. On success the user is
     linked (number, verified_at, opted in, consent) and returned; on any
@@ -330,20 +373,7 @@ async def redeem(db: AsyncSession, from_phone: str, code: str) -> User | None:
     if not digits or not code:
         return None
     now = _now()
-    rows = list((await db.execute(
-        select(WhatsAppLinkCode).where(
-            WhatsAppLinkCode.phone_digits == digits,
-            WhatsAppLinkCode.used_at.is_(None),
-            WhatsAppLinkCode.expires_at > now,
-            WhatsAppLinkCode.failed_attempts < MAX_FAILED_ATTEMPTS,
-        ).order_by(WhatsAppLinkCode.created_at.desc())
-    )).scalars())
-
-    match = None
-    for row in rows:
-        if hmac.compare_digest(row.code_hash, _hash(row.user_id, digits, code)):
-            match = row
-            break
+    rows, match = await _find_code(db, digits, code, now)
     if match is None:
         for row in rows:
             row.failed_attempts = (row.failed_attempts or 0) + 1
@@ -352,13 +382,8 @@ async def redeem(db: AsyncSession, from_phone: str, code: str) -> User | None:
         return None
 
     match.used_at = now
-    user = await db.get(User, match.user_id)
-    if (
-        user is None
-        or user.tenant_id != match.tenant_id
-        or not user.is_active
-        or user.deleted_at is not None
-    ):
+    user = await _linkable_user(db, match)
+    if user is None:
         logger.info("wa-verify: code for unavailable user %s from %s",
                     match.user_id, mask_phone(digits))
         return None
