@@ -20,6 +20,7 @@ Module attributes are looked up at call time (``whatsapp_bot._load_plan_features
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -68,6 +69,11 @@ class GateResult:
     @property
     def passed(self) -> bool:
         return self.gate == PASS
+
+
+async def _before(before_effect: Callable[[], Awaitable[None]] | None) -> None:
+    if before_effect is not None:
+        await before_effect()
 
 
 def _off_reason(tenant, block_reason, plan_features) -> str:
@@ -120,8 +126,17 @@ async def run_gates(
     interactive_id: str | None,
     media: dict | None = None,
     all_users: list[User] | None = None,
+    *,
+    before_effect: Callable[[], Awaitable[None]] | None = None,
+    idempotency_key: str | None = None,
 ) -> GateResult:
-    """Run the gate chain for one inbound message (see module docstring)."""
+    """Run the gate chain for one inbound message (see module docstring).
+
+    ``before_effect`` (v2 pipeline) is awaited right before each gate
+    that changes state (Contact-the-school cancel and steps, STOP,
+    START); it raises to stop the turn when the claim is lost.
+    ``idempotency_key`` is passed to the contact flow so a replayed Send
+    never starts a second thread."""
     from app.services import whatsapp_bot
     from app.services import whatsapp_contact_flow as contact_flow
 
@@ -155,11 +170,14 @@ async def run_gates(
         and not interactive_id
     ):
         if await contact_flow.has_session(user.id):
+            await _before(before_effect)
             return result(GATE_CANCEL_FLOW, await contact_flow.cancel(db, user))
     if user is not None and message_text:
         if whatsapp_bot._is_stop(message_text):
+            await _before(before_effect)
             return result(GATE_STOP, await whatsapp_bot._handle_opt_out(db, user, all_users))
         if whatsapp_bot._is_start(message_text):
+            await _before(before_effect)
             return result(GATE_START, await whatsapp_bot._handle_opt_in(db, user, all_users))
 
     if mode is bot_mode.OFF:
@@ -201,7 +219,12 @@ async def run_gates(
     # Contact the school: its buttons, its 30-minute states and the Reply
     # button on a staff reply come before MENU / AI so a typed message
     # mid-flow is captured, not answered by the bot.
-    contact_reply = await contact_flow.handle(db, tenant, user, text, interactive_id, media)
+    await _before(before_effect)
+    if idempotency_key is None:
+        contact_reply = await contact_flow.handle(db, tenant, user, text, interactive_id, media)
+    else:
+        contact_reply = await contact_flow.handle(db, tenant, user, text, interactive_id, media,
+                                                  idempotency_key=idempotency_key)
     if contact_reply is not None:
         return result(GATE_CONTACT_FLOW, contact_reply)
     if media and not (text or "").strip():

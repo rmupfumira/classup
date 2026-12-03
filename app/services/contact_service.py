@@ -672,6 +672,49 @@ async def start_thread(
                          ack_text=ack, is_urgent=is_urgent)
 
 
+def _parent_threads(parent: User, source: str):
+    return select(Message).where(
+        Message.tenant_id == parent.tenant_id,
+        Message.sender_id == parent.id,
+        Message.parent_message_id.is_(None),
+        Message.message_type == MessageType.SCHOOL_CONTACT.value,
+        Message.source == source,
+    )
+
+
+async def count_parent_threads(db: AsyncSession, parent: User, source: str) -> int:
+    """How many threads ``parent`` has ever started from ``source``
+    (deleted ones included, so the count only grows). The WhatsApp send
+    step records it before ``start_thread`` so a replayed Send can tell
+    whether the interrupted attempt already created the thread."""
+    q = _parent_threads(parent, source).with_only_columns(func.count(Message.id))
+    return int((await db.execute(q)).scalar() or 0)
+
+
+async def ack_for_latest_thread(
+    db: AsyncSession, parent: User, source: str, *, family: bool = False,
+) -> str | None:
+    """The acknowledgement for the newest thread ``parent`` started from
+    ``source`` (recipients as they are now), or None when there is none."""
+    root = (await db.execute(
+        _parent_threads(parent, source).where(Message.deleted_at.is_(None))
+        .order_by(Message.created_at.desc(), Message.id.desc()).limit(1)
+    )).scalar_one_or_none()
+    if root is None:
+        return None
+    tenant = await db.get(Tenant, parent.tenant_id)
+    student = await db.get(Student, root.student_id) if root.student_id else None
+    if tenant is None or student is None:
+        return None
+    topic = (root.topic or "").upper()
+    if topic not in TOPICS:
+        topic = "OTHER"
+    rec = await resolve_recipients(db, tenant, student, topic, family=family)
+    return build_ack(tenant, rec, reference=root.reference or "", child_first=student.first_name,
+                     is_urgent=bool(root.is_urgent),
+                     whatsapp=(source == MessageSource.WHATSAPP.value))
+
+
 # ---------------------------------------------------------------------------
 # Replies
 # ---------------------------------------------------------------------------

@@ -16,6 +16,18 @@ metadata updates on the claimed inbound row (matched user, school, the
 LINK-code redaction). Parts, the turn row and the inbound ``DONE`` are
 committed by ``claims.commit_plan`` under the claim's fence.
 
+Fencing (design §14.2): every write to the claimed row, and every
+domain effect, happens only while the claim still holds (``claim_id``,
+``status = PROCESSING``, lease not expired). LINK redemption and
+number-change events commit in the same transaction as a fenced update
+of the row, so they roll back when the claim is lost. The gates re-check
+the fence right before STOP / START and the Contact-the-school steps,
+and the AI engine before it runs. A lost claim ends the turn at once
+with ``NO_REPLY`` / ``NOT_CLAIMED`` (the plan commit would be fenced out
+anyway). A re-run of a LINK turn (its code already redacted) never
+redeems again and never reaches MENU / AI: it answers from the
+verification the first run committed.
+
 ``reply_to_parts`` maps the existing reply types onto planned parts;
 media replies must carry a recipe (never bytes).
 """
@@ -30,7 +42,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Tenant, User, WhatsAppInboundMessage
@@ -246,16 +258,58 @@ def _prompt_version() -> str:
     return PROMPT_VERSION
 
 
-async def _fenced_update(session: AsyncSession, claim: ClaimLike, **values) -> bool:
-    """Update the claimed inbound row only while this claim owns it."""
+class ClaimLostError(Exception):
+    """This worker no longer owns the claim: stop before any effect."""
+
+
+def _fence(claim: ClaimLike):
+    """Design §14.2: the claim is ours while ``claim_id`` matches, the row
+    is ``PROCESSING`` and the lease has not expired. ``clock_timestamp()``
+    (not ``now()``, the transaction start) so a long-open read
+    transaction cannot see an expired lease as live."""
+    inbound = WhatsAppInboundMessage
+    return and_(inbound.id == claim.inbound_id,
+                inbound.claim_id == claim.claim_id,
+                inbound.status == InboundStatus.PROCESSING.value,
+                inbound.lease_until > func.clock_timestamp())
+
+
+async def _commit_fenced(session: AsyncSession, claim: ClaimLike, **values) -> bool:
+    """Commit the session's pending changes together with ``values`` on the
+    claimed row, only while this claim owns it. Fenced out: everything
+    pending is rolled back and False is returned (the caller must stop)."""
     result = await session.execute(
-        update(WhatsAppInboundMessage)
-        .where(WhatsAppInboundMessage.id == claim.inbound_id,
-               WhatsAppInboundMessage.claim_id == claim.claim_id)
-        .values(**values)
+        update(WhatsAppInboundMessage).where(_fence(claim))
+        .values(**(values or {"claim_id": claim.claim_id}))
+        .execution_options(synchronize_session=False)
     )
+    if not result.rowcount:
+        await session.rollback()
+        logger.warning("v2 turn: claim %s on inbound %s lost — stopping",
+                       claim.claim_id, claim.inbound_id)
+        return False
     await session.commit()
-    return bool(result.rowcount)
+    return True
+
+
+async def holds_claim(claim: ClaimLike) -> bool:
+    """True while ``claim`` still owns its row. Own short session: the
+    turn's session may be tenant-scoped by then."""
+    from app.database import get_db_context
+
+    with rls_bypass("whatsapp: v2 turn (message log, sender matching)"):
+        async with get_db_context() as session:
+            return bool((await session.execute(select(exists().where(_fence(claim))))).scalar())
+
+
+def _effect_guard(claim: ClaimLike):
+    """``before_effect`` for the gates and engines: raise when lost."""
+    async def check() -> None:
+        if not await holds_claim(claim):
+            logger.warning("v2 turn: claim %s on inbound %s lost before an effect",
+                           claim.claim_id, claim.inbound_id)
+            raise ClaimLostError()
+    return check
 
 
 async def _caught_up(session: AsyncSession, record: WhatsAppInboundMessage) -> bool:
@@ -287,15 +341,23 @@ async def run_turn(claim: ClaimLike, *, llm=None, now: datetime | None = None) -
     turn = _Turn(claim=claim, started=time.monotonic(), to_phone=claim.from_phone)
     with rls_bypass("whatsapp: v2 turn (message log, sender matching)"):
         async with get_db_context() as session:
-            return await _run(session, turn, llm=llm, now=now or datetime.now(UTC))
+            try:
+                return await _run(session, turn, llm=llm, now=now or datetime.now(UTC))
+            except ClaimLostError:
+                await session.rollback()
+                return _lost(turn)
+
+
+def _lost(turn: _Turn) -> Plan:
+    return turn.plan(TurnOutcome.NO_REPLY, reason="NOT_CLAIMED")
 
 
 async def _run(session: AsyncSession, turn: _Turn, *, llm, now: datetime) -> Plan:
     claim = turn.claim
     record = await session.get(WhatsAppInboundMessage, claim.inbound_id)
-    if record is None or record.claim_id != claim.claim_id:
+    if record is None or not (await session.execute(select(exists().where(_fence(claim))))).scalar():
         logger.warning("v2 turn: inbound %s missing or no longer claimed", claim.inbound_id)
-        return turn.plan(TurnOutcome.NO_REPLY, reason="NOT_CLAIMED")
+        return _lost(turn)
     turn.to_phone = record.from_phone
     msg = steps.parsed_message(record)
     from_phone = record.from_phone
@@ -311,59 +373,58 @@ async def _run(session: AsyncSession, turn: _Turn, *, llm, now: datetime) -> Pla
     if message_type == "system":
         turn.route = "system"
         await steps.handle_system_event(session, from_phone, msg)
-        await session.commit()
+        if not await _commit_fenced(session, claim):
+            return _lost(turn)
         return turn.plan(TurnOutcome.NO_REPLY, reason="SYSTEM_EVENT")
 
-    if (now - sent_at).total_seconds() > timing.STALE_REPLY_S:
-        turn.route = "stale"
-        return turn.plan(TurnOutcome.NO_REPLY, reason="STALE")
     window = WindowState(last_inbound_at=sent_at,
                          closes_at=sent_at + timedelta(seconds=timing.WINDOW_S))
-    if not window.is_open(now):
-        return turn.plan(TurnOutcome.NO_REPLY, reason="NO_PERMITTED_CHANNEL")
-    turn.late = (now - sent_at) > SLOW_REPLY_AFTER or await _caught_up(session, record)
+    no_reply_reason = None
+    if (now - sent_at).total_seconds() > timing.STALE_REPLY_S:
+        no_reply_reason = "STALE"
+    elif not window.is_open(now):
+        no_reply_reason = "NO_PERMITTED_CHANNEL"
 
-    # LINK CLASSUP <code>: proves possession of the number (F-02). The
-    # code is redacted from the stored message under the claim's fence.
-    from app.services import whatsapp_verification as wa_verify
-
-    link_code = wa_verify.parse_link_message(text)
-    if link_code is not None:
+    # LINK CLASSUP <code>: proves possession of the number (F-02). Checked
+    # before staleness so the code is always redacted.
+    if steps.is_link_text(text):
         turn.route = "link"
-        await _fenced_update(session, claim, text=steps.REDACTED_LINK_TEXT,
-                             raw_payload=steps.redacted_link_payload(record.raw_payload))
-        outcome = await steps.handle_link(session, from_phone, link_code)
-        if outcome.linked is not None:
-            turn.tenant_id, turn.user_id = outcome.linked.tenant_id, outcome.linked.id
-            await _fenced_update(session, claim, matched_user_id=outcome.linked.id,
-                                 tenant_id=outcome.linked.tenant_id)
-        else:
-            await session.commit()
-        return turn.plan(TurnOutcome.REPLIED_FLOW, TextReply(body=outcome.reply_text))
+        return await _link_turn(session, turn, record, from_phone, text, created,
+                                no_reply_reason=no_reply_reason)
+
+    if no_reply_reason is not None:
+        if no_reply_reason == "STALE":
+            turn.route = "stale"
+        return turn.plan(TurnOutcome.NO_REPLY, reason=no_reply_reason)
+    turn.late = (now - sent_at) > SLOW_REPLY_AFTER or await _caught_up(session, record)
 
     from app.services import whatsapp_identity as wa_identity
 
     users = await wa_identity.find_users_by_whatsapp_phone(session, from_phone)
     if not users:
-        turn.route = "onboarding"
+        turn.route = steps.ONBOARDING_ROUTE
         onboarding_user = await steps.find_user_by_regular_phone(session, from_phone)
         if onboarding_user is None:
             steps.log_no_match()
             return turn.plan(TurnOutcome.NO_REPLY, reason="NO_MATCH")
         turn.tenant_id, turn.user_id = onboarding_user.tenant_id, onboarding_user.id
-        await _fenced_update(session, claim, matched_user_id=onboarding_user.id,
-                             tenant_id=onboarding_user.tenant_id)
-        if await steps.onboarding_already_sent(from_phone):
+        if not await _commit_fenced(session, claim, matched_user_id=onboarding_user.id,
+                                    tenant_id=onboarding_user.tenant_id):
+            return _lost(turn)
+        # Deduped on committed turn rows (a prompt counts as sent only once
+        # its plan commits); the legacy path's Redis mark is honoured too.
+        if (await steps.onboarding_planned_recently(session, from_phone, now)
+                or await steps.onboarding_already_sent(from_phone)):
             return turn.plan(TurnOutcome.NO_REPLY, reason="ONBOARDING_RECENT")
-        await steps.mark_onboarding_sent(from_phone)
         logger.info("Onboarding prompt planned for %s", mask_phone(from_phone))
         return turn.plan(TurnOutcome.REPLIED_FLOW, TextReply(body=steps.ONBOARDING_TEXT))
 
     match = await steps.match_sender(session, users, from_phone, text=text,
                                      interactive_id=interactive_id)
     user = match.user
-    await _fenced_update(session, claim, matched_user_id=match.matched.id,
-                         tenant_id=match.matched.tenant_id)
+    if not await _commit_fenced(session, claim, matched_user_id=match.matched.id,
+                                tenant_id=match.matched.tenant_id):
+        return _lost(turn)
 
     from app.services import ai_telemetry
 
@@ -391,13 +452,52 @@ async def _run(session: AsyncSession, turn: _Turn, *, llm, now: datetime) -> Pla
                                media=msg.get("media"), window=window, llm=llm, now=now)
 
 
+async def _link_turn(session: AsyncSession, turn: _Turn, record: WhatsAppInboundMessage,
+                     from_phone: str, text: str, received_at: datetime, *,
+                     no_reply_reason: str | None) -> Plan:
+    """LINK CLASSUP: redact, redeem and record the match in ONE fenced
+    transaction (as the legacy path does in one commit). A re-run finds
+    the code already redacted: it answers from what the first run
+    committed and never redeems again, nor routes to MENU / AI."""
+    from app.services import whatsapp_verification as wa_verify
+
+    claim = turn.claim
+    code = wa_verify.parse_link_message(text)
+    values: dict[str, Any] = {}
+    if code is not None:
+        values.update(text=steps.REDACTED_LINK_TEXT,
+                      raw_payload=steps.redacted_link_payload(record.raw_payload))
+    if no_reply_reason is not None:
+        # Too old to answer, but the code never stays stored.
+        if values and not await _commit_fenced(session, claim, **values):
+            return _lost(turn)
+        return turn.plan(TurnOutcome.NO_REPLY, reason=no_reply_reason)
+
+    if code is not None:
+        outcome = await steps.handle_link(session, from_phone, code)
+        linked, reply_text = outcome.linked, outcome.reply_text
+    else:
+        linked = await steps.linked_by_message(session, from_phone, received_at)
+        reply_text = wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT
+        logger.info("v2 turn: LINK re-run for %s answered from the stored outcome",
+                    mask_phone(from_phone))
+    if linked is not None:
+        turn.tenant_id, turn.user_id = linked.tenant_id, linked.id
+        values.update(matched_user_id=linked.id, tenant_id=linked.tenant_id)
+    if not await _commit_fenced(session, claim, **values):
+        turn.tenant_id = turn.user_id = None
+        return _lost(turn)
+    return turn.plan(TurnOutcome.REPLIED_FLOW, TextReply(body=reply_text))
+
+
 async def _bot_turn(session: AsyncSession, turn: _Turn, *, user: User, tenant: Tenant | None,
                     match: steps.SenderMatch, text: str, interactive_id: str | None,
                     media: dict | None, window: WindowState, llm, now: datetime) -> Plan:
     from app.services.whatsapp_bot import BotMode
 
     gate = await guards.run_gates(session, tenant, user, turn.to_phone, text, interactive_id,
-                                  media, match.users)
+                                  media, match.users, before_effect=_effect_guard(turn.claim),
+                                  idempotency_key=str(turn.claim.inbound_id))
     turn.mode = gate.mode.value
     if not gate.passed:
         turn.route = gate.gate[:16]
@@ -461,6 +561,8 @@ async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, led
         return turn.plan(TurnOutcome.REPLIED_MENU, await menu.handle(r.interactive_id),
                          ledger=ledger)
 
+    # The AI run spends quota and model budget: only while the claim holds.
+    await _effect_guard(turn.claim)()
     engine = AIEngine(ctx, AISender(first_name=first_name, last_name=last_name,
                                     tenant_name=tenant_name, contact_available=contact),
                       session, ledger, cfg=ai_cfg, llm=llm, deadline=deadline)
@@ -478,11 +580,13 @@ async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, led
 
 async def is_supersedable(inbound_id: uuid.UUID) -> bool:
     """Backlog collapse (design §14.3): True when this unfinished message
-    may be SKIPPED because a newer unfinished one from the same number
-    (within the catch-up window) will be answered instead. Flow-critical
-    messages (system events, LINK codes, STOP/START, media, Contact the
-    school steps) are never superseded, nor is anything while the sender
-    is part-way through Contact the school."""
+    may be SKIPPED because a newer message from the same number (within
+    the catch-up window) is answered instead: one still unfinished, or —
+    for a message Meta delivered late, behind a newer one — one already
+    answered (``DONE``). Flow-critical messages (system events, LINK
+    codes, STOP/START, media, Contact the school steps) are never
+    superseded, nor is anything while the sender is part-way through
+    Contact the school."""
     from app.database import get_db_context
     from app.services import whatsapp_contact_flow as contact
 
@@ -497,18 +601,34 @@ async def is_supersedable(inbound_id: uuid.UUID) -> bool:
                 return False
             if steps.is_flow_critical(msg, row.message_type):
                 return False
-            horizon = row.created_at + timedelta(seconds=timing.CATCH_UP_WINDOW_S)
+            window = timedelta(seconds=timing.CATCH_UP_WINDOW_S)
+            horizon = row.created_at + window
             row_ts = row.provider_ts or row.created_at
+            other_ts = func.coalesce(inbound.provider_ts, inbound.created_at)
             newer = list((await session.execute(
                 select(inbound).where(
                     inbound.from_phone == row.from_phone,
                     inbound.id != row.id,
-                    inbound.status.in_(INBOUND_PENDING_STATUSES),
-                    inbound.created_at <= horizon,
                     or_(
-                        inbound.provider_ts > row_ts,
-                        and_(inbound.provider_ts == row_ts, inbound.created_at > row.created_at),
-                        and_(inbound.provider_ts.is_(None), inbound.created_at > row.created_at),
+                        # A newer unfinished message will be answered instead.
+                        and_(
+                            inbound.status.in_(INBOUND_PENDING_STATUSES),
+                            inbound.created_at <= horizon,
+                            or_(
+                                inbound.provider_ts > row_ts,
+                                and_(inbound.provider_ts == row_ts,
+                                     inbound.created_at > row.created_at),
+                                and_(inbound.provider_ts.is_(None),
+                                     inbound.created_at > row.created_at),
+                            ),
+                        ),
+                        # Delivered late: a message written after this one
+                        # (within the window) was already answered.
+                        and_(
+                            inbound.status == InboundStatus.DONE.value,
+                            other_ts > row_ts,
+                            other_ts <= row_ts + window,
+                        ),
                     ),
                 )
             )).scalars())

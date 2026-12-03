@@ -237,6 +237,72 @@ class TestFlow:
         assert t.is_urgent is True
 
 
+class TestIdempotentSend:
+    """v2 pipeline: a replayed *Send* for the same inbound message (the
+    first attempt was cut off after the thread was created) never starts
+    a second thread."""
+
+    async def _confirm_state(self, db, cs, user):
+        await TestFlow()._to_compose(db, cs, user, topic="LEARNING")
+        _, reply = await _say(db, cs, user, text="Zoe lost her reading book.")
+        assert isinstance(reply, ButtonReply)
+
+    async def _send(self, db, user, key):
+        tenant = await db.get(Tenant, user.tenant_id)
+        user = await db.get(User, user.id)
+        return await whatsapp_contact_flow.handle(db, tenant, user, "", "contact:send",
+                                                  idempotency_key=key)
+
+    async def test_replayed_send_acknowledges_the_existing_thread(self, db, cschool, monkeypatch):
+        nia = cschool["nia"]
+        await self._confirm_state(db, cschool, nia)
+        store = whatsapp_contact_flow.get_contact_session_store()
+        real_clear = store.clear
+
+        async def crash(user_id):
+            raise RuntimeError("worker died before the session was cleared")
+
+        monkeypatch.setattr(store, "clear", crash)
+        key = str(uuid.uuid4())
+        with pytest.raises(RuntimeError):
+            await self._send(db, nia, key)
+        [thread] = await _threads(db, nia)
+        monkeypatch.setattr(store, "clear", real_clear)
+
+        reply = await self._send(db, nia, key)
+        assert isinstance(reply, TextReply)
+        assert reply.body.startswith(f"✅ Sent to the school office. Ref {thread.reference}.")
+        assert len(await _threads(db, nia)) == 1
+        assert not await whatsapp_contact_flow.has_session(nia.id)
+
+    async def test_replay_after_a_failure_before_the_thread_sends_once(self, db, cschool,
+                                                                        monkeypatch):
+        nia = cschool["nia"]
+        await self._confirm_state(db, cschool, nia)
+        real = contact_service.start_thread
+
+        async def fail(*args, **kwargs):
+            raise RuntimeError("database blip before the insert")
+
+        monkeypatch.setattr(contact_service, "start_thread", fail)
+        key = str(uuid.uuid4())
+        with pytest.raises(RuntimeError):
+            await self._send(db, nia, key)
+        assert await _threads(db, nia) == []
+        monkeypatch.setattr(contact_service, "start_thread", real)
+        reply = await self._send(db, nia, key)
+        assert reply.body.startswith("✅ Sent to the school office. Ref C-")
+        assert len(await _threads(db, nia)) == 1
+
+    async def test_without_a_key_the_legacy_behaviour_is_unchanged(self, db, cschool):
+        nia = cschool["nia"]
+        await self._confirm_state(db, cschool, nia)
+        _, reply = await _say(db, cschool, nia, button="contact:send")
+        assert reply.body.startswith("✅ Sent to the school office. Ref C-")
+        session = await whatsapp_contact_flow.get_contact_session_store().get(nia.id)
+        assert session is None and len(await _threads(db, nia)) == 1
+
+
 # ---------------------------------------------------------------------------
 # Attachments
 # ---------------------------------------------------------------------------

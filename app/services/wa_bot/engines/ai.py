@@ -42,6 +42,13 @@ MAX_TOKENS: Final = 1024
 USER_TEXT_MAX: Final = 4000
 PROMPT_VERSION: Final = "wa-v2.1"
 PROTOCOL_NUDGE: Final = "Answer by calling the respond tool."
+# respond sent in the same message as other tool calls was written before
+# their results existed, so its placeholders could not come from facts the
+# model had read (design §10.4). It is never composed.
+RESPOND_NOT_ALONE: Final = (
+    "respond must be called on its own, after you have read the tool results. "
+    "Read the results above, then call respond again."
+)
 
 
 class _BudgetExceededError(Exception):
@@ -282,6 +289,7 @@ class AIEngine:
 
             results: list[dict[str, Any]] = []
             respond_call = None
+            respond_alone = all(c.name == composer.RESPOND_TOOL_NAME for c in result.tool_calls)
             for call in result.tool_calls:
                 if call.name == composer.RESPOND_TOOL_NAME and respond_call is None:
                     respond_call = call
@@ -291,7 +299,20 @@ class AIEngine:
                                                 is_error=True))
                     continue
                 results.append(_tool_result(call.id, await adapter.call(call.name, call.input)))
-            if respond_call is not None:
+            if respond_call is not None and not respond_alone:
+                # Protocol violation: one forced retry, then fallback.
+                violations += 1
+                logger.info("AI respond sent alongside other tool calls for user %s",
+                            self.ctx.user_id)
+                if violations > 1 or last:
+                    self._finish(composer.fallback(self.ctx, self.ledger), "PROTOCOL_VIOLATION")
+                    return
+                results.append(_tool_result(respond_call.id,
+                                            {"ok": False, "error": "REJECTED",
+                                             "message": RESPOND_NOT_ALONE},
+                                            is_error=True))
+                forced = True
+            elif respond_call is not None:
                 comp = composer.compose(dict(respond_call.input), self.ctx, self.ledger,
                                         contact=self.sender.contact_available)
                 if comp.ok:
@@ -299,8 +320,9 @@ class AIEngine:
                     return
                 state.respond_rejections += 1
                 state.prose_check_failed |= comp.prose_check_failed
+                # Codes only: the details can echo model-supplied text.
                 logger.info("AI respond rejected for user %s (%d): %s", self.ctx.user_id,
-                            state.respond_rejections, "; ".join(comp.problems)[:300])
+                            state.respond_rejections, comp.log_summary())
                 if state.respond_rejections >= 2:
                     self._finish(composer.fallback(self.ctx, self.ledger), "RESPOND_REJECTED")
                     return

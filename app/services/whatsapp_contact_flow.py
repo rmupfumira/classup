@@ -162,9 +162,14 @@ async def handle(
     text: str | None,
     interactive_id: str | None,
     media: dict | None = None,
+    *,
+    idempotency_key: str | None = None,
 ) -> MenuResponse | None:
     """Return a reply when this message belongs to the contact flow,
-    else None (the normal bot answers)."""
+    else None (the normal bot answers).
+
+    ``idempotency_key`` (the inbound message id, v2 pipeline): a replayed
+    *Send* for the same inbound message never starts a second thread."""
     key = (interactive_id or "").strip()
     store = get_contact_session_store()
     session = await store.get(user.id)
@@ -181,7 +186,8 @@ async def handle(
                 "Messaging the school on WhatsApp isn't available for your account. "
                 "Reply *menu* for other options."
             ))
-        return await _dispatch(db, tenant, user, (text or "").strip(), key, media, session)
+        return await _dispatch(db, tenant, user, (text or "").strip(), key, media, session,
+                               idempotency_key)
     finally:
         _current_user_role.reset(role_tok)
         _current_user_id.reset(user_tok)
@@ -199,7 +205,8 @@ async def cancel(db: AsyncSession, user: User) -> MenuResponse:
 # Dispatcher
 # ---------------------------------------------------------------------------
 
-async def _dispatch(db, tenant, user, text, key, media, session) -> MenuResponse | None:
+async def _dispatch(db, tenant, user, text, key, media, session,
+                    idempotency_key: str | None = None) -> MenuResponse | None:
     store = get_contact_session_store()
 
     if key == "contact:cancel":
@@ -225,7 +232,7 @@ async def _dispatch(db, tenant, user, text, key, media, session) -> MenuResponse
         await store.set(user.id, session)
         return _compose_prompt(session)
     if key == "contact:send":
-        return await _send(db, tenant, user, session)
+        return await _send(db, tenant, user, session, idempotency_key)
     if key.startswith("reply:"):
         return await _start_thread_reply(db, user, key.split(":", 1)[1])
 
@@ -441,11 +448,27 @@ def _confirm(session: dict) -> MenuResponse:
     return ButtonReply(body="\n".join(lines)[:1024], buttons=CONFIRM_BUTTONS)
 
 
-async def _send(db, tenant, user, session) -> MenuResponse:
+async def _send(db, tenant, user, session, idempotency_key: str | None = None) -> MenuResponse:
     store = get_contact_session_store()
     if not session or session.get("state") != STATE_CONFIRM:
         return TextReply(body="There's nothing waiting to send. Reply *menu* and tap "
                               "*Contact the school* to start.")
+    if idempotency_key:
+        source = MessageSource.WHATSAPP.value
+        if session.get("send_key") == idempotency_key:
+            # A replay of the same Send (the earlier attempt was cut off
+            # before it could clear the session): if it already created
+            # the thread, acknowledge that thread instead of a second one.
+            if await cs.count_parent_threads(db, user, source) > int(session.get("send_baseline") or 0):
+                ack = await cs.ack_for_latest_thread(db, user, source,
+                                                     family=bool(session.get("family")))
+                await store.clear(user.id)
+                logger.info("contact send replayed for user %s — thread already created", user.id)
+                return TextReply(body=ack or "✅ Your message was sent to the school.")
+        else:
+            session.update(send_key=idempotency_key,
+                           send_baseline=await cs.count_parent_threads(db, user, source))
+            await store.set(user.id, session)
     try:
         result = await cs.start_thread(
             db, parent=user,

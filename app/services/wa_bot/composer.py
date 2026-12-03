@@ -184,13 +184,60 @@ def fixed_text(key: str, locale: str) -> str:
 # Composition
 # ---------------------------------------------------------------------------
 
+# Problem codes: fixed strings, safe to log. ``problems`` (the details
+# the model is told) can hold model-supplied text and must never be logged.
+P_BAD_SCHEMA: Final = "BAD_SCHEMA"
+P_UNKNOWN_FACT: Final = "UNKNOWN_FACT"
+P_FOREIGN_FACT: Final = "FOREIGN_FACT"
+P_NO_DATA_FACT: Final = "NO_DATA_FACT"
+P_BAD_BRACES: Final = "BAD_BRACES"
+P_UNKNOWN_CARD: Final = "UNKNOWN_CARD"
+P_UNKNOWN_DELIVERABLE: Final = "UNKNOWN_DELIVERABLE"
+P_FREE_TEXT_OPTIONS: Final = "FREE_TEXT_OPTIONS"
+P_BAD_CHILD_OPTION: Final = "BAD_CHILD_OPTION"
+P_TOO_FEW_CHILDREN: Final = "TOO_FEW_CHILDREN"
+P_BAD_INVOICE_OPTION: Final = "BAD_INVOICE_OPTION"
+P_TOO_FEW_INVOICES: Final = "TOO_FEW_INVOICES"
+P_PROSE_VALUES: Final = "PROSE_VALUES"
+P_EMPTY: Final = "EMPTY"
+
+
+@dataclass
+class _Problems:
+    """Detail for the model plus a loggable code for each problem."""
+
+    details: list[str] = field(default_factory=list)
+    codes: list[str] = field(default_factory=list)
+
+    def add(self, code: str, detail: str) -> None:
+        self.codes.append(code)
+        self.details.append(detail)
+
+    def extend(self, other: _Problems) -> None:
+        self.codes += other.codes
+        self.details += other.details
+
+    def __bool__(self) -> bool:
+        return bool(self.details)
+
+
 @dataclass
 class Composition:
     ok: bool
     replies: list[MenuResponse] = field(default_factory=list)
+    # Model-facing details; may echo model-supplied text — never log them.
     problems: list[str] = field(default_factory=list)
+    # One fixed code per problem (``P_*``): the only part that is logged.
+    codes: list[str] = field(default_factory=list)
     prose_check_failed: bool = False
     kind: str = "answer"          # answer | clarification | no_answer | fallback
+
+    def log_summary(self) -> str:
+        """Loggable summary: problem codes with counts, no model text."""
+        counts: dict[str, int] = {}
+        for code in self.codes:
+            counts[code] = counts.get(code, 0) + 1
+        return ", ".join(f"{c} x{n}" if n > 1 else c for c, n in counts.items())
 
     def correction_message(self) -> str:
         """What the model is told on rejection (no values echoed back)."""
@@ -202,8 +249,15 @@ class Composition:
         )
 
 
-def _reject(problems: list[str], *, prose: bool = False) -> Composition:
-    return Composition(ok=False, problems=problems, prose_check_failed=prose)
+def _reject(problems: _Problems, *, prose: bool = False) -> Composition:
+    return Composition(ok=False, problems=list(problems.details), codes=list(problems.codes),
+                       prose_check_failed=prose)
+
+
+def _one(code: str, detail: str) -> _Problems:
+    out = _Problems()
+    out.add(code, detail)
+    return out
 
 
 def _child_ok(ctx: TurnContext, handle: str | None) -> bool:
@@ -214,19 +268,20 @@ def _substitute(text: str, ledger: TurnLedger) -> str:
     return PLACEHOLDER_RE.sub(lambda m: ledger.facts.get(m.group(1)).display, text)
 
 
-def _check_placeholders(text: str, ctx: TurnContext, ledger: TurnLedger) -> list[str]:
-    problems = []
+def _check_placeholders(text: str, ctx: TurnContext, ledger: TurnLedger) -> _Problems:
+    problems = _Problems()
     for fid in PLACEHOLDER_RE.findall(text or ""):
         fact = ledger.facts.get(fid)
         if fact is None:
-            problems.append(f"unknown fact id {fid}")
+            problems.add(P_UNKNOWN_FACT, f"unknown fact id {fid}")
         elif not _child_ok(ctx, fact.child):
-            problems.append(f"fact {fid} is not for a child on this account")
+            problems.add(P_FOREIGN_FACT, f"fact {fid} is not for a child on this account")
         elif fact.kind is FactKind.NO_DATA:
-            problems.append(f"fact {fid} records missing data; use the card or no_answer")
+            problems.add(P_NO_DATA_FACT,
+                         f"fact {fid} records missing data; use the card or no_answer")
     # Stray braces that are not valid placeholders (e.g. "{c1}", "{amount}").
     if re.search(r"\{(?!f[1-9][0-9]*\})[^}]*\}", text or ""):
-        problems.append("only {fN} fact placeholders are allowed in braces")
+        problems.add(P_BAD_BRACES, "only {fN} fact placeholders are allowed in braces")
     return problems
 
 
@@ -284,46 +339,48 @@ def no_answer_reply(reason: str, locale: str, *, contact: bool) -> MenuResponse:
 
 
 def _clarification_reply(clar: Clarification, ctx: TurnContext, ledger: TurnLedger,
-                         ) -> tuple[MenuResponse | None, list[str]]:
-    problems: list[str] = []
+                         ) -> tuple[MenuResponse | None, _Problems]:
+    problems = _Problems()
     options: list[tuple[str, str]] = []
     if clar.kind == "FREE_TEXT":
         if clar.options:
-            problems.append("FREE_TEXT clarification takes no options")
+            problems.add(P_FREE_TEXT_OPTIONS, "FREE_TEXT clarification takes no options")
     elif clar.kind == "CHILD_CHOICE":
         for opt in clar.options:
             child = ctx.child(opt)
             if child is None:
-                problems.append(f"option {opt} is not a child handle on this account")
+                problems.add(P_BAD_CHILD_OPTION,
+                             f"option {opt} is not a child handle on this account")
             else:
                 options.append((f"{CLARIFY_PREFIX}child:{child.handle}", child.first_name))
         if not problems and len(options) < 2:
-            problems.append("CHILD_CHOICE needs at least two children")
+            problems.add(P_TOO_FEW_CHILDREN, "CHILD_CHOICE needs at least two children")
     else:  # INVOICE_CHOICE
         for opt in clar.options:
             fact = ledger.facts.get(opt)
             if fact is None or fact.kind is not FactKind.INVOICE_REF or not _child_ok(ctx, fact.child):
-                problems.append(f"option {opt} is not an invoice fact from this turn")
+                problems.add(P_BAD_INVOICE_OPTION,
+                             f"option {opt} is not an invoice fact from this turn")
             else:
                 options.append((f"{CLARIFY_PREFIX}inv:{fact.value}", fact.display))
         if not problems and len(options) < 2:
-            problems.append("INVOICE_CHOICE needs at least two invoices")
-    problems += _check_placeholders(clar.question, ctx, ledger)
+            problems.add(P_TOO_FEW_INVOICES, "INVOICE_CHOICE needs at least two invoices")
+    problems.extend(_check_placeholders(clar.question, ctx, ledger))
     if problems:
         return None, problems
     question = _substitute(clar.question, ledger)
     if not options:
-        return TextReply(body=question), []
+        return TextReply(body=question), problems
     if len(options) <= MAX_BUTTONS:
         return ButtonReply(body=question, buttons=[
             {"id": oid, "title": title[:BUTTON_TITLE_MAX]} for oid, title in options
-        ]), []
+        ]), problems
     return ListReply(
         body=question, button_text="Choose",
         sections=[{"title": "Options", "rows": [
             {"id": oid, "title": title[:LIST_TITLE_MAX]} for oid, title in options
         ]}],
-    ), []
+    ), problems
 
 
 def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
@@ -332,7 +389,7 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
     try:
         respond = RespondInput.model_validate(raw if isinstance(raw, dict) else {})
     except ValidationError:
-        return _reject(["the respond input did not match its schema"])
+        return _reject(_one(P_BAD_SCHEMA, "the respond input did not match its schema"))
 
     if respond.no_answer is not None:
         return Composition(ok=True, kind="no_answer", replies=[
@@ -343,21 +400,22 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
     prose_texts = [respond.message]
     for ref in respond.cards:
         if ref not in ledger.cards or not _child_ok(ctx, ledger.card_children.get(ref)):
-            problems.append(f"unknown card {ref}")
+            problems.add(P_UNKNOWN_CARD, f"unknown card {ref}")
     for ref in respond.deliverables:
         if ref not in ledger.deliverables or not _child_ok(ctx, ledger.deliverable_children.get(ref)):
-            problems.append(f"unknown deliverable {ref}")
+            problems.add(P_UNKNOWN_DELIVERABLE, f"unknown deliverable {ref}")
     clar_reply = None
     if respond.needs_clarification is not None:
         prose_texts.append(respond.needs_clarification.question)
         clar_reply, clar_problems = _clarification_reply(respond.needs_clarification, ctx, ledger)
-        problems += clar_problems
+        problems.extend(clar_problems)
     if problems:
         return _reject(problems)
 
     prose = sorted({v for t in prose_texts for v in prose_violations(t)})
     if prose:
-        return _reject([f"the prose states values directly ({', '.join(prose)})"], prose=True)
+        return _reject(_one(P_PROSE_VALUES, f"the prose states values directly ({', '.join(prose)})"),
+                       prose=True)
 
     message = _substitute(respond.message, ledger).strip()
     texts = _split_text([message, *(ledger.cards[r] for r in dict.fromkeys(respond.cards))])
@@ -367,7 +425,7 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
     replies.extend(ledger.drafts)
     replies.extend(_deliverable_replies(list(dict.fromkeys(respond.deliverables)), ledger))
     if not replies:
-        return _reject(["the answer is empty"])
+        return _reject(_one(P_EMPTY, "the answer is empty"))
     return Composition(ok=True, replies=replies,
                        kind="clarification" if clar_reply is not None else "answer")
 

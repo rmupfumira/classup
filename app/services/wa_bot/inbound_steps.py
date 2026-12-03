@@ -8,6 +8,8 @@ events, onboarding or the backlog-skip rules applies to both:
 - ``dedupe_key`` / ``parsed_message`` — the stored row back to its parsed
   webhook form;
 - ``redact_link_code`` / ``handle_link`` — "LINK CLASSUP <code>";
+  ``is_link_text`` also knows the redacted form, and
+  ``linked_by_message`` answers a re-run of an already redeemed one;
 - ``handle_system_event`` — Meta number / identity changes;
 - ``find_user_by_regular_phone`` + the onboarding text and its 24 h
   dedupe;
@@ -24,10 +26,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import User, WhatsAppInboundMessage
@@ -50,7 +54,9 @@ ONBOARDING_TEXT = (
     "4. Message us again — I'll be ready to help!"
 )
 ONBOARDING_DEDUPE_TTL_S = 24 * 60 * 60
+ONBOARDING_ROUTE = "onboarding"     # whatsapp_bot_turns.route of the prompt
 REDACTED_LINK_TEXT = "LINK CLASSUP ******"
+_REDACTED_SQUASHED = re.sub(r"\s+", "", REDACTED_LINK_TEXT).upper()
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +107,17 @@ def redacted_link_payload(raw: Any) -> Any:
     return raw
 
 
+def is_redacted_link(text: str | None) -> bool:
+    """True for a stored LINK message whose code was already redacted (a
+    re-run of a LINK turn)."""
+    return bool(text) and re.sub(r"\s+", "", text).upper() == _REDACTED_SQUASHED
+
+
+def is_link_text(text: str | None) -> bool:
+    """A LINK CLASSUP message, with its code or already redacted."""
+    return wa_verify.parse_link_message(text) is not None or is_redacted_link(text)
+
+
 def redact_link_code(record: WhatsAppInboundMessage) -> None:
     """Drop the LINK CLASSUP code from the stored text and raw payload."""
     record.text = REDACTED_LINK_TEXT
@@ -138,6 +155,19 @@ async def handle_link(db: AsyncSession, from_phone: str, code: str) -> LinkOutco
         linked=linked,
         reply_text=wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT,
     )
+
+
+async def linked_by_message(db: AsyncSession, from_phone: str, received_at: datetime) -> User | None:
+    """For a re-run of a LINK message whose code was already redeemed (or
+    rejected) and redacted: the user this number was verified for by that
+    message — verified for exactly this number, no earlier than the
+    message arrived — else None. Never redeems anything."""
+    for user in await wa_identity.find_users_by_whatsapp_phone(db, from_phone):
+        verified_at = wa_verify._aware(getattr(user, "whatsapp_verified_at", None))
+        if (verified_at is not None and verified_at >= received_at
+                and wa_verify.is_verified_for(user, from_phone)):
+            return user
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +273,24 @@ async def mark_onboarding_sent(from_phone: str) -> None:
         logger.exception("Redis write failed for onboarding dedupe")
 
 
+async def onboarding_planned_recently(db: AsyncSession, from_phone: str, now: datetime) -> bool:
+    """v2 onboarding dedupe: True when a committed turn for this number
+    planned the onboarding prompt in the last 24 h. Turn rows exist only
+    after the fenced plan commit, so a re-run or a fenced-out turn never
+    counts as "sent" (unlike marking Redis before the commit)."""
+    from app.models.whatsapp_bot_turn import TurnOutcome, WhatsAppBotTurn
+
+    inbound = WhatsAppInboundMessage
+    q = select(exists().where(
+        WhatsAppBotTurn.inbound_message_id == inbound.id,
+        inbound.from_phone == from_phone,
+        WhatsAppBotTurn.route == ONBOARDING_ROUTE,
+        WhatsAppBotTurn.outcome == TurnOutcome.REPLIED_FLOW.value,
+        WhatsAppBotTurn.created_at > now - timedelta(seconds=ONBOARDING_DEDUPE_TTL_S),
+    ))
+    return bool((await db.execute(q)).scalar())
+
+
 async def remember_business_number(db: AsyncSession, display: str | None) -> None:
     """Store Meta's display number for the business line the first time
     we see it (or when it changes). Best-effort: a failure is logged."""
@@ -324,7 +372,7 @@ def is_flow_critical(msg: dict, message_type: str | None) -> bool:
     return bool(
         message_type not in ("text", "interactive", "button")
         or msg.get("media")
-        or wa_verify.parse_link_message(text) is not None
+        or is_link_text(text)
         or (text and (_is_stop(text) or _is_start(text)))
     )
 

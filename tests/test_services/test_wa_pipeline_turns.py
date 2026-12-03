@@ -534,3 +534,303 @@ def test_reply_to_parts_refuses_bytes():
         pipeline.reply_to_parts(ImageReply(image_bytes=b"jpg", mime_type="image/jpeg"))
     assert pipeline.reply_to_parts(None) == ()
     assert freeze({}) == pipeline.reply_to_parts(TextReply(body="x"))[0].payload
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: fencing, LINK re-runs, onboarding dedupe, late delivery,
+# respond alone, loggable rejection codes
+# ---------------------------------------------------------------------------
+
+async def _row_update(inbound_id, **values):
+    from sqlalchemy import update
+
+    from app.database import get_db_context
+    from app.models import WhatsAppInboundMessage
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("test: bypass inside a transaction"):
+        async with get_db_context() as session:
+            await session.execute(update(WhatsAppInboundMessage)
+                                  .where(WhatsAppInboundMessage.id == inbound_id).values(**values))
+            await session.commit()
+
+
+async def _reclaim(claim):
+    """What the dispatcher does when it re-runs a row (retry or expired
+    lease): a new claim id, PROCESSING, a fresh lease."""
+    new = dataclasses.replace(claim, claim_id=uuid.uuid4(), claim_version=claim.claim_version + 1,
+                              attempt=claim.attempt + 1)
+    await _row_update(claim.inbound_id, claim_id=new.claim_id, claim_version=new.claim_version,
+                      status="PROCESSING", lease_until=datetime.now(UTC) + timedelta(seconds=60))
+    return new
+
+
+async def _issue_link_code(db, fam) -> str:
+    from app.models import User
+    from app.services import whatsapp_verification as wa_verify
+
+    user = await db.get(User, fam.parent.id, populate_existing=True)
+    user.whatsapp_verified_at = None
+    issued = await wa_verify.issue_code(db, user, f"+{fam.phone}")
+    await db.commit()
+    return issued.code
+
+
+async def _drop_link_codes(fam):
+    from sqlalchemy import text as sql_text
+
+    from app.database import get_db_context
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("test: bypass inside a transaction"):
+        async with get_db_context() as session:
+            await session.execute(sql_text("DELETE FROM whatsapp_link_codes WHERE tenant_id = :t"),
+                                  {"t": fam.tenant_id})
+            await session.commit()
+
+
+async def test_expired_lease_or_finished_row_is_not_claimed(db, fam, runtime):
+    claim = await s.store_and_claim(fam.phone, s.text_msg("hello"))
+    await _row_update(claim.inbound_id, lease_until=datetime.now(UTC) - timedelta(seconds=1))
+    plan = await pipeline.run_turn(claim)
+    assert plan.turn.outcome is TurnOutcome.NO_REPLY and plan.turn.reason == "NOT_CLAIMED"
+    claim = await s.store_and_claim(fam.phone, s.text_msg("hello"))
+    await _row_update(claim.inbound_id, status="DONE")
+    plan = await pipeline.run_turn(claim)
+    assert plan.turn.reason == "NOT_CLAIMED"
+    assert await pipeline.holds_claim(claim) is False
+
+
+async def test_link_redeem_and_redaction_commit_together(db, fam, runtime):
+    from app.models import User
+    from app.services import whatsapp_verification as wa_verify
+
+    code = await _issue_link_code(db, fam)
+    try:
+        claim, plan = await turn(fam, s.text_msg(f"LINK CLASSUP {code}"))
+        assert plan.turn.route == "link" and bodies(plan) == [wa_verify.LINK_OK_TEXT]
+        row = await s.inbound_row(claim.inbound_id)
+        assert row.text == "LINK CLASSUP ******" and code not in str(row.raw_payload)
+        assert row.matched_user_id == fam.parent.id
+        user = await db.get(User, fam.parent.id, populate_existing=True)
+        assert wa_verify.is_verified_for(user, fam.phone)
+
+        # A re-run (the plan never committed): the stored text is redacted,
+        # yet the turn stays a LINK turn — never MENU / AI, never a second
+        # redemption — and answers from what the first run committed.
+        again = await pipeline.run_turn(await _reclaim(claim))
+        assert again.turn.route == "link" and again.turn.outcome is TurnOutcome.REPLIED_FLOW
+        assert bodies(again) == [wa_verify.LINK_OK_TEXT]
+        assert again.user_id == fam.parent.id
+    finally:
+        await _drop_link_codes(fam)
+
+
+async def test_link_rerun_after_a_failed_code_says_failed(db, fam, runtime):
+    from app.services import whatsapp_verification as wa_verify
+
+    claim, plan = await turn(fam, s.text_msg("LINK CLASSUP 000001"))
+    assert bodies(plan) == [wa_verify.LINK_FAIL_TEXT]
+    again = await pipeline.run_turn(await _reclaim(claim))
+    # The parent was verified long before this message: not linked by it.
+    assert again.turn.route == "link" and bodies(again) == [wa_verify.LINK_FAIL_TEXT]
+
+
+async def test_redacted_link_stays_flow_critical(db, fam, runtime):
+    from app.services.wa_bot import inbound_steps as steps
+
+    assert steps.is_link_text("LINK CLASSUP ******") and steps.is_link_text("link classup 123456")
+    assert steps.is_flow_critical({"text": "LINK CLASSUP ******", "message_type": "text"}, "text")
+    older, _plan = await turn(fam, s.text_msg("LINK CLASSUP 123456"), age=timedelta(seconds=30))
+    await _row_update(older.inbound_id, status="RETRY_WAIT")
+    await s.store_and_claim(fam.phone, s.text_msg("balance"), status="RECEIVED")
+    assert await pipeline.is_supersedable(older.inbound_id) is False
+
+
+async def test_link_lost_claim_rolls_back_the_redemption(db, fam, runtime, monkeypatch):
+    from sqlalchemy import select
+
+    from app.models import User, WhatsAppLinkCode
+    from app.services.wa_bot import inbound_steps as steps
+
+    code = await _issue_link_code(db, fam)
+    claim = await s.store_and_claim(fam.phone, s.text_msg(f"LINK CLASSUP {code}"))
+    real = steps.handle_link
+
+    async def handle_then_lose(session, phone, link_code):
+        outcome = await real(session, phone, link_code)
+        # Another worker re-claims the row while this one redeems.
+        await _row_update(claim.inbound_id, claim_id=uuid.uuid4())
+        return outcome
+
+    monkeypatch.setattr(steps, "handle_link", handle_then_lose)
+    try:
+        plan = await pipeline.run_turn(claim)
+        assert plan.turn.outcome is TurnOutcome.NO_REPLY and plan.turn.reason == "NOT_CLAIMED"
+        user = await db.get(User, fam.parent.id, populate_existing=True)
+        assert user.whatsapp_verified_at is None            # redemption rolled back
+        codes = (await db.execute(select(WhatsAppLinkCode).where(
+            WhatsAppLinkCode.user_id == fam.parent.id).execution_options(
+            populate_existing=True))).scalars().all()
+        assert codes and all(c.used_at is None for c in codes)
+    finally:
+        await _drop_link_codes(fam)
+
+
+async def test_stale_link_code_is_still_redacted(db, fam, runtime):
+    claim, plan = await turn(fam, s.text_msg("LINK CLASSUP 123456"), age=timedelta(hours=7))
+    assert plan.turn.outcome is TurnOutcome.NO_REPLY and plan.turn.reason == "STALE"
+    row = await s.inbound_row(claim.inbound_id)
+    assert row.text == "LINK CLASSUP ******" and "123456" not in str(row.raw_payload)
+
+
+async def test_lost_claim_stops_before_stop_flips_the_flag(db, fam, runtime, monkeypatch):
+    from app.models import User
+
+    monkeypatch.setattr(pipeline, "holds_claim", AsyncMock(return_value=False))
+    _claim, plan = await turn(fam, s.text_msg("STOP"))
+    assert plan.turn.outcome is TurnOutcome.NO_REPLY and plan.turn.reason == "NOT_CLAIMED"
+    assert plan.parts == ()
+    assert (await db.get(User, fam.parent.id, populate_existing=True)).whatsapp_opted_in is True
+
+
+async def test_lost_claim_stops_before_the_ai_runs(db, fam, runtime, monkeypatch):
+    monkeypatch.setattr(pipeline, "holds_claim", AsyncMock(return_value=False))
+    llm = s.FakeLLM([])
+    _claim, plan = await turn(fam, s.text_msg("what do I owe?"), llm=llm)
+    assert plan.turn.reason == "NOT_CLAIMED" and llm.requests == []
+
+
+async def _onboarding_family(db, fam):
+    from app.models import User
+
+    user = await db.get(User, fam.parent.id)
+    user.whatsapp_phone, user.whatsapp_verified_at, user.phone = None, None, f"+{fam.phone}"
+    other = await db.get(User, fam.other_parent.id)
+    if other.whatsapp_phone and other.whatsapp_phone.lstrip("+") == fam.phone:
+        other.whatsapp_phone = None
+    await db.commit()
+
+
+async def _commit_turn_row(claim, plan):
+    """The part of ``claims.commit_plan`` (WS-A) this rule depends on: the
+    turn row, inserted only when the plan commits."""
+    from app.database import get_db_context
+    from app.models.whatsapp_bot_turn import WhatsAppBotTurn
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("test: bypass inside a transaction"):
+        async with get_db_context() as session:
+            session.add(WhatsAppBotTurn(inbound_message_id=claim.inbound_id,
+                                        claim_id=claim.claim_id, tenant_id=plan.tenant_id,
+                                        user_id=plan.user_id, route=plan.turn.route,
+                                        outcome=plan.turn.outcome.value,
+                                        delivery_summary=plan.delivery_summary.value))
+            await session.commit()
+
+
+async def test_onboarding_counts_as_sent_only_after_the_plan_commits(db, fam, runtime,
+                                                                       monkeypatch):
+    from app.services.wa_bot import inbound_steps as steps
+
+    monkeypatch.setattr(steps, "onboarding_already_sent", AsyncMock(return_value=False))
+    mark = AsyncMock()
+    monkeypatch.setattr(steps, "mark_onboarding_sent", mark)
+    await _onboarding_family(db, fam)
+
+    claim, plan = await turn(fam, s.text_msg("hi"))
+    assert bodies(plan) == [steps.ONBOARDING_TEXT] and plan.turn.route == "onboarding"
+    # The plan was never committed (crash / fenced out): the re-run still
+    # plans the prompt instead of staying silent for 24 h.
+    again = await pipeline.run_turn(await _reclaim(claim))
+    assert bodies(again) == [steps.ONBOARDING_TEXT]
+    mark.assert_not_awaited()
+
+    committed = await _reclaim(claim)
+    await _commit_turn_row(committed, again)
+    try:
+        _claim, later = await turn(fam, s.text_msg("hello?"))
+        assert later.turn.outcome is TurnOutcome.NO_REPLY
+        assert later.turn.reason == "ONBOARDING_RECENT"
+    finally:
+        from sqlalchemy import text as sql_text
+
+        from app.database import get_db_context
+        from app.utils.rls import rls_bypass
+
+        with rls_bypass("test: bypass inside a transaction"):
+            async with get_db_context() as session:
+                await session.execute(sql_text(
+                    "DELETE FROM whatsapp_bot_turns WHERE claim_id = :c"),
+                    {"c": committed.claim_id})
+                await session.commit()
+
+
+async def test_late_delivered_chit_chat_is_supersedable_by_an_answered_message(db, fam, runtime):
+    hi = await s.store_and_claim(fam.phone, s.text_msg("hi"), age=timedelta(seconds=10),
+                                 status="RECEIVED")
+    balance = await s.store_and_claim(fam.phone, s.text_msg("balance"), age=timedelta(seconds=8))
+    await _row_update(balance.inbound_id, status="DONE")
+    assert await pipeline.is_supersedable(hi.inbound_id) is True
+    # An answered message from outside the catch-up window does not count.
+    await _row_update(hi.inbound_id, provider_ts=datetime.now(UTC) - timedelta(hours=2),
+                      created_at=datetime.now(UTC) - timedelta(seconds=1))
+    assert await pipeline.is_supersedable(hi.inbound_id) is False
+    # Flow-critical messages are never skipped, even then.
+    stop = await s.store_and_claim(fam.phone, s.text_msg("STOP"), age=timedelta(seconds=12),
+                                   status="RECEIVED")
+    assert await pipeline.is_supersedable(stop.inbound_id) is False
+
+
+async def test_respond_alongside_other_tool_calls_is_never_composed(db, fam, runtime):
+    att = s.tool_use("get_attendance", {"child": "c1"}, "t_att")
+    bal = s.tool_use("get_fee_balance", {"child": "c1"}, "t_bal")
+    blind = s.tool_use("respond", {"message": "Your balance is {f1}.", "cards": []}, "t_r1")
+    llm = s.FakeLLM([
+        s.result(att, bal, blind),
+        s.result(s.tool_use("respond", {"message": "Here it is.", "cards": ["balance:c1"]})),
+    ])
+    _claim, plan = await turn(fam, s.text_msg("attendance and balance"), llm=llm)
+    assert plan.turn.outcome is TurnOutcome.REPLIED_AI
+    assert all("Your balance is" not in (b or "") for b in bodies(plan))
+    assert "Total outstanding" in plan.parts[0].body
+    seen = s.last_tool_results(llm.requests[1])
+    assert seen["t_r1"]["error"] == "REJECTED" and "on its own" in seen["t_r1"]["message"]
+    assert "facts" in seen["t_att"] and "facts" in seen["t_bal"]     # both results delivered
+    assert llm.requests[1]["tool_choice"] == {"type": "tool", "name": "respond"}
+    assert plan.turn.respond_rejections == 0
+
+
+async def test_respond_alongside_tools_twice_falls_back(db, fam, runtime):
+    bal = s.tool_use("get_fee_balance", {"child": "c1"})
+    llm = s.FakeLLM([
+        s.result(bal, s.tool_use("respond", {"message": "Balance {f1}"})),
+        s.result(s.tool_use("get_fee_balance", {"child": "c1"}),
+                 s.tool_use("respond", {"message": "Balance {f2}"})),
+    ])
+    _claim, plan = await turn(fam, s.text_msg("balance"), llm=llm)
+    assert plan.turn.outcome is TurnOutcome.FALLBACK_MENU
+    assert plan.turn.reason == "PROTOCOL_VIOLATION"
+    assert plan.parts[0].body.startswith("Here's what I found:")
+
+
+async def test_rejection_log_has_codes_not_model_text(db, fam2, runtime, caplog):
+    import logging
+
+    llm = s.FakeLLM([
+        s.result(s.tool_use("respond", {
+            "message": "Here.", "cards": ["R2,000 balance"],
+            "needs_clarification": {"kind": "CHILD_CHOICE", "question": "Which one?",
+                                    "options": ["Zaria", "Thabo"]}})),
+        s.result(s.tool_use("respond", {"no_answer": {"reason": "NOT_SUPPORTED"}})),
+    ])
+    with caplog.at_level(logging.INFO, logger="app.services.wa_bot.engines.ai"):
+        _claim, plan = await turn(fam2, s.text_msg("which child?"), llm=llm)
+    assert plan.turn.respond_rejections == 1
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "AI respond rejected" in logged
+    assert "UNKNOWN_CARD" in logged and "BAD_CHILD_OPTION x2" in logged
+    assert "Zaria" not in logged and "Thabo" not in logged and "R2,000" not in logged
+    # The model is still told exactly what was wrong.
+    told = s.last_tool_results(llm.requests[1])
+    assert any("Zaria" in r.get("message", "") for r in told.values())
