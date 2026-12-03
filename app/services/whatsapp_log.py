@@ -11,6 +11,13 @@ the bot's inbound-reply chain. Ops sends like the super admin
 test-send are intentionally not logged (they never reach real
 parents through the app's conversation flow).
 
+With the orchestrator pipeline (``WA_PIPELINE_V2``) bot replies are no
+longer logged here: they are planned as part rows
+(``wa_bot.outbound.parts``) and the outbound dispatcher keeps their send
+state, attempts and delivery status. ``record_outbound`` remains the log
+for the legacy reply path and for template notifications, and
+``purge_delivery_records`` covers the delivery records' retention.
+
 The helper is best-effort: a persistence failure NEVER blocks or
 propagates back to the caller. Failing loudly on a DB write from
 inside a fire-and-forget notification path would poison the
@@ -27,6 +34,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import WhatsAppOutboundMessage
+from app.models.whatsapp_outbound import PartState
 from app.services.whatsapp_service import mask_phone
 
 logger = logging.getLogger(__name__)
@@ -67,6 +75,7 @@ async def record_outbound(
     admins can see WHY a message never went out).
     """
     try:
+        meta_message_id = _extract_meta_message_id(response)
         db.add(WhatsAppOutboundMessage(
             id=uuid.uuid4(),
             tenant_id=tenant_id,
@@ -75,10 +84,14 @@ async def record_outbound(
             message_type=message_type,
             template_name=template_name,
             body_text=(body_text or "")[:8000] if body_text else None,
-            meta_message_id=_extract_meta_message_id(response),
+            meta_message_id=meta_message_id,
             inbound_message_id=inbound_message_id,
             error=(error or None) if error else None,
             sent_by_user_id=sent_by_user_id,
+            # Send state (same rule as the migration backfill): a logged
+            # send with an error and no wamid never reached Meta's queue.
+            state=(PartState.FAILED.value if error and not meta_message_id
+                   else PartState.ACCEPTED.value),
         ))
         # No flush() here — let the caller's own commit/flush push
         # the row. Awaiting a flush from inside a fire-and-forget
@@ -151,14 +164,14 @@ async def purge_old_messages(
     text, raw Meta payloads, outbound bodies) older than ``days``.
     Rows younger than that are never touched; running it twice changes
     nothing the second time. The caller commits."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import UTC, datetime, timedelta
 
     from sqlalchemy import delete
 
     from app.models import WhatsAppInboundMessage
 
     days = max(int(days), MIN_RETENTION_DAYS)
-    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
     outbound = await db.execute(
         delete(WhatsAppOutboundMessage)
         .where(WhatsAppOutboundMessage.created_at < cutoff)
@@ -171,6 +184,48 @@ async def purge_old_messages(
     )
     stats = {"inbound": inbound.rowcount or 0, "outbound": outbound.rowcount or 0}
     logger.info("WhatsApp retention (%d days): deleted %s", days, stats)
+    return stats
+
+
+async def purge_delivery_records(
+    db: AsyncSession, *, days: int, now=None,
+) -> dict[str, int]:
+    """Retention for the orchestrator's delivery records (design §22).
+
+    - delivery receipts older than ``days``, and receipts that never matched
+      a part once they are 7 days old (kept that long for diagnosis);
+    - turn rows older than ``days``.
+
+    Send attempts go with their part (``ON DELETE CASCADE``), which
+    ``purge_old_messages`` removes. Idempotent; the caller commits.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import delete, or_
+
+    from app.models import WhatsAppBotTurn, WhatsAppDeliveryEvent
+    from app.services.wa_bot.timing import UNMATCHED_EVENT_KEEP_S
+
+    days = max(int(days), MIN_RETENTION_DAYS)
+    now = now or datetime.now(UTC)
+    cutoff = now - timedelta(days=days)
+    unmatched_cutoff = now - timedelta(seconds=UNMATCHED_EVENT_KEEP_S)
+    events = await db.execute(
+        delete(WhatsAppDeliveryEvent)
+        .where(or_(
+            WhatsAppDeliveryEvent.received_at < cutoff,
+            (WhatsAppDeliveryEvent.part_id.is_(None))
+            & (WhatsAppDeliveryEvent.received_at < unmatched_cutoff),
+        ))
+        .execution_options(synchronize_session=False)
+    )
+    turns = await db.execute(
+        delete(WhatsAppBotTurn)
+        .where(WhatsAppBotTurn.created_at < cutoff)
+        .execution_options(synchronize_session=False)
+    )
+    stats = {"delivery_events": events.rowcount or 0, "bot_turns": turns.rowcount or 0}
+    logger.info("WhatsApp delivery-record retention (%d days): deleted %s", days, stats)
     return stats
 
 

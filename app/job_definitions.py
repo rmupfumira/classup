@@ -105,12 +105,18 @@ async def whatsapp_retention(ctx) -> dict:
     # Platform-wide (the logs aren't tenant-scoped). Idempotent: only
     # rows older than WHATSAPP_RETENTION_DAYS (default 180) are touched.
     from app.database import get_db_context
-    from app.services.whatsapp_log import purge_old_messages, retention_days
+    from app.services.whatsapp_log import (
+        purge_delivery_records,
+        purge_old_messages,
+        retention_days,
+    )
     from app.utils.rls import rls_bypass
 
     with rls_bypass("jobs: WhatsApp log retention (platform-wide)"):
         async with get_db_context() as db:
-            return await purge_old_messages(db, days=retention_days())
+            stats = await purge_old_messages(db, days=retention_days())
+            stats.update(await purge_delivery_records(db, days=retention_days()))
+            return stats
 
 
 # Follow-ups already waiting in this process (inline mode only), so many
