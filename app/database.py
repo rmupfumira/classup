@@ -53,6 +53,10 @@ def engine_kwargs(cfg=settings, worker: bool | None = None) -> dict:
         # SQL echo only for local debugging, never on a deployed instance.
         "echo": cfg.sql_echo,
         "future": True,
+        # Bound parameters (parents' phone numbers, message text, amounts)
+        # never go into a StatementError's text, so a logged or Sentry-
+        # reported database error carries the SQL but not the values.
+        "hide_parameters": True,
         "connect_args": {"server_settings": server_settings(cfg, worker)},
     }
     if cfg.is_development and not cfg.is_deployed:

@@ -35,7 +35,13 @@ UNTRUSTED_MAX = 500   # staff text handed to the model (as whatsapp_bot_tools)
 
 
 def _untrusted(label: str, text: str) -> FactSpec:
-    text = (text or "")[:UNTRUSTED_MAX]
+    """Staff text as an UNTRUSTED_TEXT fact, cleaned like knowledge
+    excerpts: no control / zero-width / bidi characters (hidden
+    instructions, spoofed text direction) and no ``{...}`` that could pass
+    for a fact placeholder, capped at ``UNTRUSTED_MAX``."""
+    from app.services.knowledge_service import sanitize_untrusted
+
+    text = sanitize_untrusted(text or "", UNTRUSTED_MAX)
     return FactSpec(FactKind.UNTRUSTED_TEXT, text, text, label)
 
 
