@@ -150,6 +150,39 @@ class AppGZipMiddleware(GZipMiddleware):
         await super().__call__(scope, receive, send)
 
 
+def start_dev_dispatchers() -> list:
+    """WA_DISPATCH_IN_WEB (development / tests only): run the inbound and
+    outbound WhatsApp dispatchers as lifespan tasks of this process, so a
+    single ``uvicorn`` answers WhatsApp without a worker. Production runs
+    them in the worker supervisor (app/worker_runtime.py)."""
+    import asyncio
+
+    from app.services.wa_bot.inbound_dispatcher import InboundDispatcher
+
+    tasks = [asyncio.create_task(InboundDispatcher().run_forever(), name="wa-inbound")]
+    try:
+        from app.services.wa_bot.outbound.dispatcher import OutboundDispatcher
+    except ImportError:
+        logger.exception("WA_DISPATCH_IN_WEB: outbound dispatcher unavailable; "
+                         "planned replies will not be delivered by this process")
+    else:
+        tasks.append(asyncio.create_task(OutboundDispatcher().run_forever(), name="wa-outbound"))
+    logger.warning("WA_DISPATCH_IN_WEB: WhatsApp dispatchers running in the web process "
+                   "(development only)")
+    return tasks
+
+
+async def stop_dev_dispatchers(tasks: list) -> None:
+    import asyncio
+
+    for task in tasks:
+        task.cancel()
+    for result in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(result, Exception):
+            logger.error("WhatsApp dispatcher ended with %s", type(result).__name__,
+                         exc_info=result)
+
+
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
 
@@ -182,8 +215,15 @@ def create_app() -> FastAPI:
         except Exception:
             logger.exception("RLS role check failed (non-fatal)")
 
+        # Local development only (refused in production by the config
+        # check): run the WhatsApp dispatchers inside this process.
+        dispatch_tasks = start_dev_dispatchers() if (
+            settings.wa_dispatch_in_web and settings.wa_pipeline_v2
+        ) else []
+
         yield
         logger.info(f"Shutting down {settings.app_name}")
+        await stop_dev_dispatchers(dispatch_tasks)
         await close_db()
 
     app = FastAPI(

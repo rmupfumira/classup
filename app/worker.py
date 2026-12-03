@@ -2,6 +2,10 @@
 
 Started by ``scripts/startup.py worker`` (Railway worker service, see
 ``.railway/railway.ts``) or ``arq app.worker.WorkerSettings`` locally.
+With ``WA_PIPELINE_V2`` the worker process is the supervisor in
+``app.worker_runtime``, which builds an arq ``Worker`` from these same
+settings, runs it beside the WhatsApp dispatchers and restarts it with
+backoff when it exits (e.g. Redis is down).
 Jobs are declared in ``app.job_definitions``; nothing here needs to change
 when one is added.
 """
