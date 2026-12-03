@@ -192,24 +192,32 @@ async def purge_delivery_records(
 ) -> dict[str, int]:
     """Retention for the orchestrator's delivery records (design §22).
 
+    - send attempts started more than ``days`` ago (they also go with their
+      part, ``ON DELETE CASCADE``, which ``purge_old_messages`` removes;
+      this bounds them on their own clock too);
     - delivery receipts older than ``days``, and receipts that never matched
       a part once they are 7 days old (kept that long for diagnosis);
     - turn rows older than ``days``.
 
-    Send attempts go with their part (``ON DELETE CASCADE``), which
-    ``purge_old_messages`` removes. Idempotent; the caller commits.
+    Same retention as the message logs (``retention_days``). Idempotent;
+    the caller commits.
     """
     from datetime import UTC, datetime, timedelta
 
     from sqlalchemy import delete, or_
 
-    from app.models import WhatsAppBotTurn, WhatsAppDeliveryEvent
+    from app.models import WhatsAppBotTurn, WhatsAppDeliveryEvent, WhatsAppOutboundAttempt
     from app.services.wa_bot.timing import UNMATCHED_EVENT_KEEP_S
 
     days = max(int(days), MIN_RETENTION_DAYS)
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(days=days)
     unmatched_cutoff = now - timedelta(seconds=UNMATCHED_EVENT_KEEP_S)
+    attempts = await db.execute(
+        delete(WhatsAppOutboundAttempt)
+        .where(WhatsAppOutboundAttempt.started_at < cutoff)
+        .execution_options(synchronize_session=False)
+    )
     events = await db.execute(
         delete(WhatsAppDeliveryEvent)
         .where(or_(
@@ -224,7 +232,8 @@ async def purge_delivery_records(
         .where(WhatsAppBotTurn.created_at < cutoff)
         .execution_options(synchronize_session=False)
     )
-    stats = {"delivery_events": events.rowcount or 0, "bot_turns": turns.rowcount or 0}
+    stats = {"outbound_attempts": attempts.rowcount or 0,
+             "delivery_events": events.rowcount or 0, "bot_turns": turns.rowcount or 0}
     logger.info("WhatsApp delivery-record retention (%d days): deleted %s", days, stats)
     return stats
 

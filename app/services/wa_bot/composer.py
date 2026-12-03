@@ -108,8 +108,26 @@ def respond_tool_definition() -> dict[str, Any]:
 _MONTHS = (r"jan(uary|uarie)?|feb(ruary|ruarie)?|mar(ch)?|mrt|maart|apr(il)?|may|mei|"
            r"june?|junie|july?|julie|aug(ustus|ust)?|sep(t|tember)?|oct(ober)?|okt(ober)?|"
            r"nov(ember)?|dec(ember)?|des(ember)?")
+_ORDINALS = (
+    r"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|"
+    r"thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|"
+    r"twentieth|thirtieth|(?:twenty|thirty)[- ]?(?:first|second|third|fourth|fifth|sixth|"
+    r"seventh|eighth|ninth)|"
+    r"eerste|tweede|derde|vierde|vyfde|sesde|sewende|agtste|negende|tiende|elfde|"
+    r"twaalfde|dertiende|veertiende|vyftiende|sestiende|sewentiende|agtiende|"
+    r"negentiende|twintigste|dertigste|"
+    r"(?:een|twee|drie|vier|vyf|ses|sewe|agt|nege)[- ]?en[- ]?(?:twintigste|dertigste)"
+)
 _PROSE_PATTERNS: Final = (
     ("currency", re.compile(r"[$€£¥₹]|\b(ZAR|USD|ZWL|ZWG|ZiG|BWP|EUR|GBP)\b|\bR\s?\d", re.I)),
+    # Amounts written out in words: "fifteen hundred rand", "nil".
+    ("currency_word", re.compile(
+        r"\b(rands?|dollars?|cents?|pula|euros?|pounds?|zero|nil|nul|"
+        r"hundred|thousand|million|honderd|duisend|miljoen)\b", re.I)),
+    # Dates written out in words: "the fifth of March", "Maart die vyfde".
+    ("date_word", re.compile(
+        rf"\b(?:{_ORDINALS})\s+(?:of\s+|van\s+)?(?:{_MONTHS})\b"
+        rf"|\b(?:{_MONTHS})\s+(?:the\s+|die\s+)?(?:{_ORDINALS})\b", re.I)),
     ("amount", re.compile(r"\d+[.,]\d{2}\b|\d{1,3}(?:[ ,]\d{3})+")),
     ("date", re.compile(
         r"\b\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{2,4})?\b|\b\d{4}-\d{2}-\d{2}\b"
@@ -119,7 +137,7 @@ _PROSE_PATTERNS: Final = (
     ("number", re.compile(r"\d{2,}")),
 )
 STATUS_LEXICON: Final[dict[str, tuple[str, ...]]] = {
-    "en": ("paid", "unpaid", "overdue", "owing", "owe", "owes", "outstanding", "arrears",
+    "en": ("paid", "unpaid", "overdue", "owing", "owe", "owes", "owed", "outstanding", "arrears",
            "absent", "present", "late", "excused", "in credit", "settled", "paid up",
            "fully paid"),
     "af": ("betaal", "betaalde", "onbetaal", "onbetaalde", "agterstallig", "uitstaande",

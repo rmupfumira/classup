@@ -118,6 +118,7 @@ async def ingest_status_payload(
     with rls_bypass("whatsapp: delivery receipts"):
         async with factory() as session:
             for ev in events:
+                ev = {**ev, "attempt_id": await _trusted_attempt_id(session, ev)}
                 new_id = (await session.execute(
                     pg_insert(WhatsAppDeliveryEvent)
                     .values(
@@ -141,6 +142,41 @@ async def ingest_status_payload(
     if inserted:
         logger.info("wa-out: stored %d delivery event(s)", inserted)
     return inserted
+
+
+async def _trusted_attempt_id(session: AsyncSession, ev: Mapping[str, Any]) -> uuid.UUID | None:
+    """The receipt's ``attempt_id`` (from ``biz_opaque_callback_data``),
+    or None when the receipt contradicts that attempt.
+
+    The callback data is only an echo of what the sender put in the
+    request, so it is not proof on its own: a receipt whose recipient is
+    not the attempt's part's number, or whose wamid differs from the wamid
+    Meta already gave that attempt, is kept but matched by its wamid
+    alone. It can then never settle, or mark delivered, a part sent to
+    someone else."""
+    attempt_id = ev.get("attempt_id")
+    if attempt_id is None:
+        return None
+    row = (await session.execute(
+        select(WhatsAppOutboundAttempt.meta_message_id, WhatsAppOutboundMessage.to_phone)
+        .join(WhatsAppOutboundMessage, WhatsAppOutboundMessage.id == WhatsAppOutboundAttempt.part_id)
+        .where(WhatsAppOutboundAttempt.attempt_id == attempt_id)
+    )).first()
+    if row is None:
+        return attempt_id
+    # Only a phone-number recipient is compared (Meta may name a user by
+    # another kind of id; then the wamid check alone applies).
+    raw_recipient = str(ev.get("recipient_id") or "").strip().lstrip("+")
+    recipient = raw_recipient if raw_recipient.isdigit() else ""
+    wamid_conflict = bool(row.meta_message_id) and row.meta_message_id != ev.get("meta_message_id")
+    recipient_conflict = bool(recipient) and recipient != phone_digits(row.to_phone or "")
+    if wamid_conflict or recipient_conflict:
+        logger.warning(
+            "wa-out: receipt names attempt %s but its %s does not match; matching by wamid only",
+            attempt_id, "wamid" if wamid_conflict else "recipient",
+        )
+        return None
+    return attempt_id
 
 
 def _phone_filter(only_phones: Sequence[str] | None):
@@ -267,6 +303,12 @@ async def _find_target(
             select(WhatsAppOutboundAttempt)
             .where(WhatsAppOutboundAttempt.attempt_id == event.attempt_id)
         )).scalar_one_or_none()
+        if (attempt is not None and attempt.meta_message_id
+                and attempt.meta_message_id != event.meta_message_id):
+            # One send has one wamid: a receipt for another message that
+            # names this attempt (stored before ingest checked it) is not
+            # evidence for it.
+            attempt = None
     if attempt is None:
         attempt = (await session.execute(
             select(WhatsAppOutboundAttempt)
