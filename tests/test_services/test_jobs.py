@@ -371,3 +371,16 @@ def test_railway_worker_config():
     assert 'start: "python scripts/startup.py worker"' in worker
     assert 'restartPolicyType: "ALWAYS"' in worker
     assert "healthcheck" not in worker
+
+
+def test_worker_redis_rides_out_slow_dns(monkeypatch):
+    """Railway's private DNS can be slow right after boot: a 1 s connect
+    timeout crashed the first staging worker. Connects get 5 s and retries."""
+    from app import worker
+
+    monkeypatch.setattr(worker.settings, "redis_url", "redis://default:pw@redis.railway.internal:6379")
+    rs = worker.redis_settings()
+    assert rs.host == "redis.railway.internal" and rs.password == "pw"
+    assert rs.conn_timeout >= 5
+    assert rs.retry_on_timeout is True
+    assert rs.retry is not None and rs.retry._retries >= 3

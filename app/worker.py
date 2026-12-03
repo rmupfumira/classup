@@ -13,6 +13,8 @@ import time
 from arq import cron
 from arq.connections import RedisSettings
 from arq.worker import func
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialBackoff
 
 from app.config import settings
 from app.jobs import Job, all_jobs, describe_error, record_dead_letter, run_with_retries
@@ -22,7 +24,18 @@ logger = logging.getLogger(__name__)
 
 
 def redis_settings() -> RedisSettings:
-    return RedisSettings.from_dsn(settings.redis_url) if settings.redis_url else RedisSettings()
+    """Redis for the worker and the job queue.
+
+    arq's 1 s connect timeout is too tight for Railway's private DNS right
+    after boot: one slow lookup crashed the worker on its first deploy. 5 s,
+    plus retrying a failed connect or command a few times with backoff,
+    rides that out instead of restarting the process.
+    """
+    rs = RedisSettings.from_dsn(settings.redis_url) if settings.redis_url else RedisSettings()
+    rs.conn_timeout = 5
+    rs.retry_on_timeout = True
+    rs.retry = Retry(ExponentialBackoff(cap=2, base=0.2), 3)
+    return rs
 
 
 async def _startup(ctx) -> None:
