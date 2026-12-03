@@ -52,7 +52,9 @@ PICK_PREFIX = "school:"
 SWITCH_PHRASES = frozenset({"switch school", "change school", "other school"})
 
 CHOICE_TTL_SECONDS = 24 * 60 * 60
-LOCK_TTL_SECONDS = 120
+# >= the whatsapp_inbound job timeout (300 s) + margin, so a slow job never
+# loses the lock to a second job for the same sender (design Phase 0).
+LOCK_TTL_SECONDS = 330
 LOCK_WAIT_SECONDS = 90.0
 
 

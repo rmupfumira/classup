@@ -15,6 +15,14 @@ Inbound flow — the webhook only acknowledges; the worker answers (F-13):
   4. ``enqueue("whatsapp_inbound", inbound_id=…)`` — the arq worker runs
      it, or this process does when Redis is missing / down. 200 returned.
 
+  With ``WA_PIPELINE_V2`` (design §14, §16): step 3 also stores Meta's
+  timestamp (``provider_ts``) and runs ``NOTIFY wa_work`` in the same
+  transaction; step 4 is gone (nothing depends on Redis). The worker's
+  inbound dispatcher (``app.services.wa_bot.inbound_dispatcher``) claims
+  the row. Delivery receipts are stored for the outbound dispatcher
+  instead of being discarded. Rows answered by the job below get
+  ``status`` DONE / SKIPPED along with ``processed_at`` either way.
+
   Job (``process_stored_inbound``):
   5. Per-sender lock (``wa:lock:<digits>``) so two quick messages are
      handled in order, one at a time; the row is claimed (processed_at)
@@ -41,9 +49,13 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.database import get_db, get_db_context
 from app.models import Tenant, User, WhatsAppInboundMessage
+from app.models.whatsapp_inbound import InboundStatus
 from app.services import whatsapp_identity as wa_identity
+from app.services.wa_bot import claims as wa_claims
+from app.services.wa_bot import notify as wa_notify
 from app.services import whatsapp_verification as wa_verify
 from app.utils.rls import rls_bypass, tenant_scope, without_bypass
 from app.services.whatsapp_bot import BotMode, _is_start, _is_stop, handle_inbound_message
@@ -150,14 +162,28 @@ async def receive_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     # Meta also fires webhooks for delivery / read receipts — those don't
     # have "messages" set, only "statuses". parse_webhook_message returns []
     # for those, which is exactly what we want (no-op).
+    v2 = settings.wa_pipeline_v2
+    storage_failed = False
+    # WA_PIPELINE_V2: delivery receipts are stored (deduplicated) for the
+    # outbound dispatcher. Without the flag they are discarded as before.
+    receipts_body = _receipts_for_us(body, service.phone_number_id) if v2 else None
+    if receipts_body is not None:
+        try:
+            stored = await _ingest_receipts(receipts_body)
+            logger.info("Stored %d WhatsApp delivery receipt(s)", stored)
+        except Exception:
+            logger.exception("Could not store WhatsApp delivery receipts")
+            storage_failed = True
+
     messages = service.parse_webhook_message(body)
     if not messages:
+        if storage_failed:
+            raise HTTPException(status_code=503, detail="Could not store receipts")
         return {"status": "ok"}
 
     from app.jobs import enqueue
 
     logger.info(f"Received {len(messages)} WhatsApp message(s)")
-    storage_failed = False
     for msg in messages:
         if not _addressed_to_us(msg, service.phone_number_id):
             continue
@@ -169,12 +195,83 @@ async def receive_webhook(request: Request, db: AsyncSession = Depends(get_db)):
             )
             storage_failed = True
             continue
-        if inbound_id is not None:
+        # With WA_PIPELINE_V2 the insert already NOTIFYed the dispatcher
+        # (same transaction): nothing is queued in Redis.
+        if inbound_id is not None and not v2:
             await enqueue(INBOUND_JOB, inbound_id=str(inbound_id))
 
     if storage_failed:
         raise HTTPException(status_code=503, detail="Could not store message")
     return {"status": "ok"}
+
+
+def _has_statuses(body: dict) -> bool:
+    """True when the webhook body carries delivery receipts."""
+    for entry in body.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        for change in entry.get("changes") or []:
+            value = (change or {}).get("value") if isinstance(change, dict) else None
+            if isinstance(value, dict) and value.get("statuses"):
+                return True
+    return False
+
+
+def _receipts_for_us(body: dict, configured_id: str | None) -> dict | None:
+    """The webhook body cut down to the delivery receipts for our
+    configured business number (``value.metadata.phone_number_id``), or
+    None when there are none. Receipts for another number on the same
+    Meta app are dropped, as its messages are (``_addressed_to_us``)."""
+    if not _has_statuses(body):
+        return None
+    entries: list[dict] = []
+    dropped = 0
+    for entry in body.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        changes = []
+        for change in entry.get("changes") or []:
+            value = (change or {}).get("value") if isinstance(change, dict) else None
+            if not isinstance(value, dict) or not value.get("statuses"):
+                continue
+            target = (value.get("metadata") or {}).get("phone_number_id")
+            if configured_id and target and str(target) == str(configured_id):
+                changes.append(change)
+            else:
+                dropped += len(value.get("statuses") or [])
+        if changes:
+            entries.append({**entry, "changes": changes})
+    if dropped:
+        logger.warning("Ignoring %d WhatsApp delivery receipt(s) for an unexpected "
+                       "business number", dropped)
+    if not entries:
+        return None
+    return {**body, "entry": entries}
+
+
+async def _ingest_receipts(body: dict) -> int:
+    """Hand receipts to the outbound side (WS-B ``receipts``), which
+    stores them deduplicated and NOTIFYs ``wa_send``."""
+    from app.services.wa_bot.outbound import receipts
+
+    # Receipts are matched to parts by Meta's message id, across schools.
+    with rls_bypass("whatsapp: store delivery receipts"):
+        return await receipts.ingest_status_payload(body)
+
+
+def provider_timestamp(msg: dict) -> datetime | None:
+    """Meta's message timestamp (epoch seconds) as a datetime, if sane."""
+    raw = msg.get("timestamp")
+    try:
+        seconds = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _addressed_to_us(msg: dict, configured_id: str | None) -> bool:
@@ -250,6 +347,7 @@ async def _store_inbound(msg: dict, raw_body: dict, from_phone: str, key, text: 
                     key, mask_phone(from_phone),
                 )
                 return None
+        now = datetime.now(timezone.utc)
         record = WhatsAppInboundMessage(
             id=uuid.uuid4(),
             from_phone=from_phone,
@@ -257,9 +355,16 @@ async def _store_inbound(msg: dict, raw_body: dict, from_phone: str, key, text: 
             text=text[:8000] if text else None,
             meta_message_id=key,
             raw_payload=raw_body,
+            created_at=now,
+            # Sender order for the work queue: Meta's timestamp, else ours.
+            provider_ts=provider_timestamp(msg) or now,
         )
         db.add(record)
         try:
+            if settings.wa_pipeline_v2:
+                await db.flush()
+                # Delivered only if this insert commits.
+                await wa_notify.notify(db, wa_notify.WA_WORK)
             await db.commit()
         except IntegrityError:
             # A retry raced us between the SELECT and the INSERT.
@@ -290,11 +395,24 @@ async def process_stored_inbound(inbound_id, *, lock_attempt: int = 0) -> None:
     every unanswered message from that number up to and including this
     one, oldest first. Safe to run twice (claimed rows are skipped)."""
     inbound_id = uuid.UUID(str(inbound_id))
+    if settings.wa_pipeline_v2:
+        # The inbound dispatcher owns every message now (a job queued
+        # before the switch, or a stray re-run): just wake it up.
+        logger.info("WhatsApp inbound %s: WA_PIPELINE_V2 on, left to the dispatcher",
+                    inbound_id)
+        await _wake_dispatcher()
+        return
     # The inbound pipeline (message log, sender matching across schools) is
     # platform-level; the bot itself runs scoped to the parent's school
     # (see _process_one).
-    with rls_bypass("whatsapp: inbound pipeline (message log, sender matching)"):
+    with wa_claims.correlation_scope(inbound_id), \
+            rls_bypass("whatsapp: inbound pipeline (message log, sender matching)"):
         await _process_stored(inbound_id, lock_attempt)
+
+
+async def _wake_dispatcher() -> None:
+    async with get_db_context() as db:
+        await wa_notify.notify(db, wa_notify.WA_WORK)
 
 
 async def _process_stored(inbound_id: uuid.UUID, lock_attempt: int) -> None:
@@ -329,6 +447,7 @@ async def _process_stored(inbound_id: uuid.UUID, lock_attempt: int) -> None:
                         select(WhatsAppInboundMessage).where(WhatsAppInboundMessage.id.in_(skip))
                     )).scalars():
                         row.processed_at = now
+                        row.status = InboundStatus.SKIPPED.value
                         row.auto_reply_error = SUPERSEDED
                     await db.commit()
                     logger.info(
@@ -424,20 +543,38 @@ async def _superseded_ids(
         row = rows.get(row_id)
         if row is None:
             continue
-        msg = _parsed_message(row)
-        text = (msg.get("text") or "").strip()
-        message_type = msg.get("message_type") or row.message_type
-        if contact.owns_interactive_id(msg.get("interactive_id")):
+        kind = backlog_kind(row)
+        if kind == BACKLOG_CONTACT:
             return set()  # a contact-the-school step: keep the whole backlog
-        if (
-            message_type not in ("text", "interactive", "button")
-            or msg.get("media")
-            or wa_verify.parse_link_message(text) is not None
-            or (text and (_is_stop(text) or _is_start(text)))
-        ):
-            continue
-        skip.add(row_id)
+        if kind == BACKLOG_SKIPPABLE:
+            skip.add(row_id)
     return skip
+
+
+# What a stored message is when it sits in a sender's backlog.
+BACKLOG_CONTACT = "contact"      # a "Contact the school" step: keep the whole backlog
+BACKLOG_KEEP = "keep"            # flow-critical: never skipped
+BACKLOG_SKIPPABLE = "skippable"  # a menu tap / greeting / question: may be superseded
+
+
+def backlog_kind(row: WhatsAppInboundMessage) -> str:
+    """Classify one stored message for the backlog rules. Never skipped:
+    system events, link codes, STOP/START, photos and files."""
+    from app.services import whatsapp_contact_flow as contact
+
+    msg = _parsed_message(row)
+    text = (msg.get("text") or "").strip()
+    message_type = msg.get("message_type") or row.message_type
+    if contact.owns_interactive_id(msg.get("interactive_id")):
+        return BACKLOG_CONTACT
+    if (
+        message_type not in ("text", "interactive", "button")
+        or msg.get("media")
+        or wa_verify.parse_link_message(text) is not None
+        or (text and (_is_stop(text) or _is_start(text)))
+    ):
+        return BACKLOG_KEEP
+    return BACKLOG_SKIPPABLE
 
 
 def _with_apology(reply):
@@ -452,7 +589,15 @@ async def _process_one(inbound_id: uuid.UUID, *, caught_up: bool = False) -> Non
 
     ``caught_up``: older messages from this sender were just skipped, so
     the reply opens with an apology (as it does for any reply sent more
-    than ``SLOW_REPLY_AFTER`` after the parent wrote)."""
+    than ``SLOW_REPLY_AFTER`` after the parent wrote).
+
+    Every log line and tool-call row of this answer carries the inbound
+    id (``request_id`` / ``ai_tool_calls.whatsapp_message_id``)."""
+    with wa_claims.correlation_scope(inbound_id):
+        await _answer_one(inbound_id, caught_up=caught_up)
+
+
+async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
     async with get_db_context() as db:
         record = await db.get(WhatsAppInboundMessage, inbound_id)
         if record is None or record.processed_at is not None:
@@ -465,6 +610,7 @@ async def _process_one(inbound_id: uuid.UUID, *, caught_up: bool = False) -> Non
         )
         # Claim first: a crash below leaves the row answered at most once.
         record.processed_at = datetime.now(timezone.utc)
+        record.status = InboundStatus.DONE.value
         await db.commit()
 
         msg = _parsed_message(record)

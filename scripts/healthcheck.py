@@ -31,7 +31,7 @@ def is_worker_container() -> bool:
     if os.environ.get("WORKER_MODE", "").strip().lower() in {"1", "true", "yes"}:
         return True
     cmd = _pid1_cmdline()
-    return "arq" in cmd or "startup.py worker" in cmd
+    return "arq" in cmd or "startup.py worker" in cmd or "app.worker_runtime" in cmd
 
 
 def main() -> int:

@@ -62,10 +62,17 @@ async def record_tool_call(
     failure can't take down the bot.
     """
     try:
+        # Correlation (design Phase 0): a caller that doesn't know the
+        # inbound message still gets it from the turn's context.
+        from app.services.wa_bot.claims import current_claim_id, current_inbound_id
+
+        if whatsapp_message_id is None and current_inbound_id() is not None:
+            whatsapp_message_id = str(current_inbound_id())
         row = AIToolCall(
             id=uuid.uuid4(),
             tenant_id=tenant_id,
             user_id=user_id,
+            claim_id=current_claim_id(),
             whatsapp_message_id=whatsapp_message_id,
             tool_name=tool_name[:64],
             args_hash=args_hash[:64],
@@ -283,10 +290,12 @@ def user_rate_key(user_id: uuid.UUID, window: int) -> str:
     return f"wa:rate:user:{user_id}:{window}"
 
 
-async def _check_rate(key: str, max_per_minute: int) -> bool:
+async def _check_rate(key: str, max_per_minute: int, fallback=None) -> bool:
+    """Redis fixed-window counter. Without Redis: the Postgres count
+    ``fallback`` (with WA_PIPELINE_V2), else allow."""
     client = await _redis_client()
     if client is None:
-        return True
+        return await _fallback_allows(fallback, max_per_minute)
     try:
         current = int(await client.incr(key))
         if current == 1:
@@ -294,7 +303,57 @@ async def _check_rate(key: str, max_per_minute: int) -> bool:
         return current <= max_per_minute
     except Exception:
         logger.exception("Inbound rate-limit check failed")
+        return await _fallback_allows(fallback, max_per_minute)
+
+
+async def _fallback_allows(count_recent, max_per_minute: int) -> bool:
+    """Design §16: with the orchestrator pipeline the per-phone and
+    per-user limits fall back to counting stored inbound messages over
+    the last minute (indexed on ``from_phone`` / ``created_at``) instead
+    of failing open. ``count_recent`` counts the *other* messages, so the
+    current one is allowed while fewer than the cap came before it. A
+    failing count allows (logged): Postgres being down stops the bot
+    anyway."""
+    if count_recent is None or not settings.wa_pipeline_v2:
         return True
+    try:
+        recent = int(await count_recent())
+    except Exception:
+        logger.exception("Inbound rate-limit Postgres fallback failed; allowing")
+        return True
+    if recent >= max_per_minute:
+        logger.warning("Inbound rate limit (Postgres fallback): %d in the last minute", recent)
+        return False
+    return True
+
+
+async def _count_recent_inbound(*, phone_digits: str | None = None,
+                                user_id: uuid.UUID | None = None) -> int:
+    """Stored inbound messages from this phone (or matched to this user)
+    in the last ``_PHONE_RATE_WINDOW_SECONDS``, not counting the message
+    the current turn is answering."""
+    from datetime import timedelta
+
+    from sqlalchemy import func, or_, select
+
+    from app.database import get_db_context
+    from app.models import WhatsAppInboundMessage as M
+    from app.services.wa_bot.claims import current_inbound_id
+    from app.utils.rls import rls_bypass
+
+    since = datetime.now(timezone.utc) - timedelta(seconds=_PHONE_RATE_WINDOW_SECONDS)
+    query = select(func.count()).select_from(M).where(M.created_at > since)
+    if phone_digits is not None:
+        query = query.where(or_(M.from_phone == phone_digits, M.from_phone == "+" + phone_digits))
+    else:
+        query = query.where(M.matched_user_id == user_id)
+    current = current_inbound_id()
+    if current is not None:
+        query = query.where(M.id != current)
+    # The message log is platform-level (the sender's school is not known yet).
+    with rls_bypass("whatsapp: inbound rate-limit fallback count"):
+        async with get_db_context() as db:
+            return int((await db.execute(query)).scalar_one())
 
 
 def _current_window() -> int:
@@ -307,16 +366,24 @@ async def check_phone_rate_limit(
 ) -> bool:
     """Return True if this phone is UNDER the per-minute cap.
 
-    - Redis unavailable → fail-open (True). The AI caps fail closed on
-      their own, so this only bounds MENU traffic.
-    - Any Redis error → fail-open and log.
+    - Redis unavailable or erroring → with WA_PIPELINE_V2, a Postgres
+      count of the last minute's stored messages decides (design §16);
+      without it, fail-open (True). The AI caps fail closed on their
+      own, so this only bounds MENU traffic.
     - ``max_per_minute <= 0`` → allow (feature disabled).
     """
     if not from_phone or max_per_minute <= 0:
         return True
     if not any(ch.isdigit() for ch in str(from_phone)):
         return True
-    return await _check_rate(phone_rate_key(from_phone, _current_window()), max_per_minute)
+    digits = "".join(ch for ch in str(from_phone) if ch.isdigit())
+
+    async def _count() -> int:
+        return await _count_recent_inbound(phone_digits=digits)
+
+    return await _check_rate(
+        phone_rate_key(from_phone, _current_window()), max_per_minute, fallback=_count,
+    )
 
 
 async def check_user_rate_limit(
@@ -325,4 +392,9 @@ async def check_user_rate_limit(
     """Per matched-user twin of :func:`check_phone_rate_limit`."""
     if user_id is None or max_per_minute <= 0:
         return True
-    return await _check_rate(user_rate_key(user_id, _current_window()), max_per_minute)
+    async def _count() -> int:
+        return await _count_recent_inbound(user_id=user_id)
+
+    return await _check_rate(
+        user_rate_key(user_id, _current_window()), max_per_minute, fallback=_count,
+    )

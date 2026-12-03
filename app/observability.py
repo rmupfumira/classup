@@ -22,6 +22,8 @@ import logging
 import re
 import sys
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
@@ -50,6 +52,18 @@ def is_valid_request_id(value: str | None) -> bool:
 
 def new_request_id() -> str:
     return uuid.uuid4().hex
+
+
+@contextmanager
+def request_id_scope(value: str) -> Iterator[None]:
+    """Use ``value`` as the request id for the block (background work:
+    a WhatsApp turn uses its inbound message id, so every log line of
+    one turn carries the same id). An invalid value gets a fresh id."""
+    token = _request_id.set(value if is_valid_request_id(value) else new_request_id())
+    try:
+        yield
+    finally:
+        _request_id.reset(token)
 
 
 # ---------------------------------------------------------------------------

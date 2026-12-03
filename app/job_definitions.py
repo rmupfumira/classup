@@ -81,6 +81,16 @@ async def whatsapp_inbound(ctx, inbound_id: str, lock_attempt: int = 0) -> None:
     await process_stored_inbound(inbound_id, lock_attempt=lock_attempt)
 
 
+@background("whatsapp_inbound_requeue", timeout=60, max_attempts=1,
+            description="Put a DEAD inbound WhatsApp message back in the queue (WA_PIPELINE_V2)")
+async def whatsapp_inbound_requeue(ctx, inbound_id: str) -> bool:
+    # The dead-letter row of a DEAD inbound names this job; "Re-run" on
+    # /admin/jobs queues it. Idempotent: only a DEAD row is touched.
+    from app.services.wa_bot.claims import requeue_dead
+
+    return await requeue_dead(inbound_id)
+
+
 @background("scheduled_rerun", timeout=600, max_attempts=1,
             description="Re-run a scheduled job from the dead-letter list (one school or all)")
 async def scheduled_rerun(ctx, job_name: str, tenant_id: str | None = None):

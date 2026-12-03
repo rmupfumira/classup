@@ -7,7 +7,8 @@ super admin if configured, then exec uvicorn. A failed migration exits
 non-zero, so the web server never starts on a half-migrated schema and
 Railway keeps the previous deploy.
 
-Worker (``startup.py worker`` or WORKER_MODE=true): exec the arq worker,
+Worker (``startup.py worker`` or WORKER_MODE=true): exec the arq worker
+(or, with WA_PIPELINE_V2, the supervisor ``python -m app.worker_runtime``),
 no migrations.
 """
 
@@ -161,9 +162,29 @@ def is_worker(argv: list[str], environ=os.environ) -> bool:
     return (len(argv) > 1 and argv[1] == "worker") or environ.get("WORKER_MODE", "").strip().lower() == "true"
 
 
-def worker_main() -> None:
+def wa_pipeline_v2_enabled() -> bool:
+    """WA_PIPELINE_V2 from the app settings (which also runs the
+    production config checks)."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from app.config import settings
+
+    return bool(settings.wa_pipeline_v2)
+
+
+def worker_main(pipeline_v2: bool | None = None) -> None:
     # Migrations are the web service's job; two services racing
     # ``alembic upgrade`` on the same deploy can deadlock.
+    if pipeline_v2 is None:
+        pipeline_v2 = wa_pipeline_v2_enabled()
+    if pipeline_v2:
+        # Supervisor: WhatsApp dispatchers + arq, arq restarted on exit
+        # (app/worker_runtime.py). CLASSUP_PROCESS marks it as a worker
+        # (longer statement timeout, worker application_name).
+        print("\n=== Starting worker supervisor (python -m app.worker_runtime) ===\n", flush=True)
+        os.environ["CLASSUP_PROCESS"] = "worker"
+        os.execvp(sys.executable, [sys.executable, "-m", "app.worker_runtime"])
+        return
     print("\n=== Starting background worker (arq app.worker.WorkerSettings) ===\n", flush=True)
     os.execvp("arq", ["arq", "app.worker.WorkerSettings"])
 
