@@ -144,6 +144,32 @@ class Claim:
         return self.provider_ts or self.received_at or self.claimed_at
 
 
+class PlanRoutingError(ValueError):
+    """A plan addressed to someone other than the claimed sender (or with
+    a user that is not in the plan's school). Refused before any write."""
+
+
+def log_failure(log: logging.Logger, message: str, exc: BaseException) -> None:
+    """Log a turn-path failure without leaking message content.
+
+    A SQLAlchemy statement error's ``str()`` carries the bound parameters
+    (the reply text, payloads, the parent's number), and the driver error
+    under it can carry key values in its DETAIL. For those, only the
+    exception classes and the SQLSTATE are logged, with no traceback (so
+    nothing reaches Sentry either). Other exceptions keep their traceback:
+    those are bugs and need it."""
+    from sqlalchemy.exc import StatementError
+
+    if isinstance(exc, StatementError):
+        orig = getattr(exc, "orig", None)
+        sqlstate = (getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+                    or getattr(getattr(orig, "__cause__", None), "sqlstate", None))
+        log.error("%s (%s from %s, sqlstate %s)", message, type(exc).__name__,
+                  type(orig).__name__ if orig is not None else "-", sqlstate or "-")
+        return
+    log.error("%s (%s)", message, type(exc).__name__, exc_info=exc)
+
+
 @contextmanager
 def _platform() -> Iterator[None]:
     from app.utils.rls import rls_bypass
@@ -173,9 +199,15 @@ SELECT h.from_phone FROM (
      WHERE status IN {_PENDING} {{phone_filter}}
      ORDER BY from_phone, provider_ts, created_at, id
 ) h
-WHERE h.status = 'RECEIVED'
-   OR (h.status = 'RETRY_WAIT' AND h.next_attempt_at <= now())
-   OR (h.status = 'PROCESSING' AND h.lease_until < now())
+WHERE (h.status = 'RECEIVED'
+       OR (h.status = 'RETRY_WAIT' AND h.next_attempt_at <= now())
+       OR (h.status = 'PROCESSING' AND h.lease_until < now()))
+  -- A sender with a turn in flight can't be claimed (see _CLAIM_SQL):
+  -- leave it out so it doesn't use up a slot every round.
+  AND NOT EXISTS (
+        SELECT 1 FROM whatsapp_inbound_messages o
+         WHERE o.from_phone = h.from_phone AND o.id <> h.id
+           AND o.status = 'PROCESSING' AND o.lease_until >= now())
 ORDER BY h.provider_ts, h.created_at, h.id
 LIMIT :limit
 """
@@ -381,11 +413,30 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
     """The fence (design §14.2): in one transaction, mark the inbound DONE
     under the claim, insert the outbound parts, the turn row and the
     conversation update, and NOTIFY ``wa_send``. Returns False (nothing
-    written) when the claim no longer holds."""
+    written) when the claim no longer holds.
+
+    This is the last point before delivery, so the plan's routing is
+    checked against the claim: ``to_phone`` must be the claimed sender's
+    number, and ``user_id`` (if any) must belong to ``tenant_id``.
+    Otherwise ``PlanRoutingError`` is raised and nothing is written."""
+    if _digits(plan.to_phone or "") != _digits(claim.from_phone):
+        raise PlanRoutingError(
+            f"plan for inbound {claim.inbound_id} is addressed to another number"
+        )
     with _platform():
         async with _session() as s:
             async with s.begin():
-                done = (await s.execute(text(_DONE_SQL), {
+                if plan.user_id is not None:
+                    owner = (await s.execute(text(
+                        "SELECT tenant_id FROM users WHERE id = CAST(:uid AS uuid)"
+                    ), {"uid": str(plan.user_id)})).first()
+                    if owner is None or (
+                        str(owner[0]) if owner[0] is not None else None
+                    ) != (str(plan.tenant_id) if plan.tenant_id is not None else None):
+                        raise PlanRoutingError(
+                            f"plan for inbound {claim.inbound_id} names a user outside its school"
+                        )
+                done =(await s.execute(text(_DONE_SQL), {
                     **_fence_params(claim),
                     "tenant_id": plan.tenant_id,
                     "user_id": plan.user_id,
@@ -582,8 +633,9 @@ async def _plan_apology(s: AsyncSession, claim: Claim, phone: str, tenant_id, us
                 s, claim.inbound_id, claim.claim_version, plan, window,
             )
         return True
-    except Exception:
-        logger.exception("WhatsApp inbound %s: could not plan the apology", claim.inbound_id)
+    except Exception as exc:
+        log_failure(logger, f"WhatsApp inbound {claim.inbound_id}: could not plan the apology",
+                    exc)
         return False
 
 
@@ -623,6 +675,7 @@ __all__ = [
     "Claim",
     "DEAD_LETTER_JOB",
     "InboundStatus",
+    "PlanRoutingError",
     "apology_part",
     "claim_next",
     "commit_plan",
@@ -630,6 +683,7 @@ __all__ = [
     "current_claim_id",
     "current_inbound_id",
     "heartbeat",
+    "log_failure",
     "mark_dead",
     "mark_retry",
     "mark_skipped",

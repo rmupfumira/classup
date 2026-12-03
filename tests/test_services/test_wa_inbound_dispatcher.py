@@ -221,6 +221,68 @@ class TestTurn:
         assert runner.calls == []
         assert (await row(mid)).status == "DEAD"
 
+    async def test_commit_failure_is_logged_once_without_parameters(
+        self, phones, outbound_stub, monkeypatch, caplog,
+    ):
+        import logging
+
+        from sqlalchemy.exc import DataError
+
+        p = phones()
+        mid = await insert_inbound(p)
+
+        async def _commit_fails(claim, plan):
+            raise DataError("INSERT INTO whatsapp_outbound_messages ...",
+                            {"body_text": "Thabo owes R1,250", "to_phone": p},
+                            Exception("value too long for Thabo"))
+
+        monkeypatch.setattr(claims, "commit_plan", _commit_fails)
+        with caplog.at_level(logging.INFO):
+            await _dispatcher(Recorder()).run_once(only_phones=[p])
+        # The test database echoes SQL (sqlalchemy.engine); only our logs count.
+        ours = [r for r in caplog.records if r.name.startswith("app.")]
+        text_logged = "\n".join(
+            r.getMessage() + (logging.Formatter().formatException(r.exc_info)
+                              if r.exc_info else "")
+            for r in ours
+        )
+        assert "Thabo" not in text_logged and p not in text_logged
+        failures = [r for r in ours if "turn failed" in r.getMessage()]
+        assert len(failures) == 1 and failures[0].exc_info is None
+        assert all(r.exc_info is None for r in ours if r.levelno >= logging.ERROR)
+        r = await row(mid)
+        assert r.status == "RETRY_WAIT" and r.last_error_class == "DB_ERROR"
+
+    async def test_backlog_check_failure_goes_to_retry_wait(self, phones, monkeypatch):
+        p = phones()
+        mid = await insert_inbound(p)
+
+        async def _broken(self, claim):
+            raise ConnectionRefusedError("db down")
+
+        monkeypatch.setattr(InboundDispatcher, "_backlog_verdict", _broken)
+        runner = Recorder()
+        await _dispatcher(runner).run_once(only_phones=[p])
+        assert runner.calls == []
+        r = await row(mid)
+        assert r.status == "RETRY_WAIT" and r.last_error_class == "DB_ERROR"
+        assert r.next_attempt_at is not None
+
+    async def test_repeated_backlog_bug_dies_early(self, phones, monkeypatch, outbound_stub):
+        p = phones()
+        mid = await insert_inbound(p)
+
+        async def _bug(self, claim):
+            raise KeyError("bug")
+
+        monkeypatch.setattr(InboundDispatcher, "_backlog_verdict", _bug)
+        d = _dispatcher(Recorder())
+        await d.run_once(only_phones=[p])
+        await make_due(mid)
+        await d.run_once(only_phones=[p])
+        r = await row(mid)
+        assert r.status == "DEAD" and r.last_error_class == "INTERNAL"
+
     def test_error_classes(self):
         assert classify_error(TimeoutError()) == "TURN_DEADLINE"
         assert classify_error(CapabilityError(ErrorCode.TIMEOUT)) == "TIMEOUT"
@@ -304,13 +366,40 @@ class TestBacklog:
         assert turn["outcome"] == "NO_REPLY" and turn["reason"] == inbound_dispatcher.STALE_REASON
         assert await parts_for(mid) == []
 
-    async def test_stale_stop_still_runs(self, phones, outbound_stub):
+    @pytest.mark.parametrize("word", ["STOP", "START"])
+    async def test_stale_stop_and_start_still_run(self, phones, outbound_stub, word):
         p = phones()
         old = datetime.now(UTC) - timedelta(hours=7)
-        await insert_inbound(p, text_body="STOP", provider_ts=old, created_at=old)
+        await insert_inbound(p, text_body=word, provider_ts=old, created_at=old)
         runner = Recorder()
         await _drain(_dispatcher(runner), p)
         assert len(runner.calls) == 1
+
+    @pytest.mark.parametrize("kind", ["contact", "image", "link"])
+    async def test_stale_flow_critical_messages_get_no_reply(
+        self, phones, outbound_stub, kind,
+    ):
+        """Rows the legacy pipeline abandoned (days old, still RECEIVED)
+        are closed with no reply when the flag is turned on, and they do
+        not hold up the sender's fresh message."""
+        p = phones()
+        old = datetime.now(UTC) - timedelta(days=2)
+        kw = {"contact": {"interactive_id": "menu:contact"},
+              "image": {"msg_type": "image"},
+              "link": {"text_body": "LINK CLASSUP 123456"}}[kind]
+        stale = await insert_inbound(p, provider_ts=old, created_at=old, **kw)
+        fresh = await insert_inbound(p, text_body="balance")
+        runner = Recorder()
+        await _drain(_dispatcher(runner), p)
+        assert [c.inbound_id for c in runner.calls] == [fresh]
+        r = await row(stale)
+        assert r.status == "DONE"
+        [turn] = await turns_for(stale)
+        assert turn["outcome"] == "NO_REPLY" and turn["reason"] == inbound_dispatcher.STALE_REASON
+        assert await parts_for(stale) == []
+        if kind == "link":
+            assert "123456" not in (r.text or "")
+            assert "123456" not in str(r.raw_payload)
 
 
 class TestRunForever:

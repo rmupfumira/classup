@@ -11,7 +11,8 @@ For each claim (at most ``TURN_CONCURRENCY`` at once, one per sender):
    menu tap / greeting / question with a newer message from the same
    sender within ``CATCH_UP_WINDOW_S`` is SKIPPED, unless the backlog
    holds a "Contact the school" step or the parent is mid-way through
-   one. A skippable message older than ``STALE_REPLY_S`` gets no reply.
+   one. Any message older than ``STALE_REPLY_S`` gets no reply (NO_REPLY,
+   ``STALE_BACKLOG``), except STOP / START, which still take effect.
 2. The turn (``pipeline.run_turn``) runs under ``asyncio.wait_for``
    (``TURN_DEADLINE_S``) inside an outer ``DISPATCH_TASK_TIMEOUT_S``,
    with a heartbeat task renewing the lease every ``HEARTBEAT_S`` on its
@@ -190,10 +191,10 @@ class InboundDispatcher:
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception(
-                    "WhatsApp inbound %s: dispatch failed; the lease will expire and the "
-                    "message will be re-claimed", claim.inbound_id,
+            except Exception as exc:
+                claims.log_failure(
+                    logger, f"WhatsApp inbound {claim.inbound_id}: dispatch failed; the lease "
+                    "will expire and the message will be re-claimed", exc,
                 )
 
     async def _process(self, claim: Claim) -> None:
@@ -203,7 +204,13 @@ class InboundDispatcher:
             await claims.mark_dead(claim, claim.last_error_class or claims.ERR_ATTEMPTS_EXHAUSTED)
             return
 
-        verdict = await self._backlog_verdict(claim)
+        try:
+            verdict = await self._backlog_verdict(claim)
+        except Exception as exc:
+            # Same path as a failed turn: a fenced RETRY_WAIT with its error
+            # class (not a 60 s lease expiry with no recorded cause).
+            await self._fail(claim, exc)
+            return
         if verdict == "skip":
             from app.api.v1.whatsapp import SUPERSEDED
 
@@ -248,7 +255,7 @@ class InboundDispatcher:
         try:
             committed = await claims.commit_plan(claim, plan)
         except Exception as exc:
-            logger.exception("WhatsApp inbound %s: plan commit failed", claim.inbound_id)
+            # Logged once, by _fail (parameters stripped: they hold the reply).
             await self._fail(claim, exc)
             return
         if committed:
@@ -262,10 +269,8 @@ class InboundDispatcher:
             logger.warning("WhatsApp inbound %s: turn deadline (%ss) exceeded",
                            claim.inbound_id, self.turn_deadline_s)
         else:
-            logger.error(
-                "WhatsApp inbound %s: turn failed (%s: %s)", claim.inbound_id,
-                error_class, type(exc).__name__, exc_info=exc,
-            )
+            claims.log_failure(logger, f"WhatsApp inbound {claim.inbound_id}: turn failed "
+                               f"({error_class})", exc)
         # The same bug twice on the same input will not fix itself.
         if error_class == claims.ERR_INTERNAL and claim.last_error_class == claims.ERR_INTERNAL:
             await claims.mark_dead(claim, error_class)
@@ -309,6 +314,7 @@ class InboundDispatcher:
         from app.api.v1 import whatsapp as legacy
         from app.database import async_session_factory
         from app.models import WhatsAppInboundMessage
+        from app.services import whatsapp_verification as wa_verify
 
         with claims._platform():
             async with async_session_factory() as db:
@@ -340,9 +346,19 @@ class InboundDispatcher:
                         )
                         return "skip"
                 age = datetime.now(UTC) - claim.ordering_ts
-                if (age > timedelta(seconds=timing.STALE_REPLY_S)
-                        and legacy.backlog_kind(row) == legacy.BACKLOG_SKIPPABLE):
-                    return "stale"
+                if age > timedelta(seconds=timing.STALE_REPLY_S):
+                    # Design §14.5: stale backlog beyond 6 h is answered with
+                    # nothing, whatever it is (a menu tap, a contact step, a
+                    # photo, a link code). Only STOP / START still apply:
+                    # an opt-out must take effect however late.
+                    msg = legacy._parsed_message(row)
+                    body = (msg.get("text") or "").strip()
+                    if not (body and (legacy._is_stop(body) or legacy._is_start(body))):
+                        if wa_verify.parse_link_message(body) is not None:
+                            # Never leave an unredeemed code in the log.
+                            legacy._redact_link_code(row)
+                        await db.commit()
+                        return "stale"
                 await db.commit()
         return "run"
 

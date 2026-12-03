@@ -166,9 +166,10 @@ async def receive_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     storage_failed = False
     # WA_PIPELINE_V2: delivery receipts are stored (deduplicated) for the
     # outbound dispatcher. Without the flag they are discarded as before.
-    if v2 and _has_statuses(body):
+    receipts_body = _receipts_for_us(body, service.phone_number_id) if v2 else None
+    if receipts_body is not None:
         try:
-            stored = await _ingest_receipts(body)
+            stored = await _ingest_receipts(receipts_body)
             logger.info("Stored %d WhatsApp delivery receipt(s)", stored)
         except Exception:
             logger.exception("Could not store WhatsApp delivery receipts")
@@ -214,6 +215,38 @@ def _has_statuses(body: dict) -> bool:
             if isinstance(value, dict) and value.get("statuses"):
                 return True
     return False
+
+
+def _receipts_for_us(body: dict, configured_id: str | None) -> dict | None:
+    """The webhook body cut down to the delivery receipts for our
+    configured business number (``value.metadata.phone_number_id``), or
+    None when there are none. Receipts for another number on the same
+    Meta app are dropped, as its messages are (``_addressed_to_us``)."""
+    if not _has_statuses(body):
+        return None
+    entries: list[dict] = []
+    dropped = 0
+    for entry in body.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        changes = []
+        for change in entry.get("changes") or []:
+            value = (change or {}).get("value") if isinstance(change, dict) else None
+            if not isinstance(value, dict) or not value.get("statuses"):
+                continue
+            target = (value.get("metadata") or {}).get("phone_number_id")
+            if configured_id and target and str(target) == str(configured_id):
+                changes.append(change)
+            else:
+                dropped += len(value.get("statuses") or [])
+        if changes:
+            entries.append({**entry, "changes": changes})
+    if dropped:
+        logger.warning("Ignoring %d WhatsApp delivery receipt(s) for an unexpected "
+                       "business number", dropped)
+    if not entries:
+        return None
+    return {**body, "entry": entries}
 
 
 async def _ingest_receipts(body: dict) -> int:

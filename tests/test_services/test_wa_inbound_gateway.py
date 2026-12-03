@@ -191,6 +191,29 @@ class TestGatewayV2:
         r = await _post(body)
         assert r.status_code == 200 and receipts == [body]
 
+    async def test_receipts_for_another_number_are_dropped(self, svc, v2, receipts):
+        ours = f"wamid.S{uuid.uuid4().hex}"
+        theirs = f"wamid.S{uuid.uuid4().hex}"
+        body = _status_body(ours)
+        other = _status_body(theirs)["entry"][0]["changes"][0]
+        other["value"]["metadata"]["phone_number_id"] = "someone-else"
+        body["entry"][0]["changes"].append(other)
+        body["entry"].append({"id": "waba2", "changes": [_status_body(theirs)["entry"][0]
+                                                         ["changes"][0]]})
+        body["entry"][1]["changes"][0]["value"]["metadata"]["phone_number_id"] = "staging"
+        r = await _post(body)
+        assert r.status_code == 200
+        [handed] = receipts
+        ids = [s["id"] for e in handed["entry"] for c in e["changes"]
+               for s in c["value"]["statuses"]]
+        assert ids == [ours]
+
+        receipts.clear()
+        only_theirs = _status_body(theirs)
+        only_theirs["entry"][0]["changes"][0]["value"]["metadata"]["phone_number_id"] = "x"
+        assert (await _post(only_theirs)).status_code == 200
+        assert receipts == []
+
     async def test_receipt_storage_failure_asks_meta_to_retry(self, svc, v2, monkeypatch, receipts):
         mod = sys.modules["app.services.wa_bot.outbound.receipts"]
 

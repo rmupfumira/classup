@@ -14,6 +14,7 @@ import asyncio
 import importlib.util
 import random
 import sys
+import types
 from pathlib import Path
 
 import asyncpg
@@ -236,15 +237,36 @@ class TestDevLifespan:
         from app.services.wa_bot import inbound_dispatcher
 
         started = asyncio.Event()
+        outbound_started = asyncio.Event()
 
         async def _fake_run(self):
             started.set()
             await asyncio.Event().wait()
 
+        # Never start a real (unscoped) outbound dispatcher against the
+        # shared test database: replace the module whether or not WS-B's
+        # real one is importable.
+        class _FakeOutbound:
+            async def run_forever(self):
+                outbound_started.set()
+                await asyncio.Event().wait()
+
+        fake = types.ModuleType("app.services.wa_bot.outbound.dispatcher")
+        fake.OutboundDispatcher = _FakeOutbound
+        try:
+            import app.services.wa_bot.outbound as outbound_pkg
+        except ModuleNotFoundError:
+            outbound_pkg = types.ModuleType("app.services.wa_bot.outbound")
+            outbound_pkg.__path__ = []
+            monkeypatch.setitem(sys.modules, "app.services.wa_bot.outbound", outbound_pkg)
+        monkeypatch.setitem(sys.modules, "app.services.wa_bot.outbound.dispatcher", fake)
+        monkeypatch.setattr(outbound_pkg, "dispatcher", fake, raising=False)
+
         monkeypatch.setattr(inbound_dispatcher.InboundDispatcher, "run_forever", _fake_run)
         tasks = main.start_dev_dispatchers()
         await asyncio.wait_for(started.wait(), 5)
-        assert tasks and all(not t.done() for t in tasks)
+        await asyncio.wait_for(outbound_started.wait(), 5)
+        assert len(tasks) == 2 and all(not t.done() for t in tasks)
         await main.stop_dev_dispatchers(tasks)
         assert all(t.done() for t in tasks)
 

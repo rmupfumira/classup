@@ -117,6 +117,21 @@ class TestClaim:
         assert c2.inbound_id == older
 
 
+    async def test_a_sender_with_a_turn_in_flight_does_not_block_others(self, phones):
+        """A late older message from a busy sender is not a candidate, so
+        with one free slot another sender is claimed (no head-of-line
+        blocking across senders)."""
+        a, b = phones(), phones()
+        now = datetime.now(UTC)
+        await insert_inbound(a, provider_ts=now - timedelta(seconds=5))
+        busy = await _claim_one(a)
+        await insert_inbound(a, provider_ts=now - timedelta(seconds=60))  # late, older
+        other = await insert_inbound(b, provider_ts=now)
+        got = await claims.claim_next(limit=1, only_phones=[a, b])
+        assert [c.inbound_id for c in got] == [other]
+        assert busy.from_phone == a
+
+
 class TestProviderOrdering:
     async def test_out_of_order_arrival_is_processed_in_provider_ts_order(self, phones, outbound_stub):
         p = phones()
@@ -234,6 +249,67 @@ class TestFencing:
         [turn] = await turns_for(mid)
         assert turn["outcome"] == "REPLIED_MENU" and turn["delivery_summary"] == "PENDING"
         assert turn["queue_lag_ms"] is not None and turn["queue_lag_ms"] >= 0
+
+    async def test_commit_refuses_a_plan_for_another_number(self, phones, outbound_stub):
+        p, q = phones(), phones()
+        mid = await insert_inbound(p)
+        c = await _claim_one(p)
+        with pytest.raises(claims.PlanRoutingError):
+            await claims.commit_plan(c, _plan(q, "child data"))
+        assert (await row(mid)).status == "PROCESSING"
+        assert await parts_for(mid) == [] and await turns_for(mid) == []
+        # The same number spelled with a "+" is the same sender.
+        assert await claims.commit_plan(c, _plan("+" + p, "ok")) is True
+
+    async def test_commit_refuses_a_user_outside_the_plans_school(self, phones, outbound_stub):
+        p = phones()
+        mid = await insert_inbound(p)
+        c = await _claim_one(p)
+
+        def _with_user(user_id, tenant_id) -> Plan:
+            plan = _plan(p, "hello")
+            return Plan(parts=plan.parts, turn=plan.turn, conversation=None,
+                        tenant_id=tenant_id, user_id=user_id, to_phone=p)
+
+        with pytest.raises(claims.PlanRoutingError):     # no such user
+            await claims.commit_plan(c, _with_user(uuid.uuid4(), uuid.uuid4()))
+        users = await execute(
+            "SELECT id, tenant_id FROM users WHERE tenant_id IS NOT NULL LIMIT 1")
+        if users:
+            user_id, tenant_id = users[0]["id"], users[0]["tenant_id"]
+            with pytest.raises(claims.PlanRoutingError):  # another school
+                await claims.commit_plan(c, _with_user(user_id, uuid.uuid4()))
+            assert await parts_for(mid) == []
+            assert await claims.commit_plan(c, _with_user(user_id, tenant_id)) is True
+            assert (await row(mid)).matched_user_id == user_id
+        else:
+            assert await parts_for(mid) == []
+
+    def test_log_failure_never_logs_statement_parameters(self, caplog):
+        import logging
+
+        from sqlalchemy.exc import DataError
+
+        class _DriverError(Exception):
+            sqlstate = "22001"
+
+        exc = DataError("INSERT INTO whatsapp_outbound_messages ...",
+                        {"body_text": "Thabo owes R1,250", "to_phone": "27821234567"},
+                        _DriverError("value too long: Thabo"))
+        assert "Thabo" in str(exc)
+        log = logging.getLogger("test.wa.log_failure")
+        with caplog.at_level(logging.ERROR, logger="test.wa.log_failure"):
+            claims.log_failure(log, "turn failed", exc)
+        assert "Thabo" not in caplog.text and "27821234567" not in caplog.text
+        [rec] = caplog.records
+        assert rec.exc_info is None
+        assert "DataError" in rec.getMessage() and "22001" in rec.getMessage()
+
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="test.wa.log_failure"):
+            claims.log_failure(log, "turn failed", KeyError("bug"))
+        [rec] = caplog.records
+        assert rec.exc_info is not None           # bugs keep their traceback
 
     async def test_no_reply_plan_has_no_parts(self, phones, outbound_stub):
         p = phones()
