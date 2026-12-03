@@ -14,7 +14,9 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -23,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import SystemSettings
+from app.services.wa_bot.timing import RATE_LIMIT_MIN_DELAY_S, SEND_HTTP_TIMEOUT_S
 from app.utils.settings_crypto import decrypt_settings, encrypt_settings
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,194 @@ def _describe_payload(payload: dict) -> str:
         sub = ((payload.get("interactive") or {}).get("type")) or "interactive"
         return f"interactive:{sub}"
     return str(kind or "unknown")
+
+
+# ---------------------------------------------------------------------------
+# Send-outcome classification (orchestrator delivery, design §15.4)
+# ---------------------------------------------------------------------------
+
+# Outcome classes; the values match ``whatsapp_outbound_attempts.outcome``.
+SEND_ACCEPTED = "ACCEPTED"     # 200 with a wamid
+SEND_NOT_SENT = "NOT_SENT"     # the request never reached Meta, or Meta refused to take it (429)
+SEND_REJECTED = "REJECTED"     # permanent 4xx: Meta processed and refused it
+SEND_AMBIGUOUS = "AMBIGUOUS"   # Meta may or may not have created the message
+
+# Exceptions raised before the request was written: nothing reached Meta.
+_NOT_SENT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.UnsupportedProtocol,
+)
+# Exceptions after the request may have been written (Meta may have the
+# message). The legacy sender no longer retries these in-call (Phase 0).
+_AMBIGUOUS_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    httpx.ReadTimeout,
+    httpx.WriteTimeout,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+)
+
+# Meta error codes meaning "throughput limit: not processed, try later"
+# (130429 throughput, 131056 pair rate limit, 80007 WABA rate limit,
+# 4 app-level call limit).
+META_RATE_LIMIT_CODES: frozenset[int] = frozenset({130429, 131056, 80007, 4})
+# Re-engagement: the 24-hour customer service window is closed.
+META_WINDOW_CLOSED_CODE = 131047
+# Access token expired / invalid: nothing was sent and the operator can fix it.
+META_AUTH_CODES: frozenset[int] = frozenset({190})
+
+
+def is_ambiguous_exception(exc: BaseException) -> bool:
+    """True when ``exc`` may have hit Meta after the request was written."""
+    if isinstance(exc, _NOT_SENT_EXCEPTIONS):
+        return False
+    return isinstance(exc, (httpx.TransportError, httpx.TimeoutException))
+
+
+@dataclass(frozen=True)
+class SendOutcome:
+    """The classified result of exactly one ``/messages`` request."""
+
+    outcome: str                       # SEND_ACCEPTED | SEND_NOT_SENT | SEND_REJECTED | SEND_AMBIGUOUS
+    http_status: int | None = None
+    error_code: int | None = None      # Meta's error.code
+    error_class: str | None = None     # short label: exception name, HTTP_503, META_131047, NO_WAMID...
+    meta_message_id: str | None = None
+    retry_after_s: float | None = None
+    window_closed: bool = False        # Meta 131047
+
+    @property
+    def accepted(self) -> bool:
+        return self.outcome == SEND_ACCEPTED
+
+
+@dataclass(frozen=True)
+class MediaUploadOutcome:
+    """Result of one media upload (no message exists yet, so never ambiguous)."""
+
+    media_id: str | None
+    error_class: str | None = None
+    http_status: int | None = None
+    permanent: bool = False            # retrying cannot help (bad type, too big, 4xx)
+
+
+def _meta_error(response: httpx.Response) -> tuple[int | None, str | None]:
+    """(error.code, error.title or message) from a Meta error body."""
+    try:
+        err = (response.json() or {}).get("error") or {}
+    except ValueError:
+        return None, None
+    code = err.get("code")
+    try:
+        code = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code = None
+    title = err.get("error_user_title") or err.get("message")
+    return code, (str(title)[:200] if title else None)
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    try:
+        value = float(response.headers.get("Retry-After") or "")
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def classify_response(response: httpx.Response) -> SendOutcome:
+    """Classify a ``/messages`` HTTP response (design §15.4)."""
+    status = response.status_code
+    if status == 200:
+        try:
+            body = response.json()
+            wamid = ((body.get("messages") or [{}])[0] or {}).get("id")
+        except (ValueError, AttributeError, IndexError, TypeError):
+            wamid = None
+        if wamid:
+            return SendOutcome(SEND_ACCEPTED, http_status=200, meta_message_id=str(wamid)[:128])
+        return SendOutcome(SEND_AMBIGUOUS, http_status=200, error_class="NO_WAMID")
+    code, _title = _meta_error(response)
+    if status == 429 or (code is not None and code in META_RATE_LIMIT_CODES):
+        delay = max(_retry_after(response) or 0.0, RATE_LIMIT_MIN_DELAY_S)
+        return SendOutcome(SEND_NOT_SENT, http_status=status, error_code=code,
+                           error_class="RATE_LIMITED", retry_after_s=delay)
+    if status >= 500:
+        # Meta does not document 5xx as "not processed".
+        return SendOutcome(SEND_AMBIGUOUS, http_status=status, error_code=code,
+                           error_class=f"HTTP_{status}")
+    if status == 401 or (code is not None and code in META_AUTH_CODES):
+        return SendOutcome(SEND_NOT_SENT, http_status=status, error_code=code,
+                           error_class="AUTH")
+    if code == META_WINDOW_CLOSED_CODE:
+        return SendOutcome(SEND_REJECTED, http_status=status, error_code=code,
+                           error_class=f"META_{code}", window_closed=True)
+    return SendOutcome(SEND_REJECTED, http_status=status, error_code=code,
+                       error_class=f"META_{code}" if code is not None else f"HTTP_{status}")
+
+
+def classify_exception(exc: BaseException) -> SendOutcome:
+    name = type(exc).__name__[:32]
+    if isinstance(exc, _NOT_SENT_EXCEPTIONS):
+        return SendOutcome(SEND_NOT_SENT, error_class=name)
+    return SendOutcome(SEND_AMBIGUOUS, error_class=name)
+
+
+def parse_status_events(body: dict) -> list[dict[str, Any]]:
+    """Every delivery receipt (``statuses``) in a webhook body, verbatim.
+
+    Each item: ``meta_message_id``, ``status`` (Meta's string, lower-cased),
+    ``meta_timestamp`` (aware datetime or None), ``attempt_id`` (UUID from
+    ``biz_opaque_callback_data``, or None), ``recipient_id``,
+    ``error_code``, ``error_title``. Receipts without a message id are
+    dropped (nothing to match them to).
+    """
+    events: list[dict[str, Any]] = []
+    if not isinstance(body, dict):
+        return events
+    for entry in body.get("entry") or []:
+        if not isinstance(entry, dict):
+            continue
+        for change in entry.get("changes") or []:
+            value = (change or {}).get("value") or {}
+            if not isinstance(value, dict):
+                continue
+            for st in value.get("statuses") or []:
+                if not isinstance(st, dict) or not st.get("id") or not st.get("status"):
+                    continue
+                ts = None
+                raw_ts = st.get("timestamp")
+                if raw_ts is not None:
+                    try:
+                        ts = datetime.fromtimestamp(int(str(raw_ts)), tz=UTC)
+                    except (TypeError, ValueError, OverflowError, OSError):
+                        ts = None
+                attempt_id = None
+                opaque = st.get("biz_opaque_callback_data")
+                if opaque:
+                    try:
+                        attempt_id = uuid.UUID(str(opaque))
+                    except (TypeError, ValueError):
+                        attempt_id = None
+                errors = st.get("errors") or []
+                first = errors[0] if errors and isinstance(errors[0], dict) else {}
+                code = first.get("code")
+                try:
+                    code = int(code) if code is not None else None
+                except (TypeError, ValueError):
+                    code = None
+                title = first.get("title") or first.get("message")
+                events.append({
+                    "meta_message_id": str(st["id"])[:128],
+                    "status": str(st["status"]).strip().lower()[:24],
+                    "meta_timestamp": ts,
+                    "attempt_id": attempt_id,
+                    "recipient_id": st.get("recipient_id"),
+                    "error_code": code,
+                    "error_title": str(title)[:200] if title else None,
+                })
+    return events
 
 
 @dataclass(frozen=True)
@@ -194,6 +385,13 @@ class WhatsAppService:
     # True when the last failed send was a timeout, connection error, 429
     # or 5xx: worth retrying later (the notification outbox reads it).
     last_send_retryable: bool = False
+    # True when the last send failed after the request may have reached
+    # Meta (read/write timeout, protocol error): a retry can duplicate.
+    last_send_ambiguous: bool = False
+    # Optional httpx transport for the single-request senders (send_once,
+    # upload_media_once). Tests put an httpx.MockTransport here; None uses
+    # the network.
+    http_transport: httpx.AsyncBaseTransport | None = None
 
     def __init__(self, config: WhatsAppConfig | None = None):
         """Initialize the WhatsApp service. Pass a WhatsAppConfig to use DB
@@ -426,11 +624,19 @@ class WhatsAppService:
             )
             return None
 
-        clean_phone = to_phone.lstrip("+")
+        return await self._send_request(self.text_payload(to_phone, body, preview_url))
 
-        payload = {
+    # ============== Payload builders ==============
+    #
+    # One place that shapes each message type for Meta. The legacy send_*
+    # methods and the orchestrator's outbound dispatcher (send_once) both
+    # use them, so a part sent by either path looks the same to the parent.
+
+    @staticmethod
+    def text_payload(to_phone: str, body: str, preview_url: bool = False) -> dict:
+        return {
             "messaging_product": "whatsapp",
-            "to": clean_phone,
+            "to": to_phone.lstrip("+"),
             "type": "text",
             "text": {
                 "body": body,
@@ -438,7 +644,122 @@ class WhatsAppService:
             },
         }
 
-        return await self._send_request(payload)
+    @staticmethod
+    def buttons_payload(
+        to_phone: str,
+        body: str,
+        buttons: list[dict[str, str]],
+        header: str | None = None,
+        footer: str | None = None,
+    ) -> dict:
+        """Interactive quick-reply buttons (max 3; caps truncated, since a
+        truncated title still works and a 400 doesn't)."""
+        if not buttons:
+            raise ValueError("At least one button is required")
+        if len(buttons) > 3:
+            raise ValueError("WhatsApp allows at most 3 interactive buttons")
+        interactive: dict = {
+            "type": "button",
+            "body": {"text": body[:1024]},
+            "action": {
+                "buttons": [
+                    {
+                        "type": "reply",
+                        "reply": {
+                            "id": str(b["id"])[:256],
+                            "title": str(b["title"])[:20],
+                        },
+                    }
+                    for b in buttons
+                ]
+            },
+        }
+        if header:
+            interactive["header"] = {"type": "text", "text": header[:60]}
+        if footer:
+            interactive["footer"] = {"text": footer[:60]}
+        return {
+            "messaging_product": "whatsapp",
+            "to": to_phone.lstrip("+"),
+            "type": "interactive",
+            "interactive": interactive,
+        }
+
+    @staticmethod
+    def list_payload(
+        to_phone: str,
+        body: str,
+        button_text: str,
+        sections: list[dict],
+        header: str | None = None,
+        footer: str | None = None,
+    ) -> dict:
+        """Interactive list (1-10 rows across all sections)."""
+        total_rows = sum(len(s.get("rows", [])) for s in sections)
+        if total_rows == 0:
+            raise ValueError("List message needs at least one row")
+        if total_rows > 10:
+            raise ValueError("WhatsApp allows at most 10 rows in a list")
+        interactive: dict = {
+            "type": "list",
+            "body": {"text": body[:1024]},
+            "action": {
+                "button": button_text[:20],
+                "sections": [
+                    {
+                        "title": (s.get("title") or "")[:24],
+                        "rows": [
+                            {
+                                "id": str(r["id"])[:200],
+                                "title": str(r["title"])[:24],
+                                "description": str(r.get("description") or "")[:72],
+                            }
+                            for r in s.get("rows", [])
+                        ],
+                    }
+                    for s in sections
+                ],
+            },
+        }
+        if header:
+            interactive["header"] = {"type": "text", "text": header[:60]}
+        if footer:
+            interactive["footer"] = {"text": footer[:60]}
+        return {
+            "messaging_product": "whatsapp",
+            "to": to_phone.lstrip("+"),
+            "type": "interactive",
+            "interactive": interactive,
+        }
+
+    @classmethod
+    def document_payload(
+        cls, to_phone: str, media_id: str, filename: str, caption: str | None = None,
+    ) -> dict:
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to_phone.lstrip("+"),
+            "type": "document",
+            "document": {
+                "id": media_id,
+                "filename": cls._sanitize_filename(filename),
+            },
+        }
+        if caption:
+            payload["document"]["caption"] = caption[:1024]
+        return payload
+
+    @staticmethod
+    def image_payload(to_phone: str, media_id: str, caption: str | None = None) -> dict:
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to_phone.lstrip("+"),
+            "type": "image",
+            "image": {"id": media_id},
+        }
+        if caption:
+            payload["image"]["caption"] = caption[:1024]
+        return payload
 
     # ============== Media upload + send helpers ==============
     #
@@ -582,18 +903,9 @@ class WhatsAppService:
                 mask_phone(to_phone),
             )
             return None
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": to_phone.lstrip("+"),
-            "type": "document",
-            "document": {
-                "id": media_id,
-                "filename": self._sanitize_filename(filename),
-            },
-        }
-        if caption:
-            payload["document"]["caption"] = caption[:1024]
-        return await self._send_request(payload)
+        return await self._send_request(
+            self.document_payload(to_phone, media_id, filename, caption)
+        )
 
     async def send_image_message(
         self,
@@ -612,15 +924,7 @@ class WhatsAppService:
                 mask_phone(to_phone),
             )
             return None
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": to_phone.lstrip("+"),
-            "type": "image",
-            "image": {"id": media_id},
-        }
-        if caption:
-            payload["image"]["caption"] = caption[:1024]
-        return await self._send_request(payload)
+        return await self._send_request(self.image_payload(to_phone, media_id, caption))
 
     async def send_document_from_bytes(
         self,
@@ -688,39 +992,9 @@ class WhatsAppService:
             )
             return None
 
-        if not buttons:
-            raise ValueError("At least one button is required")
-        if len(buttons) > 3:
-            raise ValueError("WhatsApp allows at most 3 interactive buttons")
-
-        clean_phone = to_phone.lstrip("+")
-        interactive: dict = {
-            "type": "button",
-            "body": {"text": body[:1024]},
-            "action": {
-                "buttons": [
-                    {
-                        "type": "reply",
-                        "reply": {
-                            "id": str(b["id"])[:256],
-                            "title": str(b["title"])[:20],
-                        },
-                    }
-                    for b in buttons
-                ]
-            },
-        }
-        if header:
-            interactive["header"] = {"type": "text", "text": header[:60]}
-        if footer:
-            interactive["footer"] = {"text": footer[:60]}
-
-        return await self._send_request({
-            "messaging_product": "whatsapp",
-            "to": clean_phone,
-            "type": "interactive",
-            "interactive": interactive,
-        })
+        return await self._send_request(
+            self.buttons_payload(to_phone, body, buttons, header, footer)
+        )
 
     async def send_interactive_list(
         self,
@@ -755,45 +1029,9 @@ class WhatsAppService:
             )
             return None
 
-        total_rows = sum(len(s.get("rows", [])) for s in sections)
-        if total_rows == 0:
-            raise ValueError("List message needs at least one row")
-        if total_rows > 10:
-            raise ValueError("WhatsApp allows at most 10 rows in a list")
-
-        clean_phone = to_phone.lstrip("+")
-        interactive: dict = {
-            "type": "list",
-            "body": {"text": body[:1024]},
-            "action": {
-                "button": button_text[:20],
-                "sections": [
-                    {
-                        "title": (s.get("title") or "")[:24],
-                        "rows": [
-                            {
-                                "id": str(r["id"])[:200],
-                                "title": str(r["title"])[:24],
-                                "description": str(r.get("description") or "")[:72],
-                            }
-                            for r in s.get("rows", [])
-                        ],
-                    }
-                    for s in sections
-                ],
-            },
-        }
-        if header:
-            interactive["header"] = {"type": "text", "text": header[:60]}
-        if footer:
-            interactive["footer"] = {"text": footer[:60]}
-
-        return await self._send_request({
-            "messaging_product": "whatsapp",
-            "to": clean_phone,
-            "type": "interactive",
-            "interactive": interactive,
-        })
+        return await self._send_request(
+            self.list_payload(to_phone, body, button_text, sections, header, footer)
+        )
 
     async def _send_request(self, payload: dict) -> dict | None:
         """Send a request to the WhatsApp API.
@@ -810,10 +1048,15 @@ class WhatsAppService:
         msg_kind = _describe_payload(payload)
         self.last_send_error = None
         self.last_send_retryable = False
+        self.last_send_ambiguous = False
 
-        # Bounded retry (F-13): timeouts, connection errors, 429 and 5xx
-        # are retried with backoff; any other 4xx is final (retrying a
-        # bad request only repeats the rejection).
+        # Bounded retry (F-13): connection errors, 429 and 5xx are retried
+        # with backoff; any other 4xx is final (retrying a bad request only
+        # repeats the rejection). A timeout or protocol error AFTER the
+        # request was written is ambiguous (Meta may already have the
+        # message, and /messages has no idempotency key), so it is never
+        # retried here: that in-call retry was the duplicate source
+        # (orchestrator design §15.4, Phase 0).
         attempts = len(self.SEND_RETRY_DELAYS) + 1
         for attempt in range(attempts):
             transient = False
@@ -829,8 +1072,19 @@ class WhatsAppService:
                         },
                     )
             except (httpx.TimeoutException, httpx.TransportError) as e:
-                transient = True
                 self.last_send_error = f"{type(e).__name__}: {str(e)[:200]}"
+                if is_ambiguous_exception(e):
+                    # Worth a later retry by a caller that tolerates a
+                    # duplicate (the notification outbox), never in-call.
+                    self.last_send_ambiguous = True
+                    self.last_send_retryable = True
+                    logger.warning(
+                        "WhatsApp SEND AMBIGUOUS  to=%s kind=%s attempt=%d error=%s "
+                        "(not retried: Meta may have the message)",
+                        mask_phone(to_phone), msg_kind, attempt + 1, type(e).__name__,
+                    )
+                    return None
+                transient = True
                 logger.warning(
                     "WhatsApp SEND EXC  to=%s kind=%s attempt=%d error=%s",
                     mask_phone(to_phone), msg_kind, attempt + 1, type(e).__name__,
@@ -874,6 +1128,124 @@ class WhatsAppService:
                 delay = min(max(delay, delay_hint), self.MAX_RETRY_DELAY)
             await asyncio.sleep(delay)
         return None
+
+    # ============== Single-request senders (orchestrator delivery) ==============
+
+    def _client(self, timeout: float) -> httpx.AsyncClient:
+        if self.http_transport is not None:
+            return httpx.AsyncClient(timeout=timeout, transport=self.http_transport)
+        return httpx.AsyncClient(timeout=timeout)
+
+    async def send_once(
+        self, payload: dict, *, biz_opaque_callback_data: str | None,
+    ) -> SendOutcome:
+        """POST one message to ``/messages`` exactly once and classify the
+        result (design §15.4). Never retries: ambiguity is decided by the
+        caller, which records the attempt before calling.
+
+        ``biz_opaque_callback_data`` (the attempt id) comes back on every
+        delivery receipt for this message, so a receipt can be matched to
+        the attempt even when the wamid never reached our database. It
+        must carry no PII.
+        """
+        to_phone = str(payload.get("to") or "")
+        msg_kind = _describe_payload(payload)
+        if not self.is_configured:
+            logger.warning("WhatsApp not configured, not sending to %s", mask_phone(to_phone))
+            return SendOutcome(SEND_NOT_SENT, error_class="NOT_CONFIGURED")
+        body = dict(payload)
+        if biz_opaque_callback_data:
+            body["biz_opaque_callback_data"] = str(biz_opaque_callback_data)[:512]
+        url = f"{self.api_url}/{self.phone_number_id}/messages"
+        try:
+            async with self._client(float(SEND_HTTP_TIMEOUT_S)) as client:
+                response = await client.post(
+                    url,
+                    json=body,
+                    headers={
+                        "Authorization": f"Bearer {self.access_token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            outcome = classify_exception(exc)
+            logger.warning(
+                "WhatsApp SEND_ONCE %s  to=%s kind=%s error=%s",
+                outcome.outcome, mask_phone(to_phone), msg_kind, outcome.error_class,
+            )
+            return outcome
+        outcome = classify_response(response)
+        if outcome.accepted:
+            logger.info(
+                "WhatsApp SEND_ONCE OK  to=%s kind=%s meta_id=%s",
+                mask_phone(to_phone), msg_kind, outcome.meta_message_id,
+            )
+        else:
+            logger.warning(
+                "WhatsApp SEND_ONCE %s  to=%s kind=%s status=%s code=%s class=%s",
+                outcome.outcome, mask_phone(to_phone), msg_kind, outcome.http_status,
+                outcome.error_code, outcome.error_class,
+            )
+        return outcome
+
+    def media_rejection(self, file_bytes: bytes, mime_type: str) -> str | None:
+        """Why Meta would refuse this file (type or size), or None."""
+        if mime_type in self._ALLOWED_IMAGE_MIMES:
+            cap = self.MAX_IMAGE_BYTES
+        elif mime_type in self._ALLOWED_DOC_MIMES:
+            cap = self.MAX_DOCUMENT_BYTES
+        else:
+            return "MEDIA_TYPE"
+        if len(file_bytes) > cap:
+            return "MEDIA_TOO_LARGE"
+        return None
+
+    async def upload_media_once(
+        self, file_bytes: bytes, mime_type: str, filename: str | None = None,
+    ) -> MediaUploadOutcome:
+        """Upload one file to Meta's Media API, exactly once.
+
+        An upload creates no message, so a failure is never ambiguous:
+        the caller simply retries later (or gives up when ``permanent``).
+        """
+        if not self.is_configured:
+            return MediaUploadOutcome(None, error_class="NOT_CONFIGURED")
+        rejection = self.media_rejection(file_bytes, mime_type)
+        if rejection:
+            logger.warning("WhatsApp media upload refused locally: %s (%s)", rejection, mime_type)
+            return MediaUploadOutcome(None, error_class=rejection, permanent=True)
+        safe_name = self._sanitize_filename(filename or f"file.{mime_type.split('/')[-1]}")
+        url = f"{self.api_url}/{self.phone_number_id}/media"
+        try:
+            async with self._client(60.0) as client:
+                resp = await client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {self.access_token}"},
+                    data={"messaging_product": "whatsapp", "type": mime_type},
+                    files={"file": (safe_name, file_bytes, mime_type)},
+                )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            logger.warning("WhatsApp media upload failed: %s", type(exc).__name__)
+            return MediaUploadOutcome(None, error_class=type(exc).__name__[:32])
+        if resp.status_code == 200:
+            try:
+                media_id = (resp.json() or {}).get("id")
+            except ValueError:
+                media_id = None
+            if media_id:
+                logger.info("WhatsApp media uploaded: id=%s type=%s size=%d",
+                            media_id, mime_type, len(file_bytes))
+                return MediaUploadOutcome(str(media_id)[:128], http_status=200)
+            return MediaUploadOutcome(None, error_class="NO_MEDIA_ID", http_status=200)
+        code, _title = _meta_error(resp)
+        permanent = 400 <= resp.status_code < 500 and resp.status_code not in (401, 408, 429) \
+            and (code is None or code not in META_RATE_LIMIT_CODES | META_AUTH_CODES)
+        logger.warning("WhatsApp media upload rejected: status=%s code=%s",
+                       resp.status_code, code)
+        return MediaUploadOutcome(
+            None, error_class=f"META_{code}" if code is not None else f"HTTP_{resp.status_code}",
+            http_status=resp.status_code, permanent=permanent,
+        )
 
     @staticmethod
     def parse_webhook_message(body: dict) -> list[dict]:

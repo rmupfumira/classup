@@ -829,12 +829,26 @@ class TestSendRetry:
         assert result is not None and len(calls) == len(sequence)
         assert svc.last_send_error is None
 
-    async def test_timeout_is_retried(self):
-        calls, client = _http_client([httpx.ReadTimeout("slow"), 200])
+    async def test_connect_error_is_retried(self):
+        calls, client = _http_client([httpx.ConnectError("refused"), 200])
         svc = self._svc()
         with patch("app.services.whatsapp_service.httpx.AsyncClient", return_value=client):
             assert await svc.send_text_message("+27821234567", "hi") is not None
         assert len(calls) == 2
+
+    @pytest.mark.parametrize("exc", [
+        httpx.ReadTimeout("slow"), httpx.WriteTimeout("slow"),
+        httpx.RemoteProtocolError("dropped"),
+    ])
+    async def test_ambiguous_error_is_not_retried(self, exc):
+        # Orchestrator Phase 0: after the request may have reached Meta a
+        # retry can duplicate the message, so one POST, not three.
+        calls, client = _http_client([exc, 200])
+        svc = self._svc()
+        with patch("app.services.whatsapp_service.httpx.AsyncClient", return_value=client):
+            assert await svc.send_text_message("+27821234567", "hi") is None
+        assert len(calls) == 1
+        assert svc.last_send_ambiguous is True
 
     @pytest.mark.parametrize("status", [400, 401, 404])
     async def test_client_error_is_not_retried(self, status):

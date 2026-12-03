@@ -498,6 +498,10 @@ ALLOWED_BYPASSES = {
      "invitation: look up teacher invitation by code"),
     ("app/services/token_version.py", "auth: token version check"),
     ("app/services/whatsapp_bot.py", "whatsapp: STOP/START for every account on the number"),
+    # Orchestrator delivery (platform tables; recipes render as the school).
+    ("app/services/wa_bot/outbound/parts.py", "whatsapp: plan outbound parts"),
+    ("app/services/wa_bot/outbound/dispatcher.py", "whatsapp: outbound part delivery"),
+    ("app/services/wa_bot/outbound/receipts.py", "whatsapp: delivery receipts"),
     ("app/services/year_end_service.py", "jobs: list schools for year end"),
     ("app/web/auth.py", "public school landing page by slug"),
     ("app/web/events.py", "events: signed RSVP link (load event)"),
