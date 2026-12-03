@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Railway Infrastructure as Code tooling only (.railway/railway.ts). The app itself has no Node dependencies.",
+  "devDependencies": {
+    "railway": "3.20.3"
+  }
+}

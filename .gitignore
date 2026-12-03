@@ -71,3 +71,6 @@ scripts/sql/
 # Prebuilt Tailwind (speed plan WP4): built by scripts/build_css.py / Dockerfile
 .tailwind/
 app/static/css/tailwind.css
+
+# Railway IaC SDK (npm install, for railway config plan/apply)
+node_modules/

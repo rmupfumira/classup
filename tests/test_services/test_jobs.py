@@ -365,6 +365,9 @@ def test_worker_start_execs_arq_without_migrations(monkeypatch):
 
 
 def test_railway_worker_config():
-    text = (Path(__file__).resolve().parents[2] / "railway.worker.toml").read_text()
-    assert 'startCommand = "python scripts/startup.py worker"' in text
-    assert "healthcheckPath" not in text
+    text = (Path(__file__).resolve().parents[2] / ".railway" / "railway.ts").read_text()
+    worker = text[text.index('service("classup-worker"'):]
+    worker = worker[:worker.index("});")]
+    assert 'start: "python scripts/startup.py worker"' in worker
+    assert 'restartPolicyType: "ALWAYS"' in worker
+    assert "healthcheck" not in worker

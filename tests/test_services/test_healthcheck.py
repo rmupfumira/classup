@@ -23,9 +23,16 @@ def test_dockerfile_has_a_healthcheck_using_the_script():
     assert "HEALTHCHECK" in text and "scripts/healthcheck.py" in text
 
 
+def _iac_service(name: str) -> str:
+    """The ``service("<name>", {...})`` block of .railway/railway.ts."""
+    text = (ROOT / ".railway" / "railway.ts").read_text()
+    start = text.index(f'service("{name}"')
+    return text[start:text.index("});", start)]
+
+
 def test_railway_web_uses_readiness_and_worker_has_none():
-    assert 'healthcheckPath = "/health/ready"' in (ROOT / "railway.toml").read_text()
-    assert "healthcheckPath" not in (ROOT / "railway.worker.toml").read_text()
+    assert 'healthcheck: "/health/ready"' in _iac_service("classup")
+    assert "healthcheck" not in _iac_service("classup-worker")
 
 
 @pytest.mark.parametrize("env,cmdline,worker", [

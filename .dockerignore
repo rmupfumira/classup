@@ -75,3 +75,8 @@ scripts/*.sql
 # Tailwind standalone binary cache + local CSS build (rebuilt in the image)
 .tailwind/
 app/static/css/tailwind.css
+
+# Railway IaC (not part of the image)
+node_modules
+.railway
+package.json

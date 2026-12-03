@@ -75,7 +75,7 @@ USER appuser
 
 # Liveness probe for plain Docker / compose (F-26): GET /health on $PORT,
 # always healthy in a worker container (no HTTP). Railway ignores this and
-# uses healthcheckPath = "/health/ready" from railway.toml (web only).
+# uses the "/health/ready" healthcheck from .railway/railway.ts (web only).
 # start-period covers migrations run under the lock on first boot.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
     CMD ["python", "scripts/healthcheck.py"]

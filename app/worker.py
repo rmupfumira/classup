@@ -1,7 +1,7 @@
 """arq worker: runs everything registered in ``app.jobs``.
 
 Started by ``scripts/startup.py worker`` (Railway worker service, see
-``railway.worker.toml``) or ``arq app.worker.WorkerSettings`` locally.
+``.railway/railway.ts``) or ``arq app.worker.WorkerSettings`` locally.
 Jobs are declared in ``app.job_definitions``; nothing here needs to change
 when one is added.
 """

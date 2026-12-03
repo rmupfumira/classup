@@ -5,36 +5,42 @@ Generate secrets with `python -c "import secrets; print(secrets.token_hex(32))"`
 
 ## Services
 
-| Service | Config-as-code path | Start | Healthcheck |
-|---|---|---|---|
-| `classup-web` | `railway.toml` | `python scripts/startup.py` (migrate under advisory lock, then uvicorn) | `/health/ready` |
-| `classup-worker` | none (set in the dashboard, see below) | `python scripts/startup.py worker` (arq, no migrations) | none (arq writes its own health key) |
-| PostgreSQL 16 | Railway plugin | | |
-| Redis 7 | Railway plugin | | |
+| Service | Start | Healthcheck |
+|---|---|---|
+| `classup` (web) | `python scripts/startup.py` (migrate under advisory lock, then uvicorn) | `/health/ready` |
+| `classup-worker` | `python scripts/startup.py worker` (arq, no migrations), restart Always | none (arq writes its own health key) |
+| PostgreSQL 16 | Railway plugin | |
+| Redis | Railway plugin | |
 
-Railway ignores the Dockerfile `HEALTHCHECK`; it uses `healthcheckPath` from
-`railway.toml` (web only). The Dockerfile `HEALTHCHECK`
+The two app services are declared in `.railway/railway.ts` (Railway
+Infrastructure as Code; `railway.toml` / config-as-code files are no longer
+read by Railway). Railway does **not** read that file on deploy: changes go
+out only when someone applies them. The file is a "partial" that owns only
+`classup` and `classup-worker`; Postgres, Redis and the volumes are left out on
+purpose (the SDK's `postgres()` helper would switch the image to Postgres 18).
+
+To change a service (start command, healthcheck, restart policy):
+
+1. `railway login`, then `railway link` to the project and environment.
+2. `npm install` at the repo root (installs the pinned `railway` SDK).
+   On Windows, set `$env:_` to the full path of `railway.exe` first; the SDK's
+   version check cannot run the `railway` npm shim and reports the CLI as too
+   old.
+3. `railway config plan`. Read it: it must show only the change you meant.
+4. `railway config apply`. Railway redeploys the changed services.
+
+Do the same per environment (staging, then production).
+
+Railway ignores the Dockerfile `HEALTHCHECK`; it uses the healthcheck from
+`.railway/railway.ts` (web only). The Dockerfile `HEALTHCHECK`
 (`scripts/healthcheck.py`: `/health` on `$PORT`, always healthy in a worker
 container) is for plain Docker / compose.
 
-Railway deprecated config-as-code (existing files work until 2027-01-01;
-services that never used it cannot opt in since 2026-08-28), so the worker is
-set up by hand. It is a separate service built from the same repo and branch
-as the web service. In its Settings:
-
-- Builder: Dockerfile (detected from the repo).
-- Custom Start Command: `python scripts/startup.py worker`.
-- Restart Policy: Always.
-- Healthcheck Path: empty (a path would keep the deploy from going healthy).
-- No public domain.
-- Variables: references to the web service's values, e.g.
-  `DATABASE_URL=${{classup.DATABASE_URL}}`, for `DATABASE_URL`, `REDIS_URL`,
-  `APP_ENV`, `APP_SECRET_KEY`, `JWT_SECRET_KEY`, `SETTINGS_ENCRYPTION_KEY`,
-  `APP_BASE_URL`, `R2_*` and whatever else below is marked "web + worker".
-  Not `SUPER_ADMIN_*`.
-
-`railway.worker.toml` records the same settings; move both services to
-Railway's Infrastructure as Code before 2027-01-01.
+The worker's variables are references to the web service's values (variables
+are not managed by the IaC file), e.g. `DATABASE_URL=${{classup.DATABASE_URL}}`,
+for `DATABASE_URL`, `REDIS_URL`, `APP_ENV`, `APP_SECRET_KEY`,
+`JWT_SECRET_KEY`, `SETTINGS_ENCRYPTION_KEY`, `APP_BASE_URL`, `R2_*` and
+whatever else below is marked "web + worker". Not `SUPER_ADMIN_*`.
 
 ## Required on web AND worker (the app refuses to start without them)
 
