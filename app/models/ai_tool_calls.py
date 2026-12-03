@@ -18,9 +18,9 @@ telemetry service never raises back into the dispatcher.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -42,6 +42,12 @@ class AIToolCall(Base):
         Index(
             "idx_ai_tool_calls_whatsapp_message",
             "whatsapp_message_id",
+        ),
+        # "Every call one turn attempt made" (orchestrator pipeline).
+        Index(
+            "ix_ai_tool_calls_claim",
+            "claim_id",
+            postgresql_where=text("claim_id IS NOT NULL"),
         ),
     )
 
@@ -73,8 +79,15 @@ class AIToolCall(Base):
     output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Orchestrator pipeline (design §9.3): the inbound claim attempt that
+    # made the call, the capability's own duration, who called it
+    # (AI | MENU) and the wa_bot.errors code class on failure.
+    claim_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    error_class: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=lambda: datetime.now(timezone.utc),
+        default=lambda: datetime.now(UTC),
     )

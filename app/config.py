@@ -60,6 +60,22 @@ def check_secrets(app_secret: str | None, jwt_secret: str | None) -> list[str]:
     return problems
 
 
+def check_wa_flags(app_env: str, wa_dispatch_in_web: bool) -> list[str]:
+    """Problems with the WhatsApp orchestrator flags (empty list = fine).
+
+    ``WA_DISPATCH_IN_WEB`` runs the inbound/outbound dispatchers inside the
+    web process: a development convenience only. In production the worker
+    service owns them (several web replicas would multiply dispatchers and
+    tie WhatsApp delivery to request-serving processes)."""
+    problems: list[str] = []
+    if wa_dispatch_in_web and app_env == "production":
+        problems.append(
+            "WA_DISPATCH_IN_WEB=true is not allowed with APP_ENV=production "
+            "(the worker service runs the WhatsApp dispatchers)"
+        )
+    return problems
+
+
 _FERNET_HINT = (
     "Generate one with: python -c \"from cryptography.fernet import Fernet; "
     "print(Fernet.generate_key().decode())\""
@@ -266,6 +282,13 @@ class Settings(BaseSettings):
     # wins. Deliberately NOT shared with APP_SECRET_KEY.
     whatsapp_app_secret: str = ""
 
+    # WhatsApp AI orchestrator (docs/wa-orchestrator-contracts.md).
+    # WA_PIPELINE_V2: gateway -> Postgres queue -> dispatchers; off keeps
+    # the current pipeline exactly. WA_DISPATCH_IN_WEB: development only,
+    # runs both dispatchers as web lifespan tasks (refused in production).
+    wa_pipeline_v2: bool = False
+    wa_dispatch_in_web: bool = False
+
     # Paystack
     paystack_secret_key: str = ""
     paystack_public_key: str = ""
@@ -309,6 +332,9 @@ class Settings(BaseSettings):
         if key_problems:
             # A malformed key is a typo everywhere, development included.
             raise UnsafeConfigError("; ".join(key_problems) + ". " + _FERNET_HINT)
+        wa_problems = check_wa_flags(self.app_env, self.wa_dispatch_in_web)
+        if wa_problems:
+            raise UnsafeConfigError("; ".join(wa_problems))
         if not self.is_deployed:
             return self
 

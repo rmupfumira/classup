@@ -8,19 +8,59 @@ message but nothing happened."
 Not tenant-scoped (tenant_id is nullable) because we only know which tenant
 a message belongs to after resolving the sender's phone → user → user.tenant.
 Unknown senders still get logged (with a null tenant_id + null matched_user_id).
+
+With the orchestrator pipeline (``WA_PIPELINE_V2``) the row is also the
+work item: ``status`` walks RECEIVED → PROCESSING → DONE / SKIPPED /
+RETRY_WAIT / DEAD under a fenced claim (``claim_version`` is the fencing
+token, ``claim_id`` names one attempt, ``lease_until`` bounds ownership).
+Only the oldest unfinished message per sender, by
+``(provider_ts, created_at, id)``, can be claimed. ``processed_at`` is
+still set on entry to a terminal state. See
+docs/whatsapp-ai-orchestrator-design.md §14.
 """
 
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, Boolean
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    SmallInteger,
+    String,
+    Text,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
+
+
+class InboundStatus(StrEnum):
+    """Processing state of an inbound message (design §14.1)."""
+
+    RECEIVED = "RECEIVED"
+    PROCESSING = "PROCESSING"
+    RETRY_WAIT = "RETRY_WAIT"
+    DONE = "DONE"
+    SKIPPED = "SKIPPED"
+    DEAD = "DEAD"
+
+
+# Statuses that still need work; the partial indexes below cover them.
+INBOUND_PENDING_STATUSES: tuple[str, ...] = (
+    InboundStatus.RECEIVED.value,
+    InboundStatus.PROCESSING.value,
+    InboundStatus.RETRY_WAIT.value,
+)
+_PENDING_SQL = "status IN ('RECEIVED', 'PROCESSING', 'RETRY_WAIT')"
 
 
 class WhatsAppInboundMessage(Base):
@@ -38,6 +78,18 @@ class WhatsAppInboundMessage(Base):
         ),
         Index("idx_whatsapp_inbound_created_at", "created_at"),
         Index("idx_whatsapp_inbound_from_phone", "from_phone"),
+        # Head-of-line claim: the oldest unfinished message per sender.
+        Index(
+            "ix_wa_inbound_pending_sender",
+            "from_phone", "provider_ts", "created_at", "id",
+            postgresql_where=text(_PENDING_SQL),
+        ),
+        # Oldest-pending metric.
+        Index(
+            "ix_wa_inbound_pending_age",
+            "created_at",
+            postgresql_where=text(_PENDING_SQL),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -81,8 +133,31 @@ class WhatsAppInboundMessage(Base):
         DateTime(timezone=True), nullable=True
     )
 
+    # --- Work-queue state (orchestrator pipeline, design §14) ---
+    status: Mapped[str] = mapped_column(
+        String(12), nullable=False,
+        default=InboundStatus.RECEIVED.value, server_default=InboundStatus.RECEIVED.value,
+    )
+    # Fencing token: +1 on every claim. Later writes by a turn are
+    # conditional on the claim they hold.
+    claim_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    claim_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default="0"
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error_class: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Meta's message timestamp (sender order); falls back to created_at.
+    provider_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
-        default=lambda: datetime.now(timezone.utc),
+        default=lambda: datetime.now(UTC),
     )

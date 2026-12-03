@@ -1,0 +1,100 @@
+"""Every orchestrator timing constant, in one place (design §14.4).
+
+Relationships the values must keep (checked at import):
+
+- lease ≥ 4 × heartbeat (up to 3 heartbeats can be missed);
+- dispatcher task timeout > turn deadline (our own deadline fires first);
+- maximum ownership before recovery = turn deadline + one lease;
+- text part lease ≥ HTTP call timeout + commit + margin.
+
+Jitter: full jitter for parts, ±20 % for inbound retries.
+"""
+
+from __future__ import annotations
+
+import random
+from typing import Final
+
+# --- Inbound (turns) ---
+INBOUND_LEASE_S: Final[int] = 60
+HEARTBEAT_S: Final[int] = 15
+TURN_DEADLINE_S: Final[int] = 90
+DISPATCH_TASK_TIMEOUT_S: Final[int] = 120
+INBOUND_MAX_ATTEMPTS: Final[int] = 3
+INBOUND_RETRY_DELAYS_S: Final[tuple[int, ...]] = (30, 120)
+INBOUND_JITTER: Final[float] = 0.20
+MAX_OWNERSHIP_S: Final[int] = TURN_DEADLINE_S + INBOUND_LEASE_S  # 150
+
+# --- Outbound (parts) ---
+PART_LEASE_TEXT_S: Final[int] = 45
+PART_LEASE_MEDIA_S: Final[int] = 120
+SEND_HTTP_TIMEOUT_S: Final[int] = 15
+PRE_CALL_MARGIN_S: Final[int] = 10
+UNKNOWN_RECONCILE_S: Final[int] = 120
+PART_MAX_ATTEMPTS: Final[int] = 3
+PART_RETRY_DELAYS_S: Final[tuple[int, ...]] = (5, 30)
+# Minimum wait after a 429 / throughput error without Retry-After.
+RATE_LIMIT_MIN_DELAY_S: Final[int] = 6
+RECEIPT_SETTLE_S: Final[int] = 60
+UNMATCHED_EVENT_RETRY_S: Final[int] = 600
+UNMATCHED_EVENT_KEEP_S: Final[int] = 7 * 24 * 3600
+MAX_CORRECTIONS_PER_INBOUND: Final[int] = 2
+
+# --- Dispatchers ---
+POLL_INTERVAL_S: Final[int] = 5
+TURN_CONCURRENCY: Final[int] = 5
+SEND_CONCURRENCY: Final[int] = 5
+CLAIM_BATCH: Final[int] = 20
+
+# --- Product windows ---
+CATCH_UP_WINDOW_S: Final[int] = 3600
+STALE_REPLY_S: Final[int] = 6 * 3600
+WINDOW_S: Final[int] = 24 * 3600
+
+
+def inbound_retry_delay(attempt: int, rng: random.Random | None = None) -> float:
+    """Delay before re-claiming after failed ``attempt`` (1-based), ±20 %.
+
+    Attempt 1 → ~30 s, attempt 2 → ~120 s; later attempts reuse the last
+    delay (the caller marks DEAD at ``INBOUND_MAX_ATTEMPTS``).
+    """
+    if attempt < 1:
+        raise ValueError("attempt is 1-based")
+    base = INBOUND_RETRY_DELAYS_S[min(attempt, len(INBOUND_RETRY_DELAYS_S)) - 1]
+    r = rng or random
+    return base * (1 + r.uniform(-INBOUND_JITTER, INBOUND_JITTER))
+
+
+def part_retry_delay(attempt: int, rng: random.Random | None = None,
+                     *, min_delay: float = 0.0) -> float:
+    """Full-jitter delay before retrying a part after failed ``attempt``
+    (1-based): uniform in [0, base], never below ``min_delay`` (e.g. a
+    ``Retry-After``)."""
+    if attempt < 1:
+        raise ValueError("attempt is 1-based")
+    base = PART_RETRY_DELAYS_S[min(attempt, len(PART_RETRY_DELAYS_S)) - 1]
+    r = rng or random
+    return max(float(min_delay), r.uniform(0, base))
+
+
+def part_lease_s(is_media: bool) -> int:
+    return PART_LEASE_MEDIA_S if is_media else PART_LEASE_TEXT_S
+
+
+def _check() -> None:
+    problems = []
+    if INBOUND_LEASE_S < 4 * HEARTBEAT_S:
+        problems.append("INBOUND_LEASE_S < 4 x HEARTBEAT_S")
+    if DISPATCH_TASK_TIMEOUT_S <= TURN_DEADLINE_S:
+        problems.append("DISPATCH_TASK_TIMEOUT_S <= TURN_DEADLINE_S")
+    if PART_LEASE_TEXT_S < SEND_HTTP_TIMEOUT_S + PRE_CALL_MARGIN_S:
+        problems.append("PART_LEASE_TEXT_S too short for one call")
+    if len(INBOUND_RETRY_DELAYS_S) != INBOUND_MAX_ATTEMPTS - 1:
+        problems.append("INBOUND_RETRY_DELAYS_S must have INBOUND_MAX_ATTEMPTS - 1 entries")
+    if len(PART_RETRY_DELAYS_S) != PART_MAX_ATTEMPTS - 1:
+        problems.append("PART_RETRY_DELAYS_S must have PART_MAX_ATTEMPTS - 1 entries")
+    if problems:
+        raise RuntimeError("wa_bot.timing: " + "; ".join(problems))
+
+
+_check()

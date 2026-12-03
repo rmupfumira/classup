@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -60,6 +61,9 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
             "whatsapp_phone_digits",
             postgresql_where=text("whatsapp_phone_digits IS NOT NULL AND deleted_at IS NULL"),
         ),
+        # Target of composite (tenant_id, user_id) foreign keys, e.g.
+        # whatsapp_conversations: a row can't point at another school's user.
+        UniqueConstraint("tenant_id", "id", name="uq_users_tenant_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

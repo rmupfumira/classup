@@ -86,6 +86,11 @@ from app.models.push_subscription import PushSubscription
 from app.models.whatsapp_inbound import WhatsAppInboundMessage
 from app.models.whatsapp_outbound import WhatsAppOutboundMessage
 from app.models.whatsapp_link_code import WhatsAppLinkCode
+from app.models.whatsapp_outbound_attempt import WhatsAppOutboundAttempt
+from app.models.whatsapp_delivery_event import WhatsAppDeliveryEvent
+from app.models.whatsapp_bot_turn import WhatsAppBotTurn
+from app.models.whatsapp_conversation import WhatsAppConversation
+from app.models.knowledge_article import KnowledgeArticle
 from app.models.ai_tool_calls import AIToolCall
 from app.models.job_dead_letter import JobDeadLetter
 from app.models.notification_outbox import NotificationOutbox
@@ -238,6 +243,11 @@ __all__ = [
     "WhatsAppInboundMessage",
     "WhatsAppOutboundMessage",
     "WhatsAppLinkCode",
+    "WhatsAppOutboundAttempt",
+    "WhatsAppDeliveryEvent",
+    "WhatsAppBotTurn",
+    "WhatsAppConversation",
+    "KnowledgeArticle",
     "AIToolCall",
     "JobDeadLetter",
     "NotificationOutbox",

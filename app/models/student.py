@@ -11,6 +11,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -87,6 +88,9 @@ class Student(TenantScopedModel):
             "age_group",
             postgresql_where=text("deleted_at IS NULL"),
         ),
+        # Target of composite (tenant_id, student_id) foreign keys, e.g.
+        # whatsapp_conversations.active_child_id.
+        UniqueConstraint("tenant_id", "id", name="uq_students_tenant_id"),
     )
 
     first_name: Mapped[str] = mapped_column(String(100), nullable=False)
