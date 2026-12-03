@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class BotMode(str, Enum):
+class BotMode(str, Enum):  # noqa: UP042 (str() and JSON behaviour relied on)
     """Effective WhatsApp bot mode for one tenant."""
 
     OFF = "OFF"
@@ -119,7 +119,8 @@ async def _load_plan_features(
         return None
     try:
         from app.services.subscription_service import (
-            get_subscription_service, subscription_block_reason,
+            get_subscription_service,
+            subscription_block_reason,
         )
 
         sub = await get_subscription_service().get_tenant_subscription(db, tenant_id)
@@ -138,7 +139,7 @@ async def _load_plan_features(
     return None
 
 
-import re
+import re  # noqa: E402
 
 # STOP / START fire only when the WHOLE message (trimmed, lower-cased,
 # punctuation stripped) is a keyword or one of a few fixed phrases
@@ -166,7 +167,7 @@ def _normalise_keyword(text: str | None) -> str:
     return " ".join(cleaned.split())
 
 
-def _all_rows(user: "User", all_users: "list[User] | None") -> "list[User]":
+def _all_rows(user: User, all_users: list[User] | None) -> list[User]:
     """``user`` plus every other account matched to the same number."""
     rows = [user]
     seen = {user.id}
@@ -188,8 +189,8 @@ def _is_start(text: str) -> bool:
 
 
 async def _handle_opt_out(
-    db: AsyncSession, user: "User", all_users: "list[User] | None" = None,
-) -> "MenuResponse":
+    db: AsyncSession, user: User, all_users: list[User] | None = None,
+) -> MenuResponse:
     """Flip whatsapp_opted_in=False + confirm.
 
     Applies to every account on the sending number (``all_users``), not
@@ -235,8 +236,8 @@ async def _handle_opt_out(
 
 
 async def _handle_opt_in(
-    db: AsyncSession, user: "User", all_users: "list[User] | None" = None,
-) -> "MenuResponse":
+    db: AsyncSession, user: User, all_users: list[User] | None = None,
+) -> MenuResponse:
     """Flip whatsapp_opted_in=True + confirm.
 
     Symmetric to STOP — parents can opt back in without logging into
@@ -272,13 +273,13 @@ async def _handle_opt_in(
 async def handle_inbound_message(
     db: AsyncSession,
     tenant: Tenant | None,
-    user: "User | None",
+    user: User | None,
     from_phone: str,
     text: str | None,
     interactive_id: str | None,
     media: dict | None = None,
-    all_users: "list[User] | None" = None,
-) -> "tuple[BotMode, MenuResponse | None]":
+    all_users: list[User] | None = None,
+) -> tuple[BotMode, MenuResponse | None]:
     """Dispatch an inbound WhatsApp message to the right mode handler.
 
     Returns the resolved mode + the reply to send (a ``TextReply`` /
@@ -289,143 +290,20 @@ async def handle_inbound_message(
     Phase 2C: AI will delegate to a Claude tool-use loop; today it still
     returns a placeholder text reply.
     """
-    tenant_id = tenant.id if tenant else None
-    # Inactive / soft-deleted tenants get no bot service at all; a lapsed
-    # subscription is caught in _load_plan_features (F-05). STOP and
-    # START are still honoured below.
-    from app.services.subscription_service import tenant_block_reason
+    # The gate chain (tenant block, subscription, mode, cancel-in-flow,
+    # STOP/START, OFF, parent only, opted in, verified, Contact the
+    # school) lives in wa_bot.guards so the v2 pipeline runs the very
+    # same code. STOP / START are honoured before the OFF short-circuit:
+    # parents can always turn WhatsApp off (or back on) from WhatsApp.
+    from app.services.wa_bot import guards
 
-    block_reason = tenant_block_reason(tenant) if tenant is not None else None
-    if block_reason:
-        plan_features = None
-        mode = BotMode.OFF
-    else:
-        plan_features = await _load_plan_features(db, tenant_id)
-        mode = resolve_bot_mode(tenant, plan_features)
-
-    # Explain exactly WHY mode is OFF on each dispatch log line.
-    # Without this, "mode=OFF" alone makes diagnosis a Slack ping. The
-    # three failure flavours are (in order of likelihood):
-    #   1. no tenant match       — sender phone isn't on any user row
-    #   2. no plan                — tenant has no active subscription
-    #   3. plan gate              — plan.features.whatsapp_enabled false
-    #   4. tenant opt-in gate     — tenant.settings.features.whatsapp_enabled false
-    off_reason = ""
-    if mode is BotMode.OFF:
-        if tenant is None:
-            off_reason = " off_reason=no-tenant-match"
-        elif block_reason:
-            off_reason = f" off_reason={block_reason}"
-        elif plan_features is None:
-            off_reason = " off_reason=no-active-subscription"
-        else:
-            plan_ok = bool(plan_features.get(_PLAN_WHATSAPP_KEY, False))
-            tenant_ok = bool(
-                ((tenant.settings or {}).get("features") or {})
-                .get(_TENANT_WHATSAPP_KEY, False)
-            )
-            if not plan_ok and not tenant_ok:
-                off_reason = " off_reason=plan+tenant-both-off"
-            elif not plan_ok:
-                off_reason = " off_reason=plan-whatsapp-disabled"
-            elif not tenant_ok:
-                off_reason = (
-                    " off_reason=tenant-whatsapp-disabled "
-                    "(toggle at /admin/tenants/<id>)"
-                )
-
-    logger.info(
-        "WhatsApp bot dispatch: tenant=%s user=%s mode=%s interactive=%s%s",
-        tenant_id, (user.id if user is not None else "-"), mode.value,
-        interactive_id, off_reason,
+    gate = await guards.run_gates(
+        db, tenant, user, from_phone, text, interactive_id, media, all_users,
     )
-
-    # STOP / START are honoured BEFORE mode resolution and BEFORE the
-    # `mode == OFF` short-circuit — parents can always turn WhatsApp
-    # off (or back on) from WhatsApp itself, regardless of feature
-    # flags. This is a compliance requirement (WhatsApp policy: 24hr
-    # after STOP no more free-form messages) plus a UX must-have (the
-    # AI bot's system prompt already tells parents "Reply STOP to opt
-    # out" — that promise has to work).
-    message_text = (text or "").strip()
-    # "cancel" is a STOP phrase, but inside the Contact-the-school flow
-    # the bot tells the parent "Send *cancel* to stop" — there it only
-    # leaves the flow and never unsubscribes.
-    if (
-        user is not None
-        and _normalise_keyword(message_text) == "cancel"
-        and not interactive_id
-    ):
-        from app.services import whatsapp_contact_flow as contact_flow
-        if await contact_flow.has_session(user.id):
-            return mode, await contact_flow.cancel(db, user)
-    if user is not None and message_text:
-        if _is_stop(message_text):
-            return mode, await _handle_opt_out(db, user, all_users)
-        if _is_start(message_text):
-            return mode, await _handle_opt_in(db, user, all_users)
-
-    if mode is BotMode.OFF:
-        return mode, None
-
-    # Sender didn't match a User in the tenant — even in an on-mode we
-    # can't tell whose data to fetch, so stay silent.
-    if user is None:
-        return BotMode.OFF, None
-
-    # The bot (children's data, PDFs, photos, Contact the school) is for
-    # parents only (F-05). Staff on this number get a neutral pointer.
-    if str(getattr(user, "role", "") or "").upper() != "PARENT":
-        from app.services.whatsapp_identity import STAFF_TEXT
-        from app.services.whatsapp_menu_bot import TextReply
-        logger.info("WhatsApp message from staff user %s — parent-only reply", user.id)
-        return mode, TextReply(body=STAFF_TEXT)
-
-    # Opt-out gate — added 2026-10-08 (Principal AI review). Before
-    # this check, an opted-out parent who texted in still got AI/MENU
-    # replies: ``_can_notify_whatsapp`` only gated outbound templates,
-    # not bot replies. Honour the opt-out for both directions: send a
-    # single-use "reply START to resume" and stop. The STOP/START
-    # branches above still fire first, so a parent toggling back on is
-    # unaffected.
-    if not getattr(user, "whatsapp_opted_in", True):
-        from app.services.whatsapp_menu_bot import TextReply
-        logger.info(
-            "Opted-out user %s texted in — replying with resume instructions",
-            user.id,
-        )
-        return mode, TextReply(
-            body=(
-                "You've opted out of ClassUp WhatsApp messages. Reply "
-                "*START* to resume, or sign in at classup.co.za to "
-                "manage this from your profile."
-            )
-        )
-
-    # Step-up (F-02): everything below returns children's data, PDFs,
-    # photos or reaches staff, so the sender must have proved they hold
-    # this exact number in the last 12 months. The prompt names nobody
-    # and shows no data — a recycled SIM learns nothing.
-    from app.services import whatsapp_verification as wa_verify
-    if not wa_verify.is_verified_for(user, from_phone):
-        from app.services.whatsapp_menu_bot import TextReply
-        logger.info(
-            "Unverified WhatsApp sender for user %s (%s) — connect prompt",
-            user.id, wa_verify.verification_status(user).value,
-        )
-        return mode, TextReply(body=wa_verify.CONNECT_PROMPT_TEXT)
-
-    # Contact the school: its buttons, its 30-minute states and the Reply
-    # button on a staff reply are handled before MENU / AI so a typed
-    # message mid-flow is captured, not answered by the bot.
-    from app.services import whatsapp_contact_flow as contact_flow
-    contact_reply = await contact_flow.handle(
-        db, tenant, user, text, interactive_id, media,
-    )
-    if contact_reply is not None:
-        return mode, contact_reply
-    if media and not (text or "").strip():
-        text = f"[{media.get('kind') or 'media'} message]"
+    mode = gate.mode
+    if not gate.passed:
+        return mode, gate.reply
+    text = gate.text
 
     if mode is BotMode.MENU:
         # Lazy import — whatsapp_menu_bot imports whatsapp_bot_tools which
