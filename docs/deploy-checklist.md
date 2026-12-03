@@ -289,3 +289,146 @@ needs a key that opens them.
 - Any school failing in a job logs at ERROR from `app.jobs.summary`
   (`Job <name>: N school(s) failed: ...`) and is sent to Sentry when
   configured. Alert on that logger at ERROR.
+
+## WhatsApp orchestrator (`WA_PIPELINE_V2`)
+
+Design (as built): `docs/whatsapp-ai-orchestrator-design.md`. Runbook:
+`docs/wa-orchestrator-operations.md`. The flag defaults to off; with it off
+the release behaves as before (legacy pipeline plus the Phase 0 fixes).
+
+### Prerequisite: a worker service
+
+With the flag on, **only the worker answers WhatsApp**: the web stores the
+message and NOTIFYs, nothing is queued in Redis, and no web process runs the
+dispatchers (`WA_DISPATCH_IN_WEB` is refused in production). **Production has
+no `classup-worker` service today, so the flag must stay off in production
+until that service exists and has run the same commit as the web.** Staging
+must have its worker running before the flag goes on there.
+
+Variables:
+
+| Name | Web | Worker | Notes |
+|---|---|---|---|
+| `WA_PIPELINE_V2` | yes | yes | Same value on both once the switch is complete (order below) |
+| `WA_DISPATCH_IN_WEB` | no | no | Development / tests only; startup refuses it with `APP_ENV=production` |
+| `DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` | | yes | 10 + 5 by default; the worker runs 5 turns + 5 sends + arq jobs on it (see capacity) |
+| `ANTHROPIC_API_KEY` | | yes | If AI-mode schools exist and the key is not in `/admin/ai-config` |
+
+### Deployment order
+
+1. **Migrations via the web deploy.** Deploy the release to `classup` with the
+   flag off. `startup.py` runs `alembic upgrade head`: `20261203_000101` (inbound
+   work queue + backfill, `whatsapp_bot_turns`, `ai_tool_calls` columns),
+   `000102` (outbound part columns, `whatsapp_outbound_attempts`,
+   `whatsapp_delivery_events`), `000103` (`UNIQUE (tenant_id, id)` on users and
+   students, `whatsapp_conversations`), `000104` (`knowledge_articles`). Check
+   `alembic current` = `20261203_000104` (single head). The old release can run
+   on this schema (columns are additive with defaults).
+2. **Worker deploy with the same commit.** Redeploy `classup-worker` from the
+   same commit. With the flag on, `app.worker_runtime` refuses to start when
+   the database is not at the code's head (`database revision … is not the
+   code's head …; the web service must migrate first`).
+3. **Verify the worker is running.** Logs show `=== Starting background worker`
+   (flag off) and `Cron tick: <job> started` lines. After step 4 they show
+   `=== Starting worker supervisor (python -m app.worker_runtime) ===`,
+   `Worker supervisor starting (WhatsApp dispatchers + arq)`,
+   `WhatsApp inbound dispatcher started (concurrency 5)` and
+   `WhatsApp LISTEN connected (wa_work)`.
+4. **Enable `WA_PIPELINE_V2` on staging: worker first, then web.**
+   - Worker first: it answers anything the web still enqueues (the legacy job
+     only wakes the dispatcher when the flag is on) and polls `RECEIVED` rows.
+   - Then web: it stops enqueueing, NOTIFYs instead and starts storing
+     receipts.
+   - Never the other way round: a web with the flag on and a worker without it
+     stores messages that nobody answers.
+5. **Meta webhook fields.** In the Meta app (WhatsApp > Configuration), the
+   callback URL is `https://<host>/api/v1/whatsapp/webhook` and the WhatsApp
+   Business Account is subscribed to the **`messages`** field. That field
+   carries both inbound messages and message status updates (`statuses`:
+   sent / delivered / read / failed); there is no separate status field.
+   Send a test message to the bot, then confirm receipts arrive and carry
+   `biz_opaque_callback_data` (design appendix A1):
+   ```sql
+   SELECT e.status, e.attempt_id IS NOT NULL AS has_attempt_id, e.part_id IS NOT NULL AS matched
+     FROM whatsapp_delivery_events e
+    WHERE e.received_at > now() - interval '15 minutes' ORDER BY e.received_at DESC;
+   ```
+   Expect `sent`/`delivered`/`read` rows with `has_attempt_id` and `matched`
+   true for v2 parts. If `has_attempt_id` is always false, stop and investigate
+   before production (UNKNOWN parts then settle by wamid only).
+6. **Monitor** (queries and alerts: design §20, runbook): no `RECEIVED` row
+   older than 2 minutes, no `DEAD`, parts reaching `ACCEPTED`, delivery
+   summaries `COMPLETE`, no `duplicate_confirmed`, no `arq worker exited`
+   loop. Soak on staging with real parents of a test school, including a
+   school in AI mode, a PDF request, STOP/START and Contact the school.
+7. **Capacity decision before production** (QA-R-04): the local load test
+   (200 senders × 5 messages, one process) gave inbound → accepted p95 83 s
+   with a saturated 15-connection pool. Benchmark with a separate worker
+   process and decide worker count and pool size first.
+8. **Production**: create the `classup-worker` service (`.railway/railway.ts`,
+   `railway config plan` / `apply`, variables as references to the web's),
+   then repeat steps 1–6 there.
+
+### Rollback
+
+**Flag off returns to the legacy path.** Turn `WA_PIPELINE_V2` off on the
+**web first, then the worker**, and redeploy each. No migration is needed;
+the new columns and tables are ignored by the legacy path.
+
+What happens to rows in flight:
+
+- **Inbound `DONE` / `SKIPPED` / `DEAD`**: `processed_at` is set, so the legacy
+  job never answers them again.
+- **Inbound `RECEIVED` / `RETRY_WAIT` / `PROCESSING`** (`processed_at` NULL): no
+  one sweeps them. The legacy job answers them only as backlog when the same
+  sender writes again within an hour (and its supersede rule may skip them).
+  To close them instead:
+  ```sql
+  UPDATE whatsapp_inbound_messages
+     SET status = 'DONE', processed_at = now(), last_error_class = 'ROLLBACK'
+   WHERE status IN ('RECEIVED','RETRY_WAIT','PROCESSING');
+  ```
+- **Parts `PENDING` / `RETRY_WAIT` / `UNKNOWN` / `SENDING`**: with the flag off
+  the worker runs arq only, so nobody sends them. They stay open; if the flag
+  is turned back on within 6 h they would be sent late. Expire them at
+  rollback:
+  ```sql
+  UPDATE whatsapp_outbound_messages
+     SET state = 'EXPIRED', failure_reason = 'ROLLBACK', claim_id = NULL,
+         lease_until = NULL, updated_at = now()
+   WHERE state IN ('PENDING','RETRY_WAIT','UNKNOWN','SENDING');
+  ```
+  (The turn's `delivery_summary` is not recomputed by this; it stays
+  `PENDING` for those turns.)
+- **Receipts** arriving after the web flag is off are discarded, as before.
+- **Conversation state** (active child, pending clarification, Contact-the-
+  school drafts in `whatsapp_conversations`) is not read by the legacy path:
+  a parent mid-way through Contact the school starts again.
+
+**Migration downgrade** (only with a reviewed plan; not needed to roll back):
+
+- `alembic downgrade 20261202_000401` drops all four revisions. Run the two
+  `UPDATE`s above first.
+- `000104` down **deletes every knowledge article**. Back up the table
+  (`pg_dump -t knowledge_articles`) first.
+- `000103` down drops `whatsapp_conversations` and the `UNIQUE (tenant_id, id)`
+  constraints.
+- `000102` down drops part state, attempts and receipts. **Re-upgrade caveat
+  (QA-R-05):** the re-upgrade backfill sets `state` from `error` only, so a
+  part that was `PENDING` (never sent: no error, no wamid) comes back as
+  `ACCEPTED` through the column default. Expiring open parts before the
+  downgrade (above) avoids it; otherwise, after the re-upgrade (`kind` and
+  the other part columns are gone by then, so match on what survives — a
+  legacy or template send is logged with a wamid or an error, except in the
+  rare case of a 200 without a parseable wamid; review the matched rows
+  first with the same `WHERE` in a `SELECT`):
+  ```sql
+  UPDATE whatsapp_outbound_messages SET state = 'EXPIRED', failure_reason = 'ROLLBACK'
+   WHERE state = 'ACCEPTED' AND meta_message_id IS NULL AND error IS NULL;
+  ```
+- `000101` down drops the work-queue columns and `whatsapp_bot_turns`.
+  **`processed_at` caveat:** the upgrade's backfill set `processed_at = now()`
+  on unprocessed rows older than 6 h (marked `STALE`), and the downgrade leaves
+  it set, so those rows are never answered by the legacy path either (they
+  were never going to be). Rows `RECEIVED` at downgrade time have
+  `processed_at` NULL and become legacy backlog (see above).

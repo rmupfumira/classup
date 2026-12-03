@@ -1,0 +1,278 @@
+# WhatsApp orchestrator: operations runbook
+
+For `WA_PIPELINE_V2` on. Design (as built): `docs/whatsapp-ai-orchestrator-design.md` (states §12–13, timings §14, log lines and alerts §20). Rollout and rollback: `docs/deploy-checklist.md`.
+
+## Ground rules
+
+- Run SQL from a Railway shell as the **owner** role (the restricted `classup_app` role sees no platform rows outside a bypass). Read first; every write below is a single targeted `UPDATE` with a `WHERE` on ids you have looked at.
+- Never paste message text, phone numbers or amounts into tickets or chat. Use ids and `mask_phone`-style suffixes (`***1234`).
+- Every state change by hand loses the fence's protection. Do it only when no worker owns the row: `status <> 'PROCESSING' OR lease_until < now()` for inbound, `state <> 'SENDING' OR lease_until < now()` for parts.
+- After a manual change, wake the dispatchers: `SELECT pg_notify('wa_work', ''); SELECT pg_notify('wa_send', '');` (otherwise they pick it up within the 5 s poll).
+- Logger names: `app.services.wa_bot.*`, `app.worker_runtime`, `app.api.v1.whatsapp`.
+
+## Quick health check
+
+```sql
+-- Inbound queue
+SELECT status, count(*), now() - min(created_at) AS oldest
+  FROM whatsapp_inbound_messages
+ WHERE status IN ('RECEIVED','PROCESSING','RETRY_WAIT') GROUP BY status;
+
+-- Part queue
+SELECT state, count(*), now() - min(created_at) AS oldest
+  FROM whatsapp_outbound_messages
+ WHERE state IN ('PENDING','SENDING','RETRY_WAIT','UNKNOWN') GROUP BY state;
+
+-- Last hour of turns
+SELECT outcome, reason, delivery_summary, count(*)
+  FROM whatsapp_bot_turns WHERE created_at > now() - interval '1 hour'
+ GROUP BY 1, 2, 3 ORDER BY 4 DESC;
+```
+
+Healthy: `RECEIVED` oldest under a minute; `PROCESSING` rows have `lease_until` in the future; parts drain to `ACCEPTED` within seconds; turn delivery summaries mostly `COMPLETE`.
+
+---
+
+## 1. Inbound stuck in `RECEIVED`
+
+**Symptom:** parents get no answer; `RECEIVED` rows age past 2 minutes.
+
+**Causes, in order of likelihood:**
+
+1. The worker is not running, or runs without the flag (the web has the flag on). Check the worker logs for `Worker supervisor starting (WhatsApp dispatchers + arq)` and `WhatsApp inbound dispatcher started`. A worker that starts and exits with `database revision … is not the code's head` needs the web deploy (migrations) first.
+2. The sender's head is blocked by an older row (head-of-line): a `PROCESSING` row with a live lease, or a `RETRY_WAIT` row not yet due. Only the oldest unfinished row per sender is claimable.
+3. The dispatcher is saturated (5 turns per worker) or the DB pool is exhausted (`QueuePool limit … reached` / `TimeoutError` in the logs). See capacity in the design §24 (L1).
+
+```sql
+-- Oldest waiting senders and what blocks them
+SELECT id, right(from_phone, 4) AS phone_end, status, attempts, last_error_class,
+       provider_ts, created_at, lease_until, next_attempt_at
+  FROM whatsapp_inbound_messages
+ WHERE status IN ('RECEIVED','PROCESSING','RETRY_WAIT')
+ ORDER BY from_phone, provider_ts, created_at, id
+ LIMIT 100;
+
+-- Senders with a live turn in flight
+SELECT right(from_phone, 4), id, claim_id, claimed_at, lease_until
+  FROM whatsapp_inbound_messages
+ WHERE status = 'PROCESSING' AND lease_until >= now();
+```
+
+**Fix:** start or fix the worker; nothing is lost while it is down (rows wait in Postgres). If only the LISTEN connection is down (`WhatsApp LISTEN connection lost … (polling covers the gap)`), work still flows on the 5 s poll.
+
+## 2. Inbound stuck in `PROCESSING`
+
+A `PROCESSING` row with `lease_until` in the past is **not** stuck: the next claim takes it over (claim_version + 1). It is re-claimed within `TURN_DEADLINE_S + INBOUND_LEASE_S` (150 s) of the original claim at worst.
+
+```sql
+SELECT id, claim_id, claim_version, attempts, claimed_at, lease_until,
+       now() - claimed_at AS held_for, last_error_class
+  FROM whatsapp_inbound_messages
+ WHERE status = 'PROCESSING'
+ ORDER BY claimed_at;
+```
+
+- `lease_until` keeps moving and `held_for` > 90 s: impossible by design (the heartbeat never extends past `claimed_at + 90 s`). Report it as a bug.
+- `lease_until` in the past and nothing re-claims it: no dispatcher is running (section 1), or the sender's head is a different row.
+- A row re-claimed after its third attempt is marked `DEAD` on the next claim (`ATTEMPTS_EXHAUSTED` or the last error class).
+
+Look for these log lines with the inbound id (it is also the log `request_id`): `claimed`, `turn deadline (90s) exceeded`, `dispatch task timed out after 120s`, `heartbeat failed`, `claim … lost after`, `plan commit fenced out`.
+
+## 3. `RETRY_WAIT` rows
+
+```sql
+SELECT last_error_class, attempts, count(*), min(next_attempt_at)
+  FROM whatsapp_inbound_messages WHERE status = 'RETRY_WAIT'
+ GROUP BY 1, 2 ORDER BY 3 DESC;
+```
+
+| `last_error_class` | Meaning | Action |
+|---|---|---|
+| `DB_ERROR` | Postgres error in the turn | Check Postgres health, pool timeouts |
+| `TURN_DEADLINE` | Turn ran past 90 s | Usually slow LLM or capability; see section 8 |
+| `DEPENDENCY_UNAVAILABLE`, `TIMEOUT`, `RATE_LIMITED` | A capability's dependency failed | Check the domain service / Redis / Meta media |
+| `INTERNAL` | A bug | A second `INTERNAL` makes it `DEAD`; read the traceback in the log |
+| `STATE_CONFLICT` | Conversation version or LINK outcome changed under the turn | Normal under concurrency; re-run in ~2 s |
+
+Retries are at ~30 s, then ~120 s (±20 %); the third failure is `DEAD`.
+
+## 4. `DEAD` rows and how to re-queue
+
+`DEAD` = 3 attempts used, or `INTERNAL` twice. In the same transaction the code wrote a `job_dead_letters` row (`job_name = 'whatsapp_inbound_requeue'`), a `FAILED` turn row and, while the 24 h window was open, one apology part ("Sorry, I couldn't answer that…").
+
+```sql
+SELECT m.id, m.attempts, m.last_error_class, m.processed_at, right(m.from_phone, 4),
+       d.id AS dead_letter_id, d.failure_count
+  FROM whatsapp_inbound_messages m
+  LEFT JOIN job_dead_letters d
+    ON d.job_name = 'whatsapp_inbound_requeue' AND d.resolved_at IS NULL
+   AND d.kwargs ->> 'inbound_id' = m.id::text
+ WHERE m.status = 'DEAD' ORDER BY m.processed_at DESC LIMIT 50;
+```
+
+**Re-queue (preferred):** super admin → `/admin/jobs` (System > Failed Jobs) → the `whatsapp_inbound_requeue` row → **Re-run**. The job runs `claims.requeue_dead(inbound_id)`: only a `DEAD` row is touched; it goes back to `RECEIVED` with `attempts = 0`; `claim_version` keeps counting so old claims stay fenced out; an apology already planned is not repeated (dedupe key). Fix the cause first, or it will die again.
+
+**Re-queue by SQL** (when the admin UI is unavailable; same statement as `requeue_dead`):
+
+```sql
+UPDATE whatsapp_inbound_messages
+   SET status = 'RECEIVED', attempts = 0, next_attempt_at = NULL, lease_until = NULL,
+       claim_id = NULL, claimed_at = NULL, processed_at = NULL, last_error_class = NULL
+ WHERE id = :inbound_id AND status = 'DEAD';
+SELECT pg_notify('wa_work', '');
+```
+
+Then dismiss the dead-letter row in `/admin/jobs`. A message older than 6 h is answered with nothing (`STALE_BACKLOG`) even after a re-queue; a closed window means no reply can be sent (`NO_PERMITTED_CHANNEL`).
+
+## 5. `UNKNOWN` parts
+
+`UNKNOWN` = Meta may or may not have the message (timeout after the request was written, 5xx, 200 without a wamid, call overran its bound, or the worker died mid-call). It waits up to 120 s (`reconcile_until`) for a receipt carrying the attempt id or wamid, then: one retry (first ambiguity, duplicate-tolerant, attempts left, before `deliver_before`), else `FAILED` / `UNCERTAIN`. It blocks later parts to the same number while it waits.
+
+```sql
+SELECT p.id, p.inbound_message_id, p.kind, p.attempts, p.reconcile_until, p.deliver_before,
+       a.attempt_no, a.attempt_id, a.outcome, a.error_class, a.http_status, a.meta_message_id
+  FROM whatsapp_outbound_messages p
+  JOIN whatsapp_outbound_attempts a ON a.part_id = p.id
+ WHERE p.state = 'UNKNOWN'
+ ORDER BY p.reconcile_until, a.attempt_no;
+
+-- Any receipt for those attempts? (matched or not)
+SELECT e.status, e.received_at, e.part_id, e.attempt_id, e.meta_message_id
+  FROM whatsapp_delivery_events e
+ WHERE e.attempt_id IN (SELECT a.attempt_id FROM whatsapp_outbound_attempts a
+                          JOIN whatsapp_outbound_messages p ON p.id = a.part_id
+                         WHERE p.state = 'UNKNOWN');
+```
+
+- `UNKNOWN` past `reconcile_until` that doesn't move: the outbound dispatcher is not running its passes (look for `wa-out: dispatcher pass failed`).
+- Many `UNKNOWN` with `HTTP_5xx`: a Meta incident; they settle or retry on their own.
+- Receipts never carry `attempt_id`: Meta is not echoing `biz_opaque_callback_data` (design appendix A1); report it.
+- Duplicates: `SELECT * FROM whatsapp_outbound_attempts WHERE duplicate_confirmed AND started_at > now() - interval '1 day';` and log `wa-out: duplicate_sent part=… copies=N`. At most one extra copy per part is the accepted risk.
+
+Do **not** set an `UNKNOWN` part back to `PENDING` by hand: that sends a second copy.
+
+## 6. `EXPIRED`, `FAILED` and `CANCELLED` parts
+
+```sql
+SELECT state, failure_reason, kind, count(*)
+  FROM whatsapp_outbound_messages
+ WHERE kind IS NOT NULL AND created_at > now() - interval '1 day'
+   AND state IN ('EXPIRED','FAILED','CANCELLED')
+ GROUP BY 1, 2, 3 ORDER BY 4 DESC;
+```
+
+| State / reason | Meaning | Action |
+|---|---|---|
+| `EXPIRED` / `WINDOW_CLOSED` | 24 h window closed (or Meta 131047) | None possible: no template for bot answers (lead ruling). Normal for late backlogs |
+| `EXPIRED` / `STALE` | Not sent within 6 h of planning | Look for a dispatcher outage at that time |
+| `FAILED` / `UNCERTAIN` | Ambiguous twice, or not duplicate-tolerant | Check Meta status around `started_at`; the parent may or may not have it |
+| `FAILED` / `ATTEMPTS_EXHAUSTED` | 3 not-sent attempts (429, connect errors, auth, pre-call failures) | See section 7 |
+| `FAILED` / `RENDER_FAILED`, `UPLOAD_REJECTED`, `NOT_FOUND` | PDF/photo could not be rendered or uploaded, or the record is gone | Check the invoice/report/photo; the parent got a correction if a text part had gone out |
+| `FAILED` / `META_<code>` | Meta rejected it (4xx) | Look up the code (section 7) |
+| `CANCELLED` / `OPTED_OUT`, `NOT_VERIFIED`, `USER_INACTIVE`, `TENANT_BLOCKED` | A gate that held at planning no longer holds at send time | Expected (e.g. STOP after the question) |
+| `CANCELLED` / `RECIPE_NOT_ALLOWED`, `NO_RECIPIENT` | Media for a child the parent can no longer see | Expected after an unlink |
+
+Corrections for failed media:
+
+```sql
+SELECT c.id, c.state, c.correction_of_part_id, c.inbound_message_id
+  FROM whatsapp_outbound_messages c
+ WHERE c.kind = 'correction' AND c.created_at > now() - interval '1 day';
+```
+
+## 7. Meta errors
+
+Classified per attempt in `whatsapp_outbound_attempts` (`outcome`, `http_status`, `error_code`, `error_class`).
+
+```sql
+SELECT outcome, http_status, error_code, error_class, count(*)
+  FROM whatsapp_outbound_attempts
+ WHERE started_at > now() - interval '1 hour'
+ GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC;
+```
+
+| Signal | Meaning | Action |
+|---|---|---|
+| `NOT_SENT` / `RATE_LIMITED` (429, 130429, 131056, 80007, 4) | Throughput / pair limit | Retries wait ≥ `Retry-After` or 6 s; persistent → `ATTEMPTS_EXHAUSTED`. Check the Meta tier and burst size |
+| `NOT_SENT` / `AUTH` (401, 190) | Access token expired or invalid | Fix the token in `/admin/whatsapp-settings`; parts retry, then fail |
+| `NOT_SENT` / `NOT_CONFIGURED` | No WhatsApp config | Configure `/admin/whatsapp-settings` |
+| `NOT_SENT` / `ConnectError`, `ConnectTimeout`, `PoolTimeout` | Network to graph.facebook.com | Usually transient |
+| `AMBIGUOUS` / `HTTP_5xx`, `ReadTimeout`, … | Meta may have it | Section 5 |
+| `REJECTED` / `META_131047` | Window closed | Part `EXPIRED` |
+| `REJECTED` / other `META_<code>` | Permanent rejection (e.g. 131026 undeliverable, 131051 unsupported, 100 bad parameter) | 100 points to a payload bug: report with the part id |
+
+Gateway side: `Could not store WhatsApp …` means the webhook returned 503 and Meta will retry; `Ignoring N WhatsApp delivery receipt(s) for an unexpected business number` means receipts for another number on the same Meta app (check the configured phone number id).
+
+## 8. LLM timeouts and fallbacks
+
+AI-mode turns fall back to MENU rather than fail. The turn row records why.
+
+```sql
+SELECT reason, count(*), percentile_cont(0.95) WITHIN GROUP (ORDER BY llm_ms) AS p95_llm_ms
+  FROM whatsapp_bot_turns
+ WHERE mode = 'AI' AND created_at > now() - interval '1 hour'
+ GROUP BY 1 ORDER BY 2 DESC;
+```
+
+| Reason | Meaning | Action |
+|---|---|---|
+| `LLM_TIMEOUT`, `AI_TIMEOUT` | One call > 15 s, or the loop > 30 s | Provider latency; counts toward the breaker |
+| `LLM_RATE_LIMIT` | Provider 429 | Check the Anthropic account limits |
+| `LLM_RETRYABLE`, `LLM_AUTH`, `LLM_BAD_REQUEST` | Provider 5xx / connection, bad key, 400 after the history-clear retry | Auth: fix the key; others count toward the breaker (except bad request) |
+| `BREAKER_OPEN` | 5 provider failures in 60 s; MENU for 120 s | Log `LLM circuit breaker opened for 120s`; closes by itself |
+| `AI_CAP_USER`, `AI_CAP_TENANT`, `AI_CAP_GLOBAL`, `AI_BUDGET` | Daily caps / budgets reached, or Redis down (caps fail closed) | Expected; raise caps in `/admin/ai-config` if warranted |
+| `AI_NOT_CONFIGURED` | No `ai_config` / key | Configure `/admin/ai-config` or `ANTHROPIC_API_KEY` on the worker |
+| `RESPOND_REJECTED` | The model's answer failed the composer twice; cards sent | Watch the rate after a prompt or model change (`prompt_version`) |
+
+A whole turn over 90 s is `RETRY_WAIT` / `TURN_DEADLINE` (section 3), not a fallback.
+
+## 9. Redis outage
+
+Expected behaviour (design §16): nothing is lost and replies continue.
+
+- Worker logs `arq worker exited (<ConnectionError…>); WhatsApp dispatchers keep running; restart N in Ns` with backoff to 60 s. Scheduled jobs pause and catch up (idempotent).
+- AI-mode schools answer from MENU (`FALLBACK_MENU` / `AI_CAP_*`); history is rebuilt from the logs; the school picker is asked again.
+- The inbound rate limit uses Postgres counts (`Inbound rate limit (Postgres fallback)` when it bites).
+- The breaker uses per-process state (`LLM breaker: Redis read failed; using process state`).
+
+Act only if inbound stops being claimed (then it is not Redis: see section 1) or if the supervisor logs `… stopped with …; exiting so the worker restarts` repeatedly (a dispatcher is crashing: read its traceback). When Redis returns, arq's next restart succeeds; there is nothing to replay.
+
+## 10. Receipts not matching
+
+```sql
+SELECT status, count(*), min(received_at), max(received_at)
+  FROM whatsapp_delivery_events
+ WHERE part_id IS NULL AND received_at > now() - interval '1 day'
+ GROUP BY 1;
+```
+
+Unmatched receipts are retried for 10 minutes and kept 7 days. Some are normal (receipts for sends that predate the log, or for template sends whose log row has no wamid). A growing count of recent unmatched `sent` events for v2 parts means matching is behind (`process_unmatched` cost under load, QA-R-04) or the attempt id/wamid is missing. `failed` receipts are matched only after the 60 s settle delay.
+
+## 11. Knowledge staleness
+
+Articles stop being served when the review date passes, the source file is deleted or replaced, or they are not yet effective.
+
+```sql
+-- Published articles that are not servable, per school
+SELECT tenant_id, stale_reason, count(*)
+  FROM knowledge_articles
+ WHERE status = 'PUBLISHED' AND deleted_at IS NULL
+   AND (stale_reason IS NOT NULL OR review_due_at < current_date
+        OR effective_from > current_date OR (effective_to IS NOT NULL AND effective_to < current_date))
+ GROUP BY 1, 2;
+
+-- Reviews due in the next 30 days
+SELECT tenant_id, count(*) FROM knowledge_articles
+ WHERE status = 'PUBLISHED' AND deleted_at IS NULL AND stale_reason IS NULL
+   AND review_due_at BETWEEN current_date AND current_date + 30
+ GROUP BY 1;
+```
+
+- The `knowledge_staleness` job runs daily at 01:45 UTC for schools with `whatsapp_ai_enabled` and logs `knowledge: N article(s) marked <reason> (tenant …)`; admins get a notification linking to `/settings/knowledge/<id>`.
+- Fix: the school admin renews the review date ("Renew review", `POST /api/v1/knowledge/{id}/renew-review`) or publishes a new version. Do not clear `stale_reason` by SQL: a stale article may quote an outdated policy.
+- Missed job: `python -m app.jobs run knowledge_staleness` (idempotent).
+- Many `KNOWLEDGE_NOT_FOUND` turns for a school (`SELECT count(*) FROM whatsapp_bot_turns WHERE knowledge_no_answer AND tenant_id = :t AND created_at > now() - interval '7 days';`) usually means missing or stale articles. Known limit: no-answer precision en 0.85 / af 0.77, so some answerable Afrikaans questions are declined.
+
+## 12. Turning the pipeline off in an incident
+
+Flag off on the web, then the worker (`docs/deploy-checklist.md` → Rollback), and run the two clean-up `UPDATE`s there for rows in flight. The legacy pipeline answers new messages immediately.
