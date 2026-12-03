@@ -113,6 +113,23 @@ class CapabilityError(Exception):
         return (type(self), (self.code, self.detail))
 
 
+class StateConflictError(Exception):
+    """The state a turn planned against changed before its plan could
+    commit: a conversation version conflict, or a LINK code whose outcome
+    is no longer the one the reply announces. ``claims.commit_plan``
+    raises it inside its transaction, so nothing of the plan is written,
+    and the dispatcher re-runs the turn after a short delay.
+
+    ``reason`` is a fixed code for logs (no PII)."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+    def __reduce__(self):
+        return (type(self), (self.reason,))
+
+
 # Every code has a message and a log level.
 if not set(MODEL_MESSAGES) == set(ErrorCode) == set(LOG_LEVELS):
     raise RuntimeError("wa_bot.errors: every ErrorCode needs a model message and a log level")

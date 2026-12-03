@@ -768,6 +768,10 @@ class StudentService:
 
                 parent.deleted_at = now
                 parent.is_active = False
+                # POPIA: their WhatsApp conversation state goes too.
+                from app.services.wa_bot.conversation import delete_for_user
+
+                await delete_for_user(db, tenant_id, parent_id)
                 deleted_ids.append(parent_id)
                 logger.info(
                     "Soft-deleted orphaned parent %s (%s) — no active students remain on tenant %s",

@@ -167,6 +167,20 @@ def _normalise_keyword(text: str | None) -> str:
     return " ".join(cleaned.split())
 
 
+OPT_OUT_TEXT = (
+    "You've been unsubscribed from ClassUp WhatsApp notifications. "
+    "You will not receive any more messages here.\n\n"
+    "Changed your mind? Reply *START* to opt back in, or go to "
+    "*Profile* on classup.co.za to manage this yourself."
+)
+OPT_IN_TEXT = (
+    "You're subscribed to ClassUp WhatsApp notifications. 👋\n\n"
+    "You'll get updates about attendance, reports, invoices and "
+    "school announcements here. Reply *STOP* any time to "
+    "unsubscribe."
+)
+
+
 def _all_rows(user: User, all_users: list[User] | None) -> list[User]:
     """``user`` plus every other account matched to the same number."""
     rows = [user]
@@ -225,14 +239,7 @@ async def _handle_opt_out(
         "User %s opted out of WhatsApp via STOP (%d account(s) on the number)",
         user.id, len(targets),
     )
-    return TextReply(
-        body=(
-            "You've been unsubscribed from ClassUp WhatsApp notifications. "
-            "You will not receive any more messages here.\n\n"
-            "Changed your mind? Reply *START* to opt back in, or go to "
-            "*Profile* on classup.co.za to manage this yourself."
-        )
-    )
+    return TextReply(body=OPT_OUT_TEXT)
 
 
 async def _handle_opt_in(
@@ -260,14 +267,7 @@ async def _handle_opt_in(
         "User %s opted in via START (was_opted_in=%s, %d account(s) on the number)",
         user.id, was_opted_in, len(targets),
     )
-    return TextReply(
-        body=(
-            "You're subscribed to ClassUp WhatsApp notifications. 👋\n\n"
-            "You'll get updates about attendance, reports, invoices and "
-            "school announcements here. Reply *STOP* any time to "
-            "unsubscribe."
-        )
-    )
+    return TextReply(body=OPT_IN_TEXT)
 
 
 async def handle_inbound_message(

@@ -123,6 +123,9 @@ class TurnContext:
     pending: PendingState | None
     window: WindowState
     terminology: tuple[tuple[str, str], ...] = field(default=())
+    # Capabilities the parent's previous answered turn used (conversation
+    # snapshot, from ``whatsapp_bot_turns``), oldest first.
+    last_intents: tuple[str, ...] = field(default=())
 
     def __post_init__(self) -> None:
         if isinstance(self.features, (set, list, tuple)):
@@ -143,6 +146,10 @@ class TurnContext:
         for pair in self.terminology:
             if not (isinstance(pair, tuple) and len(pair) == 2):
                 raise TypeError("terminology must be a tuple of (key, value) pairs")
+        if not isinstance(self.last_intents, tuple) or not all(
+            isinstance(i, str) for i in self.last_intents
+        ):
+            raise TypeError("last_intents must be a tuple of strings")
         ensure_immutable(self, "TurnContext")
 
     def child(self, handle: str) -> ChildRef | None:

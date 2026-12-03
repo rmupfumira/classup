@@ -19,7 +19,10 @@ For each claim (at most ``TURN_CONCURRENCY`` at once, one per sender):
    own connection. Lost ownership cancels the turn: the new owner
    handles the message and this attempt is abandoned.
 3. The plan is committed under the claim (``claims.commit_plan``). A
-   failure goes to ``claims.mark_retry`` (RETRY_WAIT, then DEAD).
+   failure goes to ``claims.mark_retry`` (RETRY_WAIT, then DEAD). A plan
+   that lost a state race (conversation version, LINK outcome:
+   ``StateConflictError``) rolled back whole and is re-run after a short
+   delay (``STATE_CONFLICT``).
 
 A turn never sends: the outbound dispatcher delivers committed parts.
 """
@@ -43,7 +46,7 @@ from app.services import whatsapp_verification as wa_verify
 from app.services.wa_bot import claims, pipeline, timing
 from app.services.wa_bot import inbound_steps as wa_steps
 from app.services.wa_bot.claims import Claim
-from app.services.wa_bot.errors import CapabilityError, ErrorCode
+from app.services.wa_bot.errors import CapabilityError, ErrorCode, StateConflictError
 from app.services.wa_bot.notify import WA_WORK, PgListener
 from app.services.wa_bot.plan import Plan, TurnRecord
 from app.services.whatsapp_bot import _is_start, _is_stop
@@ -72,6 +75,8 @@ def classify_error(exc: BaseException) -> str:
     """``last_error_class`` for a failed turn (varchar(32))."""
     if isinstance(exc, TimeoutError):
         return claims.ERR_TURN_DEADLINE
+    if isinstance(exc, StateConflictError):
+        return claims.ERR_STATE_CONFLICT
     if isinstance(exc, CapabilityError):
         return exc.code.value if exc.code in _RETRYABLE_CODES else claims.ERR_INTERNAL
     if isinstance(exc, (SQLAlchemyError, DBAPIError, OSError)):
@@ -275,6 +280,11 @@ class InboundDispatcher:
         if error_class == claims.ERR_TURN_DEADLINE:
             logger.warning("WhatsApp inbound %s: turn deadline (%ss) exceeded",
                            claim.inbound_id, self.turn_deadline_s)
+        elif error_class == claims.ERR_STATE_CONFLICT:
+            # Expected under concurrency: the plan rolled back; re-run soon.
+            logger.warning("WhatsApp inbound %s: state changed before the plan committed "
+                           "(%s); re-running the turn", claim.inbound_id,
+                           getattr(exc, "reason", "-"))
         else:
             claims.log_failure(logger, f"WhatsApp inbound {claim.inbound_id}: turn failed "
                                f"({error_class})", exc)

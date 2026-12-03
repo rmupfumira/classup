@@ -11,7 +11,9 @@ Extracted unchanged from ``whatsapp_bot.handle_inbound_message`` (design
 ``run_gates`` returns a ``GateResult``. When ``passed`` is False the chain
 decided the outcome itself (``reply`` may be None: stay silent). STOP /
 START and the contact-flow steps act exactly as before (they commit their
-own state); every other gate only reads.
+own state); every other gate only reads. The v2 pipeline passes
+``defer_effects=True``: STOP / START then return the change as a plan
+effect (applied by the fenced plan commit) instead of committing it.
 
 Module attributes are looked up at call time (``whatsapp_bot._load_plan_features``,
 ``contact_flow.handle``) so existing test patches keep working.
@@ -28,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
     from app.models import Tenant, User
+    from app.services.wa_bot.plan import OptInChange
     from app.services.whatsapp_bot import BotMode
     from app.services.whatsapp_menu_bot import MenuResponse
 
@@ -65,6 +68,8 @@ class GateResult:
     text: str | None = None
     plan_features: dict[str, Any] | None = None
     block_reason: str | None = None
+    # v2 (``defer_effects``): the STOP / START change, for the plan commit.
+    opt_in: OptInChange | None = None
 
     @property
     def passed(self) -> bool:
@@ -103,6 +108,32 @@ def _off_reason(tenant, block_reason, plan_features) -> str:
     return ""
 
 
+def opt_in_change(user: User, all_users: list[User] | None, *, opted_in: bool) -> OptInChange:
+    """STOP / START for every account on the sending number (F-04), as a
+    plan effect."""
+    from app.services import whatsapp_bot
+    from app.services.wa_bot.plan import OptInChange
+
+    return OptInChange(
+        user_ids=tuple(u.id for u in whatsapp_bot._all_rows(user, all_users)),
+        opted_in=opted_in,
+    )
+
+
+def _deferred_opt_in(base: GateResult, user: User, all_users: list[User] | None, *,
+                     opted_in: bool) -> GateResult:
+    from dataclasses import replace
+
+    from app.services import whatsapp_bot
+    from app.services.whatsapp_menu_bot import TextReply
+
+    change = opt_in_change(user, all_users, opted_in=opted_in)
+    logger.info("User %s sent %s (%d account(s) on the number); applied with the plan",
+                user.id, "START" if opted_in else "STOP", len(change.user_ids))
+    text = whatsapp_bot.OPT_IN_TEXT if opted_in else whatsapp_bot.OPT_OUT_TEXT
+    return replace(base, reply=TextReply(body=text), opt_in=change)
+
+
 async def resolve_mode(db: AsyncSession, tenant: Tenant | None):
     """(mode, plan_features, block_reason) for ``tenant``. Inactive /
     soft-deleted tenants get no bot service at all; a lapsed subscription
@@ -129,14 +160,17 @@ async def run_gates(
     *,
     before_effect: Callable[[], Awaitable[None]] | None = None,
     idempotency_key: str | None = None,
+    defer_effects: bool = False,
 ) -> GateResult:
     """Run the gate chain for one inbound message (see module docstring).
 
     ``before_effect`` (v2 pipeline) is awaited right before each gate
-    that changes state (Contact-the-school cancel and steps, STOP,
-    START); it raises to stop the turn when the claim is lost.
-    ``idempotency_key`` is passed to the contact flow so a replayed Send
-    never starts a second thread."""
+    that changes state (Contact-the-school cancel and steps); it raises
+    to stop the turn when the claim is lost. ``idempotency_key`` is
+    passed to the contact flow so a replayed Send never starts a second
+    thread. ``defer_effects`` (v2 pipeline): STOP / START change nothing
+    here; the result carries the change (``opt_in``) for the fenced plan
+    commit, with the same reply."""
     from app.services import whatsapp_bot
     from app.services import whatsapp_contact_flow as contact_flow
 
@@ -174,9 +208,13 @@ async def run_gates(
             return result(GATE_CANCEL_FLOW, await contact_flow.cancel(db, user))
     if user is not None and message_text:
         if whatsapp_bot._is_stop(message_text):
+            if defer_effects:
+                return _deferred_opt_in(result(GATE_STOP), user, all_users, opted_in=False)
             await _before(before_effect)
             return result(GATE_STOP, await whatsapp_bot._handle_opt_out(db, user, all_users))
         if whatsapp_bot._is_start(message_text):
+            if defer_effects:
+                return _deferred_opt_in(result(GATE_START), user, all_users, opted_in=True)
             await _before(before_effect)
             return result(GATE_START, await whatsapp_bot._handle_opt_in(db, user, all_users))
 

@@ -78,6 +78,8 @@ ERR_ATTEMPTS_EXHAUSTED: Final[str] = "ATTEMPTS_EXHAUSTED"
 ERR_INTERNAL: Final[str] = "INTERNAL"
 ERR_DB: Final[str] = "DB_ERROR"
 ERR_STALE: Final[str] = "STALE"
+# The conversation (or a LINK code) changed under the turn: re-run it.
+ERR_STATE_CONFLICT: Final[str] = "STATE_CONFLICT"
 
 _CONVERSATION_MODULE: Final[str] = "app.services.wa_bot.conversation"
 
@@ -368,13 +370,8 @@ def _outbound_window():
 
 
 def _conversation_module():
-    """WS-D's conversation module, or None before Phase 4."""
-    try:
-        return importlib.import_module(_CONVERSATION_MODULE)
-    except ModuleNotFoundError as exc:
-        if exc.name == _CONVERSATION_MODULE:
-            return None
-        raise
+    """WS-D's conversation module (``apply_update`` in the plan commit)."""
+    return importlib.import_module(_CONVERSATION_MODULE)
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +406,59 @@ def _turn_row(claim: Claim, record: TurnRecord, *, tenant_id, user_id,
     )
 
 
+# STOP / START: only accounts still on the claimed sender's number.
+_OPT_IN_SQL = """
+UPDATE users SET whatsapp_opted_in = :opted_in, updated_at = now()
+ WHERE id IN :ids AND whatsapp_phone_digits = :digits AND deleted_at IS NULL
+RETURNING id
+"""
+
+
+async def _apply_effects(s: AsyncSession, claim: Claim, plan: Plan) -> None:
+    """The plan's flow-step effects (design §12), in the plan transaction
+    after the fence held: LINK redaction and redemption, STOP / START."""
+    from app.models import WhatsAppInboundMessage
+    from app.services import whatsapp_verification as wa_verify
+    from app.services.wa_bot import inbound_steps as steps
+    from app.services.wa_bot.errors import StateConflictError
+
+    effects = plan.effects
+    if effects.redact_link_code:
+        row = await s.get(WhatsAppInboundMessage, claim.inbound_id, populate_existing=True)
+        steps.redact_link_code(row)
+    if effects.link is not None:
+        linked = await wa_verify.redeem(s, claim.from_phone, effects.link.code)
+        got = linked.id if linked is not None else None
+        if got != effects.link.expected_user_id:
+            # The reply announces another outcome (the code was used,
+            # expired or locked since the turn checked it): re-run.
+            logger.warning("WhatsApp inbound %s: LINK outcome changed before commit",
+                           claim.inbound_id)
+            raise StateConflictError("LINK_OUTCOME_CHANGED")
+    if effects.opt_in is not None:
+        change = effects.opt_in
+        stmt = text(_OPT_IN_SQL).bindparams(bindparam("ids", expanding=True))
+        updated = (await s.execute(stmt, {
+            "opted_in": change.opted_in, "ids": list(change.user_ids),
+            "digits": _digits(claim.from_phone),
+        })).scalars().all()
+        logger.info("WhatsApp inbound %s: %s applied to %d of %d account(s)",
+                    claim.inbound_id, "START" if change.opted_in else "STOP",
+                    len(updated), len(change.user_ids))
+
+
+async def _after_opt_in(change) -> None:
+    """After a committed STOP: drop the AI history cache so a later
+    START begins clean (the legacy STOP does the same)."""
+    if change.opted_in:
+        return
+    from app.services.bot_session_store import get_bot_session_store
+
+    store = get_bot_session_store()
+    for user_id in change.user_ids:
+        await store.clear(user_id)
+
+
 async def commit_plan(claim: Claim, plan: Plan) -> bool:
     """The fence (design §14.2): in one transaction, mark the inbound DONE
     under the claim, insert the outbound parts, the turn row and the
@@ -418,7 +468,15 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
     This is the last point before delivery, so the plan's routing is
     checked against the claim: ``to_phone`` must be the claimed sender's
     number, and ``user_id`` (if any) must belong to ``tenant_id``.
-    Otherwise ``PlanRoutingError`` is raised and nothing is written."""
+    Otherwise ``PlanRoutingError`` is raised and nothing is written.
+
+    The plan's effects (STOP / START, LINK redaction and redemption) and
+    its conversation update (``conversation.apply_update``, optimistic on
+    the row version) are written in the same transaction, after the fence
+    held. When the state the turn planned against changed (a version
+    conflict, a LINK code whose outcome is no longer the announced one)
+    ``StateConflictError`` is raised, nothing is written and the caller
+    re-runs the turn (``mark_retry`` with ``STATE_CONFLICT``)."""
     if _digits(plan.to_phone or "") != _digits(claim.from_phone):
         raise PlanRoutingError(
             f"plan for inbound {claim.inbound_id} is addressed to another number"
@@ -454,15 +512,19 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
                     )
                 s.add(_turn_row(claim, plan.turn, tenant_id=plan.tenant_id,
                                 user_id=plan.user_id, delivery_summary=plan.delivery_summary))
+                if plan.effects is not None and not plan.effects.empty:
+                    await _apply_effects(s, claim, plan)
                 if plan.conversation is not None:
-                    conversation = _conversation_module()
-                    if conversation is not None:
-                        await conversation.apply_update(s, plan.conversation)
+                    # Raises StateConflictError on a stale version: the
+                    # whole plan rolls back and the turn is re-run.
+                    await _conversation_module().apply_update(s, plan.conversation)
                 await s.flush()
                 if plan.parts:
                     await notify(s, WA_SEND)
                 # The sender's next message may be claimable now.
                 await notify(s, WA_WORK)
+    if plan.effects is not None and plan.effects.opt_in is not None:
+        await _after_opt_in(plan.effects.opt_in)
     logger.info(
         "WhatsApp inbound %s: DONE (claim %s, outcome %s, %d part(s))",
         claim.inbound_id, claim.claim_id, plan.turn.outcome.value, len(plan.parts),
@@ -508,10 +570,15 @@ RETURNING id
 
 async def mark_retry(claim: Claim, error_class: str) -> bool:
     """RETRY_WAIT with backoff (30 s, 120 s, ±20 %), or DEAD once the
-    attempts are used up."""
+    attempts are used up. A lost state race (``STATE_CONFLICT``) is
+    re-run after ``STATE_CONFLICT_RETRY_S`` instead: nothing failed, the
+    turn only has to see the new state."""
     if claim.attempt >= timing.INBOUND_MAX_ATTEMPTS:
         return await mark_dead(claim, error_class)
-    delay = timing.inbound_retry_delay(claim.attempt)
+    if error_class == ERR_STATE_CONFLICT:
+        delay = timing.state_conflict_retry_delay()
+    else:
+        delay = timing.inbound_retry_delay(claim.attempt)
     with _platform():
         async with _session() as s:
             async with s.begin():
@@ -576,6 +643,19 @@ async def _record_dead_letter(s: AsyncSession, claim: Claim, error_class: str,
         ))
 
 
+async def _redact_unredeemed_link(s: AsyncSession, claim: Claim) -> None:
+    """A LINK code is redeemed (and redacted) only by a committed plan. A
+    message that dies without one must not keep its code in the log."""
+    from app.models import WhatsAppInboundMessage
+    from app.services import whatsapp_verification as wa_verify
+    from app.services.wa_bot import inbound_steps as steps
+
+    row = await s.get(WhatsAppInboundMessage, claim.inbound_id, populate_existing=True)
+    if row is not None and wa_verify.parse_link_message(row.text or "") is not None:
+        steps.redact_link_code(row)
+        logger.info("WhatsApp inbound %s: unredeemed LINK code redacted", claim.inbound_id)
+
+
 async def mark_dead(claim: Claim, error_class: str) -> bool:
     """DEAD under the claim, in one transaction with a ``job_dead_letters``
     row, a FAILED turn row and, while the 24 h window is open, one fixed
@@ -593,6 +673,7 @@ async def mark_dead(claim: Claim, error_class: str) -> bool:
                                    claim.inbound_id, claim.claim_id)
                     return False
                 tenant_id, user_id = row["tenant_id"], row["matched_user_id"]
+                await _redact_unredeemed_link(s, claim)
                 await _record_dead_letter(s, claim, error_class, tenant_id)
                 apology = await _plan_apology(s, claim, row["from_phone"], tenant_id, user_id,
                                               error_class)

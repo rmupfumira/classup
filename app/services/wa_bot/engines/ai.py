@@ -79,6 +79,12 @@ class AIRun:
     llm_ms: int = 0
     model: str | None = None
     history_text: str | None = field(default=None, repr=False)
+    # A clarification question asked (kind "clarification"): its kind and
+    # options (child handles for CHILD_CHOICE), for the pending state.
+    clarification_kind: str | None = None
+    clarification_options: tuple[str, ...] = ()
+    # The history came from the message logs (the Redis cache was empty).
+    history_rebuilt: bool = False
 
 
 def build_system_prompt(ctx: TurnContext, sender: AISender) -> str:
@@ -170,8 +176,12 @@ def _tool_result(call_id: str, payload: Any, *, is_error: bool = False) -> dict[
 class AIEngine:
     def __init__(self, ctx: TurnContext, sender: AISender, session: AsyncSession,
                  ledger: TurnLedger, *, cfg, llm: LLMClient | None = None,
-                 breaker: CircuitBreaker | None = None, deadline: float | None = None) -> None:
+                 breaker: CircuitBreaker | None = None, deadline: float | None = None,
+                 active_child_hint: str | None = None) -> None:
         self.ctx = ctx
+        # The child the conversation was last about (a handle; from the
+        # durable conversation state), told to the model with the message.
+        self.active_child_hint = active_child_hint
         self.sender = sender
         self.session = session
         self.ledger = ledger
@@ -205,7 +215,7 @@ class AIEngine:
         cleared = False
         while True:
             try:
-                history = await store.get_history(self.ctx.user_id, self.cfg.max_conversation_turns)
+                history = await self._history(store, cleared=cleared)
                 await asyncio.wait_for(self._loop(list(history), text), WHOLE_LOOP_TIMEOUT_S)
                 break
             except TimeoutError:
@@ -240,6 +250,36 @@ class AIEngine:
             ])
         return state
 
+    async def _history(self, store, *, cleared: bool) -> list[dict[str, Any]]:
+        """The text history: the Redis cache, or — when it is empty
+        (flushed, expired, Redis down) — rebuilt from the message logs
+        (design §11.2). Not after a 400 cleared it: that history is what
+        the provider refused."""
+        from app.services.wa_bot import conversation
+
+        n = self.cfg.max_conversation_turns
+        history = await store.get_history(self.ctx.user_id, n)
+        if history or cleared or n <= 0:
+            return history
+        rebuilt = await conversation.rebuild_history(
+            self.session, tenant_id=self.ctx.tenant_id, user_id=self.ctx.user_id,
+            max_messages=n, exclude_inbound_id=self.ctx.inbound_id,
+        )
+        if rebuilt:
+            self.run_state.history_rebuilt = True
+            logger.info("AI history for user %s rebuilt from the message log (%d messages)",
+                        self.ctx.user_id, len(rebuilt))
+        return rebuilt
+
+    def _user_content(self, text: str) -> str:
+        """The parent's message, plus which child the conversation was
+        about when that is ambiguous (more than one child)."""
+        content = text[:USER_TEXT_MAX]
+        hint = self.active_child_hint
+        if hint and len(self.ctx.children) > 1 and self.ctx.child(hint) is not None:
+            content += f"\n\n[Earlier in this chat the parent was talking about {hint}.]"
+        return content
+
     def _finish(self, comp: composer.Composition | None, reason: str | None) -> None:
         state = self.run_state
         if comp is None:
@@ -248,6 +288,10 @@ class AIEngine:
         state.replies, state.kind, state.reason = comp.replies, comp.kind, reason
         first = next((r for r in comp.replies if isinstance(r, TextReply)), None)
         state.history_text = first.body if first else None
+        clar = comp.clarification
+        if clar is not None:
+            state.clarification_kind = clar.kind
+            state.clarification_options = tuple(clar.options)
 
     async def _loop(self, history: list[dict[str, Any]], text: str) -> None:
         from app.services import ai_telemetry
@@ -258,7 +302,8 @@ class AIEngine:
                             content=await available_content(self.ctx, self.session))
         tools = [*adapter.tool_definitions(), composer.respond_tool_definition()]
         system = [build_system_prompt(self.ctx, self.sender)]
-        messages: list[dict[str, Any]] = [*history, {"role": "user", "content": text[:USER_TEXT_MAX]}]
+        messages: list[dict[str, Any]] = [*history,
+                                          {"role": "user", "content": self._user_content(text)}]
         forced = False
         violations = 0
         for i in range(MAX_LOOP_ITERATIONS):

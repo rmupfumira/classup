@@ -1,7 +1,9 @@
 """WhatsApp "Contact the school" flow (MENU bot, also reached from AI mode).
 
 Conversation (state lives in a 30-minute session — Redis, with an
-in-process fallback so a missing Redis doesn't break the flow):
+in-process fallback so a missing Redis doesn't break the flow; with
+``WA_PIPELINE_V2`` the turn installs a store backed by the durable
+``whatsapp_conversations.flow`` instead, see ``use_session_store``):
 
     menu:contact            → pick the child (skipped with one child)
     pick:contact:<child>    → pick the topic           state contact_topic
@@ -19,10 +21,13 @@ commands and thread replies never get mixed up.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -126,15 +131,41 @@ class ContactSessionStore:
             except Exception:
                 logger.exception("contact session delete failed")
 
+    async def checkpoint(self, db: AsyncSession, user_id: uuid.UUID, data: dict) -> None:
+        """Store ``data`` before a domain write that must find it on a
+        replay (the Send marker). Here that is a plain ``set``; the v2
+        pipeline's store commits it to Postgres."""
+        await self.set(user_id, data)
+
 
 _store: ContactSessionStore | None = None
+# The v2 pipeline keeps the flow in ``whatsapp_conversations``: for the
+# duration of a turn it installs a store backed by the conversation draft
+# (``wa_bot.conversation.FlowStore``). Unset: the Redis store, as before.
+_store_override: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "wa_contact_store_override", default=None
+)
 
 
 def get_contact_session_store() -> ContactSessionStore:
+    override = _store_override.get()
+    if override is not None:
+        return override
     global _store
     if _store is None:
         _store = ContactSessionStore()
     return _store
+
+
+@contextmanager
+def use_session_store(store: Any) -> Iterator[None]:
+    """Serve the flow's state from ``store`` inside the block (one v2
+    turn). ``store`` has ``get`` / ``set`` / ``clear`` / ``checkpoint``."""
+    token = _store_override.set(store)
+    try:
+        yield
+    finally:
+        _store_override.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +499,7 @@ async def _send(db, tenant, user, session, idempotency_key: str | None = None) -
         else:
             session.update(send_key=idempotency_key,
                            send_baseline=await cs.count_parent_threads(db, user, source))
-            await store.set(user.id, session)
+            await store.checkpoint(db, user.id, session)
     try:
         result = await cs.start_thread(
             db, parent=user,
