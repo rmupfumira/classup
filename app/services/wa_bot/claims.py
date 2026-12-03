@@ -459,6 +459,17 @@ async def _after_opt_in(change) -> None:
         await store.clear(user_id)
 
 
+async def _save_history(history) -> None:
+    """After a committed plan: cache the AI text history (design §11.2).
+    Only here, never during the turn, so an answer that was not committed
+    (and so is never delivered) never reaches the next model call. The
+    store logs and absorbs a Redis failure: the history is a cache, and
+    the next turn rebuilds it from the message logs."""
+    from app.services.bot_session_store import get_bot_session_store
+
+    await get_bot_session_store().save_history(history.user_id, history.as_list())
+
+
 async def commit_plan(claim: Claim, plan: Plan) -> bool:
     """The fence (design §14.2): in one transaction, mark the inbound DONE
     under the claim, insert the outbound parts, the turn row and the
@@ -525,6 +536,8 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
                 await notify(s, WA_WORK)
     if plan.effects is not None and plan.effects.opt_in is not None:
         await _after_opt_in(plan.effects.opt_in)
+    if plan.history is not None:
+        await _save_history(plan.history)
     logger.info(
         "WhatsApp inbound %s: DONE (claim %s, outcome %s, %d part(s))",
         claim.inbound_id, claim.claim_id, plan.turn.outcome.value, len(plan.parts),

@@ -14,7 +14,6 @@ import asyncio
 import random
 from datetime import UTC, datetime, timedelta
 
-import pytest
 from sqlalchemy import select
 
 from app.database import async_session_factory
@@ -116,9 +115,6 @@ def _settings_write(statement: str) -> bool:
     return "system_settings" in s and ("insert" in s or "update" in s)
 
 
-@pytest.mark.xfail(strict=True, reason="WA-QA-05: remember_business_number swallows a failed "
-                   "system_settings write without rolling back; the turn then dies with "
-                   "PendingRollbackError (DB_ERROR) and is retried")
 async def test_business_number_write_failure_does_not_poison_the_turn(world, v2):
     """Concurrent first turns (several senders, or several workers) all
     try to store Meta's display number; all but one hit the unique key on

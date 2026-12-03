@@ -32,6 +32,8 @@ __all__ = [
     "MEDIA_KINDS",
     "PART_KINDS",
     "ConversationUpdate",
+    "HISTORY_ROLES",
+    "HistoryUpdate",
     "InvoicePdfRecipe",
     "LinkRedemption",
     "OptInChange",
@@ -318,6 +320,36 @@ class ConversationUpdate:
         ensure_immutable(self, "ConversationUpdate")
 
 
+HISTORY_ROLES: Final[frozenset[str]] = frozenset({"user", "assistant"})
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryUpdate:
+    """The AI text history (the Redis cache, design §11.2) after the turn:
+    the full list to store, oldest first. ``claims.commit_plan`` saves it
+    only after the fenced transaction committed, so an answer whose plan
+    rolled back (DB error, lost claim, stale worker) never enters the
+    history the next attempt's model reads (WA-QA-16)."""
+
+    user_id: uuid.UUID
+    messages: tuple[Mapping[str, str], ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.user_id, uuid.UUID):
+            raise TypeError("user_id must be a UUID")
+        if not isinstance(self.messages, tuple) or not self.messages:
+            raise ValueError("messages must be a non-empty tuple")
+        for m in self.messages:
+            if not isinstance(m, MappingProxyType):
+                raise TypeError("history messages must be MappingProxyType (use freeze())")
+            if m.get("role") not in HISTORY_ROLES or not isinstance(m.get("content"), str):
+                raise ValueError("history messages are {role: user|assistant, content: str}")
+        ensure_immutable(self, "HistoryUpdate")
+
+    def as_list(self) -> list[dict[str, str]]:
+        return [dict(m) for m in self.messages]
+
+
 @dataclass(frozen=True, slots=True)
 class OptInChange:
     """STOP / START: ``whatsapp_opted_in`` for every account on the
@@ -391,6 +423,8 @@ class Plan:
     notes: tuple[str, ...] = field(default=())
     # Flow-step effects (STOP / START, LINK), applied under the fence.
     effects: TurnEffects | None = None
+    # The AI text history to cache once the plan has committed.
+    history: HistoryUpdate | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.parts, tuple) or not all(
@@ -417,6 +451,13 @@ class Plan:
                 link.expected_user_id != self.user_id
             ):
                 raise ValueError("a LINK plan is for the user the code links")
+        if self.history is not None:
+            if not isinstance(self.history, HistoryUpdate):
+                raise TypeError("history must be a HistoryUpdate")
+            if self.history.user_id != self.user_id:
+                raise ValueError("history belongs to another user")
+            if not self.parts:
+                raise ValueError("history is saved only for a plan that replies")
         ensure_immutable(self, "Plan")
 
     @property

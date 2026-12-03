@@ -79,6 +79,9 @@ class AIRun:
     llm_ms: int = 0
     model: str | None = None
     history_text: str | None = field(default=None, repr=False)
+    # The text history after this turn (``Plan.history``): saved to the
+    # Redis cache by the plan commit, only once the plan has committed.
+    history: list[dict[str, str]] | None = field(default=None, repr=False)
     # A clarification question asked (kind "clarification"): its kind and
     # options (child handles for CHILD_CHOICE), for the pending state.
     clarification_kind: str | None = None
@@ -243,11 +246,14 @@ class AIEngine:
                 state.replies, state.reason = None, f"LLM_{exc.kind.value}"[:40]
                 return state
         if state.replies is not None and state.history_text:
-            await store.save_history(self.ctx.user_id, [
+            # Not saved here: the plan may still fail to commit (DB error,
+            # lost claim, deadline) and the parent would never receive this
+            # answer. ``claims.commit_plan`` saves it after the commit.
+            state.history = [
                 *history,
                 {"role": "user", "content": text[:USER_TEXT_MAX]},
                 {"role": "assistant", "content": state.history_text[:USER_TEXT_MAX]},
-            ])
+            ]
         return state
 
     async def _history(self, store, *, cleared: bool) -> list[dict[str, Any]]:
@@ -287,11 +293,17 @@ class AIEngine:
             return
         state.replies, state.kind, state.reason = comp.replies, comp.kind, reason
         first = next((r for r in comp.replies if isinstance(r, TextReply)), None)
-        state.history_text = first.body if first else None
+        texts = [first.body] if first else []
         clar = comp.clarification
         if clar is not None:
             state.clarification_kind = clar.kind
             state.clarification_options = tuple(clar.options)
+            # The question asked is history too: the answer to it (a
+            # clarify button, "[I mean Thabo.]") only makes sense with the
+            # original request and this question before it (WA-QA-19b).
+            if comp.clarification_text and comp.clarification_text not in texts:
+                texts.append(comp.clarification_text)
+        state.history_text = "\n\n".join(texts) if texts else None
 
     async def _loop(self, history: list[dict[str, Any]], text: str) -> None:
         from app.services import ai_telemetry

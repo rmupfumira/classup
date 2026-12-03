@@ -252,6 +252,9 @@ class Composition:
     # The validated question asked (kind "clarification"): its kind and
     # options become the conversation's pending state.
     clarification: Clarification | None = None
+    # The question as the parent sees it (placeholders substituted), for
+    # the AI text history of a clarification turn.
+    clarification_text: str | None = None
 
     def log_summary(self) -> str:
         """Loggable summary: problem codes with counts, no model text."""
@@ -450,7 +453,8 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
     return Composition(ok=True, replies=replies,
                        kind="clarification" if clar_reply is not None else "answer",
                        clarification=respond.needs_clarification if clar_reply is not None
-                       else None)
+                       else None,
+                       clarification_text=clar_reply.body if clar_reply is not None else None)
 
 
 def fallback(ctx: TurnContext, ledger: TurnLedger) -> Composition | None:

@@ -383,15 +383,60 @@ async def test_ai_history_rebuilt_from_logs_after_redis_flush(db, fam, runtime):
 
     runtime.history.clear()                                 # Redis flushed
     llm2 = s.FakeLLM([s.result(s.tool_use("respond", {"message": "Sure."}))])
-    _claim, plan = await _turn(fam, s.text_msg("and tomorrow?"), llm=llm2)
+    claim, plan = await _turn(fam, s.text_msg("and tomorrow?"), llm=llm2)
     assert plan.turn.outcome is TurnOutcome.REPLIED_AI
     messages = llm2.requests[0]["messages"]
     assert messages[:2] == [{"role": "user", "content": "hi"},
                             {"role": "assistant", "content": "Hello there!"}]
     assert messages[-1]["content"] == "and tomorrow?"
+    # The history is cached only once the plan commits (WA-QA-16).
+    assert fam.parent.id not in runtime.history
+    assert await s.commit(claim, plan)
     # The cache is warm again.
     assert [m["content"] for m in runtime.history[fam.parent.id]] == [
         "hi", "Hello there!", "and tomorrow?", "Sure."]
+
+
+async def test_fenced_out_plan_caches_no_ai_history(db, fam, runtime):
+    """A stale worker's answer (its claim was taken over before the plan
+    commit) was never delivered, so it never reaches the history cache;
+    the re-run's committed answer does (WA-QA-16)."""
+    runtime.plan = dict(AI_FEATURES)
+    llm = s.FakeLLM([s.result(s.tool_use("respond", {"message": "Stale answer."}))])
+    claim, plan = await _turn(fam, s.text_msg("hi"), llm=llm)
+    assert plan.history is not None
+    new = await _reclaim(claim)
+    assert not await s.commit(claim, plan)                  # fenced out
+    assert fam.parent.id not in runtime.history
+
+    llm2 = s.FakeLLM([s.result(s.tool_use("respond", {"message": "Fresh answer."}))])
+    plan2 = await pipeline.run_turn(new, llm=llm2)
+    assert "Stale answer." not in str(llm2.requests[0]["messages"])
+    assert await s.commit(new, plan2)
+    assert [m["content"] for m in runtime.history[fam.parent.id]] == ["hi", "Fresh answer."]
+
+
+async def test_clarification_question_is_rebuilt_from_logs(db, fam2, runtime):
+    """Redis flushed between a clarification and its answer: the rebuilt
+    history still holds the original question and the clarification
+    asked (an interactive part), so "[I mean Zaria.]" has its context
+    (WA-QA-19b)."""
+    runtime.plan = dict(AI_FEATURES)
+    llm = s.FakeLLM([s.result(s.tool_use("respond", {"needs_clarification": {
+        "kind": "CHILD_CHOICE", "question": "Which child do you mean?",
+        "options": ["c1", "c2"]}}))])
+    await _turn_and_commit(fam2, s.text_msg("how much do I owe?"), llm=llm)
+    assert [m["content"] for m in runtime.history[fam2.parent.id]] == [
+        "how much do I owe?", "Which child do you mean?"]
+    runtime.history.clear()                                 # Redis flushed
+
+    llm2 = s.FakeLLM([s.result(s.tool_use("respond", {"message": "Thanks!"}))])
+    await _turn_and_commit(fam2, s.button_msg("clarify:child:c2", "Zaria"), llm=llm2)
+    assert llm2.requests[0]["messages"] == [
+        {"role": "user", "content": "how much do I owe?"},
+        {"role": "assistant", "content": "Which child do you mean?"},
+        {"role": "user", "content": "[I mean Zaria.]"},
+    ]
 
 
 async def test_contact_flow_continues_from_postgres(db, fam, runtime, fakes):  # noqa: F811

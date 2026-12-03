@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from tests import wa_fakes as wf
 from tests.test_wa_scenarios._support import (
     drain_outbound,
@@ -91,8 +89,6 @@ async def test_capability_query_failure_never_shows_a_wrong_balance(world, v2):
         assert wrong not in text
 
 
-@pytest.mark.xfail(strict=True, reason="WA-QA-16: the AI engine saves Redis history before the "
-                   "fenced plan commit; a failed commit leaves an undelivered answer in history")
 async def test_failed_commit_leaves_no_phantom_ai_history(world, v2, ai_runtime, monkeypatch):
     """The parent never received attempt 1's answer (its plan commit
     failed), so attempt 2's model must not be told it was said."""

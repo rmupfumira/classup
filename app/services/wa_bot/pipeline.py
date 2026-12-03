@@ -66,7 +66,9 @@ from app.services.wa_bot.context import (
 )
 from app.services.wa_bot.conversation import ConversationDraft, ConversationState
 from app.services.wa_bot.plan import (
+    HISTORY_ROLES,
     ConversationUpdate,
+    HistoryUpdate,
     LinkRedemption,
     PartKind,
     Plan,
@@ -286,7 +288,23 @@ class _Turn:
         )
         return Plan(parts=parts, turn=record, conversation=conversation,
                     tenant_id=self.tenant_id, user_id=self.user_id, to_phone=self.to_phone,
-                    effects=effects if effects is not None and not effects.empty else None)
+                    effects=effects if effects is not None and not effects.empty else None,
+                    history=self._history(ai, parts))
+
+    def _history(self, ai, parts: tuple[PlannedPart, ...]) -> HistoryUpdate | None:
+        """The AI text history to cache after the plan commits (never
+        before: WA-QA-16). Only for a turn that replies, for its user."""
+        messages = getattr(ai, "history", None)
+        if not messages or not parts or self.user_id is None:
+            return None
+        # The cache is text-only; anything else read back from it (written
+        # by an older version, or corrupt) is dropped rather than re-saved.
+        clean = tuple(
+            freeze({"role": m["role"], "content": m["content"]}) for m in messages
+            if isinstance(m, Mapping) and m.get("role") in HISTORY_ROLES
+            and isinstance(m.get("content"), str)
+        )
+        return HistoryUpdate(user_id=self.user_id, messages=clean) if clean else None
 
 
 def _knowledge_stats(ledger: TurnLedger | None) -> tuple[int, bool]:

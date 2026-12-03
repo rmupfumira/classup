@@ -88,9 +88,38 @@ async def test_failing_capability_turn_logs_no_personal_data(db, fam_a, runtime,
     rows = await s.audit_rows(claim.claim_id)
     assert [r["error_class"] for r in rows] == ["INTERNAL"]      # it did fail
     logged = _all_log_text(caplog)
-    assert "ZeroDivision" in logged or "division by zero" in logged
+    # The cause is logged as its class and SQLSTATE (22012: division by zero).
+    assert "DivisionByZeroError" in logged and "sqlstate 22012" in logged
     for secret in (fam_a.phone, SECRET_BODY, AMOUNT):
         assert secret not in logged
+
+
+async def test_capability_driver_error_message_is_not_logged(db, fam_a, runtime, caplog,
+                                                             monkeypatch):
+    """T9-06: hide_parameters keeps bound values out of the SQL, but the
+    driver's own message / DETAIL can quote a value (here the cast input).
+    A capability's SQL failure logs only the classes and the SQLSTATE."""
+    catalogue.load()
+    spec = registry.get("fee_balance")
+
+    async def broken(call):
+        await call.session.execute(text("SELECT CAST(CAST(:v AS text) AS integer)"),
+                                   {"v": SECRET_BODY})
+        raise AssertionError("unreachable")
+
+    monkeypatch.setitem(registry._REGISTRY, "fee_balance",
+                        dataclasses.replace(spec, handler=broken))
+    caplog.set_level(logging.DEBUG)
+    llm = s.FakeLLM([
+        s.result(s.tool_use("get_fee_balance", {"child": "c1"}, "t_b")),
+        s.result(s.tool_use("respond", {"no_answer": {"reason": "NO_DATA"}})),
+    ])
+    claim, _plan = await turn(fam_a, s.text_msg("balance please"), llm=llm)
+    rows = await s.audit_rows(claim.claim_id)
+    assert [r["error_class"] for r in rows] == ["INTERNAL"]      # it did fail
+    logged = _all_log_text(caplog)
+    assert "sqlstate 22P02" in logged                              # invalid_text_representation
+    assert SECRET_BODY not in logged and "7351" not in logged
 
 
 async def test_failed_dispatcher_turn_logs_no_personal_data(caplog):

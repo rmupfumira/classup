@@ -98,6 +98,10 @@ _RETRY_REF_SEP: Final = ":"
 _HISTORY_TEXT_MAX: Final = 4000
 # The slow-reply apology part (pipeline ``SLOW_REPLY_TEXT``) is not an answer.
 _LATE_SUFFIX: Final = ":late"
+# Reply parts whose text is history: a text answer, or the question of a
+# clarification the AI asked (sent with buttons or a list), which the
+# parent's next message answers (WA-QA-19b).
+_HISTORY_PART_KINDS: Final = ("text", "interactive_buttons", "interactive_list")
 _ANSWERED_OUTCOMES: Final = (
     TurnOutcome.REPLIED_AI.value, TurnOutcome.REPLIED_MENU.value,
     TurnOutcome.REPLIED_FLOW.value, TurnOutcome.FALLBACK_MENU.value,
@@ -640,7 +644,8 @@ async def rebuild_history(session: AsyncSession, *, tenant_id: uuid.UUID, user_i
                           now: datetime | None = None) -> list[dict[str, Any]]:
     """The AI text history (``[{role, content}]``, oldest first) rebuilt
     from the message logs: the parent's text messages answered by the AI
-    in the last 24 hours, each with the first text part of its reply.
+    in the last 24 hours, each with the first text (or clarification
+    question) part of its reply.
     Used when the Redis cache is empty (flushed, expired or down)."""
     if max_messages <= 0:
         return []
@@ -673,7 +678,7 @@ async def rebuild_history(session: AsyncSession, *, tenant_id: uuid.UUID, user_i
         select(part.inbound_message_id, part.body_text)
         .where(part.tenant_id == tenant_id,
                part.inbound_message_id.in_([r.id for r in rows]),
-               part.kind == "text",
+               part.kind.in_(_HISTORY_PART_KINDS),
                part.body_text.is_not(None),
                ~part.dedupe_key.like(f"%{_LATE_SUFFIX}"))
         .order_by(part.inbound_message_id, part.part_seq)

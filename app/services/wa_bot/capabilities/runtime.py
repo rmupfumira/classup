@@ -279,6 +279,31 @@ def _classify(exc: BaseException) -> ErrorCode:
     return ErrorCode.INTERNAL
 
 
+def _log_failure(name: str, source: Any, error: ErrorCode, exc: BaseException) -> None:
+    """Log a capability failure. A SQL statement error's message and
+    traceback carry the bound parameters (child and parent ids, names)
+    and the driver's DETAIL (key values), so only the exception classes
+    and the SQLSTATE are logged for those, with no traceback (T9-06).
+    Other INTERNAL errors are bugs and keep their traceback."""
+    from sqlalchemy.exc import StatementError
+
+    level = errors.LOG_LEVELS[error]
+    if isinstance(exc, StatementError):
+        orig = getattr(exc, "orig", None)
+        cause = getattr(orig, "__cause__", None)
+        sqlstate = (getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+                    or getattr(cause, "sqlstate", None))
+        driver = type(cause if cause is not None else orig).__name__ if orig is not None else "-"
+        logger.log(level, "capability %s (%s) → %s (%s from %s, sqlstate %s)", name, source,
+                   error.value, type(exc).__name__, driver, sqlstate or "-")
+        return
+    logger.log(
+        level, "capability %s (%s) → %s%s", name, source, error.value,
+        f" ({exc.detail})" if isinstance(exc, CapabilityError) and exc.detail else "",
+        exc_info=(error is ErrorCode.INTERNAL),
+    )
+
+
 async def _reset_session(session: AsyncSession) -> None:
     """After a timeout or a failed statement the session's transaction is
     unusable; roll it back (the turn only reads, audit rows are separate)."""
@@ -333,12 +358,7 @@ async def execute(
             error = None
         except Exception as exc:  # classified below; nothing reaches the model
             error = _classify(exc)
-            level = errors.LOG_LEVELS[error]
-            logger.log(
-                level, "capability %s (%s) → %s%s", name, source, error.value,
-                f" ({exc.detail})" if isinstance(exc, CapabilityError) and exc.detail else "",
-                exc_info=(error is ErrorCode.INTERNAL),
-            )
+            _log_failure(name, source, error, exc)
             if error in (ErrorCode.TIMEOUT, ErrorCode.DEPENDENCY_UNAVAILABLE, ErrorCode.INTERNAL):
                 await _reset_session(session)
             if (

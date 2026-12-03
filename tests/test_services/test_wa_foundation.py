@@ -67,6 +67,7 @@ from app.services.wa_bot.errors import (
 from app.services.wa_bot.facts import Fact, FactKind, FactTable, Money, placeholders
 from app.services.wa_bot.plan import (
     ConversationUpdate,
+    HistoryUpdate,
     Plan,
     PlannedPart,
     TurnOutcome,
@@ -388,8 +389,8 @@ def _forbidden_in(tp) -> list:
 
 
 @pytest.mark.parametrize("cls", [TurnContext, ChildRef, PendingState, WindowState,
-                                 PlannedPart, TurnRecord, ConversationUpdate, Plan, Fact,
-                                 FactTable])
+                                 PlannedPart, TurnRecord, ConversationUpdate, HistoryUpdate,
+                                 Plan, Fact, FactTable])
 def test_contract_types_are_frozen_with_no_mutable_fields(cls):
     import app.services.wa_bot.context as ctx_mod
 
@@ -511,6 +512,32 @@ def test_planned_parts_and_plan_validation():
     with pytest.raises(ValueError, match="another tenant"):
         Plan(parts=(), turn=TurnRecord(outcome=TurnOutcome.NO_REPLY), conversation=upd,
              tenant_id=uuid.uuid4(), user_id=uid, to_phone="27")
+
+
+def test_history_update_validation():
+    uid = uuid.uuid4()
+    turn = TurnRecord(outcome=TurnOutcome.REPLIED_AI)
+    text_part = PlannedPart(kind="text", body="Hi", payload=freeze({}), dedupe_suffix="p0")
+    msgs = (freeze({"role": "user", "content": "q"}),
+            freeze({"role": "assistant", "content": "a"}))
+    hist = HistoryUpdate(user_id=uid, messages=msgs)
+    assert hist.as_list() == [{"role": "user", "content": "q"},
+                              {"role": "assistant", "content": "a"}]
+    plan = Plan(parts=(text_part,), turn=turn, conversation=None, tenant_id=uuid.uuid4(),
+                user_id=uid, to_phone="27", history=hist)
+    assert plan.history is hist
+    with pytest.raises(TypeError, match="MappingProxyType"):
+        HistoryUpdate(user_id=uid, messages=({"role": "user", "content": "q"},))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="role"):
+        HistoryUpdate(user_id=uid, messages=(freeze({"role": "system", "content": "x"}),))
+    with pytest.raises(ValueError, match="non-empty"):
+        HistoryUpdate(user_id=uid, messages=())
+    with pytest.raises(ValueError, match="another user"):
+        Plan(parts=(text_part,), turn=turn, conversation=None, tenant_id=None,
+             user_id=uuid.uuid4(), to_phone="27", history=hist)
+    with pytest.raises(ValueError, match="replies"):
+        Plan(parts=(), turn=TurnRecord(outcome=TurnOutcome.NO_REPLY), conversation=None,
+             tenant_id=None, user_id=uid, to_phone="27", history=hist)
 
 
 def test_freeze_and_thaw_round_trip():

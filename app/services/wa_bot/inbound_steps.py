@@ -296,17 +296,28 @@ async def onboarding_planned_recently(db: AsyncSession, from_phone: str, now: da
 
 async def remember_business_number(db: AsyncSession, display: str | None) -> None:
     """Store Meta's display number for the business line the first time
-    we see it (or when it changes). Best-effort: a failure is logged."""
+    we see it (or when it changes). Best-effort: a failure is logged.
+
+    The write runs in a savepoint on the caller's session (the turn's).
+    A failure — typically concurrent first turns all inserting the
+    ``whatsapp_config`` row and all but one hitting its unique key — rolls
+    back the savepoint only, so the session stays usable and the turn is
+    still answered (WA-QA-05). Without the savepoint the whole transaction
+    would be left aborted (25P02) and every later statement would fail."""
     if not display or not digits(display):
         return
-    try:
-        from app.services.whatsapp_service import get_config, save_config
+    from app.services.whatsapp_service import get_config, save_config
 
-        cfg = await get_config(db)
-        if digits(cfg.display_phone_number) != digits(display):
-            await save_config(db, {"display_phone_number": display})
-    except Exception:
-        logger.exception("Could not store the WhatsApp business display number")
+    try:
+        async with db.begin_nested():
+            cfg = await get_config(db)
+            if digits(cfg.display_phone_number) != digits(display):
+                await save_config(db, {"display_phone_number": display})
+    except Exception as exc:
+        # The savepoint is rolled back (begin_nested's exit); the next
+        # message stores the number again.
+        logger.warning("Could not store the WhatsApp business display number (%s); "
+                       "will retry on a later message", type(exc).__name__, exc_info=True)
 
 
 # ---------------------------------------------------------------------------

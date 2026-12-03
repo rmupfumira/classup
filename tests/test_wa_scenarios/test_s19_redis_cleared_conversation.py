@@ -10,20 +10,18 @@ Expected:
 - (design §11.2–11.3, WS-D) the context survives: the AI text history
   is rebuilt from the inbound/outbound logs when the Redis key is gone
   (WA-QA-19a, fixed by WS-D), and a pending clarification lives in
-  ``whatsapp_conversations``. Still a strict xfail:
-  - WA-QA-19b: answering a CHILD_CHOICE clarification loses the
-    original question even with Redis healthy — a clarification turn
-    never saves history (``AIEngine.run`` saves only when the reply
-    starts with text), and the pending clarification WS-D stores is used
-    only to remap the button, so the model receives only
-    "[I mean Thabo.]".
+  ``whatsapp_conversations``;
+- (WA-QA-19b, fixed in T11) answering a CHILD_CHOICE clarification keeps
+  the original question: a clarification turn saves the question and
+  the clarification asked as history (cached after the plan commit, and
+  rebuilt from the logs, where the question part is an interactive one),
+  so the model sees them before "[I mean Thabo.]" whether or not Redis
+  kept its data.
 """
 
 from __future__ import annotations
 
 import json
-
-import pytest
 
 from tests import wa_fakes as wf
 from tests.test_wa_scenarios._support import (
@@ -89,9 +87,6 @@ async def test_history_survives_redis_being_cleared(world, v2, ai_runtime, monke
     assert "2,000.00" in history
 
 
-@pytest.mark.xfail(strict=True, reason="WA-QA-19b: a CHILD_CHOICE answer loses the original "
-                   "question (the clarification turn saves no history and the stored pending "
-                   "request is not handed to the model)")
 async def test_clarification_answer_keeps_the_question(world, v2, ai_runtime, monkeypatch):
     wf.use_redis(monkeypatch, wf.MemoryRedis())             # Redis healthy throughout
     school = await world.school(ai=True, n_children=2)
