@@ -71,6 +71,23 @@ async def notifications_archive(ctx) -> dict:
     return await for_each_tenant("notifications_archive", one)
 
 
+@scheduled("knowledge_staleness", hour={1}, minute={45},
+           description="Stop serving knowledge articles past their review date or source")
+async def knowledge_staleness(ctx) -> dict:
+    # Daily. Marks published articles REVIEW_OVERDUE / SOURCE_DELETED (so
+    # the WhatsApp assistant stops quoting them) and tells the admins.
+    # Idempotent: already-marked articles are skipped, so a re-run or a
+    # missed day only does what is still due.
+    from app.services.knowledge_service import get_knowledge_service
+
+    svc = get_knowledge_service()
+
+    async def one(db: AsyncSession, tenant_id: uuid.UUID):
+        return await svc.run_staleness(db, tenant_id)
+
+    return await for_each_tenant("knowledge_staleness", one)
+
+
 @background("whatsapp_inbound", timeout=300,
             description="Answer one stored inbound WhatsApp message (bot / AI)")
 async def whatsapp_inbound(ctx, inbound_id: str, lock_attempt: int = 0) -> None:

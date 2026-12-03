@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+
+{% block title %}{{ article.title if article else t('knowledge.new_article', current_language) }} - {{ app_name }}{% endblock %}
+
+{% block content %}
+{% set editable = article is none or article.status == 'DRAFT' %}
+{% set self_review = article is not none and approval and approval.second_approver_required and article.authored_by == user.id %}
+<div class="space-y-6">
+    <section class="cu-hero">
+        <div class="min-w-0">
+            <a href="/settings/knowledge" class="cu-eyebrow cu-eyebrow-on-dark mb-3 inline-flex items-center min-h-[44px]">← {{ t('knowledge.title', current_language) }}</a>
+            <h1 class="cu-page-title leading-tight text-white break-words">{{ article.title if article else t('knowledge.new_article', current_language) }}</h1>
+            {% if article %}
+            <p class="mt-2 text-sm text-white/80">
+                {{ t('knowledge.status_' ~ article.status, current_language) }}
+                · {{ t('knowledge.version', current_language) }} {{ article.version }}
+                · {{ t('knowledge.lang_' ~ article.language, current_language) }}
+            </p>
+            {% endif %}
+        </div>
+    </section>
+
+    {% if article and article.stale_reason %}
+    <div class="cu-card p-4 border border-rose-200 bg-rose-50" role="status">
+        <p class="text-sm font-semibold text-rose-800">{{ t('knowledge.stale_' ~ article.stale_reason, current_language) }}</p>
+        <p class="text-sm text-rose-700">{{ t('knowledge.not_served', current_language) }}</p>
+    </div>
+    {% endif %}
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <form id="kb-article-form" class="lg:col-span-2 cu-card p-4 sm:p-6 space-y-4" novalidate
+              data-article-id="{{ article.id if article else '' }}">
+            <div>
+                <label for="kb-title" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_title', current_language) }}</label>
+                <input id="kb-title" name="title" type="text" maxlength="200" required class="cu-input min-h-[44px] w-full"
+                       value="{{ article.title if article else '' }}" {% if not editable %}readonly{% endif %}>
+            </div>
+            <div>
+                <label for="kb-body" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_body', current_language) }}</label>
+                <textarea id="kb-body" name="body" rows="14" maxlength="8000" required class="cu-textarea w-full"
+                          {% if not editable %}readonly{% endif %}>{{ article.body if article else '' }}</textarea>
+                <p class="mt-1 text-xs text-navy-500"><span id="kb-body-count">{{ (article.body if article else '') | length }}</span> / 8000</p>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <label for="kb-language" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_language', current_language) }}</label>
+                    <select id="kb-language" name="language" class="cu-select min-h-[44px] w-full" {% if not editable %}disabled{% endif %}>
+                        {% for lang in languages %}
+                        <option value="{{ lang }}" {% if (article and article.language == lang) or (not article and lang == current_language) %}selected{% endif %}>{{ t('knowledge.lang_' ~ lang, current_language) }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <label for="kb-category" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_category', current_language) }}</label>
+                    <input id="kb-category" name="category" type="text" maxlength="40" class="cu-input min-h-[44px] w-full"
+                           value="{{ article.category or '' if article else '' }}" {% if not editable %}readonly{% endif %}>
+                </div>
+                <div>
+                    <label for="kb-effective-from" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_from', current_language) }}</label>
+                    <input id="kb-effective-from" name="effective_from" type="date" class="cu-input min-h-[44px] w-full"
+                           value="{{ article.effective_from.isoformat() if article else '' }}" {% if not editable %}readonly{% endif %}>
+                </div>
+                <div>
+                    <label for="kb-effective-to" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_to', current_language) }}</label>
+                    <input id="kb-effective-to" name="effective_to" type="date" class="cu-input min-h-[44px] w-full"
+                           value="{{ article.effective_to.isoformat() if article and article.effective_to else '' }}" {% if not editable %}readonly{% endif %}>
+                </div>
+                <div>
+                    <label for="kb-review" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_review_due_at', current_language) }}</label>
+                    <input id="kb-review" name="review_due_at" type="date" class="cu-input min-h-[44px] w-full"
+                           value="{{ article.review_due_at.isoformat() if article else '' }}" {% if not editable %}readonly{% endif %}>
+                </div>
+            </div>
+
+            <div class="flex flex-wrap gap-2 pt-2">
+                {% if editable %}
+                <button type="submit" class="cu-btn-primary min-h-[44px]">{{ t('knowledge.save_draft', current_language) }}</button>
+                {% endif %}
+                {% if article and article.status == 'DRAFT' %}
+                <button type="button" class="cu-btn-soft min-h-[44px]" data-onclick="kbAction('submit')">{{ t('knowledge.submit', current_language) }}</button>
+                {% endif %}
+                {% if article and article.status == 'IN_REVIEW' %}
+                <button type="button" class="cu-btn-primary min-h-[44px]" data-onclick="kbAction('approve')" {% if self_review %}disabled aria-describedby="kb-self-review"{% endif %}>{{ t('knowledge.approve', current_language) }}</button>
+                <button type="button" class="cu-btn-soft min-h-[44px]" data-onclick="kbAction('return-to-draft')">{{ t('knowledge.return_to_draft', current_language) }}</button>
+                {% endif %}
+                {% if article and article.status in ('DRAFT', 'IN_REVIEW') %}
+                <button type="button" class="cu-btn-soft min-h-[44px] text-rose-700" data-onclick="kbAction('delete')">{{ t('knowledge.delete_draft', current_language) }}</button>
+                {% endif %}
+                {% if article and article.status == 'PUBLISHED' %}
+                <button type="button" class="cu-btn-primary min-h-[44px]" data-onclick="kbAction('new-version')">{{ t('knowledge.new_version', current_language) }}</button>
+                {% if article.stale_reason in (none, 'REVIEW_OVERDUE') %}
+                <button type="button" class="cu-btn-soft min-h-[44px]" data-onclick="kbAction('renew-review')">{{ t('knowledge.renew_review', current_language) }}</button>
+                {% endif %}
+                <button type="button" class="cu-btn-soft min-h-[44px]" data-onclick="kbAction('archive')">{{ t('knowledge.archive', current_language) }}</button>
+                {% endif %}
+                {% if article and article.status == 'ARCHIVED' %}
+                <button type="button" class="cu-btn-primary min-h-[44px]" data-onclick="kbAction('new-version')">{{ t('knowledge.new_version', current_language) }}</button>
+                {% endif %}
+            </div>
+            {% if self_review %}
+            <p id="kb-self-review" class="text-sm text-navy-600">{{ t('knowledge.second_approver_hint', current_language) }}</p>
+            {% endif %}
+        </form>
+
+        {% if article %}
+        <aside class="space-y-6">
+            <section class="cu-card p-4 sm:p-6 space-y-2 text-sm" aria-labelledby="kb-meta-heading">
+                <h2 id="kb-meta-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.source', current_language) }}</h2>
+                {% if article.source_file_id %}
+                <p class="text-navy-700">PDF{% if pages %} · {{ t('knowledge.source_pages', current_language) }} {{ pages[0] }}{% if pages[1] != pages[0] %}–{{ pages[1] }}{% endif %}{% endif %}</p>
+                {% else %}
+                <p class="text-navy-500">—</p>
+                {% endif %}
+                {% if article.approved_at %}
+                <p class="text-navy-700">{{ t('knowledge.approved_by', current_language) }}: {{ article.approved_at.strftime('%d %b %Y') }}</p>
+                {% endif %}
+            </section>
+
+            <section class="cu-card p-4 sm:p-6 space-y-2" aria-labelledby="kb-versions-heading">
+                <h2 id="kb-versions-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.versions', current_language) }}</h2>
+                <ul class="space-y-1">
+                    {% for v in versions %}
+                    <li>
+                        <a href="/settings/knowledge/{{ v.id }}" class="flex items-center justify-between gap-2 rounded-xl px-3 min-h-[44px] hover:bg-navy-50 {% if v.id == article.id %}bg-navy-50 font-semibold{% endif %}" {% if v.id == article.id %}aria-current="page"{% endif %}>
+                            <span class="text-sm text-navy-900">{{ t('knowledge.version', current_language) }} {{ v.version }}</span>
+                            <span class="text-xs text-navy-500">{{ t('knowledge.status_' ~ v.status, current_language) }}</span>
+                        </a>
+                    </li>
+                    {% endfor %}
+                </ul>
+            </section>
+        </aside>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+const KB = {
+    id: {{ (article.id | string if article else '') | tojson }},
+    confirms: {
+        approve: {{ t('knowledge.confirm_approve', current_language) | tojson }},
+        archive: {{ t('knowledge.confirm_archive', current_language) | tojson }},
+        delete: {{ t('knowledge.confirm_delete', current_language) | tojson }},
+    },
+    saved: {{ t('knowledge.saved', current_language) | tojson }},
+};
+
+async function kbAction(action) {
+    if (!KB.id) return;
+    if (KB.confirms[action]) {
+        const ok = await ClassUp.confirm(KB.confirms[action]);
+        if (!ok) return;
+    }
+    const base = '/api/v1/knowledge/' + encodeURIComponent(KB.id);
+    try {
+        let res;
+        if (action === 'delete') {
+            res = await ClassUp.fetch(base, { method: 'DELETE' });
+            ClassUp.toast(res.message, 'success');
+            window.location.href = '/settings/knowledge';
+            return;
+        }
+        res = await ClassUp.fetch(base + '/' + action, { method: 'POST', body: action === 'renew-review' ? {} : undefined });
+        ClassUp.toast(res.message, 'success');
+        window.location.href = '/settings/knowledge/' + encodeURIComponent(res.data.id);
+    } catch { /* ClassUp.fetch has shown the reason */ }
+}
+window.kbAction = kbAction;
+
+(function () {
+    const form = document.getElementById('kb-article-form');
+    const body = document.getElementById('kb-body');
+    const count = document.getElementById('kb-body-count');
+    body.addEventListener('input', () => { count.textContent = body.value.length; });
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (body.readOnly) return;
+        const val = (id) => document.getElementById(id).value.trim();
+        const payload = {
+            title: val('kb-title'),
+            body: body.value.trim(),
+            language: val('kb-language'),
+            category: val('kb-category') || null,
+            effective_from: val('kb-effective-from') || null,
+            effective_to: val('kb-effective-to') || null,
+            review_due_at: val('kb-review') || null,
+        };
+        try {
+            const res = KB.id
+                ? await ClassUp.fetch('/api/v1/knowledge/' + encodeURIComponent(KB.id), { method: 'PUT', body: payload })
+                : await ClassUp.fetch('/api/v1/knowledge', { method: 'POST', body: payload });
+            ClassUp.toast(KB.saved, 'success');
+            if (!KB.id) window.location.href = '/settings/knowledge/' + encodeURIComponent(res.data.id);
+        } catch { /* ClassUp.fetch has shown the reason */ }
+    });
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,224 @@
+{% extends "base.html" %}
+
+{% block title %}{{ t('knowledge.title', current_language) }} - {{ app_name }}{% endblock %}
+
+{% macro status_chip(a) -%}
+    {%- set chip = {'DRAFT': 'cu-chip-neutral', 'IN_REVIEW': 'cu-chip-gold', 'PUBLISHED': 'cu-chip-emerald', 'ARCHIVED': 'cu-chip-navy'}[a.status] -%}
+    <span class="{{ chip }}">{{ t('knowledge.status_' ~ a.status, current_language) }}</span>
+    {%- if a.stale_reason %} <span class="cu-chip-rose">{{ t('knowledge.stale_' ~ a.stale_reason, current_language) }}</span>{% endif -%}
+{%- endmacro %}
+
+{% block content %}
+<div class="space-y-6">
+    <section class="cu-hero">
+        <div>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">{{ t('nav.settings', current_language) }}</span>
+            <h1 class="cu-page-title leading-tight text-white">{{ t('knowledge.title', current_language) }}</h1>
+            <p class="mt-2 text-sm text-white/80 max-w-2xl">{{ t('knowledge.subtitle', current_language) }}</p>
+        </div>
+        <div class="mt-4 sm:mt-0">
+            <a href="/settings/knowledge/new" class="cu-btn-gold min-h-[44px] inline-flex items-center">{{ t('knowledge.new_article', current_language) }}</a>
+        </div>
+    </section>
+
+    <nav class="cu-filter-row cu-filter-row--scroll flex gap-2 overflow-x-auto" aria-label="{{ t('knowledge.title', current_language) }}">
+        {% for f in filters %}
+        {% set label = t('knowledge.all', current_language) if f == 'ALL' else (t('knowledge.stale', current_language) if f == 'STALE' else t('knowledge.status_' ~ f, current_language)) %}
+        {% set n = counts.get(f) if f != 'ALL' else none %}
+        <a href="/settings/knowledge{% if f != 'ALL' %}?status={{ f }}{% endif %}"
+           class="cu-pill min-h-[44px] inline-flex items-center gap-2 whitespace-nowrap {% if status_filter == f %}cu-pill-active{% endif %}"
+           {% if status_filter == f %}aria-current="page"{% endif %}>
+            {{ label }}{% if n %}<span class="cu-pill-count">{{ n }}</span>{% endif %}
+        </a>
+        {% endfor %}
+    </nav>
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <section class="lg:col-span-2 space-y-3" aria-labelledby="kb-articles-heading">
+            <h2 id="kb-articles-heading" class="sr-only">{{ t('knowledge.title', current_language) }}</h2>
+            {% if not articles %}
+            <div class="cu-card cu-empty p-8 text-center">
+                <p class="cu-empty-title">{{ t('knowledge.empty', current_language) }}</p>
+            </div>
+            {% endif %}
+            <ul class="space-y-3" id="kb-article-list">
+                {% for a in articles %}
+                <li>
+                    <a href="/settings/knowledge/{{ a.id }}" class="cu-card cu-card-hover block p-4 min-h-[44px]">
+                        <div class="flex flex-wrap items-start justify-between gap-2">
+                            <div class="min-w-0">
+                                <p class="text-base font-semibold text-navy-900 break-words">{{ a.title }}</p>
+                                <p class="text-sm text-navy-500 mt-1">
+                                    {{ t('knowledge.lang_' ~ a.language, current_language) }}
+                                    · {{ t('knowledge.version', current_language) }} {{ a.version }}
+                                    · {{ t('knowledge.field_effective_from', current_language) }} {{ a.effective_from.strftime('%d %b %Y') }}
+                                    {% if a.category %}· {{ a.category }}{% endif %}
+                                </p>
+                            </div>
+                            <div class="flex flex-wrap gap-1 text-xs">{{ status_chip(a) }}</div>
+                        </div>
+                    </a>
+                </li>
+                {% endfor %}
+            </ul>
+        </section>
+
+        <aside class="space-y-6">
+            <section class="cu-card p-4 sm:p-6 space-y-3" aria-labelledby="kb-search-heading">
+                <h2 id="kb-search-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.test_search', current_language) }}</h2>
+                <p class="text-sm text-navy-500">{{ t('knowledge.test_search_hint', current_language) }}</p>
+                <form id="kb-search-form" class="space-y-3">
+                    <label for="kb-q" class="sr-only">{{ t('knowledge.test_search', current_language) }}</label>
+                    <input id="kb-q" type="search" maxlength="300" required class="cu-input min-h-[44px] w-full"
+                           placeholder="{{ 'Wat is die beleid oor siek kinders?' if current_language == 'af' else 'What is the sick child policy?' }}">
+                    <div class="flex gap-2">
+                        <label for="kb-q-lang" class="sr-only">{{ t('knowledge.field_language', current_language) }}</label>
+                        <select id="kb-q-lang" class="cu-select min-h-[44px] flex-1">
+                            {% for lang in languages %}<option value="{{ lang }}" {% if lang == current_language %}selected{% endif %}>{{ t('knowledge.lang_' ~ lang, current_language) }}</option>{% endfor %}
+                        </select>
+                        <button type="submit" class="cu-btn-primary min-h-[44px]">{{ t('common.search', current_language) }}</button>
+                    </div>
+                </form>
+                <div id="kb-search-results" class="space-y-3" aria-live="polite"></div>
+            </section>
+
+            <section class="cu-card p-4 sm:p-6 space-y-3" aria-labelledby="kb-import-heading">
+                <h2 id="kb-import-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.import_pdf', current_language) }}</h2>
+                <p class="text-sm text-navy-500">{{ t('knowledge.import_pdf_hint', current_language) }}</p>
+                <form id="kb-import-form" class="space-y-3" enctype="multipart/form-data">
+                    <div>
+                        <label for="kb-file" class="block text-sm font-medium text-navy-700 mb-1">PDF</label>
+                        <input id="kb-file" name="file" type="file" accept="application/pdf,.pdf" required class="block w-full text-sm min-h-[44px]">
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div>
+                            <label for="kb-import-lang" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_language', current_language) }}</label>
+                            <select id="kb-import-lang" name="language" class="cu-select min-h-[44px] w-full">
+                                {% for lang in languages %}<option value="{{ lang }}" {% if lang == current_language %}selected{% endif %}>{{ t('knowledge.lang_' ~ lang, current_language) }}</option>{% endfor %}
+                            </select>
+                        </div>
+                        <div>
+                            <label for="kb-import-from" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_from', current_language) }}</label>
+                            <input id="kb-import-from" name="effective_from" type="date" class="cu-input min-h-[44px] w-full">
+                        </div>
+                    </div>
+                    <div>
+                        <label for="kb-import-cat" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_category', current_language) }}</label>
+                        <input id="kb-import-cat" name="category" type="text" maxlength="40" class="cu-input min-h-[44px] w-full">
+                    </div>
+                    <div>
+                        <label for="kb-replaces" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.replaces', current_language) }}</label>
+                        <select id="kb-replaces" name="replaces_file_id" class="cu-select min-h-[44px] w-full">
+                            <option value="">{{ t('knowledge.replaces_none', current_language) }}</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="cu-btn-primary min-h-[44px] w-full">{{ t('knowledge.upload', current_language) }}</button>
+                </form>
+            </section>
+
+            <section class="cu-card p-4 sm:p-6 space-y-3" aria-labelledby="kb-settings-heading">
+                <h2 id="kb-settings-heading" class="text-lg font-medium text-navy-900">{{ t('nav.settings', current_language) }}</h2>
+                <label for="kb-second-approver" class="flex items-start gap-3 rounded-xl border border-navy-100 p-3 min-h-[44px] cursor-pointer has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+                    <input type="checkbox" id="kb-second-approver" class="mt-1 h-5 w-5" {% if approval.require_second_approver %}checked{% endif %}>
+                    <span>
+                        <span class="block text-sm font-semibold text-navy-900">{{ t('knowledge.second_approver', current_language) }}</span>
+                        <span class="block text-sm text-navy-600">{{ t('knowledge.second_approver_hint', current_language) }}</span>
+                    </span>
+                </label>
+            </section>
+        </aside>
+    </div>
+</div>
+
+<template id="kb-hit-template">
+    <article class="rounded-xl border border-navy-100 p-3 space-y-1">
+        <p class="text-sm font-semibold text-navy-900" data-field="title"></p>
+        <p class="text-xs text-navy-500" data-field="meta"></p>
+        <p class="text-sm text-navy-700 whitespace-pre-line" data-field="excerpt"></p>
+    </article>
+</template>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+(function () {
+    const T = {
+        noAnswer: {{ t('knowledge.no_answer', current_language) | tojson }},
+        version: {{ t('knowledge.version', current_language) | tojson }},
+        pages: {{ t('knowledge.source_pages', current_language) | tojson }},
+        saved: {{ t('knowledge.saved', current_language) | tojson }},
+    };
+
+    // --- Try a parent's question -------------------------------------
+    const searchForm = document.getElementById('kb-search-form');
+    const results = document.getElementById('kb-search-results');
+    const tpl = document.getElementById('kb-hit-template');
+    searchForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const q = document.getElementById('kb-q').value.trim();
+        if (!q) return;
+        const lang = document.getElementById('kb-q-lang').value;
+        results.replaceChildren();
+        try {
+            const res = await ClassUp.fetch('/api/v1/knowledge/search?q=' + encodeURIComponent(q) + '&language=' + encodeURIComponent(lang));
+            const data = res.data;
+            if (data.no_answer) {
+                const p = document.createElement('p');
+                p.className = 'text-sm text-navy-600';
+                p.textContent = T.noAnswer;
+                results.appendChild(p);
+                return;
+            }
+            for (const hit of data.hits) {
+                const node = tpl.content.cloneNode(true);
+                node.querySelector('[data-field="title"]').textContent = hit.title;
+                let meta = T.version + ' ' + hit.version + ' · ' + hit.effective_from + ' · ' + hit.language.toUpperCase();
+                if (hit.source_pages) meta += ' · ' + T.pages + ' ' + hit.source_pages.first + '–' + hit.source_pages.last;
+                node.querySelector('[data-field="meta"]').textContent = meta;
+                node.querySelector('[data-field="excerpt"]').textContent = hit.excerpt;
+                results.appendChild(node);
+            }
+        } catch { /* ClassUp.fetch has shown the reason */ }
+    });
+
+    // --- Import a PDF -------------------------------------------------
+    const replaces = document.getElementById('kb-replaces');
+    ClassUp.fetch('/api/v1/knowledge/sources').then((res) => {
+        for (const src of res.data) {
+            if (src.deleted) continue;
+            const opt = document.createElement('option');
+            opt.value = src.file_id;
+            opt.textContent = src.name + ' (' + src.articles + ')';
+            replaces.appendChild(opt);
+        }
+    }).catch(() => { /* list stays empty */ });
+
+    const importForm = document.getElementById('kb-import-form');
+    importForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const body = new FormData(importForm);
+        if (!body.get('effective_from')) body.delete('effective_from');
+        if (!body.get('replaces_file_id')) body.delete('replaces_file_id');
+        if (!body.get('category')) body.delete('category');
+        const button = importForm.querySelector('button[type="submit"]');
+        button.disabled = true;
+        try {
+            const res = await ClassUp.fetch('/api/v1/knowledge/import-pdf', { method: 'POST', body, rawBody: true });
+            ClassUp.toast(res.message, 'success');
+            window.location.href = '/settings/knowledge?status=DRAFT';
+        } catch { /* ClassUp.fetch has shown the reason */ } finally {
+            button.disabled = false;
+        }
+    });
+
+    // --- Second approver setting --------------------------------------
+    const second = document.getElementById('kb-second-approver');
+    second.addEventListener('change', async () => {
+        try {
+            await ClassUp.fetch('/api/v1/knowledge/settings', { method: 'PUT', body: { require_second_approver: second.checked } });
+            ClassUp.toast(T.saved, 'success');
+        } catch { second.checked = !second.checked; }
+    });
+})();
+</script>
+{% endblock %}
