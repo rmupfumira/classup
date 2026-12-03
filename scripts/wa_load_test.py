@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
 import json
 import logging
 import random
@@ -86,12 +87,30 @@ def _refuse_unsafe() -> None:
                          "(local development database only)")
 
 
+def _bypass():
+    """Platform-level access for this script's own rows (the throw-away
+    school, its users and its WhatsApp rows): one reviewed bypass reason."""
+    from app.utils.rls import rls_bypass
+
+    return rls_bypass("script: WhatsApp load test (throw-away school and its WhatsApp rows)")
+
+
 @dataclass
 class PoolStats:
+    """Connections checked out, in total and per role: ``web`` (the
+    simulated webhook traffic: gateway inserts and receipt ingestion, which
+    run in the web process in production) and ``worker`` (the dispatchers)."""
+
     checked_out: int = 0
     peak: int = 0
     checkouts: int = 0
     connects: int = 0
+    by_role: dict = field(default_factory=lambda: {"web": 0, "worker": 0, "harness": 0})
+    peak_by_role: dict = field(default_factory=lambda: {"web": 0, "worker": 0, "harness": 0})
+
+
+# Which side of the system a coroutine plays (inherited by the tasks it starts).
+ROLE: contextvars.ContextVar[str] = contextvars.ContextVar("wa_load_role", default="worker")
 
 
 def _install_pooled_engine(stats: PoolStats):
@@ -112,14 +131,21 @@ def _install_pooled_engine(stats: PoolStats):
     pool = eng.sync_engine.pool
 
     @event.listens_for(pool, "checkout")
-    def _out(*_a):
+    def _out(_dbapi_conn, record, _proxy):
+        role = ROLE.get()
+        record.info["wa_load_role"] = role
         stats.checked_out += 1
         stats.checkouts += 1
         stats.peak = max(stats.peak, stats.checked_out)
+        stats.by_role[role] += 1
+        stats.peak_by_role[role] = max(stats.peak_by_role[role], stats.by_role[role])
 
     @event.listens_for(pool, "checkin")
-    def _in(*_a):
+    def _in(_dbapi_conn, record):
         stats.checked_out -= 1
+        role = record.info.pop("wa_load_role", None)
+        if role is not None:
+            stats.by_role[role] -= 1
 
     @event.listens_for(pool, "connect")
     def _connect(*_a):
@@ -227,7 +253,6 @@ async def seed(n: int) -> Seed:
         TenantSubscription,
         User,
     )
-    from app.utils.rls import rls_bypass
     from app.utils.security import hash_password
 
     tid, plan_id = uuid.uuid4(), uuid.uuid4()
@@ -242,7 +267,7 @@ async def seed(n: int) -> Seed:
         if p not in used:
             used.add(p)
             phones.append(p)
-    with rls_bypass("load test: seed"):
+    with _bypass():
         async with app_database.async_session_factory() as s:
             s.add(Tenant(id=tid, name=f"WA Load {tid.hex[:6]}", slug=slug,
                          email=f"office@{slug}.test", education_type="PRIMARY_SCHOOL",
@@ -285,9 +310,8 @@ async def seed(n: int) -> Seed:
 
 
 async def cleanup(sd: Seed, meta_tag: str) -> None:
-    from app.utils.rls import rls_bypass
 
-    with rls_bypass("load test: cleanup"):
+    with _bypass():
         async with app_database.async_session_factory() as s:
             ids = [str(r[0]) for r in (await s.execute(text(
                 "SELECT id FROM whatsapp_inbound_messages WHERE from_phone = ANY(:p)"),
@@ -361,6 +385,7 @@ def _message(phone: str, kind: str, value: str, ts: int) -> tuple[dict, dict]:
 async def inject(traffic: Traffic, phone: str, seq: int, ts: int, rng: random.Random) -> None:
     from app.api.v1.whatsapp import ingest_inbound_message
 
+    ROLE.set("web")       # the gateway runs in the web process (own task)
     kind, value = rng.choice(MIX)
     msg, body = _message(phone, kind, value, ts)
     inbound_id = await ingest_inbound_message(msg, body)
@@ -406,13 +431,13 @@ def make_meta(args, rng: random.Random):
 
     async def receipts_later(rec) -> None:
         from app.services.wa_bot.outbound import receipts
-        from app.utils.rls import rls_bypass
 
+        ROLE.set("web")   # Meta's receipt webhooks arrive at the web process
         await asyncio.sleep(rng.uniform(0.2, 1.5))
         for status in ("sent", "delivered"):
             body = wf.status_body(wf.Receipt(rec.wamid, status, attempt_id=rec.attempt_id,
                                              recipient=rec.to.lstrip("+")))
-            with rls_bypass("load test: receipts"):
+            with _bypass():
                 await receipts.ingest_status_payload(body)
 
     async def on_accept(rec) -> None:
@@ -458,10 +483,29 @@ async def outbound_loop(dispatcher, phones: list[str], stop: asyncio.Event) -> N
         await asyncio.gather(listen_task, return_exceptions=True)
 
 
-async def progress(phones: list[str]) -> tuple[int, int, int]:
-    from app.utils.rls import rls_bypass
+async def harness(coro):
+    """Run the load test's own bookkeeping queries in a task of their own,
+    counted as ``harness`` (not as dispatcher connections)."""
+    async def _run():
+        ROLE.set("harness")
+        return await coro
+    return await asyncio.create_task(_run())
 
-    with rls_bypass("load test: progress"):
+
+async def loop_lag(samples: list[float], stop: asyncio.Event) -> None:
+    """How late a 50 ms sleep wakes up: the event loop's own saturation.
+    Every dispatcher shares this one loop here (in production each worker
+    process has its own), so high lag means the numbers are bounded by
+    this harness's CPU, not by the database."""
+    while not stop.is_set():
+        t0 = time.perf_counter()
+        await asyncio.sleep(0.05)
+        samples.append(max(0.0, time.perf_counter() - t0 - 0.05))
+
+
+async def progress(phones: list[str]) -> tuple[int, int, int]:
+
+    with _bypass():
         async with app_database.async_session_factory() as s:
             open_in = (await s.execute(text(
                 "SELECT count(*) FROM whatsapp_inbound_messages WHERE from_phone = ANY(:p) "
@@ -484,7 +528,6 @@ async def explain_claims(phones: list[str]) -> dict[str, str]:
 
     from app.models.whatsapp_outbound import PART_OPEN_STATES
     from app.services.wa_bot import claims
-    from app.utils.rls import rls_bypass
 
     plans: dict[str, str] = {}
     out_sql = """
@@ -513,11 +556,18 @@ async def explain_claims(phones: list[str]) -> dict[str, str]:
         "outbound head of one recipient": (
             text(head_out), {"phone": phones[0], "open": list(PART_OPEN_STATES)}),
     }
-    with rls_bypass("load test: explain"):
+    with _bypass():
         async with app_database.async_session_factory() as s:
             for name, (stmt, params) in queries.items():
                 rows = (await s.execute(_explain(stmt), params)).scalars().all()
                 plans[name] = "\n".join(rows)
+            # On a small local table the planner rightly prefers a seq
+            # scan; with seq scans disabled the plan shows whether the
+            # partial indexes can serve each query once the table is large.
+            await s.execute(text("SET LOCAL enable_seqscan = off"))
+            for name, (stmt, params) in queries.items():
+                rows = (await s.execute(_explain(stmt), params)).scalars().all()
+                plans[f"{name} [enable_seqscan=off]"] = "\n".join(rows)
             await s.rollback()
     return plans
 
@@ -548,9 +598,8 @@ def pct(values: list[float], p: float) -> float | None:
 
 async def collect(sd: Seed, traffic: Traffic, meta, started: float, finished: float,
                   pool: PoolStats, errors: _ErrorCounter, listen_conns: int) -> dict:
-    from app.utils.rls import rls_bypass
 
-    with rls_bypass("load test: report"):
+    with _bypass():
         async with app_database.async_session_factory() as s:
             inbound_status = dict((await s.execute(text(
                 "SELECT status, count(*) FROM whatsapp_inbound_messages "
@@ -682,7 +731,8 @@ async def collect(sd: Seed, traffic: Traffic, meta, started: float, finished: fl
         "meta": {"requests": len(meta.requests), "accepted": len(meta.accepted)},
         "db_pool": {"pool_size": settings.database_pool_size,
                     "max_overflow": settings.database_max_overflow,
-                    "peak_checked_out": pool.peak, "checkouts": pool.checkouts,
+                    "peak_checked_out": pool.peak, "peak_by_role": pool.peak_by_role,
+                    "checkouts": pool.checkouts,
                     "connections_opened": pool.connects,
                     "listen_connections_outside_pool": listen_conns},
         "errors_logged": dict(errors.by_logger),
@@ -692,6 +742,10 @@ async def collect(sd: Seed, traffic: Traffic, meta, started: float, finished: fl
 
 def _r(v):
     return None if v is None else round(v, 3)
+
+
+def _ms_s(v):
+    return None if v is None else v * 1000.0
 
 
 def _ms(v):
@@ -733,7 +787,7 @@ async def run(args) -> dict:
         started = time.monotonic()
         # Burst: every sender's first message (a backlog), then EXPLAIN.
         await asyncio.gather(*(inject(traffic, p, 0, base_ts, rng) for p in sd.phones))
-        plans = await explain_claims(sd.phones)
+        plans = await harness(explain_claims(sd.phones))
 
         inbound = [InboundDispatcher(only_phones=sd.phones, listen=True)
                    for _ in range(args.inbound_workers)]
@@ -741,6 +795,8 @@ async def run(args) -> dict:
                     for _ in range(args.outbound_workers)]
         tasks += [asyncio.create_task(d.run_forever()) for d in inbound]
         tasks += [asyncio.create_task(outbound_loop(d, sd.phones, stop)) for d in outbound]
+        lag: list[float] = []
+        tasks.append(asyncio.create_task(loop_lag(lag, stop)))
         trickler = asyncio.create_task(
             trickle(traffic, sd.phones, args.messages, base_ts, rng, args.spread))
 
@@ -748,10 +804,10 @@ async def run(args) -> dict:
         deadline = started + args.max_seconds
         while True:
             await asyncio.sleep(1.0)
-            open_in, open_parts, total = await progress(sd.phones)
+            open_in, open_parts, total = await harness(progress(sd.phones))
             if not sampled_outbound and open_parts > 20:
                 plans.update({f"{k} [parts pending]": v for k, v in
-                              (await explain_claims(sd.phones)).items()
+                              (await harness(explain_claims(sd.phones))).items()
                               if k.startswith("outbound")})
                 sampled_outbound = True
             print(f"t={time.monotonic() - started:6.1f}s inbound open={open_in:4d} "
@@ -767,10 +823,13 @@ async def run(args) -> dict:
         # Let the last receipts be matched.
         for d in outbound:
             await d.run_once(only_phones=sd.phones)
-        report = await collect(sd, traffic, meta, started, finished, stats, errors,
-                               listen_conns=args.inbound_workers + args.outbound_workers)
+        report = await harness(collect(
+            sd, traffic, meta, started, finished, stats, errors,
+            listen_conns=args.inbound_workers + args.outbound_workers))
         report["explain"] = plans
         report["stages"] = stages.report()
+        report["event_loop_lag_ms"] = {"p50": _r(_ms_s(pct(lag, 50))), "p95": _r(_ms_s(pct(lag, 95))),
+                                       "max": _r(_ms_s(max(lag) if lag else None))}
         report["config"] = {k: v for k, v in vars(args).items() if k != "json"}
         report["dispatchers"] = {
             "inbound_turns_done": sum(d.turns_done for d in inbound),
