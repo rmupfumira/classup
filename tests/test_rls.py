@@ -511,6 +511,10 @@ ALLOWED_BYPASSES = {
     ("app/web/unsubscribe.py", "unsubscribe: signed link (load user)"),
     ("app/web/unsubscribe.py", "unsubscribe: super admin account"),
     ("scripts/create_super_admin.py", "script: create super admin"),
+    # Local load test (refuses non-local databases): seeds, reads and
+    # deletes only its own throw-away school and that school's phones.
+    ("scripts/wa_load_test.py",
+     "script: WhatsApp load test (throw-away school and its WhatsApp rows)"),
 }
 
 
