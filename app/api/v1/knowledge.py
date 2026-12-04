@@ -1,10 +1,10 @@
 """School knowledge API (SCHOOL_ADMIN only; design §9, K1).
 
-Documents, versions and sections: upload a policy PDF (extracted by the
-``knowledge_ingest`` job) or type a document, review and correct its
-sections, submit / return / approve / publish, withdraw or archive,
-countersign self-approvals, renew reviews, retry failed extraction, and a
-search preview through the retrieval port that shows admins exactly what
+Documents, versions and sections: upload a policy PDF or Word document
+(extracted by the ``knowledge_ingest`` job) or type a document, review and
+correct its sections, submit / return / approve / publish, withdraw or
+archive, countersign self-approvals, renew reviews, retry failed
+extraction, and a search preview through the retrieval port that shows admins exactly what
 the WhatsApp assistant would quote. Gated on the ``whatsapp_ai_enabled``
 feature (router include in ``app/api/v1``).
 """
@@ -432,12 +432,13 @@ async def upload_document(
     document_id: uuid.UUID | None = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
-    """Store a policy PDF; extraction runs in the background (poll the
-    version until it is EXTRACTED or EXTRACTION_FAILED). With
-    ``document_id`` it becomes the next version of that document."""
+    """Store a policy PDF or Word (.docx) file; extraction runs in the
+    background (poll the version until it is EXTRACTED or
+    EXTRACTION_FAILED). With ``document_id`` it becomes the next version of
+    that document."""
     content = await file.read(PDF_MAX_BYTES + 1)
     if len(content) > PDF_MAX_BYTES:
-        raise ValidationException([{"field": "file", "message": "The PDF is too large."}])
+        raise ValidationException([{"field": "file", "message": "The file is too large."}])
     version = await get_knowledge_service().upload(
         db, content=content, filename=file.filename or "document.pdf", language=language,
         title=title or None, category=category or None, effective_from=effective_from,
@@ -511,7 +512,7 @@ async def update_document(document_id: uuid.UUID, data: DocumentUpdate,
 async def new_version(document_id: uuid.UUID, data: NewVersion,
                       db: AsyncSession = Depends(get_db)):
     """A new typed version (the published one keeps answering until this
-    one is published). For a new PDF use ``/documents/upload`` with
+    one is published). For a new PDF / DOCX use ``/documents/upload`` with
     ``document_id``."""
     version = await get_knowledge_service().new_authored_version(
         db, document_id, **data.model_dump())
