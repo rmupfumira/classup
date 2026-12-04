@@ -15,6 +15,13 @@ through a Redis outage because none of its work depends on Redis. If a
 dispatcher dies, the process exits non-zero so the platform restarts
 everything.
 
+SIGTERM (a deploy or restart) starts a graceful drain (design §12.4):
+both dispatchers stop claiming and stop LISTEN; turns and sends in flight
+get ``DRAIN_GRACE_S`` (25 s) to commit / record their outcome, with their
+heartbeats still renewing the leases; whatever is left is cancelled and
+recovered by its lease as after a crash; then arq stops and the process
+exits 0.
+
 Before the dispatchers start, the database must be at the alembic head the
 code expects (the web service runs migrations; the worker never does).
 
@@ -40,6 +47,9 @@ ARQ_RESTART_JITTER = 0.20
 # An arq run this long counts as healthy: the next failure starts the
 # backoff from the beginning again.
 ARQ_HEALTHY_AFTER_S = 60.0
+# Extra time the supervisor gives a draining dispatcher to cancel what is
+# left after its grace period.
+DRAIN_MARGIN_S = 3.0
 
 
 class Runnable(Protocol):
@@ -88,17 +98,51 @@ class Supervisor:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: random.Random | None = None,
         healthy_after_s: float = ARQ_HEALTHY_AFTER_S,
+        drain_timeout_s: float | None = None,
     ) -> None:
+        from app.services.wa_bot.timing import DRAIN_GRACE_S
+
         self.dispatchers = dispatchers
         self.arq_factory = arq_factory
         self._sleep = sleep
         self._rng = rng
         self.healthy_after_s = healthy_after_s
+        # The dispatchers' own grace plus a margin for their cancellation;
+        # still inside the platform's stop timeout (timing checks it).
+        self.drain_timeout_s = (DRAIN_GRACE_S + DRAIN_MARGIN_S
+                                if drain_timeout_s is None else drain_timeout_s)
         self.arq_restarts = 0
         self._stop = asyncio.Event()
 
     def request_stop(self) -> None:
         self._stop.set()
+
+    async def _drain(self, tasks: dict[asyncio.Task, str]) -> None:
+        """Graceful drain (design §12.4): every dispatcher stops claiming
+        and stops LISTEN (``begin_drain``) and lets its in-flight turns /
+        sends finish within its grace period (``DRAIN_GRACE_S``), then
+        cancels what is left; we wait for that, plus a small margin, and
+        cancel any dispatcher still running after it."""
+        by_name = {name: task for task, name in tasks.items()}
+        draining: dict[asyncio.Task, str] = {}
+        for name, dispatcher in self.dispatchers.items():
+            task = by_name.get(name)
+            begin = getattr(dispatcher, "begin_drain", None)
+            if begin is not None:
+                begin()
+                if task is not None:
+                    draining[task] = name
+            elif task is not None:
+                task.cancel()  # nothing to drain
+        tasks = draining
+        if not tasks:
+            return
+        _done, still = await asyncio.wait(set(tasks), timeout=self.drain_timeout_s)
+        for task in still:
+            logger.warning("%s did not finish its drain in %.0fs; cancelling it",
+                           tasks[task], self.drain_timeout_s)
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run_arq_forever(self) -> None:
         failures = 0
@@ -146,9 +190,10 @@ class Supervisor:
         code = 0
         try:
             done, _ = await asyncio.wait({*tasks, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            stopping = False
             for task in done:
                 if task is stop_task:
-                    logger.info("Worker supervisor stopping")
+                    stopping = True
                     continue
                 name = tasks[task]
                 exc = task.exception() if not task.cancelled() else None
@@ -159,6 +204,14 @@ class Supervisor:
                     logger.critical("%s stopped unexpectedly; exiting so the worker restarts",
                                     name)
                 code = 1
+            if stopping and code == 0:
+                logger.info("Worker supervisor stopping: draining the WhatsApp dispatchers")
+                await self._drain({t: n for t, n in tasks.items() if t is not arq_task})
+                if arq_task is not None:
+                    # arq last: scheduled jobs keep running during the drain.
+                    arq_task.cancel()
+                    await asyncio.gather(arq_task, return_exceptions=True)
+                logger.info("Worker supervisor stopped")
         finally:
             self._stop.set()
             for task in [*tasks, stop_task]:
@@ -205,15 +258,39 @@ def build_dispatchers() -> dict[str, Runnable]:
 async def _supervise() -> int:
     from app.services.wa_bot.inbound_dispatcher import wait_for_db
 
+    from app.config import settings
+    from app.services.wa_bot.timing import pool_budget_problem
+
     await wait_for_db()
+    problem = pool_budget_problem(settings.database_pool_size, settings.database_max_overflow)
+    if problem:
+        logger.warning("WhatsApp capacity: %s", problem)
     supervisor = Supervisor(dispatchers=build_dispatchers())
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, supervisor.request_stop)
-        except (NotImplementedError, RuntimeError):
-            pass  # Windows: Ctrl+C raises KeyboardInterrupt instead
+    install_stop_handlers(supervisor.request_stop)
     return await supervisor.run()
+
+
+def install_stop_handlers(request_stop: Callable[[], None]) -> list[str]:
+    """SIGTERM / SIGINT start the graceful drain. Where the event loop has
+    no signal support (Windows), ``signal.signal`` handlers hand the stop
+    to the loop thread-safely; there SIGBREAK (Ctrl+Break, also what a
+    process-group ``CTRL_BREAK_EVENT`` delivers) is handled too. Returns
+    the names of the signals handled."""
+    loop = asyncio.get_running_loop()
+    names: list[str] = []
+    wanted = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, "SIGBREAK"):
+        wanted.append(signal.SIGBREAK)
+    for sig in wanted:
+        try:
+            loop.add_signal_handler(sig, request_stop)
+        except (NotImplementedError, RuntimeError):
+            try:
+                signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(request_stop))
+            except (ValueError, OSError):  # not the main thread / not supported
+                continue
+        names.append(sig.name)
+    return names
 
 
 def main() -> int:

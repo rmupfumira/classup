@@ -110,13 +110,16 @@ def current_claim_id() -> uuid.UUID | None:
 @contextmanager
 def correlation_scope(inbound_id: uuid.UUID, claim_id: uuid.UUID | None = None) -> Iterator[None]:
     """Correlate everything in the block with one inbound message: the
-    contextvars above, and the log ``request_id`` (= the inbound id)."""
-    from app.observability import request_id_scope
+    contextvars above, the log ``request_id`` (= the inbound id) and the
+    log / Sentry fields ``inbound_id`` and ``claim_id`` (the turn adds
+    ``tenant_id`` and ``route`` once it knows them)."""
+    from app.observability import log_context, request_id_scope
 
     t1 = _current_inbound_id.set(inbound_id)
     t2 = _current_claim_id.set(claim_id)
     try:
-        with request_id_scope(str(inbound_id)):
+        with request_id_scope(str(inbound_id)), \
+                log_context(inbound_id=inbound_id, claim_id=claim_id):
             yield
     finally:
         _current_claim_id.reset(t2)
@@ -262,6 +265,20 @@ async def claim_next(*, limit: int = timing.CLAIM_BATCH,
 
     ``only_phones`` restricts the claim to those senders (tests must pass
     it: the database is shared)."""
+    claims: list[Claim] = []
+    for phone in await claim_candidates(limit=limit, only_phones=only_phones):
+        claim = await claim_sender(phone)
+        if claim is not None:
+            claims.append(claim)
+    return claims
+
+
+async def claim_candidates(*, limit: int = timing.CLAIM_BATCH,
+                           only_phones: Sequence[str] | None = None) -> list[str]:
+    """Senders whose head message is claimable now, oldest first (one
+    read; ``claim_sender`` then claims each under its lock). The
+    dispatcher claims and starts them one at a time, so a turn begins
+    while the next sender is being claimed."""
     if limit <= 0:
         return []
     if only_phones is not None and not only_phones:
@@ -278,13 +295,14 @@ async def claim_next(*, limit: int = timing.CLAIM_BATCH,
                 params = {"limit": limit}
             phones = list((await s.execute(stmt, params)).scalars().all())
             await s.commit()
+    return phones
 
-        claims: list[Claim] = []
-        for phone in phones:
-            claim = await _claim_sender(phone)
-            if claim is not None:
-                claims.append(claim)
-        return claims
+
+async def claim_sender(phone: str) -> Claim | None:
+    """Claim ``phone``'s head message if it is still claimable (None if
+    another worker got there first or the head changed)."""
+    with _platform():
+        return await _claim_sender(phone)
 
 
 async def _claim_sender(phone: str) -> Claim | None:
@@ -406,6 +424,47 @@ def _turn_row(claim: Claim, record: TurnRecord, *, tenant_id, user_id,
     )
 
 
+# One structured INFO line per committed turn (design §13.1). Its own
+# logger so it can be routed / sampled separately.
+turn_logger = logging.getLogger("app.services.wa_bot.turns")
+
+# ``wa_turn`` fields, in order. Ids, codes, counts and timings only: never
+# message text, amounts, names or phone numbers (the phone is masked).
+WA_TURN_FIELDS: Final[tuple[str, ...]] = (
+    "inbound_id", "claim_id", "tenant_id", "user_id", "phone", "attempt", "mode", "route",
+    "outcome", "reason", "delivery_summary", "parts", "capability_calls",
+    "capability_errors", "knowledge_hits", "knowledge_no_answer", "respond_rejections",
+    "prose_check_failed", "model", "iterations", "input_tokens", "output_tokens",
+    "cache_read_tokens", "queue_lag_ms", "llm_ms", "capabilities_ms", "total_ms",
+)
+
+
+def wa_turn_fields(claim: Claim, row: WhatsAppBotTurn, *, parts: int) -> dict[str, Any]:
+    from app.services.whatsapp_service import mask_phone
+
+    values = {
+        "inbound_id": claim.inbound_id, "claim_id": claim.claim_id,
+        "tenant_id": row.tenant_id, "user_id": row.user_id,
+        "phone": mask_phone(claim.from_phone), "attempt": claim.attempt, "parts": parts,
+    }
+    for name in WA_TURN_FIELDS:
+        if name not in values:
+            values[name] = getattr(row, name, None)
+    return {k: (str(v) if isinstance(v, uuid.UUID) else v) for k, v in values.items()}
+
+
+def log_turn(claim: Claim, row: WhatsAppBotTurn, *, parts: int) -> None:
+    """Emit the ``wa_turn`` line: ``key=value`` in the message (text logs)
+    and the same fields as JSON keys (``LOG_FORMAT=json``). Never raises."""
+    try:
+        fields = wa_turn_fields(claim, row, parts=parts)
+        rendered = " ".join(f"{k}={'-' if v is None else v}" for k, v in fields.items())
+        turn_logger.info("wa_turn %s", rendered,
+                         extra={"event_fields": {"event": "wa_turn", **fields}})
+    except Exception:  # pragma: no cover - logging must not fail a committed turn
+        logger.warning("wa_turn line could not be written", exc_info=True)
+
+
 # STOP / START: only accounts still on the claimed sender's number.
 _OPT_IN_SQL = """
 UPDATE users SET whatsapp_opted_in = :opted_in, updated_at = now()
@@ -521,8 +580,10 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
                     await _outbound_parts().insert_planned_parts(
                         s, claim.inbound_id, claim.claim_version, plan, window,
                     )
-                s.add(_turn_row(claim, plan.turn, tenant_id=plan.tenant_id,
-                                user_id=plan.user_id, delivery_summary=plan.delivery_summary))
+                turn_row = _turn_row(claim, plan.turn, tenant_id=plan.tenant_id,
+                                     user_id=plan.user_id,
+                                     delivery_summary=plan.delivery_summary)
+                s.add(turn_row)
                 if plan.effects is not None and not plan.effects.empty:
                     await _apply_effects(s, claim, plan)
                 if plan.conversation is not None:
@@ -542,6 +603,7 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
         "WhatsApp inbound %s: DONE (claim %s, outcome %s, %d part(s))",
         claim.inbound_id, claim.claim_id, plan.turn.outcome.value, len(plan.parts),
     )
+    log_turn(claim, turn_row, parts=len(plan.parts))
     return True
 
 
@@ -690,12 +752,13 @@ async def mark_dead(claim: Claim, error_class: str) -> bool:
                 await _record_dead_letter(s, claim, error_class, tenant_id)
                 apology = await _plan_apology(s, claim, row["from_phone"], tenant_id, user_id,
                                               error_class)
-                s.add(_turn_row(
+                turn_row = _turn_row(
                     claim, TurnRecord(outcome=TurnOutcome.FAILED, reason=error_class),
                     tenant_id=tenant_id, user_id=user_id,
                     delivery_summary=(DeliverySummary.PENDING if apology
                                       else DeliverySummary.NONE),
-                ))
+                )
+                s.add(turn_row)
                 await s.flush()
                 if apology:
                     await notify(s, WA_SEND)
@@ -704,6 +767,7 @@ async def mark_dead(claim: Claim, error_class: str) -> bool:
         "WhatsApp inbound %s: DEAD after %d attempt(s) (%s); apology %s",
         claim.inbound_id, claim.attempt, error_class, "planned" if apology else "not sent",
     )
+    log_turn(claim, turn_row, parts=1 if apology else 0)
     return True
 
 
@@ -771,7 +835,9 @@ __all__ = [
     "InboundStatus",
     "PlanRoutingError",
     "apology_part",
+    "claim_candidates",
     "claim_next",
+    "claim_sender",
     "commit_plan",
     "correlation_scope",
     "current_claim_id",

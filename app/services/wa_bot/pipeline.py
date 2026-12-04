@@ -258,6 +258,15 @@ class _Turn:
     late: bool = False
     queue_lag_ms: int | None = None
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name in ("route", "tenant_id"):
+            # Every later log line of this turn (and its heartbeat and plan
+            # commit) carries the school and route (design §13.1).
+            from app.observability import set_log_fields
+
+            set_log_fields(**{name: value})
+
     def plan(self, outcome: TurnOutcome, reply: MenuResponse | None = None, *,
              reason: str | None = None, ledger: TurnLedger | None = None,
              ai=None, conversation: ConversationUpdate | None = None,

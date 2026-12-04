@@ -27,6 +27,14 @@ One pass (``run_once``):
 
 No in-call retries, no transaction held across an HTTP call. Platform
 work runs under ``rls_bypass``; recipe rendering runs as the school.
+
+``run_once`` does the five steps in order (tests drive it pass by pass).
+``run_forever`` (the worker) runs steps 1–3 in a maintenance loop of their
+own and keeps up to ``SEND_CONCURRENCY`` sends in flight in the claim
+loop, claiming again as soon as a send finishes, so a burst of receipts
+never holds up claims and one slow send never holds up a whole pass. It
+LISTENs for ``wa_send`` on a dedicated asyncpg connection outside the
+pool (``notify.PgListener``) and drains on ``begin_drain`` (design §12.4).
 """
 
 from __future__ import annotations
@@ -45,9 +53,11 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import WhatsAppOutboundAttempt, WhatsAppOutboundMessage
+from app.observability import log_context, set_log_fields
 from app.models.whatsapp_outbound import PART_OPEN_STATES, PartState
 from app.models.whatsapp_outbound_attempt import AttemptOutcome
 from app.services.wa_bot.errors import CapabilityError, ErrorCode
+from app.services.wa_bot.notify import WA_SEND, PgListener
 from app.services.wa_bot.outbound import attempts as att
 from app.services.wa_bot.outbound import corrections, gates, receipts, recipes
 from app.services.wa_bot.outbound.parts import refresh_turn_summary
@@ -55,6 +65,7 @@ from app.services.wa_bot.outbound.window import phone_digits, window_closes_at, 
 from app.services.wa_bot.plan import MEDIA_KINDS, PartKind
 from app.services.wa_bot.timing import (
     CLAIM_BATCH,
+    DRAIN_GRACE_S,
     POLL_INTERVAL_S,
     PRE_CALL_MARGIN_S,
     SEND_CONCURRENCY,
@@ -94,6 +105,9 @@ class PartClaim:
     to_phone: str
     kind: str | None
     lease_until: datetime
+    # Correlation only (log fields): the inbound the part answers, its school.
+    inbound_id: uuid.UUID | None = None
+    tenant_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +135,9 @@ class OutboundDispatcher:
         clock: Clock | None = None,
         rng: random.Random | None = None,
         listen: bool = True,
+        only_phones: Sequence[str] | None = None,
+        poll_interval_s: float = POLL_INTERVAL_S,
+        drain_grace_s: float = DRAIN_GRACE_S,
     ) -> None:
         if session_factory is None:
             from app.database import async_session_factory
@@ -132,75 +149,178 @@ class OutboundDispatcher:
         self._rng = rng
         self._concurrency = max(1, int(concurrency))
         self._listen = listen
-        self._wake = asyncio.Event()
+        # ``run_forever`` scope (tests and the load test on a shared DB).
+        self._only_phones = list(only_phones) if only_phones is not None else None
+        self.poll_interval_s = poll_interval_s
+        self.drain_grace_s = drain_grace_s
+        self._wake = asyncio.Event()        # claim loop
+        self._maint_wake = asyncio.Event()  # recovery / receipts / reconciliation
         self._stopping = False
+        self._active: set[asyncio.Task] = set()
+        self._listener: PgListener | None = None
+        # Counters (logged at drain).
+        self.sends_started = 0
+        self.released_on_drain = 0
+        self.cancelled_on_drain = 0
 
     # ------------------------------------------------------------------
     # Loop
     # ------------------------------------------------------------------
 
     def wake(self) -> None:
-        """Run the next pass now (called on ``NOTIFY wa_send``)."""
+        """Run the loops now (called on ``NOTIFY wa_send``)."""
         self._wake.set()
+        self._maint_wake.set()
 
-    def stop(self) -> None:
+    def begin_drain(self) -> None:
+        """Graceful drain (design §12.4): claim nothing more and stop
+        LISTEN; sends already in flight finish (``run_forever`` waits up
+        to ``drain_grace_s`` for them, then cancels the rest)."""
+        if not self._stopping:
+            logger.info("wa-out: draining (%d send(s) in flight)", len(self._active))
         self._stopping = True
-        self._wake.set()
+        self.wake()
+
+    stop = begin_drain  # older name
+
+    @property
+    def draining(self) -> bool:
+        return self._stopping
+
+    @property
+    def in_flight(self) -> int:
+        return len(self._active)
 
     async def run_forever(self) -> None:
-        """Run passes until cancelled or ``stop()``: immediately after a
-        ``wa_send`` notification, else every ``POLL_INTERVAL_S``."""
-        listener = asyncio.create_task(self._listen_loop()) if self._listen else None
+        """Deliver until cancelled or drained.
+
+        Two loops share the process: the **claim loop** keeps up to
+        ``concurrency`` sends in flight, claiming again as soon as one
+        finishes or ``NOTIFY wa_send`` arrives (else every poll interval),
+        and the **maintenance loop** runs lease recovery, receipt matching
+        and UNKNOWN reconciliation on its own, so a burst of receipts never
+        holds up claims. LISTEN uses a dedicated asyncpg connection outside
+        the pool (``notify.PgListener``); polling covers it when it is down.
+
+        After ``begin_drain()`` nothing new is claimed and LISTEN stops;
+        in-flight sends get ``drain_grace_s`` to record their outcome, then
+        the rest are cancelled (their leases recover them as after a crash)."""
+        phones = self._scope()
+        if phones is not None and not phones:
+            return
+        listen_task = None
+        if self._listen:
+            self._listener = PgListener([WA_SEND], lambda _ch: self.wake())
+            listen_task = asyncio.create_task(self._listener.run_forever(),
+                                              name="wa-outbound-listen")
+        maint_task = asyncio.create_task(self._maintenance_loop(phones), name="wa-outbound-maint")
+        logger.info("WhatsApp outbound dispatcher started (concurrency %d)", self._concurrency)
         try:
             while not self._stopping:
+                for task in (listen_task, maint_task):
+                    if task is not None and task.done():
+                        task.result()  # surface a bug (they never return)
+                        raise RuntimeError("an outbound loop ended")
                 self._wake.clear()
-                try:
-                    done = await self.run_once()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("wa-out: dispatcher pass failed; retrying after the poll interval")
-                    done = 0
-                if done:
-                    continue  # more may be claimable now (next part of a sender)
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._wake.wait(), timeout=POLL_INTERVAL_S)
-        finally:
-            if listener is not None:
-                listener.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await listener
-
-    async def _listen_loop(self) -> None:
-        """LISTEN on ``wa_send`` with its own connection; reconnects with
-        backoff. Polling keeps working if this connection is down."""
-        from app.database import engine
-
-        delay = 1.0
-        while not self._stopping:
-            try:
-                async with engine.connect() as conn:
-                    raw = await conn.get_raw_connection()
-                    driver = raw.driver_connection
-
-                    def _on_notify(*_args: Any) -> None:
-                        self._wake.set()
-
-                    await driver.add_listener(NOTIFY_CHANNEL, _on_notify)
-                    delay = 1.0
+                claimed = 0
+                free = self._concurrency - len(self._active)
+                if free > 0:
                     try:
-                        while not self._stopping and not driver.is_closed():
-                            await asyncio.sleep(POLL_INTERVAL_S)
-                    finally:
-                        with contextlib.suppress(Exception):
-                            await driver.remove_listener(NOTIFY_CHANNEL, _on_notify)
+                        claimed = await self._claim_and_spawn(phones, free)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("wa-out: claiming failed; retrying after the poll interval")
+                if claimed and claimed == free:
+                    continue  # slots full: wait for one to finish (it wakes us)
+                if claimed:
+                    continue  # the next part of a recipient may be claimable now
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), timeout=self.poll_interval_s)
+            # Draining: no more claims, no more LISTEN.
+            if listen_task is not None:
+                listen_task.cancel()
+            await self._drain_active()
+        finally:
+            for task in (listen_task, maint_task):
+                if task is not None:
+                    task.cancel()
+            for task in list(self._active):
+                task.cancel()
+            await asyncio.gather(*self._active, *(t for t in (listen_task, maint_task) if t),
+                                 return_exceptions=True)
+            logger.info("WhatsApp outbound dispatcher stopped")
+
+    def _scope(self) -> list[str] | None:
+        if self._only_phones is None:
+            return None
+        return [d for d in map(phone_digits, self._only_phones) if d]
+
+    async def _drain_active(self) -> None:
+        """Wait up to ``drain_grace_s`` for in-flight sends, then cancel
+        the rest (recovered by their leases)."""
+        if not self._active:
+            return
+        pending = set(self._active)
+        logger.info("wa-out: waiting up to %ss for %d send(s) in flight",
+                    self.drain_grace_s, len(pending))
+        _done, still = await asyncio.wait(pending, timeout=self.drain_grace_s)
+        if still:
+            self.cancelled_on_drain += len(still)
+            logger.warning("wa-out: drain grace over; cancelling %d send(s) "
+                           "(their leases recover them)", len(still))
+            for task in still:
+                task.cancel()
+            await asyncio.gather(*still, return_exceptions=True)
+
+    async def _maintenance_loop(self, phones: list[str] | None) -> None:
+        while not self._stopping:
+            self._maint_wake.clear()
+            try:
+                changed = await self._maintain(phones)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.warning("wa-out: LISTEN %s failed; polling until it reconnects",
-                               NOTIFY_CHANNEL, exc_info=True)
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 60.0)
+                logger.exception("wa-out: maintenance pass failed; retrying after the poll interval")
+                changed = 0
+            if changed:
+                self._wake.set()  # a settled part may unblock its recipient
+                continue
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._maint_wake.wait(), timeout=self.poll_interval_s)
+
+    async def _maintain(self, phones: list[str] | None) -> int:
+        """Lease recovery, receipt matching, UNKNOWN reconciliation."""
+        now = self._clock()
+        with rls_bypass("whatsapp: outbound part delivery"):
+            n = await self._recover_expired(phones, now)
+            n += await receipts.process_unmatched(
+                phones, now=now, session_factory=self._sessions,
+            )
+            n += await self._reconcile_unknown(phones, now)
+        return n
+
+    async def _claim_and_spawn(self, phones: list[str] | None, free: int) -> int:
+        with rls_bypass("whatsapp: outbound part delivery"):
+            claims = await self._claim(phones, self._clock(), limit=free)
+        for claim in claims:
+            if self._stopping:
+                await self._release_unstarted(claim)
+                continue
+            self.sends_started += 1
+            task = asyncio.create_task(self._send_task(claim), name=f"wa-send-{claim.part_id}")
+            self._active.add(task)
+
+            def _done(t: asyncio.Task) -> None:
+                self._active.discard(t)
+                self._wake.set()  # a slot is free; the recipient's next part may be due
+
+            task.add_done_callback(_done)
+        return len(claims)
+
+    async def _send_task(self, claim: PartClaim) -> None:
+        with rls_bypass("whatsapp: outbound part delivery"):
+            await self._send_claimed(claim)
 
     async def run_once(self, only_phones: Sequence[str] | None = None) -> int:
         """One pass. ``only_phones`` restricts every step to those
@@ -210,23 +330,55 @@ class OutboundDispatcher:
         phones = None if only_phones is None else [d for d in map(phone_digits, only_phones) if d]
         if phones is not None and not phones:
             return 0
+        n = await self._maintain(phones)
+        if self._stopping:
+            return n
         now = self._clock()
         with rls_bypass("whatsapp: outbound part delivery"):
-            n = await self._recover_expired(phones, now)
-            n += await receipts.process_unmatched(
-                phones, now=now, session_factory=self._sessions,
-            )
-            n += await self._reconcile_unknown(phones, now)
             claims = await self._claim(phones, now)
             if claims:
                 sem = asyncio.Semaphore(self._concurrency)
 
                 async def _guarded(claim: PartClaim) -> None:
                     async with sem:
+                        if self._stopping:
+                            # Draining: a claim not started yet goes back
+                            # as it was (no attempt used).
+                            await self._release_unstarted(claim)
+                            return
                         await self._send_claimed(claim)
 
                 await asyncio.gather(*(_guarded(c) for c in claims))
         return n + len(claims)
+
+    async def _release_unstarted(self, claim: PartClaim) -> None:
+        """Give a claim back untouched during a drain: no call, no attempt
+        row, so the part returns to ``PENDING`` (fenced on the claim) and
+        the next worker sends it. A failure leaves it to lease recovery."""
+        try:
+            async with self._sessions() as s:
+                released = (await s.execute(
+                    update(WhatsAppOutboundMessage)
+                    .where(
+                        WhatsAppOutboundMessage.id == claim.part_id,
+                        WhatsAppOutboundMessage.claim_id == claim.claim_id,
+                        WhatsAppOutboundMessage.state == PartState.SENDING.value,
+                        ~select(WhatsAppOutboundAttempt.id)
+                        .where(WhatsAppOutboundAttempt.part_id == claim.part_id,
+                               WhatsAppOutboundAttempt.outcome == AttemptOutcome.PENDING.value)
+                        .exists(),
+                    )
+                    .values(state=PartState.PENDING.value, claim_id=None, lease_until=None,
+                            updated_at=self._clock())
+                    .returning(WhatsAppOutboundMessage.id)
+                )).scalar_one_or_none()
+                await s.commit()
+            if released is not None:
+                self.released_on_drain += 1
+                logger.info("wa-out: part %s released unsent (draining)", claim.part_id)
+        except Exception:
+            logger.exception("wa-out: could not release part %s; lease recovery will",
+                             claim.part_id)
 
     # ------------------------------------------------------------------
     # 1. Lease recovery
@@ -367,9 +519,10 @@ class OutboundDispatcher:
     # 4. Claims (head of line per recipient)
     # ------------------------------------------------------------------
 
-    async def _claim(self, phones: list[str] | None, now: datetime) -> list[PartClaim]:
+    async def _claim(self, phones: list[str] | None, now: datetime,
+                     limit: int = CLAIM_BATCH) -> list[PartClaim]:
         phone_filter = "AND to_phone = ANY(:phones)" if phones is not None else ""
-        params: dict[str, Any] = {"now": now, "limit": CLAIM_BATCH,
+        params: dict[str, Any] = {"now": now, "limit": max(1, min(limit, CLAIM_BATCH)),
                                   "open": list(PART_OPEN_STATES)}
         if phones is not None:
             params["phones"] = phones
@@ -408,9 +561,11 @@ class OutboundDispatcher:
             if head != part_id:
                 await s.rollback()
                 return None
-            kind = (await s.execute(
-                select(WhatsAppOutboundMessage.kind).where(WhatsAppOutboundMessage.id == part_id)
-            )).scalar_one_or_none()
+            kind, inbound_id, tenant_id = (await s.execute(
+                select(WhatsAppOutboundMessage.kind, WhatsAppOutboundMessage.inbound_message_id,
+                       WhatsAppOutboundMessage.tenant_id)
+                .where(WhatsAppOutboundMessage.id == part_id)
+            )).one()
             claim_id = uuid.uuid4()
             lease_until = now + timedelta(seconds=part_lease_s(kind in MEDIA_KINDS))
             claimed = (await s.execute(
@@ -429,7 +584,8 @@ class OutboundDispatcher:
                 await s.rollback()
                 return None
             await s.commit()
-        return PartClaim(part_id, claim_id, to_phone, kind, lease_until)
+        return PartClaim(part_id, claim_id, to_phone, kind, lease_until,
+                         inbound_id=inbound_id, tenant_id=tenant_id)
 
     # ------------------------------------------------------------------
     # 5. Send one claimed part
@@ -531,6 +687,13 @@ class OutboundDispatcher:
         return max(1.0, left - PRE_CALL_MARGIN_S)
 
     async def _send_claimed(self, claim: PartClaim) -> None:
+        # Every log line of this send carries part_id / inbound_id (and
+        # attempt_id once the attempt row exists), design §13.1.
+        with log_context(part_id=claim.part_id, inbound_id=claim.inbound_id,
+                         tenant_id=claim.tenant_id, claim_id=None, route=None):
+            await self._send_claimed_in_context(claim)
+
+    async def _send_claimed_in_context(self, claim: PartClaim) -> None:
         # Phase 1 (no call yet): re-checks, render, upload, payload. Bounded
         # by the claim's lease; overrunning it uses up an attempt.
         try:
@@ -635,6 +798,7 @@ class OutboundDispatcher:
             attempt_id = attempt.attempt_id
             attempts_now = attempt.attempt_no
             await s.commit()
+        set_log_fields(attempt_id=attempt_id)
 
         # --- Exactly one call; whatever happens, its outcome is recorded ---
         try:
