@@ -1,85 +1,82 @@
 {% extends "base.html" %}
+{% from "knowledge/_macros.html" import kb_nav, field_error, i18n_json %}
 
-{% block title %}{{ t('knowledge.new_document', current_language) }} - {{ app_name }}{% endblock %}
+{% block title %}{{ t('knowledge.write_document', current_language) }} - {{ app_name }}{% endblock %}
 
 {% block content %}
-<div class="space-y-6">
+{% set L = current_language %}
+<div class="space-y-6" data-kb-page="write">
     <section class="cu-hero">
         <div class="min-w-0">
-            <a href="/settings/knowledge" class="cu-eyebrow cu-eyebrow-on-dark mb-3 inline-flex items-center min-h-[44px]">← {{ t('knowledge.title', current_language) }}</a>
-            <h1 class="cu-page-title leading-tight text-white break-words">{{ t('knowledge.new_document', current_language) }}</h1>
+            <a href="/settings/knowledge" class="cu-eyebrow cu-eyebrow-on-dark mb-3 inline-flex items-center min-h-[44px]">← {{ t('knowledge.title', L) }}</a>
+            <h1 class="cu-page-title leading-tight text-white break-words">{{ t('knowledge.write_document', L) }}</h1>
+            <p class="mt-2 text-sm text-white/80 max-w-2xl">{{ t('knowledge.write_intro', L) }}</p>
         </div>
     </section>
 
-    <form id="kb-document-form" class="cu-card p-4 sm:p-6 space-y-4 max-w-3xl" novalidate>
+    {{ kb_nav(kb_active, L) }}
+
+    <form id="kb-document-form" class="cu-card p-4 sm:p-6 space-y-5 max-w-3xl" novalidate
+          data-max-body="{{ limits.body }}" data-max-title="{{ limits.title }}">
+        <div id="kb-write-error" class="hidden rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800" role="alert" tabindex="-1"></div>
         <div>
-            <label for="kb-title" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_title', current_language) }}</label>
-            <input id="kb-title" name="title" type="text" maxlength="200" required class="cu-input min-h-[44px] w-full">
+            <label for="kb-title" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_title', L) }}</label>
+            <input id="kb-title" name="title" type="text" maxlength="{{ limits.title }}" required class="cu-input min-h-[44px] w-full" aria-describedby="kb-title-error"
+                   placeholder="{{ t('knowledge.title_placeholder', L) }}">
+            {{ field_error('kb-title-error') }}
         </div>
-        <div>
-            <label for="kb-body" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_body', current_language) }}</label>
-            <textarea id="kb-body" name="body" rows="14" maxlength="8000" required class="cu-textarea w-full"></textarea>
-            <p class="mt-1 text-xs text-navy-500"><span id="kb-body-count">0</span> / 8000</p>
-        </div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-                <label for="kb-language" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_language', current_language) }}</label>
-                <select id="kb-language" name="language" class="cu-select min-h-[44px] w-full">
-                    {% for lang in languages %}
-                    <option value="{{ lang }}" {% if lang == current_language %}selected{% endif %}>{{ t('knowledge.lang_' ~ lang, current_language) }}</option>
-                    {% endfor %}
+                <label for="kb-language" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_language', L) }}</label>
+                <select id="kb-language" name="language" class="cu-select min-h-[44px] w-full" aria-describedby="kb-lang-hint">
+                    {% for lang in languages %}<option value="{{ lang }}" {% if lang == L %}selected{% endif %}>{{ t('knowledge.lang_' ~ lang, L) }}</option>{% endfor %}
                 </select>
+                <p id="kb-lang-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.language_hint', L) }}</p>
             </div>
             <div>
-                <label for="kb-category" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_category', current_language) }}</label>
-                <input id="kb-category" name="category" type="text" maxlength="40" class="cu-input min-h-[44px] w-full">
-            </div>
-            <div>
-                <label for="kb-effective-from" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_from', current_language) }}</label>
-                <input id="kb-effective-from" name="effective_from" type="date" class="cu-input min-h-[44px] w-full">
-            </div>
-            <div>
-                <label for="kb-effective-to" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_to', current_language) }}</label>
-                <input id="kb-effective-to" name="effective_to" type="date" class="cu-input min-h-[44px] w-full">
-            </div>
-            <div>
-                <label for="kb-review" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_review_due_at', current_language) }}</label>
-                <input id="kb-review" name="review_due_at" type="date" class="cu-input min-h-[44px] w-full">
+                <label for="kb-category" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_category', L) }}</label>
+                <input id="kb-category" name="category" type="text" maxlength="{{ limits.category }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-cat-hint">
+                <p id="kb-cat-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.category_hint', L) }}</p>
             </div>
         </div>
-        <div class="flex flex-wrap gap-2 pt-2">
-            <button type="submit" class="cu-btn-primary min-h-[44px]">{{ t('knowledge.save_draft', current_language) }}</button>
+        <div>
+            <label for="kb-body" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_text', L) }}</label>
+            <textarea id="kb-body" name="body" rows="14" maxlength="{{ limits.body }}" required class="cu-textarea w-full text-base leading-relaxed" aria-describedby="kb-body-hint kb-body-count kb-body-error"></textarea>
+            <p id="kb-body-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.body_hint', L) }}</p>
+            <p id="kb-body-count" class="mt-1 text-xs text-navy-500" data-counter-for="kb-body"><span data-count>0</span> / {{ limits.body }}</p>
+            {{ field_error('kb-body-error') }}
         </div>
+        <fieldset class="space-y-3">
+            <legend class="text-sm font-semibold text-navy-900">{{ t('knowledge.dates_legend', L) }}</legend>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                    <label for="kb-effective-from" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_from', L) }}</label>
+                    <input id="kb-effective-from" name="effective_from" type="date" value="{{ today.isoformat() }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-from-error">
+                    {{ field_error('kb-from-error') }}
+                </div>
+                <div>
+                    <label for="kb-effective-to" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_to', L) }}</label>
+                    <input id="kb-effective-to" name="effective_to" type="date" class="cu-input min-h-[44px] w-full" aria-describedby="kb-to-error">
+                    {{ field_error('kb-to-error') }}
+                </div>
+                <div>
+                    <label for="kb-review" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_review_due_at', L) }}</label>
+                    <input id="kb-review" name="review_due_at" type="date" class="cu-input min-h-[44px] w-full" aria-describedby="kb-review-hint kb-review-error">
+                    <p id="kb-review-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.review_hint', L) }}</p>
+                    {{ field_error('kb-review-error') }}
+                </div>
+            </div>
+        </fieldset>
+        <div class="flex flex-col gap-2 sm:flex-row pt-1">
+            <button type="submit" class="cu-btn-primary min-h-[44px]">{{ t('knowledge.write_submit', L) }}</button>
+            <a href="/settings/knowledge" class="cu-btn-soft min-h-[44px]">{{ t('common.cancel', L) }}</a>
+        </div>
+        <p class="text-sm text-navy-500">{{ t('knowledge.write_after', L) }}</p>
     </form>
 </div>
+{{ i18n_json(['error_title_required', 'error_title_long', 'error_body_required', 'error_body_long', 'error_to_before_from', 'error_review_before_from', 'saving'], current_language) }}
 {% endblock %}
 
 {% block scripts %}
-<script nonce="{{ csp_nonce() }}">
-(function () {
-    const form = document.getElementById('kb-document-form');
-    const body = document.getElementById('kb-body');
-    const count = document.getElementById('kb-body-count');
-    const saved = {{ t('knowledge.saved', current_language) | tojson }};
-    body.addEventListener('input', () => { count.textContent = body.value.length; });
-    form.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const val = (id) => document.getElementById(id).value.trim();
-        const payload = {
-            title: val('kb-title'),
-            body: body.value.trim(),
-            language: val('kb-language'),
-            category: val('kb-category') || null,
-            effective_from: val('kb-effective-from') || null,
-            effective_to: val('kb-effective-to') || null,
-            review_due_at: val('kb-review') || null,
-        };
-        try {
-            const res = await ClassUp.fetch('/api/v1/knowledge/documents', { method: 'POST', body: payload });
-            ClassUp.toast(saved, 'success');
-            window.location.href = '/settings/knowledge/' + encodeURIComponent(res.data.document_id);
-        } catch { /* ClassUp.fetch has shown the reason */ }
-    });
-})();
-</script>
+<script nonce="{{ csp_nonce() }}" src="{{ asset_url('js/knowledge.js') }}" defer></script>
 {% endblock %}

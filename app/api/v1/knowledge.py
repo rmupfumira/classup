@@ -246,6 +246,25 @@ class SearchOut(BaseModel):
     hits: list[SearchHitOut]
 
 
+class SimilarHitOut(BaseModel):
+    document_id: uuid.UUID
+    version_id: uuid.UUID
+    version_no: int
+    section_id: uuid.UUID
+    title: str
+    section_heading: str | None
+    page_start: int | None
+    page_end: int | None
+    excerpt: str
+
+
+class SimilarSectionOut(BaseModel):
+    section_id: uuid.UUID
+    ordinal: int
+    heading: str | None
+    hits: list[SimilarHitOut]
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -500,6 +519,20 @@ async def new_version(document_id: uuid.UUID, data: NewVersion,
                        message="New version created")
 
 
+@router.get("/documents/{document_id}/events", response_model=APIResponse[list[EventOut]])
+@require_role(Role.SCHOOL_ADMIN)
+async def document_events(document_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """The document's activity log (every version), oldest first."""
+    svc = get_knowledge_service()
+    await svc.get_document(db, document_id)          # 404 for another school's id
+    events = await svc.events(db, document_id)
+    names = await _names(db, {e.actor_user_id for e in events})
+    return APIResponse(data=[
+        EventOut(id=e.id, version_id=e.version_id, event=e.event, actor_user_id=e.actor_user_id,
+                 actor_name=names.get(e.actor_user_id), detail=e.detail or {},
+                 created_at=e.created_at) for e in events])
+
+
 @router.post("/documents/{document_id}/archive", response_model=APIResponse[DocumentDetailOut])
 @require_role(Role.SCHOOL_ADMIN)
 async def archive_document(document_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
@@ -516,6 +549,24 @@ async def archive_document(document_id: uuid.UUID, db: AsyncSession = Depends(ge
 async def get_version(version_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     """Sections, warnings, extraction report and the version's audit."""
     return APIResponse(data=await _version_detail(db, version_id))
+
+
+@router.get("/versions/{version_id}/similar",
+            response_model=APIResponse[list[SimilarSectionOut]])
+@require_role(Role.SCHOOL_ADMIN)
+async def similar_published(version_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """"Similar published content" (design §10.7): per section, the
+    closest live sections of the school's other documents, so a reviewer
+    can withdraw or replace a document this one contradicts."""
+    rows = await get_knowledge_service().similar_published(db, version_id)
+    return APIResponse(data=[SimilarSectionOut(
+        section_id=r["section"].id, ordinal=r["section"].ordinal, heading=r["section"].heading,
+        hits=[SimilarHitOut(
+            document_id=h.document_id, version_id=h.version_id, version_no=h.version_no,
+            section_id=h.section_id, title=h.title, section_heading=h.section_heading,
+            page_start=h.page_start, page_end=h.page_end, excerpt=h.excerpt,
+        ) for h in r["hits"]],
+    ) for r in rows])
 
 
 @router.put("/versions/{version_id}", response_model=APIResponse[VersionOut])

@@ -457,6 +457,18 @@ async def extract_pdf_async(content: bytes, *, timeout: float = PDF_PARSE_TIMEOU
         raise kt.ExtractionError("TIMEOUT") from exc
 
 
+# "Similar published content": sections compared per version, and the words
+# of a section that make up its comparison query.
+SIMILAR_MAX_SECTIONS = 60
+SIMILAR_QUERY_WORDS = 25
+
+
+def similarity_query(heading: str | None, body: str) -> str:
+    """A section's heading plus the start of its text, as a search query."""
+    words = (body or "").split()[:SIMILAR_QUERY_WORDS]
+    return " ".join(filter(None, [(heading or "").strip(), " ".join(words)]))[:QUERY_MAX_CHARS]
+
+
 # ---------------------------------------------------------------------------
 # Views
 # ---------------------------------------------------------------------------
@@ -1219,6 +1231,61 @@ class KnowledgeService:
         return {**s, "active_admins": admins,
                 "second_approver_required": (not s["allow_self_approval"])
                 or (s["require_second_approver"] and admins >= 2)}
+
+    async def approval_check(self, db: AsyncSession,
+                             version: KnowledgeDocumentVersion) -> dict:
+        """What the approval rule (§9.8) means for the current admin and
+        this version, so the review page can explain a block before the
+        admin presses Approve. ``reason``: ``SELF_APPROVAL_OFF`` or
+        ``SECOND_APPROVER`` when blocked."""
+        user_id = get_current_user_id()
+        tenant = await self._tenant(db, version.tenant_id)
+        authors = await self._authors(db, version)
+        is_author = user_id in authors
+        rule = knowledge_settings(tenant)
+        out = {"is_author": is_author, "allowed": True, "self_approval": is_author,
+               "reason": None,
+               "can_countersign": user_id != version.approved_by and not is_author}
+        if is_author and not rule["allow_self_approval"]:
+            out.update(allowed=False, reason="SELF_APPROVAL_OFF")
+        elif (is_author and rule["require_second_approver"]
+              and await self._active_admin_count(db, tenant.id) >= 2):
+            out.update(allowed=False, reason="SECOND_APPROVER")
+        return out
+
+    async def similar_published(self, db: AsyncSession, version_id: uuid.UUID, *,
+                                per_section: int = 2,
+                                max_sections: int = SIMILAR_MAX_SECTIONS) -> list[dict]:
+        """"Similar published content" (§10.7): for each section of a
+        version, the closest live sections of the school's **other**
+        documents, found with the keyword retriever (same eligibility and
+        thresholds as the WhatsApp assistant; no fuzzy correction).
+        Returns ``[{section, hits}]`` for sections with a match only."""
+        from dataclasses import replace
+
+        from app.services.wa_bot.retrieval.keyword import KeywordRetriever
+        from app.services.wa_bot.retrieval.port import school_scope
+
+        tenant_id = get_tenant_id()
+        version = await self.get_version(db, version_id)
+        doc = await self.get_document(db, version.document_id)
+        languages, today = await school_scope(db, tenant_id)
+        if doc.language not in languages:
+            return []
+        retriever = KeywordRetriever(
+            {lang: replace(cfg, fuzzy=False) for lang, cfg in SEARCH_CONFIGS.items()})
+        out: list[dict] = []
+        for section in (await self.sections(db, version.id))[:max_sections]:
+            query = similarity_query(section.heading, section.body)
+            if not query:
+                continue
+            result = await retriever.retrieve(
+                db, tenant_id=tenant_id, query=query, language=doc.language,
+                languages=(doc.language,), today=today, limit=MAX_HITS + per_section)
+            hits = [h for h in result.hits if h.document_id != doc.id][:per_section]
+            if hits:
+                out.append({"section": section, "hits": hits})
+        return out
 
     # ----------------------------------------------------------- lifecycle job
 

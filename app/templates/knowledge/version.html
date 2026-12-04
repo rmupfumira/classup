@@ -1,0 +1,297 @@
+{% extends "base.html" %}
+{% from "knowledge/_macros.html" import chip, flag_chip, field_error, icon_upload, icon_write, i18n_json %}
+
+{% block title %}{{ doc.title }} - {{ app_name }}{% endblock %}
+
+{% macro person(label, user_id, when) -%}
+{% if user_id or when %}
+<div>
+    <dt class="text-xs font-semibold uppercase tracking-wide text-navy-500">{{ label }}</dt>
+    <dd class="text-sm text-navy-900">{{ names.get(user_id) or t('knowledge.someone', current_language) }}{% if when %} · {{ fmt_date(when) }}{% endif %}</dd>
+</div>
+{% endif %}
+{%- endmacro %}
+
+{% block content %}
+{% set L = current_language %}
+{% set has = actions %}
+<div id="kb-version-root" class="space-y-6" data-kb-page="version"
+     data-version-id="{{ v.id }}" data-document-id="{{ doc.id }}" data-status="{{ v.status }}"
+     data-processing="{{ 1 if processing else 0 }}" data-other-versions="{{ 1 if view.versions | length > 1 else 0 }}"
+     data-similar="{{ 1 if v.status in ('EXTRACTED', 'IN_REVIEW', 'APPROVED') and sections else 0 }}">
+    <section class="cu-hero">
+        <div class="min-w-0">
+            <a href="/settings/knowledge" class="cu-eyebrow cu-eyebrow-on-dark mb-3 inline-flex items-center min-h-[44px]">← {{ t('knowledge.title', L) }}</a>
+            <h1 class="cu-page-title leading-tight text-white break-words">{{ doc.title }}</h1>
+            <div class="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                <span class="cu-chip-navy">{{ t('knowledge.version_n', L, n=v.version_no) }}</span>
+                {{ chip(badge) }}
+                {% if served %}<span class="cu-chip-emerald">{{ t('knowledge.served', L) }}</span>
+                {% elif v.status == 'PUBLISHED' %}<span class="cu-chip-rose">{{ t('knowledge.not_served', L) }}</span>{% endif %}
+                {% if v.self_approved %}<span class="cu-chip-gold">{{ t('knowledge.self_approved', L) }}{% if v.countersigned_at %} · {{ t('knowledge.countersigned', L) }}{% endif %}</span>{% endif %}
+            </div>
+            <p class="mt-2 text-sm text-white/80">
+                {{ t('knowledge.lang_' ~ doc.language, L) }}{% if doc.category %} · {{ doc.category }}{% endif %}
+                · {{ t('knowledge.origin_' ~ doc.origin, L) }}
+                {% if doc.archived_at %} · {{ t('knowledge.document_archived', L) }}{% endif %}
+            </p>
+        </div>
+    </section>
+
+    <p id="kb-status" class="sr-only" role="status" aria-live="polite"></p>
+
+    {% if flags %}
+    <div class="flex flex-wrap gap-2 text-xs" aria-label="{{ t('knowledge.flags_label', L) }}">
+        {% for f in flags %}{{ flag_chip(f) }}{% endfor %}
+    </div>
+    {% endif %}
+
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div class="lg:col-span-2 space-y-6 min-w-0">
+
+            {# ---------------- Processing / failure ---------------- #}
+            {% if processing %}
+            <section class="cu-card p-4 sm:p-6 space-y-2" id="kb-processing" aria-labelledby="kb-processing-heading">
+                <div class="flex items-center gap-3">
+                    <svg class="h-6 w-6 shrink-0 animate-spin text-navy-500 motion-reduce:animate-none" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path></svg>
+                    <h2 id="kb-processing-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.processing_title', L) }}</h2>
+                </div>
+                <p class="text-sm text-navy-600">{{ t('knowledge.processing_body', L) }}</p>
+                <p class="text-sm text-navy-500" id="kb-processing-note"></p>
+            </section>
+            {% endif %}
+
+            {% if failure %}
+            <section class="cu-card p-4 sm:p-6 space-y-3 border border-rose-200" aria-labelledby="kb-failed-heading">
+                <h2 id="kb-failed-heading" class="text-lg font-medium text-rose-800">{{ t('knowledge.stuck_title', L) if stuck else t('knowledge.failed_title', L) }}</h2>
+                <p class="text-sm text-navy-800" role="alert">{{ failure }}</p>
+                <div class="flex flex-col gap-2 sm:flex-row">
+                    {% if 'retry' in has %}<button type="button" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="retry">{{ t('knowledge.retry', L) }}</button>{% endif %}
+                    {% if 'replace_file' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="replace_file">{{ t('knowledge.upload_different', L) }}</button>{% endif %}
+                </div>
+            </section>
+            {% endif %}
+
+            {# ---------------- Action bar ---------------- #}
+            <section class="cu-card p-4 sm:p-6 space-y-4" aria-labelledby="kb-actions-heading" id="kb-actions">
+                <h2 id="kb-actions-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.next_step', L) }}</h2>
+                <p class="text-sm text-navy-600">{{ t('knowledge.next_' ~ badge.state, L, date=fmt_date(v.effective_from)) }}</p>
+
+                {% if 'approve' in has and not approval.allowed %}
+                <div class="rounded-xl border border-gold-200 bg-gold-50 p-3 text-sm text-navy-800" id="kb-approval-block">
+                    <p class="font-semibold">{{ t('knowledge.approve_blocked_title', L) }}</p>
+                    <p>{{ t('knowledge.approve_blocked_' ~ approval.reason, L) }}</p>
+                </div>
+                {% elif 'approve' in has and approval.self_approval %}
+                <p class="rounded-xl bg-navy-50 p-3 text-sm text-navy-800">{{ t('knowledge.approve_self_note', L) }}</p>
+                {% endif %}
+
+                <div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                    {% if 'submit' in has %}<button type="button" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="submit">{{ t('knowledge.submit', L) }}</button>{% endif %}
+                    {% if 'approve' in has %}<button type="button" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="approve" {% if not approval.allowed %}disabled aria-disabled="true" aria-describedby="kb-approval-block"{% endif %}>{{ t('knowledge.approve_only', L) }}</button>{% endif %}
+                    {% if 'return' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-toggle="kb-return-panel" aria-expanded="false" aria-controls="kb-return-panel">{{ t('knowledge.return_to_draft', L) }}</button>{% endif %}
+                    {% if 'publish' in has %}<button type="button" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="publish">{{ t('knowledge.publish_now', L) }}</button>{% endif %}
+                    {% if 'scheduled' in has %}<p class="cu-chip-gold self-start">{{ t('knowledge.publishes_on', L, date=fmt_date(v.effective_from)) }}</p>{% endif %}
+                    {% if 'countersign' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="countersign">{{ t('knowledge.countersign', L) }}</button>{% endif %}
+                    {% if 'renew_review' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-toggle="kb-renew-panel" aria-expanded="false" aria-controls="kb-renew-panel">{{ t('knowledge.renew_review', L) }}</button>{% endif %}
+                    {% if 'new_version' in has %}
+                    <a href="/settings/knowledge/upload?document={{ doc.id }}" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]">{{ icon_upload() }}{{ t('knowledge.new_upload_version', L) }}</a>
+                    <button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="new_typed_version">{{ icon_write() }}{{ t('knowledge.new_typed_version_long', L) }}</button>
+                    {% endif %}
+                    {% if 'withdraw' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px] text-rose-700" data-kb-toggle="kb-withdraw-panel" aria-expanded="false" aria-controls="kb-withdraw-panel">{{ t('knowledge.withdraw', L) }}</button>{% endif %}
+                    {% if 'delete' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px] text-rose-700" data-kb-action="delete">{{ t('knowledge.delete_draft', L) if v.status == 'EXTRACTED' else t('knowledge.delete_upload', L) }}</button>{% endif %}
+                    {% if 'archive' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px] text-rose-700" data-kb-action="archive">{{ t('knowledge.archive_document', L) }}</button>{% endif %}
+                </div>
+
+                {% if 'return' in has %}
+                <form id="kb-return-panel" class="hidden space-y-2 rounded-xl border border-navy-100 p-3" data-kb-form="return">
+                    <label for="kb-return-reason" class="block text-sm font-medium text-navy-700">{{ t('knowledge.return_reason', L) }}</label>
+                    <textarea id="kb-return-reason" rows="2" maxlength="500" class="cu-textarea w-full"></textarea>
+                    <button type="submit" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]">{{ t('knowledge.return_to_draft', L) }}</button>
+                </form>
+                {% endif %}
+                {% if 'renew_review' in has %}
+                <form id="kb-renew-panel" class="hidden space-y-2 rounded-xl border border-navy-100 p-3" data-kb-form="renew-review">
+                    <p class="text-sm text-navy-600">{{ t('knowledge.renew_explained', L, date=fmt_date(v.review_due_at)) }}</p>
+                    <label for="kb-renew-date" class="block text-sm font-medium text-navy-700">{{ t('knowledge.next_review', L) }}</label>
+                    <input id="kb-renew-date" type="date" min="{{ today.isoformat() }}" class="cu-input min-h-[44px] w-full sm:w-auto" aria-describedby="kb-renew-hint">
+                    <p id="kb-renew-hint" class="text-sm text-navy-500">{{ t('knowledge.renew_hint', L) }}</p>
+                    <button type="submit" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]">{{ t('knowledge.renew_confirm', L) }}</button>
+                </form>
+                {% endif %}
+                {% if 'withdraw' in has %}
+                <form id="kb-withdraw-panel" class="hidden space-y-2 rounded-xl border border-rose-200 bg-rose-50 p-3" data-kb-form="withdraw" novalidate>
+                    <p class="text-sm text-rose-800">{{ t('knowledge.withdraw_explained', L) }}</p>
+                    <label for="kb-withdraw-reason" class="block text-sm font-medium text-navy-700">{{ t('knowledge.withdraw_reason', L) }}</label>
+                    <textarea id="kb-withdraw-reason" rows="2" maxlength="500" required class="cu-textarea w-full" aria-describedby="kb-withdraw-error"></textarea>
+                    {{ field_error('kb-withdraw-error') }}
+                    <button type="submit" class="inline-flex items-center justify-center rounded-full bg-rose-700 px-5 text-sm font-semibold text-white hover:bg-rose-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 min-h-[44px]">{{ t('knowledge.withdraw', L) }}</button>
+                </form>
+                {% endif %}
+            </section>
+
+            {# ---------------- Similar published content ---------------- #}
+            <section id="kb-similar" class="cu-card p-4 sm:p-6 space-y-3 hidden" aria-labelledby="kb-similar-heading" aria-live="polite">
+                <h2 id="kb-similar-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.similar_title', L) }}</h2>
+                <p class="text-sm text-navy-600">{{ t('knowledge.similar_hint', L) }}</p>
+                <ul class="space-y-3" id="kb-similar-list"></ul>
+            </section>
+
+            {# ---------------- Sections ---------------- #}
+            {% if sections %}
+            <section class="space-y-3" aria-labelledby="kb-sections-heading">
+                <div class="flex flex-wrap items-baseline justify-between gap-2">
+                    <h2 id="kb-sections-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.sections_n', L, n=sections | length) }}</h2>
+                    {% if warning_count %}<p class="text-sm text-navy-500">{{ t('knowledge.warnings_n', L, n=warning_count) }}</p>{% endif %}
+                </div>
+                {% if 'edit_sections' in has %}<p class="text-sm text-navy-600">{{ t('knowledge.sections_edit_hint', L) }}</p>
+                {% elif v.status == 'IN_REVIEW' %}<p class="text-sm text-navy-600">{{ t('knowledge.sections_locked_hint', L) }}</p>{% endif %}
+                {% for item in sections %}
+                {% set s = item.s %}
+                <article class="cu-card p-4 sm:p-5 space-y-3" id="section-{{ s.ordinal }}" data-section-id="{{ s.id }}" aria-labelledby="kb-sec-h-{{ s.id }}">
+                    <div class="space-y-0.5">
+                        <p class="text-xs font-medium text-navy-500">{{ t('knowledge.section_n', L, n=s.ordinal) }}{% if item.pages %} · {{ item.pages }}{% endif %}</p>
+                        <h3 id="kb-sec-h-{{ s.id }}" class="text-base font-semibold text-navy-900 break-words">{{ s.heading or t('knowledge.untitled_section', L) }}</h3>
+                    </div>
+                    <ul class="flex flex-wrap gap-1.5 text-xs" data-warnings {% if not item.warnings %}hidden{% endif %} aria-label="{{ t('knowledge.warnings', L) }}">
+                        {% for w in item.warnings %}<li class="cu-chip-gold">{{ w }}</li>{% endfor %}
+                    </ul>
+                    <div class="text-base leading-relaxed text-navy-800 whitespace-pre-line break-words max-w-prose" data-body>{{ s.body }}</div>
+                    {% if s.edited_at %}<p class="text-xs text-navy-500" data-edited>{{ t('knowledge.edited_by', L, name=names.get(s.edited_by) or t('knowledge.someone', L), date=fmt_date(s.edited_at)) }}</p>{% endif %}
+                    {% if 'edit_sections' in has %}
+                    <button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-edit aria-expanded="false" aria-controls="kb-sec-form-{{ s.id }}">{{ t('knowledge.edit_section', L) }}</button>
+                    <form id="kb-sec-form-{{ s.id }}" class="hidden space-y-2" data-kb-section-form>
+                        <label for="kb-sec-{{ s.id }}" class="block text-sm font-medium text-navy-700">{{ t('knowledge.section_text', L) }}</label>
+                        <textarea id="kb-sec-{{ s.id }}" rows="10" maxlength="{{ limits.body }}" class="cu-textarea w-full text-base leading-relaxed" aria-describedby="kb-sec-count-{{ s.id }}">{{ s.body }}</textarea>
+                        <p id="kb-sec-count-{{ s.id }}" class="text-xs text-navy-500" data-counter-for="kb-sec-{{ s.id }}"><span data-count>{{ s.body | length }}</span> / {{ limits.body }}</p>
+                        <div class="flex flex-col gap-2 sm:flex-row">
+                            <button type="submit" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]">{{ t('knowledge.save_section', L) }}</button>
+                            <button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-cancel>{{ t('common.cancel', L) }}</button>
+                        </div>
+                    </form>
+                    {% endif %}
+                </article>
+                {% endfor %}
+            </section>
+            {% endif %}
+        </div>
+
+        <aside class="space-y-6 min-w-0">
+            {# ---------------- Details ---------------- #}
+            <section class="cu-card p-4 sm:p-6 space-y-3" aria-labelledby="kb-details-heading">
+                <h2 id="kb-details-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.details', L) }}</h2>
+                <dl class="grid grid-cols-1 gap-3">
+                    <div>
+                        <dt class="text-xs font-semibold uppercase tracking-wide text-navy-500">{{ t('knowledge.field_effective_from', L) }}</dt>
+                        <dd class="text-sm text-navy-900">{{ fmt_date(v.effective_from) }}</dd>
+                    </div>
+                    <div>
+                        <dt class="text-xs font-semibold uppercase tracking-wide text-navy-500">{{ t('knowledge.until', L) }}</dt>
+                        <dd class="text-sm text-navy-900">{{ fmt_date(v.effective_to) if v.effective_to else t('knowledge.no_end_date', L) }}</dd>
+                    </div>
+                    <div>
+                        <dt class="text-xs font-semibold uppercase tracking-wide text-navy-500">{{ t('knowledge.field_review_due_at', L) }}</dt>
+                        <dd class="text-sm text-navy-900">{{ fmt_date(v.review_due_at) }}</dd>
+                    </div>
+                    {{ person(t('knowledge.uploaded_by', L) if v.mime_type else t('knowledge.written_by', L), v.created_by, v.created_at) }}
+                    {{ person(t('knowledge.submitted_by', L), v.submitted_by, v.submitted_at) }}
+                    {{ person(t('knowledge.approved_by', L), v.approved_by, v.approved_at) }}
+                    {{ person(t('knowledge.countersigned_by', L), v.countersigned_by, v.countersigned_at) }}
+                    {% if v.published_at %}
+                    <div>
+                        <dt class="text-xs font-semibold uppercase tracking-wide text-navy-500">{{ t('knowledge.published_on', L) }}</dt>
+                        <dd class="text-sm text-navy-900">{{ fmt_date(v.published_at) }}</dd>
+                    </div>
+                    {% endif %}
+                    {% if v.withdrawn_at %}
+                    {{ person(t('knowledge.withdrawn_by', L), v.withdrawn_by, v.withdrawn_at) }}
+                    {% if v.withdraw_reason %}<div><dt class="text-xs font-semibold uppercase tracking-wide text-navy-500">{{ t('knowledge.withdraw_reason_label', L) }}</dt><dd class="text-sm text-navy-900 break-words">{{ v.withdraw_reason }}</dd></div>{% endif %}
+                    {% endif %}
+                </dl>
+                {% if 'edit_dates' in has %}
+                <button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px] w-full" data-kb-toggle="kb-dates-panel" aria-expanded="false" aria-controls="kb-dates-panel">{{ t('knowledge.change_dates', L) }}</button>
+                <form id="kb-dates-panel" class="hidden space-y-3" data-kb-form="dates" novalidate>
+                    <div>
+                        <label for="kb-date-from" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_from', L) }}</label>
+                        <input id="kb-date-from" type="date" value="{{ v.effective_from.isoformat() }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-from-error">
+                        {{ field_error('kb-from-error') }}
+                    </div>
+                    <div>
+                        <label for="kb-date-to" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_to', L) }}</label>
+                        <input id="kb-date-to" type="date" value="{{ v.effective_to.isoformat() if v.effective_to else '' }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-to-error">
+                        {{ field_error('kb-to-error') }}
+                    </div>
+                    <div>
+                        <label for="kb-date-review" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_review_due_at', L) }}</label>
+                        <input id="kb-date-review" type="date" value="{{ v.review_due_at.isoformat() }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-review-error">
+                        {{ field_error('kb-review-error') }}
+                    </div>
+                    <button type="submit" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px] w-full">{{ t('knowledge.save_dates', L) }}</button>
+                </form>
+                {% endif %}
+            </section>
+
+            {# ---------------- Extraction report ---------------- #}
+            {% if report %}
+            <section class="cu-card p-4 sm:p-6 space-y-2" aria-labelledby="kb-report-heading">
+                <h2 id="kb-report-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.report_title', L) }}</h2>
+                <ul class="text-sm text-navy-700 space-y-1">
+                    <li>{{ t('knowledge.report_pages', L, n=report.pages) }}</li>
+                    <li>{{ t('knowledge.report_chars', L, n='{:,}'.format(report.chars)) }}</li>
+                    <li>{{ t('knowledge.report_sections', L, n=report.sections) }}</li>
+                    {% if report.low_text_pages %}<li class="text-amber-800">{{ t('knowledge.report_low_text', L, pages=report.low_text_pages | join(', ')) }}</li>
+                    {% else %}<li>{{ t('knowledge.report_all_text', L) }}</li>{% endif %}
+                    {% if report.table_pages %}<li>{{ t('knowledge.report_tables', L, pages=report.table_pages | join(', ')) }}</li>{% endif %}
+                </ul>
+            </section>
+            {% endif %}
+
+            {# ---------------- Version history ---------------- #}
+            <section class="cu-card p-4 sm:p-6 space-y-2" aria-labelledby="kb-versions-heading">
+                <h2 id="kb-versions-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.versions', L) }}</h2>
+                <ul class="space-y-1">
+                    {% for x, xb in history %}
+                    <li>
+                        <a href="/settings/knowledge/versions/{{ x.id }}" class="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 min-h-[44px] hover:bg-navy-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-500 {% if x.id == v.id %}bg-navy-50{% endif %}" {% if x.id == v.id %}aria-current="page"{% endif %}>
+                            <span class="text-sm text-navy-900 {% if x.id == v.id %}font-semibold{% endif %}">{{ t('knowledge.version_n', L, n=x.version_no) }}
+                                <span class="block text-xs text-navy-500">{{ fmt_date(x.published_at or x.created_at) }}</span></span>
+                            <span class="text-xs">{{ chip(xb) }}</span>
+                        </a>
+                    </li>
+                    {% endfor %}
+                </ul>
+            </section>
+
+            {# ---------------- Activity ---------------- #}
+            <section class="cu-card p-4 sm:p-6 space-y-2" aria-labelledby="kb-activity-heading">
+                <h2 id="kb-activity-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.activity', L) }}</h2>
+                {% if events %}
+                <ol class="space-y-3" id="kb-activity">
+                    {% for item in events[:50] %}
+                    <li class="text-sm">
+                        <p class="text-navy-900 break-words">{{ item.label }}</p>
+                        <p class="text-xs text-navy-500">{{ item.actor or t('knowledge.actor_system', L) }} · <time datetime="{{ item.e.created_at.isoformat() }}">{{ fmt_date(item.e.created_at) }} {{ local(item.e.created_at).strftime('%H:%M') }}</time>{% if item.version_no %} · {{ t('knowledge.version_short', L, n=item.version_no) }}{% endif %}</p>
+                    </li>
+                    {% endfor %}
+                </ol>
+                {% else %}
+                <p class="text-sm text-navy-500">{{ t('knowledge.activity_empty', L) }}</p>
+                {% endif %}
+            </section>
+        </aside>
+    </div>
+</div>
+{{ i18n_json([
+    'saved', 'processing_still', 'processing_slow', 'processing_done', 'processing_failed',
+    'confirm_submit', 'confirm_approve', 'confirm_publish', 'confirm_withdraw', 'confirm_archive',
+    'confirm_delete', 'confirm_replace_file', 'confirm_countersign', 'withdraw', 'archive_document',
+    'delete', 'error_reason_required', 'error_body_required', 'error_body_long',
+    'error_to_before_from', 'error_review_before_from', 'similar_none', 'similar_section',
+    'open_version', 'warning_CURRENCY_VALUES', 'warning_LOW_TEXT_PAGE', 'warning_LANGUAGE_MISMATCH',
+    'warning_INSTRUCTIONS_TO_AI', 'warning_TABLE', 'warning_other', 'section_saved', 'confirm'
+], L) }}
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}" src="{{ asset_url('js/knowledge.js') }}" defer></script>
+{% endblock %}

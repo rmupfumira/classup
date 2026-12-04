@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% from "knowledge/_macros.html" import kb_nav, i18n_json %}
+
+{% block title %}{{ t('knowledge.nav_approvals', current_language) }} - {{ app_name }}{% endblock %}
+
+{% macro toggle(id, setting, checked, title, hint) %}
+<label for="{{ id }}" class="flex items-start gap-3 rounded-xl border border-navy-100 p-3 min-h-[44px] cursor-pointer has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50 focus-within:ring-2 focus-within:ring-gold-500">
+    <input type="checkbox" id="{{ id }}" data-setting="{{ setting }}" class="mt-1 h-5 w-5 shrink-0" aria-describedby="{{ id }}-hint" {% if checked %}checked{% endif %}>
+    <span>
+        <span class="block text-sm font-semibold text-navy-900">{{ title }}</span>
+        <span id="{{ id }}-hint" class="block text-sm text-navy-600">{{ hint }}</span>
+    </span>
+</label>
+{% endmacro %}
+
+{% block content %}
+{% set L = current_language %}
+<div class="space-y-6" data-kb-page="approvals">
+    <section class="cu-hero">
+        <div class="min-w-0">
+            <a href="/settings/knowledge" class="cu-eyebrow cu-eyebrow-on-dark mb-3 inline-flex items-center min-h-[44px]">← {{ t('knowledge.title', L) }}</a>
+            <h1 class="cu-page-title leading-tight text-white">{{ t('knowledge.nav_approvals', L) }}</h1>
+            <p class="mt-2 text-sm text-white/80 max-w-2xl">{{ t('knowledge.approvals_intro', L) }}</p>
+        </div>
+    </section>
+
+    {{ kb_nav(kb_active, L) }}
+
+    <section class="cu-card p-4 sm:p-6 space-y-4 max-w-3xl" aria-labelledby="kb-approvals-heading">
+        <h2 id="kb-approvals-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.approvals_heading', L) }}</h2>
+        {{ toggle('kb-second-approver', 'require_second_approver', approval.require_second_approver, t('knowledge.second_approver', L), t('knowledge.second_approver_explained', L)) }}
+        {{ toggle('kb-self-approval', 'allow_self_approval', approval.allow_self_approval, t('knowledge.allow_self_approval', L), t('knowledge.allow_self_approval_explained', L)) }}
+
+        <div class="rounded-xl bg-navy-50 p-3 text-sm text-navy-800 space-y-1">
+            <p class="font-semibold">{{ t('knowledge.rule_now_heading', L) }}</p>
+            <p>{{ t('knowledge.rule_admins', L, n=approval.active_admins) }}</p>
+            <p id="kb-rule-now" aria-live="polite" data-second="{{ 1 if approval.second_approver_required else 0 }}">
+                {{ t('knowledge.rule_now_second', L) if approval.second_approver_required else t('knowledge.rule_now_self', L) }}
+            </p>
+        </div>
+        <p class="text-sm text-navy-500">{{ t('knowledge.rule_countersign', L) }}</p>
+    </section>
+</div>
+{{ i18n_json(['saved', 'rule_now_second', 'rule_now_self'], current_language) }}
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}" src="{{ asset_url('js/knowledge.js') }}" defer></script>
+{% endblock %}
