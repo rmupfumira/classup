@@ -86,6 +86,8 @@ def _all_routes(doc_id, version_id, section_id):
         ("POST", f"{BASE}/versions/{v}/countersign", None),
         ("POST", f"{BASE}/versions/{v}/renew-review", {}),
         ("POST", f"{BASE}/versions/{v}/retry", None),
+        ("GET", f"{BASE}/versions/{v}/similar", None),
+        ("GET", f"{BASE}/documents/{d}/events", None),
     ]
 
 
@@ -193,15 +195,18 @@ async def test_authored_document_flow(db, ai_school, test_admin):
 
         page = await c.get("/settings/knowledge")
         assert page.status_code == 200 and "Sun and hats" in page.text
-        assert 'id="kb-upload-form"' in page.text and "nonce=" in page.text
-        detail_page = await c.get(f"/settings/knowledge/{did}")
+        assert 'id="kb-search-form"' in page.text and "nonce=" in page.text
+        upload = await c.get("/settings/knowledge/upload")
+        assert upload.status_code == 200 and 'id="kb-upload-form"' in upload.text
+        detail_page = await c.get(f"/settings/knowledge/{did}", follow_redirects=True)
         assert detail_page.status_code == 200 and "Sun and hats" in detail_page.text
         assert "onclick=" not in detail_page.text.replace("data-onclick=", "")
-        assert (await c.get(f"/settings/knowledge/{did}?version={vid}")).status_code == 200
+        jump = await c.get(f"/settings/knowledge/{did}?version={vid}")
+        assert jump.headers["location"] == f"/settings/knowledge/versions/{vid}"
         new = await c.get("/settings/knowledge/new")
         assert new.status_code == 200 and 'id="kb-document-form"' in new.text
         missing = await c.get(f"/settings/knowledge/{uuid.uuid4()}", follow_redirects=False)
-        assert missing.status_code == 302
+        assert missing.status_code == 404
 
 
 async def test_upload_flow_and_retry(db, ai_school, test_admin, r2):
@@ -219,7 +224,7 @@ async def test_upload_flow_and_retry(db, ai_school, test_admin, r2):
         assert [s["heading"] for s in detail["sections"]] == ["1. Uniform", "2. Hats"]
         assert detail["extraction_report"]["pages"][0]["chars"] > 0
         assert detail["chunks"] == 2
-        page = await c.get(f"/settings/knowledge/{v['document_id']}")
+        page = await c.get(f"/settings/knowledge/{v['document_id']}", follow_redirects=True)
         assert page.status_code == 200 and "1. Uniform" in page.text
 
         dup = await c.post(f"{BASE}/documents/upload",
