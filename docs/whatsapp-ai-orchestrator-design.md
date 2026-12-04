@@ -988,6 +988,28 @@ One more run of C crashed in the harness (the 200-webhook burst exhausted the si
 3. **Cheaper supersede path:** skip a superseded backlog message in the claim transaction itself instead of claiming it into a turn slot (saves ~150 ms of slot time for ~80 % of a burst). Touches the claim SQL and the backlog rule; not done in P0 because it changes fenced-state transitions.
 4. Raise `WA_TURN_CONCURRENCY` (pool headroom exists: 16 / 30), only after option 1 shows the process is not CPU-bound.
 
+**Worker statement trims (perf Wave C1–C4, BUILT 2026-12-05).** The worker spends most of its CPU in the database client (~0.6–1.1 ms per statement, ~3.3 ms per session on this laptop), so fewer statements is more messages per core. Counted with a statement counter on the QA scenarios, private database:
+
+| Phase | Before | After |
+|---|---|---|
+| MENU turn ("hello"), claim → plan commit (S01) | 45 | 31 |
+| Claim + send one part | 22 | 9 |
+| Match one receipt | 10 | 5–6 (+1 only when the summary can change) |
+| S01 worker total (turn + sends + 3 receipts) | 129 | 88 |
+| S12 AI balance, 3 tests (turns + sends) | 279 | 210 |
+| S20 MENU journey, 2 tests (turns + sends) | 309 | 202 |
+
+What changed, with what each still guarantees:
+
+- **Receipts (C1).** A receipt whose part keeps the same state and summary class (`delivered` after `sent`, `read` after `delivered`) refreshes no summary; duplicates are re-checked only when an attempt *newly* becomes `ACCEPTED` (every write that makes one `ACCEPTED` runs the check in its own transaction). The attempt and its part are found, and the part locked, in one statement. A pass runs on one pooled connection, but each event is still its own transaction with `FOR UPDATE SKIP LOCKED` on the event and one part lock, so two matchers can't deadlock and out-of-order or duplicate receipts settle exactly as before.
+- **Send path (C3).** The claim is one `UPDATE … RETURNING` under the recipient's advisory lock that re-checks the head in its `WHERE` and returns what the send needs (the part is not re-read). The lease check, renewal and attempt count are one fenced `UPDATE`. An accepted outcome moves the part in one `UPDATE … WHERE id AND claim_id AND state = 'SENDING' RETURNING …`; a lost claim falls back to the general path, which applies the evidence without moving the part. The turn's delivery summary is computed and stored in one statement (`parts._REFRESH_SUMMARY_SQL`, checked against `derive_delivery_summary` on every state combination). Every part write still carries the claim fence; the attempt write follows the fenced part write in the same transaction, part row first (the lock order receipts use).
+- **Turn (C4).** Children are loaded once per turn; the locale comes from the user and school rows already read; the claimed row is read with the fence in one statement; the plan owner check is returned by the fenced `DONE` update (a mismatch still rolls everything back with `PlanRoutingError`); the business display number is checked at most every 5 minutes per worker once it is known to be stored.
+- **Per-school gate snapshots (C2, `wa_bot/tenant_gate.py`).** School row, latest subscription and plan features come from one statement and are kept per school, in-process, for `TTL_S` = **45 s**, as immutable plain data (never ORM objects; keyed by school id). Used by `whatsapp_bot._load_plan_features` (the turn), `outbound.gates.evaluate` (plan commit and every part send) and the turn's jurisdiction languages. Only a snapshot that grants WhatsApp service is kept; a blocked or switched-off school is re-read every time.
+
+**Staleness trade-off (accepted with C2).** A school that is suspended, loses its subscription, is deactivated or has WhatsApp (or AI) switched off can keep getting replies **from a worker that cached it for up to 45 s**, and parts already planned keep being sent for that long. The other direction is immediate (a payment, or switching WhatsApp on, is seen on the next message), because blocked verdicts are never cached. The recipient's own gates are never cached: the user row is read fresh for every turn and every part, so STOP, deactivation and a changed number take effect on the next turn and the next part sent (tests: `tests/test_wa_scenarios/test_perf_budgets.py`). Each worker process has its own cache; there is no cross-process invalidation, so an admin change can't shorten the 45 s.
+
+**Effect.** About 30 % fewer statements per answered message, plus fewer pool checkouts (one per receipt pass instead of one per event; no part re-read session per send). Estimated **~1.25–1.35× messages per core** from C1–C4; C5 (no pre-ping) is not done and needs an owner decision. The p95 target still depends on the isolated benchmark (option 1).
+
 ### 12.6 Redis and database outages
 
 Redis down: no WhatsApp message is lost or blocked (section 7.3); AI degrades to MENU; scheduled jobs pause and catch up (idempotent). Postgres down: the webhook cannot store and returns 503; the dispatchers back off; on recovery Meta's redelivery and the pollers resume; nothing is replayed from Redis.
