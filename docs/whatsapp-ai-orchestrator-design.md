@@ -1291,7 +1291,7 @@ Expand → migrate → contract, each in its own release. Destructive steps (dro
 | R13 | Schools without a saved country lose Afrikaans | Medium | Low | D-9: backfill countries before enabling the rule broadly; super-admin report of schools with no country |
 | R14 | Self-approved policies published unchecked in single-admin schools | Medium | Medium | Visible self-approval + countersign (9.8) |
 | R15 | Railway config-as-code stops being honoured | Medium | High | 16.5 migration in P0 |
-| R16 | Local model provider enabled outside development, or real data sent to the unauthenticated dev Ollama server | Low (with guards) | High | Start-up guard + factory check; synthetic-DB marker; mock Meta required; nginx restriction on the dev server (21.8) |
+| R16 | Local model provider enabled outside development, or real data sent to the unauthenticated dev Ollama server | Low (with guards) | High | Start-up guard + factory check; synthetic-DB marker; mock Meta required; dev server on the owner's home network (owner ruling, 21.8) |
 
 ---
 
@@ -1387,7 +1387,7 @@ ADRs 1–12 are retained from revisions 2/3 (status as built); 13–22 are new; 
 
 ## 21. Local model development and evaluation (development tooling)
 
-**Status: PROPOSED — design only.** No production code, no harness and no configuration were changed for this section. The only things executed were read-only checks of the development Ollama server and one smoke probe of native tool calling (21.2), run from a scratch script with synthetic data. Section 21.9 is the implementation plan, for approval (DECISION D-13).
+**Status: BUILT 2026-12-04/05 (DT1–DT4).** Dev-only `OllamaLLM` adapter (streaming, so proxies don't cut long calls), `WA_LLM_PROVIDER=ollama` guard, `OLLAMA_LOOP_TIMEOUT_S` (dev only, ≤ 80 s), eval harness `--llm ollama`, webhook simulator `scripts/wa_sim/`, and the evaluation report `docs/perf/ollama/REPORT.md` (English only, owner 2026-12-04). Result: qwen3:4b with thinking is the best local model (31/62 golden, 14/23 scenarios, 0 unsupported claims) but too slow for 30 s on a GTX 1660 Ti; production stays on Claude.
 
 **Goal.** Run the existing WhatsApp AI pipeline against local models during development and testing, so day-to-day work and repeated evaluation do not spend paid API tokens, while production keeps exactly the provider and configuration it has today.
 
@@ -1576,7 +1576,7 @@ The four time categories in the brief are kept apart in the report: **LLM** (mod
 | Authorisation and tenant isolation unchanged | The model only *chooses* tools; capabilities enforce tenant, RLS and child scope exactly as in production. Scenario 15–17 results are a release gate for the harness itself: any cross-scope data = harness failure |
 | Meta always mocked | `WHATSAPP_API_URL` must be localhost for the simulator to start; `meta_mock.py` never forwards |
 | Outages cannot affect production | Production never loads the adapter; the dev server is not reachable from Railway |
-| The dev server itself | Recommended (infrastructure, not ClassUp code): restrict the nginx proxy to `GET /api/tags`, `/api/version`, `/api/ps`, `POST /api/chat` from the dev subnet, and add basic auth or an IP allowlist, so `pull`/`delete`/`create` are not open to the LAN. `OLLAMA_BASE_URL` would then carry the credentials from the local `.env` |
+| The dev server itself | Owner ruling 2026-12-04: the dev server sits on the owner's home network and is considered safe as is; no nginx or auth restriction is required. Evaluations reach Ollama directly on `:11434` (opened 2026-12-04); `:8080` (nginx) still works. Only synthetic data is ever sent to it |
 
 ### 21.9 Implementation plan (for approval — DECISION D-13)
 
