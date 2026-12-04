@@ -126,14 +126,13 @@ async def _redis_client():
     this in the logs if they wonder why caps aren't firing.
     """
     try:
-        import redis.asyncio as aioredis  # type: ignore
         if not settings.redis_url:
             return None
-        # Cheap — same Redis cluster the session store uses; the client
-        # lib pools connections internally.
-        return aioredis.from_url(
-            settings.redis_url, encoding="utf-8", decode_responses=True,
-        )
+        # The process-wide client (app.redis): this used to build a new
+        # client + pool on every call (~12 per AI message), never closed.
+        from app.redis import get_redis
+
+        return get_redis()
     except Exception:
         logger.exception("Failed to initialise Redis for quota checks")
         return None
