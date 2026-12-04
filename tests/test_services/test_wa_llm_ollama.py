@@ -265,3 +265,25 @@ def test_ai_config_configured_rules():
     assert _cfg(api_key="").configured is False
     assert _cfg(api_key="", provider="ollama").configured is True
     assert _cfg(model="", provider="ollama").configured is False
+
+
+def test_trace_records_what_the_model_was_given_back():
+    msgs = [
+        {"role": "user", "content": "uniform?"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "oll_1_1",
+                                           "name": "search_school_knowledge", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "oll_1_1",
+                                      "content": '{"hits": [{"excerpt": "navy jersey"}]}'}]},
+    ]
+    assert ollama.tool_results_in(msgs) == [{"name": "search_school_knowledge", "is_error": False,
+                                             "result": {"hits": [{"excerpt": "navy jersey"}]}}]
+    assert ollama.tool_results_in(msgs[:1]) == []
+
+
+async def test_trace_file_gets_one_line_per_call(server, tmp_path):
+    server["replies"].append(_reply(content="Hello"))
+    path = tmp_path / "trace.jsonl"
+    await _llm(trace_path=str(path)).run(system_blocks=[], messages=[{"role": "user", "content": "hi"}],
+                                         tools=TOOLS, tool_choice=auto())
+    line = json.loads(path.read_text(encoding="utf-8").strip())
+    assert line["prompt_tokens"] == 120 and line["tool_results"] == [] and "ts" in line

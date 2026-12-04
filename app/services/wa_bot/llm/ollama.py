@@ -158,6 +158,35 @@ def _arguments(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def tool_results_in(messages: Sequence[Mapping[str, Any]], limit: int = 6000) -> list[dict]:
+    """The ``tool_result`` blocks of the last message, with the name of the
+    call each answers (evaluation traces only)."""
+    if not messages:
+        return []
+    names = {}
+    for msg in messages:
+        if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
+            for b in msg["content"]:
+                if b.get("type") == "tool_use":
+                    names[b.get("id")] = b.get("name")
+    last = messages[-1].get("content")
+    if not isinstance(last, list):
+        return []
+    out = []
+    for b in last:
+        if b.get("type") == "tool_result":
+            content = _text_of(b.get("content"))
+            try:
+                parsed: Any = json.loads(content)
+            except ValueError:
+                parsed = content[:limit]
+            if len(content) > limit:
+                parsed = content[:limit] + "…"
+            out.append({"name": names.get(b.get("tool_use_id")), "is_error": bool(b.get("is_error")),
+                        "result": parsed})
+    return out
+
+
 def strip_thinking(text: str) -> str:
     return _THINK_RE.sub("", text or "").strip()
 
@@ -216,6 +245,7 @@ class OllamaLLM:
         # Per-call records for evaluation reports (design §21.7).
         self.records: list[dict[str, Any]] = []
         self.trace_path = trace_path
+        self.trace_limit = 6000
 
     def _record(self, record: dict[str, Any]) -> None:
         self.records.append(record)
@@ -291,6 +321,9 @@ class OllamaLLM:
                            result.usage.input_tokens, self.num_ctx)
         record = {
             "call": self._calls, "model": self.model, "thinking": thinking,
+            # What the model was given back since its last call (capability
+            # results, knowledge hits, rejections): for evaluation reports.
+            "tool_results": tool_results_in(messages, self.trace_limit),
             "forced": tool_choice.get("type") == "tool",
             "prompt_tokens": result.usage.input_tokens,
             "completion_tokens": result.usage.output_tokens,
