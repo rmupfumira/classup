@@ -106,6 +106,7 @@ class InboundDispatcher:
         lease_s: float = timing.INBOUND_LEASE_S,
         only_phones: Sequence[str] | None = None,
         listen: bool = True,
+        drain_grace_s: float = timing.DRAIN_GRACE_S,
     ) -> None:
         if task_timeout_s <= turn_deadline_s:
             raise ValueError("task_timeout_s must exceed turn_deadline_s")
@@ -121,11 +122,33 @@ class InboundDispatcher:
         self.lease_s = lease_s
         self.only_phones = list(only_phones) if only_phones is not None else None
         self.listen = listen
+        self.drain_grace_s = drain_grace_s
         self._wake = asyncio.Event()
         self._active: set[asyncio.Task] = set()
+        self._draining = False
         # Pipeline health counters (design §19).
         self.claims_lost = 0
         self.turns_done = 0
+        self.cancelled_on_drain = 0
+
+    def begin_drain(self) -> None:
+        """Graceful drain (design §12.4): claim nothing more and stop
+        LISTEN. Turns in flight keep their heartbeats and get
+        ``drain_grace_s`` to commit; ``run_forever`` then cancels the rest
+        (their leases lapse and another worker re-runs them)."""
+        if not self._draining:
+            logger.info("WhatsApp inbound dispatcher draining (%d turn(s) in flight)",
+                        len(self._active))
+        self._draining = True
+        self._wake.set()
+
+    @property
+    def draining(self) -> bool:
+        return self._draining
+
+    @property
+    def in_flight(self) -> int:
+        return len(self._active)
 
     # -- public -----------------------------------------------------------
 
@@ -139,15 +162,15 @@ class InboundDispatcher:
         return len(batch)
 
     async def run_forever(self) -> None:
-        """Process until cancelled. Raises only on a bug in the loop
-        itself (the supervisor then exits the process)."""
+        """Process until cancelled or drained (``begin_drain``). Raises only
+        on a bug in the loop itself (the supervisor then exits the process)."""
         listener_task = None
         if self.listen:
             listener = PgListener([WA_WORK], lambda _ch: self._wake.set())
             listener_task = asyncio.create_task(listener.run_forever(), name="wa-inbound-listen")
         logger.info("WhatsApp inbound dispatcher started (concurrency %d)", self.concurrency)
         try:
-            while True:
+            while not self._draining:
                 if listener_task is not None and listener_task.done():
                     # run_forever never returns; surface the bug.
                     listener_task.result()
@@ -155,19 +178,30 @@ class InboundDispatcher:
                 self._wake.clear()
                 free = self.concurrency - len(self._active)
                 if free > 0:
+                    spawned = 0
                     try:
-                        batch = await claims.claim_next(limit=free, only_phones=self.only_phones)
+                        # Claim and start one sender at a time: a turn runs
+                        # while the next sender is being claimed.
+                        for phone in await claims.claim_candidates(
+                                limit=free, only_phones=self.only_phones):
+                            if self._draining:
+                                break
+                            claim = await claims.claim_sender(phone)
+                            if claim is not None:
+                                self._spawn(claim)
+                                spawned += 1
                     except Exception:
                         logger.exception("WhatsApp inbound claim failed; retrying after the poll")
-                        batch = []
-                    for claim in batch:
-                        self._spawn(claim)
-                    if batch and len(batch) == free:
+                    if spawned and spawned == free:
                         continue  # maybe more waiting; slots are full now anyway
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=self.poll_interval_s)
                 except TimeoutError:
                     pass
+            # Draining: no more claims, no more LISTEN; let turns finish.
+            if listener_task is not None:
+                listener_task.cancel()
+            await self._drain_active()
         finally:
             if listener_task is not None:
                 listener_task.cancel()
@@ -180,6 +214,25 @@ class InboundDispatcher:
             logger.info("WhatsApp inbound dispatcher stopped")
 
     # -- internals --------------------------------------------------------
+
+    async def _drain_active(self) -> None:
+        """Wait up to ``drain_grace_s`` for turns in flight (their
+        heartbeats keep renewing the lease meanwhile), then cancel the rest:
+        nothing was committed for them, so their claims lapse and the
+        messages are re-run by the next worker."""
+        if not self._active:
+            return
+        pending = set(self._active)
+        logger.info("WhatsApp inbound: waiting up to %ss for %d turn(s) in flight",
+                    self.drain_grace_s, len(pending))
+        _done, still = await asyncio.wait(pending, timeout=self.drain_grace_s)
+        if still:
+            self.cancelled_on_drain += len(still)
+            logger.warning("WhatsApp inbound: drain grace over; cancelling %d turn(s) "
+                           "(their leases lapse and they are re-run)", len(still))
+            for task in still:
+                task.cancel()
+            await asyncio.gather(*still, return_exceptions=True)
 
     def _spawn(self, claim: Claim) -> None:
         task = asyncio.create_task(self._run_claim(claim), name=f"wa-turn-{claim.inbound_id}")

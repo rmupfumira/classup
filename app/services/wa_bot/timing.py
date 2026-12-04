@@ -5,7 +5,16 @@ Relationships the values must keep (checked at import):
 - lease ≥ 4 × heartbeat (up to 3 heartbeats can be missed);
 - dispatcher task timeout > turn deadline (our own deadline fires first);
 - maximum ownership before recovery = turn deadline + one lease;
-- text part lease ≥ HTTP call timeout + commit + margin.
+- text part lease ≥ HTTP call timeout + commit + margin;
+- 1 ≤ turn / send concurrency ≤ ``CLAIM_BATCH`` (a pass never claims more);
+- the drain grace covers one whole send call, and fits inside the
+  platform's stop timeout (``PLATFORM_STOP_TIMEOUT_S``, ASSUMPTION A10).
+
+``TURN_CONCURRENCY`` / ``SEND_CONCURRENCY`` come from settings
+(``WA_TURN_CONCURRENCY`` / ``WA_SEND_CONCURRENCY``, decision D-2);
+everything else is a constant. ``pool_budget_problem`` compares them with
+the database pool (logged by the worker at start, not fatal: a small pool
+only costs latency).
 
 Jitter: full jitter for parts, ±20 % for inbound retries.
 """
@@ -14,6 +23,8 @@ from __future__ import annotations
 
 import random
 from typing import Final
+
+from app.config import settings
 
 # --- Inbound (turns) ---
 INBOUND_LEASE_S: Final[int] = 60
@@ -42,9 +53,17 @@ MAX_CORRECTIONS_PER_INBOUND: Final[int] = 2
 
 # --- Dispatchers ---
 POLL_INTERVAL_S: Final[int] = 5
-TURN_CONCURRENCY: Final[int] = 5
-SEND_CONCURRENCY: Final[int] = 5
 CLAIM_BATCH: Final[int] = 20
+# Per worker process (decision D-2: 8 turns, 10 sends; env-overridable).
+TURN_CONCURRENCY: Final[int] = int(settings.wa_turn_concurrency)
+SEND_CONCURRENCY: Final[int] = int(settings.wa_send_concurrency)
+
+# --- Graceful drain on SIGTERM (design §12.4) ---
+# In-flight turns and sends get this long to finish after SIGTERM; then
+# they are cancelled (recovered by their leases).
+DRAIN_GRACE_S: Final[int] = 25
+# Railway's default stop timeout before SIGKILL (ASSUMPTION A10).
+PLATFORM_STOP_TIMEOUT_S: Final[int] = 30
 
 # --- Product windows ---
 CATCH_UP_WINDOW_S: Final[int] = 3600
@@ -100,8 +119,36 @@ def part_lease_s(is_media: bool) -> int:
     return PART_LEASE_MEDIA_S if is_media else PART_LEASE_TEXT_S
 
 
+def pool_budget_problem(pool_size: int, max_overflow: int, *,
+                        turns: int | None = None, sends: int | None = None) -> str | None:
+    """A message when the DB pool is smaller than one worker process can
+    use at full concurrency, else None. Each turn holds its session plus
+    short heartbeat / audit connections (2), each send one, plus the claim
+    transactions, receipt matching and arq jobs (``_POOL_RESERVE``)."""
+    turns = TURN_CONCURRENCY if turns is None else turns
+    sends = SEND_CONCURRENCY if sends is None else sends
+    need = 2 * turns + sends + _POOL_RESERVE
+    have = pool_size + max_overflow
+    if have < need:
+        return (f"database pool {pool_size}+{max_overflow}={have} is below the "
+                f"{need} connections {turns} turns + {sends} sends can use; "
+                "raise DATABASE_POOL_SIZE / DATABASE_MAX_OVERFLOW on the worker")
+    return None
+
+
+_POOL_RESERVE: Final[int] = 4
+
+
 def _check() -> None:
     problems = []
+    for name, value in (("TURN_CONCURRENCY", TURN_CONCURRENCY),
+                        ("SEND_CONCURRENCY", SEND_CONCURRENCY)):
+        if not 1 <= value <= CLAIM_BATCH:
+            problems.append(f"{name} must be between 1 and CLAIM_BATCH ({CLAIM_BATCH})")
+    if DRAIN_GRACE_S < SEND_HTTP_TIMEOUT_S + PRE_CALL_MARGIN_S:
+        problems.append("DRAIN_GRACE_S shorter than one send call's bound")
+    if DRAIN_GRACE_S >= PLATFORM_STOP_TIMEOUT_S:
+        problems.append("DRAIN_GRACE_S must end before the platform's stop timeout")
     if INBOUND_LEASE_S < 4 * HEARTBEAT_S:
         problems.append("INBOUND_LEASE_S < 4 x HEARTBEAT_S")
     if DISPATCH_TASK_TIMEOUT_S <= TURN_DEADLINE_S:

@@ -479,6 +479,7 @@ ALLOWED_BYPASSES = {
     ("app/services/ai_telemetry.py", "whatsapp: inbound rate-limit fallback count"),
     ("app/services/wa_bot/claims.py", "whatsapp: inbound work queue (claims, fenced writes)"),
     ("app/job_definitions.py", "jobs: WhatsApp log retention (platform-wide)"),
+    ("app/job_definitions.py", "jobs: WhatsApp health check (platform-wide)"),
     ("app/jobs.py", "jobs: list schools to run for"),
     # Knowledge sweep: which schools have stuck uploads, unindexed versions
     # or old chunk generations (school ids only); the work is tenant-scoped.

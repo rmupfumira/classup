@@ -141,6 +141,25 @@ async def whatsapp_inbound_requeue(ctx, inbound_id: str) -> bool:
     return await requeue_dead(inbound_id)
 
 
+@scheduled("wa_health_check", minute=set(range(0, 60, 5)), timeout=120,
+           description="Check WhatsApp orchestrator health and email platform admins on alerts")
+async def wa_health_check(ctx) -> dict:
+    # Every 5 minutes, only with WA_PIPELINE_V2 on (otherwise the queues
+    # are unused). Platform-wide. Idempotent: each alert is emailed at most
+    # once an hour while it persists (state in system_settings, row-locked).
+    from app.config import settings
+
+    if not settings.wa_pipeline_v2:
+        return {"skipped": "WA_PIPELINE_V2 off"}
+    from app.database import get_db_context
+    from app.services.wa_bot import health
+    from app.utils.rls import rls_bypass
+
+    with rls_bypass("jobs: WhatsApp health check (platform-wide)"):
+        async with get_db_context() as db:
+            return await health.check_and_notify(db)
+
+
 @background("scheduled_rerun", timeout=600, max_attempts=1,
             description="Re-run a scheduled job from the dead-letter list (one school or all)")
 async def scheduled_rerun(ctx, job_name: str, tenant_id: str | None = None):

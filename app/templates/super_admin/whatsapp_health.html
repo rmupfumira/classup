@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+
+{% block title %}WhatsApp Health - {{ app_name }}{% endblock %}
+
+
+{% block content %}
+{% from "super_admin/_hero.html" import platform_hero %}
+<div class="space-y-6">
+    {% call platform_hero('WhatsApp health', 'Queue, delivery and turn signals for the WhatsApp orchestrator, read straight from the database. Alerts are emailed to platform admins every 5 minutes while a threshold is crossed (at most once an hour per alert).', eyebrow='Platform system') %}
+        <a href="/admin/whatsapp-health" class="cu-btn-ghost-dark">Refresh</a>
+        <a href="/admin/jobs" class="cu-btn-ghost-dark">Failed jobs</a>
+    {% endcall %}
+
+    {% if not pipeline_on %}
+    <div class="cu-card p-4 text-sm text-navy-700" role="status">
+        <strong>WA_PIPELINE_V2 is off</strong> on this web service: the legacy pipeline answers messages and these queues stay empty. Alerts are not evaluated.
+    </div>
+    {% endif %}
+
+    <section aria-labelledby="alerts-h" class="cu-card p-4">
+        <h2 id="alerts-h" class="text-base font-semibold text-navy-800">Alerts now</h2>
+        {% if alerts %}
+        <ul class="mt-3 space-y-2" data-testid="wa-health-alerts">
+            {% for a in alerts %}
+            <li class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+                <span class="font-semibold">{{ a.title }}</span> — {{ a.detail }}
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p class="mt-2 text-sm text-emerald-700" data-testid="wa-health-ok">No alert thresholds crossed.</p>
+        {% endif %}
+        <p class="mt-2 text-xs text-navy-400">Snapshot taken <span data-ts="{{ snap.taken_at.isoformat() }}">{{ snap.taken_at.strftime('%Y-%m-%d %H:%M:%S') }} UTC</span>.</p>
+    </section>
+
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div class="cu-stat-tile">
+            <div class="cu-stat-tile-label">Oldest RECEIVED</div>
+            <div class="cu-stat-tile-value !mt-1">{{ fmt_age(snap.oldest_received_s) }}</div>
+            <div class="cu-stat-tile-hint">alert over 2 min</div>
+        </div>
+        <div class="cu-stat-tile">
+            <div class="cu-stat-tile-label">DEAD (15 min)</div>
+            <div class="cu-stat-tile-value !mt-1">{{ snap.dead_15m }}</div>
+            <div class="cu-stat-tile-hint">{{ snap.open_dead_letters }} open dead letter(s)</div>
+        </div>
+        <div class="cu-stat-tile">
+            <div class="cu-stat-tile-label">p95 queue lag (1 h)</div>
+            <div class="cu-stat-tile-value !mt-1">{% if snap.p95_queue_lag_ms is not none %}{{ (snap.p95_queue_lag_ms / 1000) | round(1) }}s{% else %}—{% endif %}</div>
+            <div class="cu-stat-tile-hint">p95 turn {% if snap.p95_total_ms is not none %}{{ (snap.p95_total_ms / 1000) | round(1) }}s{% else %}—{% endif %}</div>
+        </div>
+        <div class="cu-stat-tile">
+            <div class="cu-stat-tile-label">Duplicates (1 h)</div>
+            <div class="cu-stat-tile-value !mt-1">{{ snap.duplicates_1h }}</div>
+            <div class="cu-stat-tile-hint">{{ snap.unmatched_receipts_1h }} unmatched receipt(s)</div>
+        </div>
+    </div>
+
+    <div class="grid gap-6 lg:grid-cols-2">
+        <section aria-labelledby="inq-h" class="cu-card">
+            <h2 id="inq-h" class="px-4 pt-4 text-base font-semibold text-navy-800">Inbound queue</h2>
+            <div class="overflow-x-auto">
+            <table class="cu-table text-sm">
+                <thead><tr class="border-b border-navy-50 bg-navy-50"><th>Status</th><th>Count</th><th>Oldest</th></tr></thead>
+                <tbody class="divide-y divide-navy-50">
+                {% for r in snap.inbound_queue %}
+                <tr><td class="px-3 py-2">{{ r.status }}</td><td class="px-3 py-2">{{ r.count }}</td><td class="px-3 py-2">{{ fmt_age(r.oldest_s) }}</td></tr>
+                {% else %}
+                <tr><td colspan="3" class="px-3 py-4 text-center text-navy-400">Nothing waiting.</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+            <p class="px-4 pb-4 pt-2 text-xs text-navy-400">{{ snap.inbound_last_5m }} message(s) in the last 5 min; last claim {{ fmt_age(snap.last_claim_age_s) }} ago.</p>
+        </section>
+
+        <section aria-labelledby="parts-h" class="cu-card">
+            <h2 id="parts-h" class="px-4 pt-4 text-base font-semibold text-navy-800">Open outbound parts</h2>
+            <div class="overflow-x-auto">
+            <table class="cu-table text-sm">
+                <thead><tr class="border-b border-navy-50 bg-navy-50"><th>State</th><th>Count</th><th>Oldest</th></tr></thead>
+                <tbody class="divide-y divide-navy-50">
+                {% for r in snap.parts_open %}
+                <tr><td class="px-3 py-2">{{ r.state }}</td><td class="px-3 py-2">{{ r.count }}</td><td class="px-3 py-2">{{ fmt_age(r.oldest_s) }}</td></tr>
+                {% else %}
+                <tr><td colspan="3" class="px-3 py-4 text-center text-navy-400">No open parts.</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+        </section>
+    </div>
+
+    <section aria-labelledby="deliv-h" class="cu-card">
+        <h2 id="deliv-h" class="px-4 pt-4 text-base font-semibold text-navy-800">Delivery outcomes, last hour</h2>
+        <p class="px-4 text-xs text-navy-400">{{ snap.parts_1h }} part(s); {{ snap.parts_failed_1h }} FAILED or EXPIRED{% if snap.failed_share_1h is not none %} ({{ (snap.failed_share_1h * 100) | round(1) }}%){% endif %}; {{ snap.unknown_open }} UNKNOWN now; {{ snap.uncertain_1h }} UNCERTAIN.</p>
+        <div class="overflow-x-auto">
+        <table class="cu-table cu-table--stack text-sm">
+            <thead><tr class="border-b border-navy-50 bg-navy-50"><th>State</th><th>Reason</th><th>Delivery</th><th>Count</th></tr></thead>
+            <tbody class="divide-y divide-navy-50">
+            {% for r in snap.delivery_1h %}
+            <tr>
+                <td class="cu-stack-primary px-3 py-2">{{ r.state }}</td>
+                <td data-label="Reason" class="px-3 py-2">{{ r.failure_reason or '—' }}</td>
+                <td data-label="Delivery" class="px-3 py-2">{{ r.delivery_status or '—' }}</td>
+                <td data-label="Count" class="px-3 py-2">{{ r.n }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="4" class="px-3 py-4 text-center text-navy-400">No parts in the last hour.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </section>
+
+    <section aria-labelledby="turns-h" class="cu-card">
+        <h2 id="turns-h" class="px-4 pt-4 text-base font-semibold text-navy-800">Turn outcomes, last hour</h2>
+        <p class="px-4 text-xs text-navy-400">{{ snap.turns_total_1h }} turn(s); FALLBACK_MENU {{ snap.fallback_1h }}{% if snap.fallback_share_1h is not none %} ({{ (snap.fallback_share_1h * 100) | round(1) }}%){% endif %}, 7-day share {% if snap.fallback_share_7d is not none %}{{ (snap.fallback_share_7d * 100) | round(1) }}%{% else %}—{% endif %}; breaker open {{ snap.breaker_open_1h }}.</p>
+        <div class="overflow-x-auto">
+        <table class="cu-table cu-table--stack text-sm">
+            <thead><tr class="border-b border-navy-50 bg-navy-50"><th>Outcome</th><th>Reason</th><th>Count</th><th>p95 queue lag</th><th>p95 total</th></tr></thead>
+            <tbody class="divide-y divide-navy-50">
+            {% for r in snap.turns_1h %}
+            <tr>
+                <td class="cu-stack-primary px-3 py-2">{{ r.outcome }}</td>
+                <td data-label="Reason" class="px-3 py-2">{{ r.reason or '—' }}</td>
+                <td data-label="Count" class="px-3 py-2">{{ r.n }}</td>
+                <td data-label="p95 queue lag" class="px-3 py-2">{% if r.p95_queue_lag_ms is not none %}{{ (r.p95_queue_lag_ms / 1000) | round(1) }}s{% else %}—{% endif %}</td>
+                <td data-label="p95 total" class="px-3 py-2">{% if r.p95_total_ms is not none %}{{ (r.p95_total_ms / 1000) | round(1) }}s{% else %}—{% endif %}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="px-3 py-4 text-center text-navy-400">No turns in the last hour.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </section>
+
+    <section aria-labelledby="schools-h" class="cu-card">
+        <h2 id="schools-h" class="px-4 pt-4 text-base font-semibold text-navy-800">Failures per school, last hour</h2>
+        <div class="overflow-x-auto">
+        <table class="cu-table cu-table--stack text-sm">
+            <thead><tr class="border-b border-navy-50 bg-navy-50"><th>School</th><th>Turns</th><th>Failed turns</th><th>Fallbacks</th><th>Parts</th><th>Failed parts</th></tr></thead>
+            <tbody class="divide-y divide-navy-50">
+            {% for r in snap.schools %}
+            <tr>
+                <td class="cu-stack-primary px-3 py-2"><a class="text-primary-700 hover:underline" href="/admin/tenants/{{ r.tenant_id }}">{{ r.school or r.tenant_id }}</a></td>
+                <td data-label="Turns" class="px-3 py-2">{{ r.turns }}</td>
+                <td data-label="Failed turns" class="px-3 py-2">{{ r.failed_turns }}</td>
+                <td data-label="Fallbacks" class="px-3 py-2">{{ r.fallback_turns }}</td>
+                <td data-label="Parts" class="px-3 py-2">{{ r.parts }}</td>
+                <td data-label="Failed parts" class="px-3 py-2">{{ r.failed_parts }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6" class="px-3 py-4 text-center text-navy-400">No school had failures in the last hour.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </section>
+
+    <p class="text-xs text-navy-400">Not shown here: gateway 503s and HMAC failures (web logs / Sentry), knowledge ingestion (not built yet). Runbook: <code>docs/wa-orchestrator-operations.md</code>.</p>
+</div>
+
+<script nonce="{{ csp_nonce() }}">
+document.querySelectorAll('[data-ts]').forEach((el) => {
+    const v = el.dataset.ts;
+    if (v) el.textContent = new Date(v).toLocaleString();
+});
+</script>
+{% endblock %}

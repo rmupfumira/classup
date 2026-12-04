@@ -32,7 +32,8 @@ visible; the LISTEN connections are separate (one per inbound worker).
 Usage::
 
     python scripts/wa_load_test.py [--senders 200] [--messages 5]
-        [--inbound-workers 3] [--outbound-workers 3] [--p429 0.03]
+        [--inbound-workers 1] [--outbound-workers 1] [--turn-concurrency 8]
+        [--send-concurrency 10] [--pool-size 20] [--max-overflow 10] [--p429 0.03]
         [--p5xx 0.02] [--latency 0.02,0.15] [--max-seconds 420] [--json OUT]
 
 Never run it against production: it refuses unless ``APP_ENV`` is
@@ -113,22 +114,58 @@ class PoolStats:
 ROLE: contextvars.ContextVar[str] = contextvars.ContextVar("wa_load_role", default="worker")
 
 
-def _install_pooled_engine(stats: PoolStats):
-    """Swap the app's engine for a pooled one sized like production and
-    count checkouts (peak = most connections in use at once)."""
+def _new_engine(pool_size: int | None = None, max_overflow: int | None = None):
     from app.utils import rls
 
     eng = create_async_engine(
         settings.async_database_url,
         echo=False,
-        pool_size=settings.database_pool_size,
-        max_overflow=settings.database_max_overflow,
+        pool_size=settings.database_pool_size if pool_size is None else pool_size,
+        max_overflow=settings.database_max_overflow if max_overflow is None else max_overflow,
         pool_timeout=settings.database_pool_timeout,
         pool_pre_ping=True,
         connect_args={"server_settings": app_database.server_settings(settings, True)},
     )
     rls.install(eng)
-    pool = eng.sync_engine.pool
+    return eng
+
+
+def _install_pooled_engine(stats: PoolStats, *, separate_web_pool: bool = True):
+    """Swap the app's engine for a pooled one sized like production and
+    count checkouts (peak = most connections in use at once).
+
+    With ``separate_web_pool`` (the default) the simulated webhook traffic
+    (role ``web``: gateway inserts, receipt ingestion) gets an engine of
+    its own, as the web service has its own pool in production; the
+    worker's pool then measures the dispatchers alone."""
+    eng = _new_engine()
+    # The simulated web tier: two uvicorn workers' worth of connections, so
+    # a 200-webhook burst is not throttled by the harness itself.
+    web = _new_engine(pool_size=30, max_overflow=20) if separate_web_pool else None
+    for pool in [eng.sync_engine.pool] + ([web.sync_engine.pool] if web else []):
+        _count(pool, stats)
+
+    old = app_database.engine
+    app_database.engine = eng
+    app_database.async_session_factory.configure(bind=eng)
+    if web is not None:
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        class RoleSession(AsyncSession):
+            """A session on the web engine for the ``web`` role."""
+
+            def __init__(self, bind=None, **kw):
+                super().__init__(bind=web if ROLE.get() == "web" else bind, **kw)
+
+        _ORIGINAL_CLASS["cls"] = app_database.async_session_factory.class_
+        app_database.async_session_factory.class_ = RoleSession
+    return eng, old, web
+
+
+_ORIGINAL_CLASS: dict = {}
+
+
+def _count(pool, stats: PoolStats) -> None:
 
     @event.listens_for(pool, "checkout")
     def _out(_dbapi_conn, record, _proxy):
@@ -151,10 +188,6 @@ def _install_pooled_engine(stats: PoolStats):
     def _connect(*_a):
         stats.connects += 1
 
-    old = app_database.engine
-    app_database.engine = eng
-    app_database.async_session_factory.configure(bind=eng)
-    return eng, old
 
 
 def _no_redis() -> None:
@@ -208,7 +241,8 @@ def install_stage_timers() -> StageTimer:
 
     timer = StageTimer()
     # The dispatcher module calls these through ``claims.`` / ``pipeline.``.
-    for name in ("claim_next", "commit_plan", "mark_skipped", "mark_retry", "heartbeat"):
+    for name in ("claim_next", "claim_candidates", "claim_sender", "commit_plan",
+                 "mark_skipped", "mark_retry", "heartbeat"):
         timer.wrap(claims, name, f"inbound.{name}")
     timer.wrap(pipeline, "run_turn", "inbound.run_turn")
     timer.wrap(pipeline, "is_supersedable", "inbound.is_supersedable")
@@ -452,36 +486,6 @@ def make_meta(args, rng: random.Random):
 # ---------------------------------------------------------------------------
 # Dispatchers
 # ---------------------------------------------------------------------------
-
-async def outbound_loop(dispatcher, phones: list[str], stop: asyncio.Event) -> None:
-    """``OutboundDispatcher.run_forever`` runs unscoped passes; on the shared
-    DB the load test runs the same loop with scoped passes: a pass right
-    after ``NOTIFY wa_send`` (its own LISTEN connection, as in production),
-    again while passes find work, else every ``POLL_INTERVAL_S``."""
-    from app.services.wa_bot.notify import WA_SEND, PgListener
-    from app.services.wa_bot.timing import POLL_INTERVAL_S
-
-    wake = asyncio.Event()
-    listener = PgListener([WA_SEND], lambda _ch: wake.set())
-    listen_task = asyncio.create_task(listener.run_forever())
-    try:
-        while not stop.is_set():
-            wake.clear()
-            try:
-                n = await dispatcher.run_once(only_phones=phones)
-            except Exception:
-                logger.exception("outbound pass failed")
-                n = 0
-            if n:
-                continue
-            try:
-                await asyncio.wait_for(wake.wait(), timeout=POLL_INTERVAL_S)
-            except TimeoutError:
-                pass
-    finally:
-        listen_task.cancel()
-        await asyncio.gather(listen_task, return_exceptions=True)
-
 
 async def harness(coro):
     """Run the load test's own bookkeeping queries in a task of their own,
@@ -729,7 +733,9 @@ async def collect(sd: Seed, traffic: Traffic, meta, started: float, finished: fl
             "meta_copies_not_mapped_to_an_attempt": unmapped,
         },
         "meta": {"requests": len(meta.requests), "accepted": len(meta.accepted)},
-        "db_pool": {"pool_size": settings.database_pool_size,
+        "db_pool": {"note": "peak_by_role.worker = the worker pool (dispatchers); web has its "
+                            "own pool unless --shared-pool",
+                    "pool_size": settings.database_pool_size,
                     "max_overflow": settings.database_max_overflow,
                     "peak_checked_out": pool.peak, "peak_by_role": pool.peak_by_role,
                     "checkouts": pool.checkouts,
@@ -769,7 +775,8 @@ async def run(args) -> dict:
         settings.database_pool_size = args.pool_size
     if args.max_overflow is not None:
         settings.database_max_overflow = args.max_overflow
-    eng, old_engine = _install_pooled_engine(stats)
+    eng, old_engine, web_engine = _install_pooled_engine(
+        stats, separate_web_pool=not args.shared_pool)
     errors = _ErrorCounter()
     logging.getLogger().addHandler(errors)
     rng = random.Random(args.seed)
@@ -785,16 +792,20 @@ async def run(args) -> dict:
     try:
         base_ts = int(time.time()) - 60
         started = time.monotonic()
+        cpu_started = time.process_time()
         # Burst: every sender's first message (a backlog), then EXPLAIN.
         await asyncio.gather(*(inject(traffic, p, 0, base_ts, rng) for p in sd.phones))
         plans = await harness(explain_claims(sd.phones))
 
-        inbound = [InboundDispatcher(only_phones=sd.phones, listen=True)
+        inbound = [InboundDispatcher(only_phones=sd.phones, listen=True,
+                                     concurrency=args.turn_concurrency)
                    for _ in range(args.inbound_workers)]
-        outbound = [OutboundDispatcher(service_factory=wf.service_factory(meta), listen=False)
+        outbound = [OutboundDispatcher(service_factory=wf.service_factory(meta), listen=True,
+                                       concurrency=args.send_concurrency,
+                                       only_phones=sd.phones)
                     for _ in range(args.outbound_workers)]
         tasks += [asyncio.create_task(d.run_forever()) for d in inbound]
-        tasks += [asyncio.create_task(outbound_loop(d, sd.phones, stop)) for d in outbound]
+        tasks += [asyncio.create_task(d.run_forever()) for d in outbound]
         lag: list[float] = []
         tasks.append(asyncio.create_task(loop_lag(lag, stop)))
         trickler = asyncio.create_task(
@@ -819,6 +830,7 @@ async def run(args) -> dict:
                 print("max-seconds reached; reporting what finished", flush=True)
                 break
         finished = time.monotonic()
+        cpu_s = time.process_time() - cpu_started
         await trickler
         # Let the last receipts be matched.
         for d in outbound:
@@ -828,6 +840,11 @@ async def run(args) -> dict:
             listen_conns=args.inbound_workers + args.outbound_workers))
         report["explain"] = plans
         report["stages"] = stages.report()
+
+        # CPU of this one process over the busy period: near 1.0 means the
+        # single event loop (web + worker + harness together) is the limit.
+        report["process_cpu"] = {"cpu_s": _r(cpu_s), "busy_wall_s": _r(finished - started),
+                                 "cpu_per_wall": _r(cpu_s / max(0.001, finished - started))}
         report["event_loop_lag_ms"] = {"p50": _r(_ms_s(pct(lag, 50))), "p95": _r(_ms_s(pct(lag, 95))),
                                        "max": _r(_ms_s(max(lag) if lag else None))}
         report["config"] = {k: v for k, v in vars(args).items() if k != "json"}
@@ -846,16 +863,27 @@ async def run(args) -> dict:
         print("cleaned up", flush=True)
         app_database.engine = old_engine
         app_database.async_session_factory.configure(bind=old_engine)
+        if "cls" in _ORIGINAL_CLASS:
+            app_database.async_session_factory.class_ = _ORIGINAL_CLASS.pop("cls")
         await eng.dispose()
+        if web_engine is not None:
+            await web_engine.dispose()
     return report
 
 
 def main() -> None:
+    from app.services.wa_bot.timing import SEND_CONCURRENCY, TURN_CONCURRENCY
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--senders", type=int, default=200)
     parser.add_argument("--messages", type=int, default=5)
-    parser.add_argument("--inbound-workers", type=int, default=3)
-    parser.add_argument("--outbound-workers", type=int, default=3)
+    # One worker process runs one of each (the production shape, D-2).
+    parser.add_argument("--inbound-workers", type=int, default=1)
+    parser.add_argument("--outbound-workers", type=int, default=1)
+    parser.add_argument("--turn-concurrency", type=int, default=TURN_CONCURRENCY,
+                        help="turns at once per inbound dispatcher (WA_TURN_CONCURRENCY)")
+    parser.add_argument("--send-concurrency", type=int, default=SEND_CONCURRENCY,
+                        help="sends at once per outbound dispatcher (WA_SEND_CONCURRENCY)")
     parser.add_argument("--p429", type=float, default=0.03)
     parser.add_argument("--p5xx", type=float, default=0.02)
     parser.add_argument("--latency", default="0.02,0.15", help="Meta latency range lo,hi (s)")
@@ -866,6 +894,8 @@ def main() -> None:
     parser.add_argument("--pool-size", type=int, help="override DATABASE_POOL_SIZE for this run")
     parser.add_argument("--max-overflow", type=int,
                         help="override DATABASE_MAX_OVERFLOW for this run")
+    parser.add_argument("--shared-pool", action="store_true",
+                        help="webhook traffic shares the worker's pool (before 2026-12-04)")
     parser.add_argument("--json", help="write the report here")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")

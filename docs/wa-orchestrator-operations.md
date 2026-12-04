@@ -31,6 +31,28 @@ SELECT outcome, reason, delivery_summary, count(*)
 
 Healthy: `RECEIVED` oldest under a minute; `PROCESSING` rows have `lease_until` in the future; parts drain to `ACCEPTED` within seconds; turn delivery summaries mostly `COMPLETE`.
 
+**WhatsApp health page (BUILT):** super admin → System → **WhatsApp Health** (`/admin/whatsapp-health`) shows all of the above plus DEAD in 15 min, open `whatsapp_inbound_requeue` dead letters, delivery outcomes, `duplicate_confirmed`, turn outcomes with p95 queue lag / total, unmatched receipts and failures per school (last hour), with the alerts that currently hold. Not shown: gateway 503s and HMAC failures (web logs / Sentry) and knowledge ingestion (not built yet).
+
+**Alerts (BUILT):** the `wa_health_check` job (every 5 minutes, only with `WA_PIPELINE_V2` on) evaluates the design §13.3 thresholds and emails every active platform super admin through the configured email provider, at most once an hour per alert while it holds (state in `system_settings` key `wa_health_alerts`, row-locked, so overlapping runs never double-send; a cleared alert fires again if it returns). Each firing alert is also logged at ERROR (`WhatsApp health alert <key>: …`, counts only), so Sentry sees it even if email is down. Run it by hand: `python -m app.jobs run wa_health_check`.
+
+| Alert key | Fires when | Start at |
+|---|---|---|
+| `oldest_received` | oldest `RECEIVED` inbound > 2 min | §1 |
+| `dead_inbound` | any `DEAD` in 15 min | §4 |
+| `pending_part_age` | oldest `PENDING` part > 2 min | §6, capacity below |
+| `unknown_parts` | `UNKNOWN` now + `UNCERTAIN` in 1 h > 5 | §5 |
+| `duplicate_confirmed` | any in 1 h | §5 (investigate the attempts) |
+| `failed_parts` | `FAILED` + `EXPIRED` > 10 % of ≥ 10 parts in 1 h | §6, §7 |
+| `fallback_menu` | `FALLBACK_MENU` share ≥ 2 × its 7-day share (≥ 5 fallbacks; 20 % with no baseline) | §8 |
+| `no_claims` | messages arrived in the last 5 min, last claim > 5 min ago | §1 (worker down) |
+
+**Log correlation (BUILT):** inside a turn every line carries `request_id=<inbound_id>` plus `inbound_id=`, `claim_id=`, `tenant_id=` (once known) and `route=`; every send line carries `part_id=`, `inbound_id=` and, once the attempt row exists, `attempt_id=`. Sentry events get the same tags. One `wa_turn` INFO line per committed turn (logger `app.services.wa_bot.turns`) holds ids, masked phone, mode, route, outcome, reason, part count, capability counts, knowledge hits / no-answer, model, tokens and `queue_lag_ms` / `llm_ms` / `capabilities_ms` / `total_ms` — never text, amounts or names. With `LOG_FORMAT=json` the same fields are JSON keys.
+
+## Deploys, restarts and capacity
+
+- **Graceful drain (BUILT, design §12.4).** On SIGTERM the worker logs `Worker supervisor stopping: draining the WhatsApp dispatchers`; both dispatchers stop claiming and stop LISTEN, in-flight turns (heartbeats still renewing) and sends get 25 s (`DRAIN_GRACE_S`) to finish, then the rest is cancelled (`drain grace over; cancelling N turn(s)/send(s)`) and recovered by leases; arq stops last; exit code 0. A send claimed but not started when the drain begins is handed back unsent (`released unsent (draining)`, no attempt used). Railway's stop timeout must stay above 30 s (ASSUMPTION A10).
+- **Capacity (D-2).** One worker process: `WA_TURN_CONCURRENCY=8`, `WA_SEND_CONCURRENCY=10` (defaults; 1–20), and on the **worker service only** `DATABASE_POOL_SIZE=20`, `DATABASE_MAX_OVERFLOW=10`. The worker logs `WhatsApp capacity: database pool … is below …` at start when the pool is smaller than 2 × turns + sends + 4. The LISTEN connections (inbound and outbound) are outside the pool.
+
 ---
 
 ## 1. Inbound stuck in `RECEIVED`
@@ -41,7 +63,7 @@ Healthy: `RECEIVED` oldest under a minute; `PROCESSING` rows have `lease_until` 
 
 1. The worker is not running, or runs without the flag (the web has the flag on). Check the worker logs for `Worker supervisor starting (WhatsApp dispatchers + arq)` and `WhatsApp inbound dispatcher started`. A worker that starts and exits with `database revision … is not the code's head` needs the web deploy (migrations) first.
 2. The sender's head is blocked by an older row (head-of-line): a `PROCESSING` row with a live lease, or a `RETRY_WAIT` row not yet due. Only the oldest unfinished row per sender is claimable.
-3. The dispatcher is saturated (5 turns per worker) or the DB pool is exhausted (`QueuePool limit … reached` / `TimeoutError` in the logs). See capacity in the design §24 (L1).
+3. The dispatcher is saturated (`WA_TURN_CONCURRENCY`, 8 turns per worker) or the DB pool is exhausted (`QueuePool limit … reached` / `TimeoutError` in the logs). See capacity in the design §12.5.
 
 ```sql
 -- Oldest waiting senders and what blocks them

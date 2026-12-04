@@ -441,7 +441,7 @@ class TestRunForever:
 
     async def test_claim_errors_do_not_kill_the_loop(self, phones, monkeypatch, outbound_stub):
         p = phones()
-        real = claims.claim_next
+        real = claims.claim_candidates
         calls = {"n": 0}
 
         async def _flaky(**kw):
@@ -450,7 +450,7 @@ class TestRunForever:
                 raise ConnectionRefusedError("db restarting")
             return await real(**kw)
 
-        monkeypatch.setattr(claims, "claim_next", _flaky)
+        monkeypatch.setattr(claims, "claim_candidates", _flaky)
         mid = await insert_inbound(p)
         d = InboundDispatcher(turn_runner=Recorder(), only_phones=[p], poll_interval_s=0.1,
                               listen=False)

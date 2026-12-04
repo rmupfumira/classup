@@ -6,7 +6,12 @@
   ``X-Request-ID`` response header.
 * ``RequestContextFilter`` stamps ``request_id``, ``tenant_id`` and
   ``user_id`` on every log record from the current context, so a log line
-  can be traced to a request and a school.
+  can be traced to a request and a school. Background work adds its own
+  correlation fields with ``log_context`` / ``set_log_fields`` (a WhatsApp
+  turn: ``inbound_id``, ``claim_id``, ``tenant_id``, ``route``; a send:
+  ``part_id``, ``attempt_id``, ``inbound_id``); they are appended to the
+  text line as ``key=value``, merged into JSON lines and set as Sentry
+  tags. Ids and codes only, never message text, names or phone numbers.
 * ``configure_logging`` sets up the root logger: ``key=value`` text by
   default, one JSON object per line with ``LOG_FORMAT=json``.
 * ``init_sentry`` turns on Sentry only when ``SENTRY_DSN`` is set, and
@@ -41,6 +46,16 @@ _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9\-_.:]{8,128}$")
 
 _sentry_enabled = False
 
+# Correlation fields for background work (see ``log_context``). The dict
+# is shared with tasks started inside the scope, so ``set_log_fields``
+# from a child task (a turn learning its school) shows on the parent's
+# later lines too (its heartbeat, the plan commit).
+_log_fields: ContextVar[dict[str, str] | None] = ContextVar("classup_log_fields", default=None)
+# Only these keys are accepted: correlation ids and codes, nothing free-form.
+LOG_FIELD_KEYS = frozenset({
+    "inbound_id", "claim_id", "tenant_id", "route", "part_id", "attempt_id",
+})
+
 
 def get_request_id() -> str | None:
     return _request_id.get()
@@ -64,6 +79,50 @@ def request_id_scope(value: str) -> Iterator[None]:
         yield
     finally:
         _request_id.reset(token)
+
+
+def _clean_fields(fields: dict[str, Any]) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for key, value in fields.items():
+        if key not in LOG_FIELD_KEYS:
+            raise ValueError(f"unknown log field {key!r}")
+        out[key] = None if value is None else str(value)[:64]
+    return out
+
+
+@contextmanager
+def log_context(**fields: Any) -> Iterator[dict[str, str]]:
+    """Correlation fields for every log line (and Sentry event) in the
+    block, on top of any outer ``log_context``. ``None`` values are left
+    out."""
+    merged = dict(_log_fields.get() or {})
+    for key, value in _clean_fields(fields).items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    token = _log_fields.set(merged)
+    try:
+        yield merged
+    finally:
+        _log_fields.reset(token)
+
+
+def set_log_fields(**fields: Any) -> None:
+    """Add or change fields of the innermost ``log_context`` (no-op
+    outside one). ``None`` removes a field."""
+    current = _log_fields.get()
+    if current is None:
+        return
+    for key, value in _clean_fields(fields).items():
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
+
+
+def get_log_fields() -> dict[str, str]:
+    return dict(_log_fields.get() or {})
 
 
 # ---------------------------------------------------------------------------
@@ -120,18 +179,26 @@ class RequestContextFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         tenant_id, user_id = _context_ids()
+        fields = get_log_fields()
         if not hasattr(record, "request_id"):
             record.request_id = get_request_id() or "-"
         if not hasattr(record, "tenant_id"):
-            record.tenant_id = tenant_id or "-"
+            # The school from the request / tenant scope, else the one a
+            # background job learned (a WhatsApp turn before its scope).
+            record.tenant_id = tenant_id or fields.get("tenant_id") or "-"
         if not hasattr(record, "user_id"):
             record.user_id = user_id or "-"
+        fields.pop("tenant_id", None)  # already its own column
+        if not hasattr(record, "ctx_fields"):
+            record.ctx_fields = fields
+        if not hasattr(record, "ctx"):
+            record.ctx = "".join(f" {k}={v}" for k, v in sorted(fields.items()))
         return True
 
 
 TEXT_FORMAT = (
     "%(asctime)s %(levelname)s %(name)s "
-    "request_id=%(request_id)s tenant_id=%(tenant_id)s user_id=%(user_id)s "
+    "request_id=%(request_id)s tenant_id=%(tenant_id)s user_id=%(user_id)s%(ctx)s "
     "- %(message)s"
 )
 
@@ -149,6 +216,12 @@ class JsonFormatter(logging.Formatter):
             "tenant_id": getattr(record, "tenant_id", "-"),
             "user_id": getattr(record, "user_id", "-"),
         }
+        for key, value in (getattr(record, "ctx_fields", None) or {}).items():
+            payload.setdefault(key, value)
+        event = getattr(record, "event_fields", None)
+        if isinstance(event, dict):
+            for key, value in event.items():
+                payload.setdefault(key, value)
         if record.exc_info:
             payload["exc_info"] = self.formatException(record.exc_info)
         return json.dumps(payload, default=str)
@@ -248,6 +321,9 @@ def before_send(event: dict, hint: dict | None = None) -> dict:
         request_id = get_request_id()
         if request_id:
             tags["request_id"] = request_id
+        # WhatsApp correlation (inbound / claim / route / part / attempt).
+        for key, value in get_log_fields().items():
+            tags.setdefault(key, value)
     if user_id:
         event["user"] = {"id": user_id}
     return scrub_event(event, hint)
