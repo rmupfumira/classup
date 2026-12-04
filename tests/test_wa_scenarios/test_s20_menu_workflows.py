@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from app import jobs
 from app.config import settings
+from app.services.whatsapp_menu_bot import help_reply
 from tests import wa_fakes as wf
 from tests.test_wa_scenarios._support import (
     drain_outbound,
@@ -44,7 +45,13 @@ def _check_answers(meta: wf.MetaMock, phone: str) -> None:
     assert "Zaria" in balance and "2,000.00" in balance
     attendance = wf.message_text(sent[2].body)
     assert "Zaria" in attendance
-    assert wf.message_text(sent[3].body)
+    # QA-R-02: the help text itself, identical in both modes (the same
+    # builder serves the legacy bot and the v2 MENU engine).
+    help_text = wf.message_text(sent[3].body)
+    assert sent[3].type == "text"
+    assert help_text == help_reply().body
+    assert help_text.startswith("*School portal on WhatsApp — what I can do*")
+    assert "Reply *STOP* to stop these messages" in help_text
 
 
 async def test_menu_journey_with_flag_on(world, v2):
@@ -55,6 +62,8 @@ async def test_menu_journey_with_flag_on(world, v2):
         assert (await inbound(inbound_id)).status == "DONE"
         [turn] = await turns_for(inbound_id)
         assert turn.outcome == "REPLIED_MENU" and turn.mode == "MENU"
+        # Answer modes are an AI-composer concern: MENU turns carry none.
+        assert turn.answer_mode is None and turn.citations == []
         await drain_outbound(school)
     _check_answers(school.meta, school.phone)
 

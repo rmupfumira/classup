@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
+from app.services.wa_bot import composer
 from tests import wa_fakes as wf
 from tests.test_wa_scenarios._support import (
     drain_outbound,
@@ -21,6 +22,15 @@ from tests.test_wa_scenarios._support import (
     send_inbound,
     turns_for,
 )
+
+
+def _sent(school) -> list[dict]:
+    """The Meta payloads the parent received."""
+    return [a.body for a in school.meta.accepted_to(school.phone)]
+
+
+def _buttons(body: dict) -> list[dict]:
+    return [b["reply"] for b in body["interactive"]["action"]["buttons"]]
 
 
 async def _ask(school, text, llm=None):
@@ -39,6 +49,15 @@ async def test_out_of_scope_gets_the_fixed_no_answer(world, v2, ai_runtime):
     assert parts and all(p.state == "ACCEPTED" for p in parts)
     assert texts and "Lima" not in " ".join(texts)
     assert turn.knowledge_no_answer is False
+    # QA-R-01: exactly the app's fixed, honest text (OUT_OF_SCOPE offers
+    # what the bot can do instead; no Contact button).
+    [body] = _sent(school)
+    assert body["type"] == "text"
+    assert body["text"]["body"] == composer.fixed_text("OUT_OF_SCOPE", "en")
+    assert body["text"]["body"] == (
+        "I can help with school questions about your children — try asking about "
+        "attendance, balances, reports, or announcements.")
+    assert turn.answer_mode == "NO_ANSWER"
 
 
 async def test_knowledge_search_with_no_hit(db, world, v2, ai_runtime):
@@ -81,6 +100,15 @@ async def test_knowledge_search_with_no_hit(db, world, v2, ai_runtime):
     assert turn.citations == []
     assert turn.outcome == "REPLIED_AI" and texts
     assert "fever" not in " ".join(texts)
+    # QA-R-01: the fixed KNOWLEDGE_NOT_FOUND text with the way forward, a
+    # Contact-the-school button.
+    [body] = _sent(school)
+    assert body["type"] == "interactive" and body["interactive"]["type"] == "button"
+    assert wf.message_text(body) == composer.fixed_text("KNOWLEDGE_NOT_FOUND", "en")
+    assert wf.message_text(body) == (
+        "I couldn't find that in the school's information. The school office can help.")
+    assert _buttons(body) == [{"id": composer.CONTACT_BUTTON_ID, "title": "Contact the school"}]
+    assert turn.answer_mode == "NO_ANSWER"
 
 
 async def test_menu_school_answers_free_text_with_the_menu(world, v2):
@@ -88,3 +116,4 @@ async def test_menu_school_answers_free_text_with_the_menu(world, v2):
     turn, parts, texts = await _ask(school, "Is there school on Friday?")
     assert turn.outcome == "REPLIED_MENU"
     assert [p.kind for p in parts] == ["interactive_list"]
+    assert turn.answer_mode is None
