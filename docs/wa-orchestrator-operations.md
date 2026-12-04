@@ -276,27 +276,43 @@ Since K1 (migration `20261205_000101`) knowledge is documents → versions → s
 
 ### 11.1 Ingestion failures
 
-An upload creates a version `UPLOADED` and queues `knowledge_ingest` (in-process when Redis or the worker is down). The job sets `EXTRACTING`, reads the file from R2, extracts with pypdf (120 s deadline, 2 parses per process) and commits sections + chunks + `EXTRACTED` in one transaction.
+An upload creates a version `UPLOADED` and queues `knowledge_ingest` (in-process when Redis or the worker is down). The job sets `EXTRACTING`, reads the file from R2, extracts with pypdf (PDF) or python-docx (Word, `mime_type` = `application/vnd.openxmlformats-officedocument.wordprocessingml.document`) — 120 s deadline, 2 parses of either format per process — and commits sections + chunks + `EXTRACTED` in one transaction. `extraction_report.format` says which (`pdf` / `docx`); the `UPLOADED`, `EXTRACTED` and `EXTRACTION_FAILED` events carry it too.
 
 ```sql
--- Failed extractions in the last 7 days, by reason
-SELECT tenant_id, extraction_report -> 'failure' ->> 'code' AS code, count(*)
+-- Failed extractions in the last 7 days, by format and reason
+SELECT tenant_id, extraction_report ->> 'format' AS format,
+       extraction_report -> 'failure' ->> 'code' AS code, count(*)
   FROM knowledge_document_versions
  WHERE status = 'EXTRACTION_FAILED' AND updated_at > now() - interval '7 days'
- GROUP BY 1, 2 ORDER BY 3 DESC;
+ GROUP BY 1, 2, 3 ORDER BY 4 DESC;
+
+-- Mixed PDFs: extracted, but with pages that look scanned (not read)
+SELECT tenant_id, id, extraction_report -> 'low_text_pages' AS scanned_pages
+  FROM knowledge_document_versions
+ WHERE status <> 'EXTRACTION_FAILED'
+   AND jsonb_array_length(coalesce(extraction_report -> 'low_text_pages', '[]')) > 0
+ ORDER BY updated_at DESC LIMIT 50;
 ```
 
 | Code | Meaning | Fix |
 |---|---|---|
-| `NO_TEXT` | No text layer (scanned) | The school uploads a text PDF ("Save as PDF" from Word). OCR is not available (K2b, decision D-3); count these to decide |
-| `ENCRYPTED` | Password-protected | Upload an unprotected copy |
+| `NO_TEXT` (PDF) | No usable text: every page with text is a probable scan (< 40 characters on a page with images) | The school uploads the Word document or a text PDF ("Save as PDF" from Word / Google Docs), or types the policy. OCR is not available (K2b, decision D-3); count these to decide |
+| `NO_TEXT` (DOCX) | The Word document has no body text (only pictures, or text only in headers / text boxes) | Type the policy, or upload the original document |
+| `ENCRYPTED` | Password-protected PDF | Upload an unprotected copy |
 | `UNREADABLE` / `NOT_PDF` | Corrupt or not a PDF | Re-export the PDF |
-| `TOO_MANY_PAGES` / `TOO_LARGE` | > 200 pages / > 500 sections | Split the document |
-| `TIMEOUT` | Parse took > 120 s | Re-save as a simpler PDF or split it |
+| `UNREADABLE` (DOCX) / `NOT_DOCX` | Damaged Word file (the zip opened but the XML did not parse), or not a Word document | Open it in Word and save again (or save as PDF) |
+| `TOO_MANY_PAGES` / `TOO_LARGE` | > 200 pages / > 500 sections (DOCX: also > 2 million characters or > 100 MB unpacked) | Split the document |
+| `TIMEOUT` | Parse took > 120 s | Re-save as a simpler PDF (or save the Word file as PDF) or split it |
 | `SOURCE_MISSING` | The file row was deleted before the job ran | Upload again |
 | `STUCK` | The sweep re-queued it 3 times without a result | See 11.2 |
 
-The admin retries from the version page (`/settings/knowledge/versions/{id}`, which calls `POST /api/v1/knowledge/versions/{id}/retry`) or uploads a different file; the page shows each code in plain language (`app/web/knowledge_labels.py`, `knowledge.failure_*` translations) and a stuck version (> 15 min in `UPLOADED`/`EXTRACTING`) gets the same Retry button. Logs: `knowledge: extraction failed for version … (CODE, tenant …)`; success logs `knowledge: extracted version …: N sections, M chunks`.
+The admin retries from the version page (`/settings/knowledge/versions/{id}`, which calls `POST /api/v1/knowledge/versions/{id}/retry`) or uploads a different file; the page shows each code in plain language (`app/web/knowledge_labels.py`, `knowledge.failure_*` translations) and a stuck version (> 15 min in `UPLOADED`/`EXTRACTING`) gets the same Retry button. Logs: `knowledge: extraction failed for version … (pdf|docx, CODE, tenant …)`, `knowledge: unreadable DOCX (ExceptionType)`; success logs `knowledge: extracted version …: N sections, M chunks`.
+
+**Format refusals at upload (no version is created).** The upload request sniffs the bytes: `%PDF-` is a PDF; a DOCX is a zip whose `[Content_Types].xml` declares a Word document main part and that holds `word/document.xml` (python-magic must agree it is a zip/Word file when libmagic is installed). Refused with a 422 and a plain message: other types ("Only Word (.docx) and PDF files can be added."), a `.docx` name on a PDF or a `.pdf` name on a Word file (a renamed file), `.doc` / password-protected Office files (OLE container), macro documents (`.docm`), templates and other Office zips, zips that unpack beyond 100 MB or hold > 2,000 parts, and — while `KNOWLEDGE_DOCX_ENABLED=false` — every DOCX ("Word documents can't be added at the moment. Save it as PDF…"). Size (10 MB), duplicate (SHA-256) and language (Afrikaans only for South African schools) rules are the same for both formats.
+
+**Mixed PDFs (scanned pages).** Not a failure: the text pages are ingested, pages that look scanned are left out and listed in `extraction_report.low_text_pages` (query above); the version page tells the reviewer "Pages 4, 7 look like scans — their text wasn't read". If the school needs those pages answered, they type that text into a section or upload a Word / text-PDF copy.
+
+**Turning DOCX off (rollback).** Set `KNOWLEDGE_DOCX_ENABLED=false` on the web service and restart: new DOCX uploads are refused and the file picker offers PDF only. DOCX versions already uploaded keep working (ingest, retry, re-index, search) because the job reads `mime_type`, not the switch.
 
 ### 11.2 Stuck versions
 
