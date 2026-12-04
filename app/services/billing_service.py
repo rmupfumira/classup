@@ -40,7 +40,7 @@ from app.models.billing import (
     BillingPayment,
     InvoiceStatus,
 )
-from app.models.parent_access import live_parent_ids
+from app.models.parent_access import link_is_live, live_parent_ids
 from app.models.student import ParentStudent, Student
 from app.models.tenant import Tenant
 from app.models.user import Role, User
@@ -796,6 +796,9 @@ class BillingService:
                 sent_at=datetime.now(timezone.utc),
                 created_by=user_id,
                 items=line_items,
+                # Already loaded: lets callers read invoice.student without
+                # a per-invoice reload after the flush.
+                student=student,
             )
             invoices.append(invoice)
 
@@ -807,33 +810,23 @@ class BillingService:
         db.add_all(invoices)
 
         await db.flush()
-        for inv in invoices:
-            await db.refresh(inv)
 
-        # Auto-send email and in-app notification to parents. Wrapped per
-        # invoice so a failure on one student (e.g. no parents registered)
-        # never aborts generation for the rest. We track students with no
-        # parent registered + log at INFO so the school admin can find them
-        # in the audit log if they need to invite parents.
-        students_without_parents: int = 0
-        for inv in invoices:
-            parent_ids = await self._get_parent_ids_for_student(db, inv.student_id)
-            if not parent_ids:
-                students_without_parents += 1
-                logger.info(
-                    f"Invoice {inv.invoice_number} created for student "
-                    f"{inv.student_id} who has no parent registered — "
-                    f"invoice exists in DB, no email/notification sent"
+        # Tell parents: in-app rows in one insert, email + WhatsApp as
+        # notification outbox rows sent after commit (the caller commits,
+        # then calls notification_outbox_service.kick_pending). Students
+        # with no parent registered get the invoice but no notification;
+        # counted so the admin can invite their parents.
+        try:
+            async with db.begin_nested():
+                students_without_parents = await self._queue_generated_invoice_notices(
+                    db, invoices, tenant,
                 )
-                continue
-            try:
-                await self._email_parents_invoice(db, inv)
-            except Exception:
-                logger.exception("Failed to email parents for invoice %s", inv.id)
-            try:
-                await self._notify_parents_invoice(db, inv)
-            except Exception:
-                logger.exception("Failed to notify parents for invoice %s", inv.id)
+        except Exception:
+            logger.exception("Invoices generated but parent notifications were not queued")
+            from app.services import notification_outbox_service as outbox
+
+            outbox.forget_pending(db)
+            students_without_parents = 0
 
         # Stash on the first invoice so the API layer can read it back —
         # lists themselves can't hold transient attrs, but ORM objects can.
@@ -1996,6 +1989,116 @@ class BillingService:
     # =========================================================================
     # Notification Helpers
     # =========================================================================
+
+    async def _queue_generated_invoice_notices(
+        self, db: AsyncSession, invoices: list[BillingInvoice], tenant: Tenant | None,
+    ) -> int:
+        """In-app rows + outbox rows for freshly generated invoices.
+
+        Same recipients and content as ``_notify_parents_invoice`` and
+        ``_email_parents_invoice`` (in-app: every live parent link; email
+        and WhatsApp: active parents), but with a fixed number of
+        statements whatever the number of invoices. Returns how many
+        invoices have no parent to tell.
+        """
+        from app.config import get_settings
+        from app.models.notification import Notification
+        from app.services import notification_outbox_service as outbox
+        from app.services import parent_notifier
+
+        if not invoices:
+            return 0
+        rows = (await db.execute(
+            select(ParentStudent.student_id, User)
+            .join(User, User.id == ParentStudent.parent_id)
+            .where(
+                ParentStudent.student_id.in_({inv.student_id for inv in invoices}),
+                link_is_live(),
+            )
+            .options(lazyload("*"))
+        )).all()
+        parents_by_student: dict[uuid.UUID, list[User]] = {}
+        for student_id, parent in rows:
+            parents_by_student.setdefault(student_id, []).append(parent)
+
+        tenant_settings = (tenant.settings if tenant else None) or {}
+        currency = await billing_currency_symbol(db, tenant) if tenant else None
+        view_url = f"{get_settings().app_base_url}/billing"
+        actor_id = get_current_user_id()
+        actor_role = get_current_user_role()
+
+        notifications: list[Notification] = []
+        outbox_rows: list[dict] = []
+        without_parents = 0
+        for inv in invoices:
+            parents = parents_by_student.get(inv.student_id, [])
+            if not parents:
+                without_parents += 1
+                logger.info(
+                    f"Invoice {inv.invoice_number} created for student "
+                    f"{inv.student_id} who has no parent registered — "
+                    f"invoice exists in DB, no email/notification sent"
+                )
+                continue
+            student_name = (
+                f"{inv.student.first_name} {inv.student.last_name}" if inv.student else "Student"
+            )
+            for parent in parents:
+                notifications.append(Notification(
+                    tenant_id=inv.tenant_id, user_id=parent.id, student_id=inv.student_id,
+                    title=f"Invoice: {inv.invoice_number}",
+                    body=(f"An invoice for {student_name} has been issued. "
+                          f"Amount: {inv.total_amount:.2f}"),
+                    notification_type="INVOICE_SENT", reference_type="invoice",
+                    reference_id=inv.id,
+                ))
+            if tenant is None:
+                continue  # no school record: no email (as before)
+            due_date_str = inv.due_date.strftime("%d %b %Y")
+            payload = {
+                "invoice_id": str(inv.id),
+                "student_id": str(inv.student_id),
+                "student_name": student_name,
+                "invoice_number": inv.invoice_number,
+                "total_amount": f"{inv.total_amount:.2f}",
+                "formatted_amount": parent_notifier._fmt_amount(inv.total_amount, currency),
+                "due_date": due_date_str,
+                "view_url": view_url,
+                "tenant_name": tenant.name,
+                "line_items": [{
+                    "description": item.description,
+                    "quantity": item.quantity,
+                    "unit_amount": float(item.unit_amount),
+                    "total_amount": float(item.total_amount),
+                } for item in (inv.items or [])],
+                "currency": currency,
+                "tenant_address": tenant.address,
+                "tenant_phone": tenant.phone,
+                "tenant_email": tenant.email,
+                "banking_details": tenant_settings.get("billing_banking_details", "") or None,
+                "payment_instructions": (
+                    tenant_settings.get("billing_payment_instructions", "") or None),
+                "actor_user_id": str(actor_id) if actor_id else None,
+                "actor_role": actor_role,
+            }
+            for parent in parents:
+                if not parent.is_active or parent.deleted_at is not None:
+                    continue
+                common = dict(
+                    tenant_id=inv.tenant_id, kind="invoice_sent", recipient_user_id=parent.id,
+                    source_type="billing_invoice", source_id=inv.id, version="sent",
+                    payload=payload,
+                )
+                if parent.email:
+                    outbox_rows.append(outbox.outbox_row(channel="EMAIL", **common))
+                if parent.whatsapp_phone and parent.whatsapp_opted_in:
+                    outbox_rows.append(outbox.outbox_row(channel="WHATSAPP", **common))
+
+        if notifications:
+            db.add_all(notifications)
+            await db.flush()
+        await outbox.queue(db, outbox_rows)
+        return without_parents
 
     async def _get_parent_ids_for_student(
         self, db: AsyncSession, student_id: uuid.UUID
