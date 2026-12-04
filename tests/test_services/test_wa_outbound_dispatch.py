@@ -858,6 +858,11 @@ async def test_school_blocked_since_planning_cancels(world):
                         .where(TenantSubscription.tenant_id == school["tenant_id"])
                         .values(status="SUSPENDED"))
         await s.commit()
+    # The school's gate snapshot from planning is kept up to
+    # tenant_gate.TTL_S (accepted staleness, design §12.5); once it has
+    # expired the suspension is seen at send time.
+    from app.services.wa_bot import tenant_gate
+    tenant_gate.clear(school["tenant_id"])
     await world.run(world.dispatcher(), phone)
     [part] = await parts_of(inbound)
     assert (part.state, part.failure_reason) == ("CANCELLED", "TENANT_BLOCKED")

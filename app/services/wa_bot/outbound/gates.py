@@ -30,6 +30,8 @@ from typing import Any, Final
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Tenant, User
+from app.services.wa_bot import tenant_gate
+from app.services.wa_bot._frozen import thaw
 
 GATE_KEY: Final[str] = "_gate"
 
@@ -67,20 +69,17 @@ class GateState:
 async def tenant_serves_whatsapp(session: AsyncSession, tenant: Tenant | None) -> bool:
     """The bot's own gate: tenant row OK, subscription grants access, plan and
     school both have WhatsApp on. Database errors propagate (the caller
-    treats them as transient, never as "blocked")."""
-    from app.services.subscription_service import (
-        get_subscription_service,
-        subscription_block_reason,
-        tenant_block_reason,
-    )
+    treats them as transient, never as "blocked"). The subscription and
+    plan come from the school's gate snapshot (``tenant_gate``, ≤ 45 s)."""
+    from app.services.subscription_service import tenant_block_reason
     from app.services.whatsapp_bot import BotMode, resolve_bot_mode
 
     if tenant is None or tenant_block_reason(tenant):
         return False
-    sub = await get_subscription_service().get_tenant_subscription(session, tenant.id)
-    if subscription_block_reason(sub):
+    snap = await tenant_gate.get(session, tenant.id)
+    if snap.subscription_block_reason():
         return False
-    plan_features = (sub.plan.features if sub is not None and sub.plan is not None else None) or {}
+    plan_features = thaw(snap.plan_features) if snap.plan_features else {}
     return resolve_bot_mode(tenant, plan_features) is not BotMode.OFF
 
 
@@ -94,8 +93,11 @@ async def evaluate(
     """The recipient's gates right now, or None when the part has no
     recipient user (an unknown sender: only the window applies).
 
-    Reads fresh rows (``populate_existing``) so a STOP committed by another
-    session since this one loaded the user is seen.
+    The user row is read fresh (``populate_existing``) so a STOP committed
+    by another session since this one loaded the user is seen. The school
+    side (``tenant_ok``) comes from the school's gate snapshot
+    (``tenant_gate``): up to ``tenant_gate.TTL_S`` old for a school that
+    was being served, read now for any other.
     """
     from app.services import whatsapp_verification as wa_verify
 
@@ -105,12 +107,12 @@ async def evaluate(
     if user is None:
         return GateState(user_active=False, opted_in=False, verified=False, tenant_ok=False)
     tid = tenant_id or user.tenant_id
-    tenant = await session.get(Tenant, tid, populate_existing=True) if tid else None
+    tenant_ok = (await tenant_gate.get(session, tid)).serves_whatsapp() if tid else False
     return GateState(
         user_active=bool(user.is_active) and user.deleted_at is None,
         opted_in=bool(user.whatsapp_opted_in),
         verified=wa_verify.is_verified_for(user, phone),
-        tenant_ok=await tenant_serves_whatsapp(session, tenant),
+        tenant_ok=tenant_ok,
     )
 
 
