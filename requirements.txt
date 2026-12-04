@@ -63,6 +63,11 @@ fpdf2==2.8.7
 
 # PDF text extraction — school knowledge articles drafted from policy PDFs
 pypdf==6.8.0
+# Word (.docx) text extraction for school knowledge (K2). python-docx is
+# pure Python, MIT; it needs lxml (BSD-3-Clause, binary wheels), pinned here
+# so the resolver does not float to a brand-new release.
+python-docx==1.2.0
+lxml==6.0.4
 
 # CSV Processing
 pandas==2.2.3
