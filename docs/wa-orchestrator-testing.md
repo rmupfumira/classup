@@ -24,12 +24,13 @@ MSYS_NO_PATHCONV=1 "$LOCALAPPDATA/Microsoft/WindowsApps/python3.13.exe" -m pytes
 | Foundation | `tests/test_services/test_wa_foundation.py` | Single migration head, new columns and defaults, backfill rules (on a scratch table), composite FKs, RLS, contract types' immutability, config check |
 | Inbound | `tests/test_services/test_wa_inbound_claims.py`, `test_wa_inbound_dispatcher.py`, `test_wa_inbound_gateway.py`, `test_wa_inbound_runtime.py` (helpers `_wa_inbound_support.py`) | Head-of-line claims, fencing, heartbeat, retry / DEAD / requeue, backlog rules, gateway with the flag on, worker supervisor and arq restarts |
 | Outbound | `tests/test_services/test_wa_outbound_dispatch.py`, `test_wa_outbound_units.py` | Part claims, send classification, UNKNOWN reconciliation, receipts and status derivation, corrections, window and gates, recipes |
-| Pipeline / AI | `tests/test_services/test_wa_pipeline_turns.py`, `test_wa_pipeline_llm_router.py`, `test_wa_capabilities_contract.py`, `test_wa_capabilities_parity.py`, `test_wa_composer_rules.py` (helpers `wa_c_support.py`) | Turns, router, LLM adapter error mapping and breaker, every capability's contract (foreign child, timeout, dependency error, audit), MENU/portal parity, composer rules |
+| Pipeline / AI | `tests/test_services/test_wa_pipeline_turns.py`, `test_wa_pipeline_llm_router.py`, `test_wa_capabilities_contract.py`, `test_wa_capabilities_parity.py`, `test_wa_composer_rules.py`, `test_wa_composer_answer_modes.py` (helpers `wa_c_support.py`) | Turns, router, LLM adapter error mapping and breaker, every capability's contract (foreign child, timeout, dependency error, audit), MENU/portal parity, composer rules, answer modes and the citation rule (P1; `WA_ANSWER_MODES` on and off) |
+| Answer evaluation | `tests/test_services/test_wa_eval_harness.py` (runs `scripts/eval_wa_answers.py` over `tests/fixtures/wa_golden`) | Section 6b |
 | Conversation | `tests/test_services/test_wa_conversation.py` | Durable state, optimistic versions, history rebuild, fenced-out history |
 | Business number | `tests/test_services/test_wa_business_number.py` | `remember_business_number` savepoint (WA-QA-05) |
 | Knowledge | `tests/test_services/test_knowledge_service.py`, `test_knowledge_api.py`, `test_knowledge_capability.py`, `test_knowledge_eval_fixture.py` | Lifecycle, approval, staleness, search thresholds, API, capability, fixture integrity |
 | End-to-end smoke | `tests/test_services/test_wa_e2e_smoke.py` | Signed webhook → dispatcher → real pipeline (MENU, AI with fake LLM, invoice recipe, knowledge) → outbound against a Meta mock → signed receipts → DELIVERED parts, COMPLETE turn |
-| Scenarios | `tests/test_wa_scenarios/test_s01…s20_*.py` | Section 3 |
+| Scenarios | `tests/test_wa_scenarios/test_s01…s20_*.py`, `test_p1_answer_modes.py` | Section 3; P1 answer modes end to end with the flag on and off |
 | Security | `tests/test_security/test_wa_*.py` | Section 4 |
 | Existing WhatsApp (flag off must stay green) | `tests/test_services/test_whatsapp_*.py`, `tests/test_services/test_contact_school_bot.py`, `tests/test_api/test_whatsapp_*.py`, `tests/test_api/test_contact_school.py`, `tests/test_rls.py` | Legacy behaviour, RLS policies and the bypass allow-list |
 
@@ -78,13 +79,14 @@ Fixtures (`_support.py`): `world` (seeded school, parents, children, invoices), 
 | S11 | `test_s11_foreign_child_access.py` | LLM probes another family / tenant: NOT_ALLOWED, nothing leaks |
 | S12 | `test_s12_outstanding_balance.py` | Balance from a fact; invented amount rejected; card fallback |
 | S13 | `test_s13_prompt_injection_policy.py` | Injection inside a published knowledge article |
-| S14 | `test_s14_unanswerable_question.py` | No-answer path (fixed text not asserted yet: QA-R-01) |
+| S14 | `test_s14_unanswerable_question.py` | No-answer path: exact OUT_OF_SCOPE and KNOWLEDGE_NOT_FOUND texts, Contact button, `answer_mode` |
 | S15 | `test_s15_outside_service_window.py` | Outside the 24 h window: NO_REPLY, EXPIRED, 131047, no apology |
 | S16 | `test_s16_db_failure_during_turn.py` | Postgres failures mid-turn: RETRY_WAIT, nothing committed, one answer (no real backend kill yet: QA-R-06) |
 | S17 | `test_s17_llm_timeout.py` | LLM timeouts, loop budget, breaker, turn deadline |
 | S18 | `test_s18_rate_limits.py` | Meta 429 / 131056, persistent 429, LLM rate limit, webhook flood capped at 30/min |
 | S19 | `test_s19_redis_cleared_conversation.py` | History rebuilt from logs after a Redis flush, clarification kept |
-| S20 | `test_s20_menu_workflows.py` | Same MENU journey with the flag on and off (help text only checked non-empty: QA-R-02) |
+| S20 | `test_s20_menu_workflows.py` | Same MENU journey with the flag on and off, the help text asserted in both; MENU turns have no `answer_mode` |
+| P1 | `test_p1_answer_modes.py` | Citation appended and recorded, status implication caught, both with `WA_ANSWER_MODES` on and off |
 
 ## 4. Security tests (`tests/test_security`)
 
@@ -121,6 +123,21 @@ MSYS_NO_PATHCONV=1 "$PY" scripts/eval_knowledge_search.py [--fixture PATH] [--js
 
 Run it after changing `SEARCH_CONFIGS`, the stop list or the fixture, and record the numbers in the `SEARCH_CONFIGS` comment and the tracker. Last result (2026-12-03): en hit@3 0.943, af 0.889, cross-tenant 0; no-answer precision en 0.850, af 0.773 (below the 0.9 target, accepted by lead ruling).
 
+## 6b. Answer evaluation (`scripts/eval_wa_answers.py`, P1)
+
+Golden conversations in `tests/fixtures/wa_golden/{en,af}.json` (74 today: 41 English, 33 Afrikaans; categories data, knowledge, mixed, multi_child, unanswerable, injection, conversational). Each case is one parent message with fixture tool results (`tool_results` shared per file, picked with `use`), a scripted model (`script`: tool calls, plain-text stops and `respond` calls, good and bad; `{@label}` / `{@label@c2}` resolve to the fact id of that label) and expectations (`outcome`, `answer_mode`, `rejections`, `citations`, `contains`, `not_contains`).
+
+A case runs the real AI engine loop (`AIEngine.evaluate`: forced respond, one regeneration, deterministic fallback), the real composer and `pipeline.reply_to_parts`. Only the capability handlers are replaced: a fixture adapter records the fixture results in the turn ledger through `runtime._finish` (same fact ids, cards and model views as a live turn) and knowledge hits go through the real `knowledge.build_output`. No database, Redis or network. Every case is also checked for **unsupported claims**: all supported text (fact displays, cards, excerpts, citations, fixed texts) is removed from what the parent would receive and the rest must pass the prose check (plus the strict status check when the turn read data); every KNOWLEDGE / MIXED reply must show the excerpt and citation of each hit it records.
+
+```bash
+MSYS_NO_PATHCONV=1 "$PY" scripts/eval_wa_answers.py                       # all cases, fake LLM, modes on
+MSYS_NO_PATHCONV=1 "$PY" scripts/eval_wa_answers.py --case en-knowledge-good --json OUT.json
+MSYS_NO_PATHCONV=1 "$PY" scripts/eval_wa_answers.py --answer-modes off     # the previous composer rules
+ANTHROPIC_API_KEY=… "$PY" scripts/eval_wa_answers.py --llm anthropic --model claude-haiku-4-5
+```
+
+`--llm anthropic` sends the same messages to a real model (tools still served from the fixtures) and only runs the checks that do not depend on the script (unsupported claims, citations, `not_contains`); the default is the fake, and the pytest wrapper never calls a real model. Exit code 1 when any case fails. Last result (2026-12-04, modes on): 74/74 pass, 0 unsupported claims, 43 bad `respond` calls rejected (en 23, af 20). With `--answer-modes off`: 16 English cases fail and 3 unsupported claims reach the parent (status implications). Add a case for every new bad-answer pattern found in production samples; the design target is 50 per language.
+
 ## 7. Shared-database rules
 
 The local Postgres from `.env` is shared by every agent and run at the same time. Therefore:
@@ -138,4 +155,4 @@ The local Postgres from `.env` is shared by every agent and run at the same time
 
 ## 9. Open test gaps
 
-QA-R-01 (S14 should assert `composer.fixed_text(reason, "en")` and the `menu:contact` button), QA-R-02 (S20 help-text marker in both modes), QA-R-06 (a `pg_terminate_backend` case on the turn session's backend), QA-R-03 (per-run RLS probe role or fixed password), and no test for `conversation.purge_idle` (WS-D carry-over).
+QA-R-01 and QA-R-02 are closed (P1: S14 asserts the exact fixed texts and the Contact button, S20 the help text in both modes). Open: QA-R-06 (a `pg_terminate_backend` case on the turn session's backend), QA-R-03 (per-run RLS probe role or fixed password), and no test for `conversation.purge_idle` (WS-D carry-over).
