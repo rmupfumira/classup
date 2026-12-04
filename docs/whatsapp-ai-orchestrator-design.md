@@ -1,405 +1,1310 @@
-# ClassUp WhatsApp AI Orchestrator: Design (as built)
+# ClassUp WhatsApp AI Orchestrator: Architecture Design
+
+## 1. Document metadata and revision history
 
 | | |
 |---|---|
-| **Revision** | 3, "as built". Revision 2 was the approved proposal; revision 1 was written earlier the same day |
-| **Status** | Implemented on branch `wa-orchestrator` (from `attendance-sync` @ `1823a65`), behind `WA_PIPELINE_V2` (default off). Not deployed |
-| **Code basis** | `wa-orchestrator` after T11 defect resolution and the QA re-verification (`2864ac0`, report `21989af`) |
-| **Scope** | Inbound WhatsApp pipeline, MENU and AI bots, capabilities, conversation state, outbound delivery, school knowledge |
-| **Related** | `docs/wa-orchestrator-contracts.md` (binding interfaces), `docs/wa-orchestrator-tracker.md` (tasks, lead rulings), `docs/wa-orchestrator-qa-report.md`, `docs/wa-orchestrator-operations.md` (runbook), `docs/wa-orchestrator-testing.md`, `docs/deploy-checklist.md` (rollout), `docs/whatsapp-bot-security-assessment.md`, `docs/whatsapp-contact-school-design.md` |
+| **Document** | `docs/whatsapp-ai-orchestrator-design.md` |
+| **Revision** | **4 — architecture refinement.** The review brief calls this "Revision 3"; that number is already used by the as-built record (see history), so this document is numbered 4 to keep the history unambiguous |
+| **Status** | Approved for implementation 2026-12-04 (D-1, D-2, D-11 decided; section 18.3). Sections marked **BUILT** describe code that exists; **PROPOSED** are being built |
+| **Date** | 2026-12-04 |
+| **Code basis** | Branch `wa-orchestrator`, deployed to Railway **staging** at `6fe5d05` with `WA_PIPELINE_V2=true` on `classup` and `classup-worker`. Production: not deployed, flag off, no `classup-worker` service |
+| **Scope** | Inbound WhatsApp pipeline, MENU and AI bots, capabilities, response generation, conversation state, outbound delivery, school knowledge (ingestion, governance, retrieval), observability, delivery roadmap |
+| **Related** | `docs/wa-orchestrator-contracts.md` (binding interfaces), `docs/wa-orchestrator-tracker.md`, `docs/wa-orchestrator-qa-report.md`, `docs/wa-orchestrator-operations.md` (runbook), `docs/wa-orchestrator-testing.md`, `docs/deploy-checklist.md`, `docs/whatsapp-bot-security-assessment.md`, `docs/whatsapp-contact-school-design.md` |
 
-Revision 3 keeps revision 2's reasoning and replaces every description with what the code does. Section 2 lists every deviation from revision 2. Anything revision 2 proposed that was not built is in section 26 ("Not implemented / future"), not in the body.
+### Revision history
 
-Status labels used in tables:
+| Rev | Date | Nature | Summary |
+|---|---|---|---|
+| 1 | 2026-12-02 | Proposal | First orchestrator proposal |
+| 2 | 2026-12-02 | Proposal (approved) | Postgres work queue, plan-then-deliver, typed facts, shared capabilities, knowledge articles with FTS; 9–11 week plan |
+| 3 | 2026-12-03 | As-built record | Revision 2 as implemented on `wa-orchestrator`; deviations D1–D51; limitations L1–L15 |
+| — | 2026-12-04 | As-built amendments | Afrikaans only for South African schools (jurisdiction rule); PDF import proposes one draft per page (`6fe5d05`) |
+| **4** | 2026-12-04 | **Refinement (this document)** | Knowledge split into documents / versions / sections / chunks with asynchronous ingestion and atomic re-indexing; retrieval port ready for semantic search; answer modes and citation traceability; billing single source and financial test matrix; bounded multi-capability turns; graceful worker drain; correlation and observability; production-first roadmap |
+
+### How to read this document
+
+Every substantive statement carries one of these labels where it matters:
 
 | Label | Meaning |
 |---|---|
-| **BUILT** | Implemented on `wa-orchestrator` |
-| **RETAINED** | Existed before; unchanged or only moved |
-| **LEGACY** | The path that runs with `WA_PIPELINE_V2` off |
-| **FUTURE** | Not built; see section 26 |
+| **BUILT** | Implemented, tested, on staging. Verified against the code on 2026-12-04 |
+| **PROPOSED** | Recommended by this revision; not built |
+| **DEFERRED** | Considered and intentionally not planned now; the trigger to revisit is stated |
+| **CONFIRMED** | A fact checked in code, tests, staging or Railway configuration |
+| **ASSUMPTION** | Believed true, not verified; listed in section 18 |
+| **DECISION** | Needs human approval; listed in section 18.3 |
 
 ---
 
-## 1. Executive summary
+## 2. Executive summary
 
-The WhatsApp bot was evolved in place, not replaced. With `WA_PIPELINE_V2` off nothing changes: the legacy pipeline (section 3) runs as before, plus the Phase 0 fixes. With the flag on, four things are different.
+**What exists (BUILT).** The WhatsApp bot was evolved in place behind the `WA_PIPELINE_V2` flag:
 
-**1. Postgres is the WhatsApp work queue.**
-- The webhook stores the message with Meta's timestamp (`provider_ts`) and runs `NOTIFY wa_work` in the same transaction. Nothing is queued in Redis.
-- An **inbound dispatcher** in the worker process claims work from `whatsapp_inbound_messages`. A claim carries a fresh `claim_id`, a monotonically increasing `claim_version` (the fencing token) and a 60 s lease renewed by a 15 s heartbeat.
-- Per-sender order comes from claiming only each sender's oldest unfinished message ("head of line"), under a transaction-scoped advisory lock held for milliseconds.
+- **Postgres is the work queue.** The webhook stores a message and `NOTIFY`s in one transaction. A worker claims it with a lease, a heartbeat and a fencing token (`claim_version`, `claim_id`), one message per sender at a time.
+- **A turn plans; a separate dispatcher delivers.** A turn returns a `Plan`, committed in one fenced transaction. An outbound dispatcher sends each part with an attempt row committed before the call, reconciles ambiguous outcomes through delivery receipts, and allows at most one ambiguous retry per part. Delivery is **at-least-once with bounded duplicates, never exactly-once**.
+- **The application renders facts.** Capabilities return typed facts; the model answers through a forced `respond` tool that references facts, cards and deliverables; the composer substitutes the values. Fourteen capabilities serve both MENU and AI.
+- **School knowledge** is versioned, approved articles searched with Postgres full-text search, with thresholds and a no-answer path.
 
-**2. Replies are planned, then delivered.**
-- A turn (`pipeline.run_turn`) returns a `Plan` and never calls Meta. `claims.commit_plan` writes the parts (state `PENDING`), the turn row, the flow effects, the conversation update and the inbound `DONE` in one transaction fenced by the claim.
-- An **outbound dispatcher** sends each part: an attempt row is committed before the HTTP call, its `attempt_id` travels as `biz_opaque_callback_data`, ambiguous outcomes become `UNKNOWN` and are settled by delivery receipts, and at most one ambiguous retry is allowed per part.
-- **Delivery is at-least-once with bounded duplicates. It is not exactly-once** (section 13.1).
+All of this runs on staging today. Production has no worker service, so the flag stays off there.
 
-**3. Facts are rendered by the application.** Capabilities return typed facts. The AI ends every turn with a `respond` tool call that references fact ids, cards and deliverables; the composer substitutes the app-rendered values and rejects anything else. A lexical prose check is defence in depth.
+**What this revision changes (PROPOSED), in priority order:**
 
-**4. One capability layer, two interaction styles.** Fourteen capabilities call the portal's domain services. MENU calls them directly; the AI reaches them through a tool adapter that sees child handles (`c1`, `c2`), never UUIDs.
+1. **Get the built system to production safely first** (Phase P0, section 15). A production `classup-worker`, a graceful drain on shutdown, the receipt-echo check (A1), a capacity setting, a single billing balance function, and a minimal health page. No new architecture is needed to ship the messaging pipeline.
+2. **Knowledge becomes a document model.** Today one PDF page becomes one independently approved article. Revision 4 separates the **document** (identity), its **versions** (what was uploaded and approved), **sections** (what a reviewer reads and edits) and **chunks** (what search indexes). Ingestion runs as a background job with an explicit state machine; a version becomes searchable only by an atomic pointer swap after approval; replacing a document keeps the old version served until the new one is approved. The existing `knowledge_articles` table **evolves** into this model through an expand/migrate/contract migration; it is not discarded.
+3. **Retrieval sits behind a port.** The `knowledge_search` capability calls a `Retriever` interface. Full-text search remains the only implementation. pgvector-based semantic or hybrid retrieval can be added later as another implementation, without changing the capability, the AI tool or the citations.
+4. **Answers are traceable and bounded by answer mode.** Financial and operational answers are card-first: the card is the answer, the model's prose is a short intro. Knowledge answers always carry an app-rendered excerpt and citation. Every turn records which document version, section and pages it cited.
+5. **Billing has one balance function.** WhatsApp and the portal already use the same billing service, but through two separately written queries. They become one, and a financial scenario matrix tests that WhatsApp, the portal and the PDF statement agree.
 
-Conversation state (active child, pending clarification, retry shortcut, Contact-the-school flow) is durable in `whatsapp_conversations` and written inside the fenced plan commit. School policy questions are answered from approved, versioned **knowledge articles** with full-text search, thresholds and a no-answer path.
+**Honest limits.** This design does not make the model incapable of error. It makes authoritative values impossible for the model to type, keeps knowledge answers tied to quoted, approved text, and records enough to trace every answer. Regex checks and prompting are defence in depth, not guarantees (section 10.6).
 
-**Not yet deployable to production:** production has no `classup-worker` service, and the flag must stay off there until it exists (section 25). Capacity under load is an open decision (QA-R-04, section 24).
-
----
-
-## 2. As-built differences from revision 2
-
-Sources: the tracker, the contracts, the T3–T11 commit messages and the code.
-
-### 2.1 Architecture and modules
-
-| # | Revision 2 | As built | Why / source |
-|---|---|---|---|
-| D1 | `pipeline.py` performs the fenced plan commit | The commit lives in `claims.commit_plan`; `pipeline.run_turn` only returns a `Plan` | Contract §3 (WS-A owns the fence) |
-| D2 | Modules `replies.py`, `recorder.py`, `flows/contact.py`, card renderers in `facts.py` | Not created. Reply types stay in `whatsapp_menu_bot`; turn rows are written by `claims`; cards are `wa_bot/cards.py`; the contact flow stays in `whatsapp_contact_flow.py` with a pluggable store | Smaller change; behaviour-preserving extraction |
-| D3 | — | New modules: `inbound_steps.py` (shared LINK / system event / sender matching / backlog helpers for both pipelines), `notify.py` (LISTEN/NOTIFY), `plan.py`, `errors.py`, `_frozen.py`, `capabilities/runtime.py` (execution contract), `capabilities/catalogue.py`, `llm/breaker.py`, `outbound/attempts.py`, `outbound/parts.py`, `outbound/gates.py`, `outbound/corrections.py` | Contract §2–3 |
-| D4 | Capability files per domain (`children.py`, `billing.py`, `attendance.py`, `reports.py`, `events.py`, `announcements.py`, `photos.py`, `contact.py`, `school_info.py`, `knowledge.py`) | `billing.py` (fee_balance, payment_history, invoice_pdf), `attendance.py`, `reports.py` (latest_report, report_pdf), `school.py` (children, class_teacher, announcements, school_events, school_information), `media.py` (photos, contact_school), `knowledge.py` | Grouped by data source |
-| D5 | `whatsapp_service` send gains a `retry_ambiguous=False` mode | A separate `send_once(payload, *, biz_opaque_callback_data) -> SendOutcome` plus `upload_media_once`; the legacy `_post` keeps its own (Phase 0) retry rules | Contract §3 WS-B |
-| D6 | Upgrade `anthropic` SDK (ADR-8) | Stays on `anthropic==0.42.0`, which supports `tool_choice`. Thinking blocks are stripped from echoed assistant turns; a model that rejects a forced `tool_choice` gets `auto` and a plain-text stop is treated as a protocol violation | Contract §3 WS-C ("No SDK upgrade") |
-| D7 | A contextvar assertion makes capabilities, engines and the composer raise under RLS bypass | Not built. Bot and capability work explicitly enters `without_bypass()` + `tenant_scope(tenant_id)` (`capabilities/runtime.py`, `pipeline.py`, `outbound/recipes.py`); platform steps use named `rls_bypass` reasons allow-listed in `tests/test_rls.py` | See section 26 |
-| D8 | Both dispatchers LISTEN on a dedicated asyncpg connection outside the pool | Inbound: dedicated asyncpg connection (`notify.PgListener`, `application_name=classup-listen`, ping every interval). Outbound (`OutboundDispatcher._listen_loop`): holds **one connection from the SQLAlchemy pool** for its LISTEN | Known limitation L7 |
-
-### 2.2 Inbound
-
-| # | Revision 2 | As built |
-|---|---|---|
-| D9 | Claim condition: head of line and claimable state | Also requires that **no other** message from the sender is `PROCESSING` under a live lease, and the candidate query leaves such senders out (a late message with an older `provider_ts` waits for the in-flight turn) (c8db41c) |
-| D10 | Heartbeat failure = lost only when the update returns 0 rows | Also lost when no renewal has been **confirmed** for one lease length (e.g. a blocked connection); the turn is cancelled |
-| D11 | Recoverable vs terminal list (§14.5) | Plus: `INTERNAL` on two consecutive attempts goes straight to `DEAD`; a claim re-taken after its last attempt's lease expired is marked `DEAD` before running; a lost state race (`STATE_CONFLICT`) is retried after 2 s ±20 % instead of the failure backoff (46d816d) |
-| D12 | Stale backlog beyond 6 h → `DONE` with outcome `NO_REPLY` | As designed, reason `STALE_BACKLOG`; STOP/START still apply; an unredeemed LINK code in a stale or dead message is redacted (c8db41c, 9f020a2) |
-| D13 | Supersede = the legacy rule | Plus late-delivered chit-chat behind an already answered (`DONE`) message within the catch-up window is skipped (`pipeline.is_supersedable`) |
-| D14 | STOP/START and LINK commit as flow steps | They are `Plan.effects`, applied by `commit_plan` under the fence. A LINK whose outcome changed before commit raises `StateConflictError` and the turn is re-run; a re-run of a redacted LINK row answers from the stored verification (9f020a2, 46d816d) |
-| D15 | — | `commit_plan` refuses a plan addressed to another number, or naming a user outside the plan's school (`PlanRoutingError`) before any write (c8db41c) |
-| D16 | DEAD admin re-run (unspecified) | `job_dead_letters` row with `job_name = whatsapp_inbound_requeue`; "Re-run" on `/admin/jobs` queues the `whatsapp_inbound_requeue` arq job, which resets a `DEAD` row to `RECEIVED` (`claims.requeue_dead`) |
-| D17 | The worker refuses to start if the alembic head doesn't match | Built (`worker_runtime.check_schema_head`), and with the flag on only |
-
-### 2.3 Outbound
-
-| # | Revision 2 | As built |
-|---|---|---|
-| D18 | `dedupe_key varchar(120)` | `varchar(160)`; part key `in:<inbound_id>:<suffix>` |
-| D19 | Attempt outcomes `ACCEPTED, NOT_SENT, REJECTED, AMBIGUOUS` | Plus `PENDING` (the row committed before the call) |
-| D20 | Pre-call lease check renews or aborts | The pre-call phase (re-checks, render, upload) is bounded by the claim's lease; the attempt row, the single call and the recorded outcome run outside that bound, with the call's own bound. An overrun call is recorded `AMBIGUOUS`. A claim that ends before the call (lease expired with no attempt, pre-call timeout, unexpected error) uses up an attempt with a `NOT_SENT` row (52bcc89) |
-| D21 | Classifier table §15.4 | Also: HTTP 401 / Meta 190 (auth) → not sent, retried; rate-limit codes are 130429, 131056, 80007 and 4; `ReadError`/`WriteError` are ambiguous; `UnsupportedProtocol` is not sent |
-| D22 | Media render failure: retry once, then FAILED | As designed (`MAX_RENDER_FAILURES = 2`); a media recipe must belong to the part's own recipient and school; a strict media part with no recipient user is `CANCELLED` / `NO_RECIPIENT` |
-| D23 | Send-time re-checks cancel a part whose gate fails | A gate snapshot is stored in `payload["_gate"]` at planning. A **text** part is cancelled only when a gate that held at planning no longer holds (so the STOP confirmation and the connect prompt still go out); **media** parts need every gate at send time |
-| D24 | Settle delay applied when deriving status | Applied when **matching**: a `failed` event is matched only once 60 s old. An `UNKNOWN` part is still settled at once by any event for its attempt (a failed receipt proves Meta accepted it) |
-| D25 | Receipts matched by `biz_opaque_callback_data` | The attempt id is **not trusted on its own**: a receipt whose recipient or wamid contradicts the named attempt is stored but matched by wamid only (9c0225f, T9) |
-| D26 | Unmatched receipts retried for 10 minutes | As designed, newest first, with a **per-process in-memory** doubling backoff (5 s → 60 s) per event |
-| D27 | Corrections at most 2 per inbound; the rest folded into the second | As designed; an attachment that fails after the last allowed correction was planned is folded into it while it is still `PENDING`; corrections queue right after their inbound's parts |
-| D28 | `duplicate_sent` metric | `whatsapp_outbound_attempts.duplicate_confirmed` plus the log line `wa-out: duplicate_sent part=… copies=…` |
-| D29 | Gateway stores every receipt | Only receipts whose `value.metadata.phone_number_id` is the configured business number (c8db41c) |
-
-### 2.4 AI, capabilities, composer
-
-| # | Revision 2 | As built |
-|---|---|---|
-| D30 | Catalogue of 10 existing + 4 new tools | 14 capabilities and 14 AI tools (section 7.3). `knowledge_search` is offered to the model only when the school has at least one servable article |
-| D31 | `respond` enforced by `tool_choice` on the final iteration | Forced on the last iteration and after a plain-text stop. A `respond` sent together with other tool calls is a protocol violation: one forced retry, then fallback (9f020a2) |
-| D32 | Prose check (amounts, dates, invoice numbers, status lexicon) | Also rejects amounts and dates written out in words (currency words, hundred/thousand, ordinal + month) and "owed" (9c0225f) |
-| D33 | Staff text labelled untrusted | Announcement and event staff text is also sanitised like knowledge excerpts (control, zero-width and bidi characters, placeholder braces) (9c0225f) |
-| D34 | AI history saved in Redis by the AI bot | The AI engine never writes Redis during the turn. The history travels in `Plan.history`; `commit_plan` caches it only after the fenced commit (WA-QA-16, 2864ac0). History is rebuilt from the message logs when Redis has none, including clarification questions from interactive parts (WA-QA-19a/19b) |
-| D35 | Prompt version not specified | `PROMPT_VERSION = "wa-v2.2"` (`engines/ai.py`) |
-| D36 | Capability SQL errors logged | Logged as exception classes and SQLSTATE only (T9-06); the engine also has `hide_parameters=True` (`app/database.py`) so database errors never carry bound values |
-
-### 2.5 Conversation state
-
-| # | Revision 2 | As built |
-|---|---|---|
-| D37 | Remove the contact flow's in-memory fallback | With the flag on, the flow's state is in `whatsapp_conversations.flow` for the turn (`whatsapp_contact_flow.use_session_store`). With the flag off the legacy Redis store with its in-memory fallback is unchanged (WS-D carry-over, open) |
-| D38 | Retry shortcut recorded for corrections | Recorded only when a new correction is planned (`conversation.record_retry_shortcut`) (WS-D carry-over) |
-| D39 | — | The Contact-the-school *Send* checkpoints its idempotency marker (`send_key` = inbound id) before the thread is created, so a replayed Send acknowledges the existing thread (`ConversationDraft.checkpoint_flow`, `contact_service.count_parent_threads` / `ack_for_latest_thread`) |
-| D40 | `remember_business_number` write | Runs in a savepoint so a failed `system_settings` write rolls back only the savepoint (WA-QA-05, 2864ac0) |
-
-### 2.6 Knowledge
-
-| # | Revision 2 | As built |
-|---|---|---|
-| D41 | `search` a generated column | Plain `tsvector` maintained by `knowledge_service` (per-language config) (contract §1) |
-| D42 | Afrikaans config to be evaluated | `dutch` + accent folding + an Afrikaans stop list + trigram typo correction. Accent folding and trigram similarity run **in the app**: neither `unaccent` nor `pg_trgm` is required |
-| D43 | `pypdf` (if needed) | `pypdf==6.8.0` in `requirements.txt` (the contract named 5.1.0) |
-| D44 | No-answer precision ≥ 0.9 gate | **Not met** (en 0.850, af 0.773; recall en 0.944, af 0.944). Lead ruling: ship behind the AI flag as a documented limitation |
-| D45 | — | PDF import parses in a worker thread with a 60 s deadline, at most two parses per process (timeout → 422, no slot → 409); approve refuses a future-dated version while another is published; per-article advisory lock on approve / new version (3453db4) |
-| D46 | Staleness job for all schools | `knowledge_staleness` runs only for schools with `whatsapp_ai_enabled` |
-
-### 2.7 Operations
-
-| # | Revision 2 | As built |
-|---|---|---|
-| D47 | Retention: 180 days; events 30 days; unmatched events 7 days | Attempts, delivery events and turn rows share the message-log retention (`WHATSAPP_RETENTION_DAYS`, default 180, minimum 7); unmatched events 7 days; idle conversations 30 days. `ai_tool_calls` is **kept for audit** (lead ruling: no purge) |
-| D48 | `wa_turn` log line per turn; Sentry tags; Bot health panel; alerting | Not built. The turn row is the record; monitoring is by log lines and SQL (section 20) |
-| D49 | `WA_DISPATCH_IN_WEB` refused in production | As designed; only `APP_ENV=production` is refused (T9-07: needs a lead ruling on staging) |
-| D50 | Post-window apology template (owner decision) | Lead ruling: no template. A part whose window closed ends `EXPIRED` |
-| D51 | Phase 1 interim inline send | Never built: Phases 1 and 2 shipped together, so the turn never sends |
+**Effort.** The revision 2 scope is built. Reaching production is **about 1.5–2.5 weeks** (P0). The knowledge refinements (K1–K3) are **about 4–5 weeks** after that. Semantic retrieval (K4) is **conditional**, about 2 weeks if its trigger fires. Section 15.4 explains why the 9–11 week estimate no longer applies.
 
 ---
 
-## 3. Legacy pipeline (`WA_PIPELINE_V2` off)
+## 3. Existing system context and constraints
 
-Unchanged in shape. Phase 0 fixes apply to it.
+### 3.1 Platform (CONFIRMED)
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant M as Meta
-    participant W as Web webhook
-    participant DB as Postgres
-    participant R as Redis / arq
-    participant K as whatsapp_inbound job
-    M->>W: webhook (HMAC)
-    W->>DB: INSERT inbound (provider_ts, status RECEIVED) + COMMIT
-    W->>R: enqueue whatsapp_inbound(inbound_id)
-    W-->>M: 200
-    R->>K: job
-    K->>R: sender lock (Redis SET NX, 330 s TTL; per-process fallback)
-    K->>DB: backlog: SKIPPED rows get processed_at + status SKIPPED
-    K->>DB: claim: processed_at + status DONE
-    K->>M: reply parts (no in-call retry on ReadTimeout / WriteTimeout / RemoteProtocolError)
-    K->>DB: outbound log row (state ACCEPTED, or FAILED when error and no wamid)
-    Note over K: an attachment that fails after another part was accepted gets one correction text
-    M-->>W: statuses (discarded with the flag off)
-```
+| Concern | Current state |
+|---|---|
+| Runtime | Python 3.12+, FastAPI, SQLAlchemy 2 async, Alembic, Pydantic 2, Jinja2 SSR, vanilla JS |
+| Data | PostgreSQL (16 in production, 17.11 on staging) with row-level security on tenant tables; Redis 7 |
+| Jobs | arq, declared in `app/jobs.py` / `app/job_definitions.py`; with the flag on, the worker process is the supervisor `python -m app.worker_runtime` (two dispatchers + arq) |
+| Files | Cloudflare R2 via `file_service` (boto3) |
+| AI | Anthropic Claude through `anthropic==0.42.0`, behind `wa_bot/llm/port.py` |
+| Messaging | Meta WhatsApp Cloud API; HMAC-verified webhook; 11 approved templates for notifications |
+| Hosting | Railway: `classup` (web, 2 Uvicorn workers), `classup-worker`, Postgres, Redis — **staging has all four; production has no `classup-worker`** |
+| Tenancy | Shared database, `tenant_id` on every tenant table, `TenantMiddleware` contextvars, RLS policies, explicit `rls_bypass` reasons allow-listed in tests |
 
-Phase 0 (applies with the flag off and on):
-- `ai_tool_calls.whatsapp_message_id` is populated and the log `request_id` is the inbound id (`claims.correlation_scope`).
-- The legacy `_post` no longer retries `ReadTimeout`, `WriteTimeout` or `RemoteProtocolError` in-call; connect errors, 429 and 5xx are still retried.
-- `_send_reply` sends one correction (`outbound.corrections.legacy_correction_reply`) when a document or image fails after another part was accepted.
-- The Redis sender-lock TTL is 330 s (job timeout 300 s + margin).
+### 3.2 Constraints
 
-The legacy path also writes the new `status` column (`DONE` / `SKIPPED`) whenever it sets `processed_at`, so the two pipelines agree on which rows are finished.
+1. **Small team.** Every component must be operable with SQL, logs and the existing admin pages. No new datastore, broker, workflow engine or agent framework without a stated trigger.
+2. **Existing technology only**, unless a dependency is small, pure-Python or already present, and justified (two candidates are evaluated: `python-docx` and an OCR engine, section 9.3).
+3. **Multi-tenant safety is non-negotiable.** Application code enforces tenant boundaries and permissions; the model is never relied on for either.
+4. **Billing is the source of truth** for every amount, balance, invoice and payment shown anywhere.
+5. **Meta's rules:** free-form replies only inside the 24-hour customer-service window; templates need approval; `/messages` has no idempotency key.
+6. **Jurisdiction rule (owner ruling, 2026-12-04, BUILT):** Afrikaans is offered only to schools whose country is South Africa; every other school is English only, including knowledge content and bot replies.
+7. **POPIA/GDPR:** minimal personal data in logs; retention limits; orphaned parents are soft-deleted.
+
+### 3.3 Operational findings that affect this design (CONFIRMED 2026-12-04)
+
+| Finding | Impact | Where addressed |
+|---|---|---|
+| Production has no `classup-worker` service | With the flag on in production nothing would answer | P0 (section 15) |
+| Staging and production use the **same R2 account and bucket** (`classup-production`) | Staging uploads (including knowledge PDFs) land beside production files; a staging clean-up could touch production objects | P0 prerequisite; section 11.9 |
+| Platform default country is Zimbabwe (`default_country = "ZW"`) | A school with no saved country is English only under the jurisdiction rule | Section 9.4 and 18.2 |
+| SIGTERM cancels in-flight turns and sends (no drain) | Safe (leases and reconciliation recover) but adds up to ~150 s delay and can create an `UNKNOWN` part | P0 graceful drain (section 12.4) |
+| WhatsApp `fee_balance` uses `billing_service.get_student_balance`; the portal uses `get_children_balances` — the same rules written twice | A future change to one can silently diverge from the other | P0 single balance function (section 10.8) |
+| Railway warns that config-as-code (`railway.toml` / `railway.json`) is deprecated | Deploy configuration may stop being honoured | Section 16.5 |
 
 ---
 
-## 4. Final architecture
+## 4. Architecture principles
 
-### 4.1 Principles (unchanged from revision 2)
+Principles 1–6 are unchanged from revisions 2 and 3; 7–10 are added by this revision.
 
-1. **Postgres is the source of truth for all WhatsApp work.** Redis holds caches (AI history, rate counters, caps, the school-picker choice, the breaker counter); arq runs scheduled and other queued jobs. Losing either never loses or blocks a parent's message.
-2. **The LLM proposes; the application disposes.** Identity, tenant, child ownership, gates, limits, facts and delivery are decided in code.
-3. **Plan and deliver are separate.** A turn's external effects are model calls, reads, audit rows, fenced metadata updates and the idempotent Contact-the-school steps. Its result is committed as parts under a fence; sending is a separate, recoverable step.
-4. **Truthful by construction.** Critical values come from typed facts. Nothing is "sent" until Meta accepted it, and nothing "delivered" until a receipt says so.
-5. **Deterministic first.** Fixed-meaning inputs never reach the LLM.
-6. **Honest guarantees.** Local state changes are exactly-once (conditional updates, unique keys). External sends are at-least-once with bounded duplicates. Loss happens only on permanent rejection, window closure, opt-out, staleness or exhausted attempts, and is always recorded.
+1. **Postgres is the source of truth for all WhatsApp work.** Redis holds caches only (history, rate counters, caps, breaker, picker). Losing Redis never loses or blocks a message.
+2. **The LLM proposes; the application disposes.** Identity, tenant, child ownership, permissions, gates, limits, facts and delivery are decided in code.
+3. **Plan and deliver are separate.** A turn's result is committed under a fence; sending is a separate, recoverable step.
+4. **Truthful by construction.** Authoritative values come from typed facts rendered by the application. Nothing is "sent" until Meta accepted it, and nothing "delivered" until a receipt says so.
+5. **Deterministic first.** Fixed-meaning inputs (menu taps, STOP, LINK codes, clarification answers) never reach the LLM.
+6. **Honest guarantees.** Local state changes are exactly-once (conditional updates, unique keys); external sends are at-least-once with bounded duplicates; loss is always recorded with a reason.
+7. **Nothing becomes visible to parents half-done.** Knowledge content is searchable only after complete processing and approval, switched in by one atomic update (new).
+8. **Every answer is traceable.** A turn records the capability results and the exact knowledge versions, sections and pages it used (new).
+9. **One implementation per business rule.** A balance, a visibility rule or an eligibility rule is computed in exactly one service function and reused by portal, MENU, AI and PDFs (new).
+10. **Ports before providers.** The model, retrieval and (future) embeddings sit behind narrow interfaces, so a provider can be added or replaced without touching capabilities (new; the LLM port already follows it).
 
-### 4.2 Runtime layout
+---
+
+## 5. Target architecture
+
+### 5.1 Runtime layout
 
 ```
-classup (web)                                  classup-worker (python -m app.worker_runtime)
-  POST /api/v1/whatsapp/webhook                  Supervisor
-    HMAC verify → addressed-to-us filter           ├─ InboundDispatcher   (LISTEN wa_work on a dedicated asyncpg
-    → rate limit (Redis, Postgres fallback)        │    connection + 5 s poll; 5 turns at once)
-    → INSERT inbound (provider_ts)                 │    └─ pipeline.run_turn → Plan → claims.commit_plan (fenced)
-      + NOTIFY wa_work → COMMIT → 200              ├─ OutboundDispatcher  (LISTEN wa_send on a pooled connection
-    statuses for our number                        │    + 5 s poll; 5 sends at once)
-    → whatsapp_delivery_events + NOTIFY wa_send    │    └─ lease recovery → receipts → UNKNOWN reconcile → claim → send
-                                                   └─ arq Worker (scheduled + queued jobs; restarted on exit)
+classup (web)                                   classup-worker (python -m app.worker_runtime)
+  POST /api/v1/whatsapp/webhook                   Supervisor
+    HMAC verify → business-number filter            ├─ InboundDispatcher  LISTEN wa_work + 5 s poll; 5 turns at once
+    → dedupe → rate limit (Redis; Postgres)         │    └─ pipeline.run_turn → Plan → claims.commit_plan (fenced)
+    → INSERT inbound + NOTIFY wa_work → 200         ├─ OutboundDispatcher LISTEN wa_send + 5 s poll; 5 sends at once
+    statuses → delivery events + NOTIFY wa_send     │    └─ lease recovery → receipts → reconcile → claim → send
+  /settings/knowledge, /api/v1/knowledge            └─ arq Worker: scheduled + queued jobs, restarted on exit
+    upload → store file + version UPLOADED             ├─ knowledge_ingest (PROPOSED: extract → sections → chunks)
+    → enqueue knowledge_ingest                         ├─ knowledge_staleness (BUILT), knowledge_reindex (PROPOSED)
+                                                       └─ whatsapp_retention, whatsapp_inbound_requeue, …
 ```
 
-With the flag off, `startup.py worker` execs `arq app.worker.WorkerSettings` as before. `WA_DISPATCH_IN_WEB=true` (development and tests only, refused when `APP_ENV=production`) runs both dispatchers as web lifespan tasks instead.
+With the flag off, the legacy pipeline runs unchanged (section 5.5). `WA_DISPATCH_IN_WEB=true` runs both dispatchers inside the web process for development only; it is refused with `APP_ENV=production`.
 
-### 4.3 Component diagram
+### 5.2 High-level component architecture
 
 ```mermaid
 flowchart LR
     subgraph Meta["Meta Cloud API"]
-        MW[Webhook field: messages<br/>inbound messages + statuses]
+        MW[Webhook: messages + statuses]
         MS[Send API + Media API]
     end
     subgraph Web["classup (web)"]
-        GW["Gateway: app/api/v1/whatsapp.py"]
+        GW[WhatsApp gateway]
+        KUI[Knowledge admin UI + API]
+        PORTAL[Parent portal]
     end
-    subgraph PG["PostgreSQL (RLS)"]
-        IN[(whatsapp_inbound_messages<br/>work queue)]
-        OUT[(whatsapp_outbound_messages<br/>parts + legacy log)]
-        ATT[(whatsapp_outbound_attempts)]
-        EV[(whatsapp_delivery_events)]
-        TURN[(whatsapp_bot_turns)]
-        CONV[(whatsapp_conversations)]
-        TC[(ai_tool_calls)]
-        KN[(knowledge_articles)]
-        DL[(job_dead_letters)]
-        DOM[(Domain tables)]
-    end
-    subgraph Redis["Redis (caches only for WhatsApp)"]
-        HIST[AI text history]
-        RL[rate counters, AI caps, breaker, picker]
-        Q[arq queue - other jobs]
-    end
-    subgraph Worker["classup-worker: app/worker_runtime.py"]
+    subgraph Worker["classup-worker"]
         IDP[InboundDispatcher]
-        PIPE[pipeline.run_turn]
-        STEPS[inbound_steps + guards]
-        RT[router]
-        FL[flows: LINK, STOP/START, picker,<br/>contact, clarify, retry]
-        MN[engines/menu]
-        AI[engines/ai + ai_adapter + llm/*]
-        CAP[capabilities/* via runtime.execute]
-        CMP[composer + cards]
-        CL[claims.commit_plan]
+        PIPE[Turn pipeline<br/>identity · gates · router]
+        ENG[Engines: flows · MENU · AI]
+        CAP[Capability runtime]
+        RET[Retriever port<br/>FTS now · hybrid later]
+        CMP[Composer + validator]
+        CL[commit_plan fence]
         ODP[OutboundDispatcher]
-        ARQ[arq Worker]
+        ING[knowledge_ingest job]
     end
-    MW --> GW --> IN
-    GW --> EV
-    IN -. NOTIFY wa_work .-> IDP
-    IDP --> PIPE --> STEPS --> RT
-    RT --> FL
-    RT --> MN
-    RT --> AI
-    MN --> CAP
-    AI --> CAP
-    CAP --> DOM
-    CAP --> TC
-    CAP --> KN
-    AI --> HIST
-    STEPS --> RL
-    PIPE --> CMP
-    PIPE --> CL
-    CL --> OUT
-    CL --> TURN
-    CL --> CONV
-    CL --> DL
-    OUT -. NOTIFY wa_send .-> ODP
-    ODP --> ATT
-    ODP --> MS
-    ODP --> EV
-    ODP --> OUT
-    ODP --> TURN
-    ARQ --> Q
+    subgraph Services["Domain services (shared with the portal)"]
+        BILL[billing_service]
+        OTHER[attendance · report · event ·<br/>announcement · contact · dashboard]
+        KSVC[knowledge_service]
+    end
+    subgraph Data["PostgreSQL (RLS) · R2 · Redis"]
+        Q[(inbound queue · parts ·<br/>attempts · events · turns ·<br/>conversations)]
+        KN[(knowledge documents · versions ·<br/>sections · chunks · events)]
+        DOM[(domain tables)]
+        R2[(R2 source files)]
+        RC[(Redis caches)]
+    end
+    LLM[Anthropic via LLM port]
+    MW --> GW --> Q
+    Q -. NOTIFY wa_work .-> IDP --> PIPE --> ENG
+    ENG --> CAP
+    ENG --> LLM
+    CAP --> BILL & OTHER --> DOM
+    CAP --> RET --> KN
+    ENG --> CMP --> CL --> Q
+    Q -. NOTIFY wa_send .-> ODP --> MS
+    PORTAL --> BILL & OTHER
+    KUI --> KSVC --> KN
+    KSVC --> R2
+    KUI -. enqueue .-> ING --> KSVC
+    PIPE --> RC
 ```
 
-### 4.4 Module map
+### 5.3 Layer boundaries
+
+Each layer owns one responsibility; the "never" column is enforced by code structure and tests.
+
+| # | Layer | Owns | Never |
+|---|---|---|---|
+| 1 | **Message intake** (gateway, `app/api/v1/whatsapp.py`) | HMAC, business-number filter, dedupe by `meta_message_id`, rate limit, store + NOTIFY, store receipts, 200 / 503 | Run bot logic, call Meta, resolve tenants |
+| 2 | **Work claiming** (`InboundDispatcher`, `claims`) | Head-of-line claims, leases, heartbeat, fencing, retry / DEAD, backlog verdict | Decide what to answer |
+| 3 | **Identity and tenant resolution** (`inbound_steps`) | Sender → user(s) by verified WhatsApp phone, multi-school picker, LINK proof, unknown-number onboarding | Trust anything in the message body as identity |
+| 4 | **Authentication and authorisation** (`guards`, `capabilities/runtime`) | Gate chain (active, opted in, verified, tenant and plan features, subscription), per-capability authorisation, child ownership | Delegate a permission decision to the model |
+| 5 | **Deterministic routing** (`router`) | Fixed-meaning inputs → flows / MENU; free text → mode's engine | Call the LLM |
+| 6 | **Capability registration and execution** (`capabilities/registry`, `runtime`, `catalogue`) | One registry; validate → authorise → execute under tenant scope with timeout → typed result + facts → audit | Hold business rules (domain services do) |
+| 7 | **AI tool execution** (`engines/ai`, `ai_adapter`, `llm/*`) | Bounded tool loop, handles instead of ids, per-turn limits, breaker, MENU fallback | Render values; write Redis during the turn; see UUIDs |
+| 8 | **Knowledge retrieval** (`Retriever` port, `knowledge_service`) | Eligible-content filter, language order, thresholds, citations | Answer operational questions (fees, attendance) |
+| 9 | **Response composition and validation** (`composer`, `cards`) | Validate `respond`, substitute facts, enforce answer modes and citations, fixed texts, prose check | Accept a value not in the fact table |
+| 10 | **Conversation state** (`conversation`, `whatsapp_conversations`) | Active child, pending clarification, retry shortcut, flow state, versioned writes inside the fence | Store authoritative data |
+| 11 | **Plan commit** (`claims.commit_plan`) | One fenced transaction: inbound `DONE`, parts, turn row, effects, conversation, citations | Accept a plan for another number or school |
+| 12 | **Outbound delivery** (`OutboundDispatcher`) | Send-time gates, render, attempts, one call per attempt, classification, reconciliation, corrections, delivery summary | Re-run the model |
+
+MENU and AI share layers 3–6 and 8–12; they differ only in layer 7 (the AI engine) versus the MENU engine.
+
+### 5.4 Module map (BUILT unless marked)
 
 ```
-app/api/v1/whatsapp.py            Gateway (both flags); legacy job path; _receipts_for_us; legacy _send_reply
-app/worker_runtime.py             Supervisor: dispatchers + supervised arq; schema-head check
-app/worker.py                     arq WorkerSettings (max_jobs 10, job_timeout 300 s)
-scripts/startup.py                worker → app.worker_runtime with the flag on, else arq
+app/api/v1/whatsapp.py            gateway; legacy job path
+app/worker_runtime.py             supervisor; schema-head check; (PROPOSED) graceful drain
 app/services/wa_bot/
-  timing.py                       every timing constant (section 14), checked at import
-  claims.py                       Claim, claim_next, heartbeat, commit_plan, mark_skipped/retry/dead, requeue_dead
-  inbound_dispatcher.py           InboundDispatcher (run_forever, run_once), backlog verdict, classify_error
-  inbound_steps.py                shared steps: system events, LINK, sender matching, onboarding, is_flow_critical
-  notify.py                       wa_work / wa_send channels, PgListener
-  pipeline.py                     run_turn → Plan, is_supersedable, reply_to_parts
-  guards.py                       the gate chain (shared with the legacy path)
-  router.py                       deterministic pre-router
-  context.py, _frozen.py          TurnContext and deep-immutable values
-  plan.py                         PlannedPart, Plan, TurnRecord, PlanEffects, ConversationUpdate, HistoryUpdate
-  facts.py, cards.py              typed facts, deterministic cards (en/af)
-  composer.py                     respond validation, fact substitution, fixed texts, prose check
-  ai_adapter.py                   model-facing tools, handle resolution, per-turn limits
-  engines/menu.py, ai.py, flows.py
-  llm/port.py, anthropic.py, breaker.py
-  conversation.py                 whatsapp_conversations: load, draft, apply_update, history rebuild, purge_idle
-  errors.py                       ErrorCode taxonomy, CapabilityError, StateConflictError
-  capabilities/registry.py, runtime.py, catalogue.py, _common.py,
-               billing.py, attendance.py, reports.py, school.py, media.py, knowledge.py
-  outbound/parts.py               insert_planned_parts, deliver_before, delivery summary
-  outbound/dispatcher.py          OutboundDispatcher
-  outbound/attempts.py            attempt rows, pure transition rules, failure reasons
-  outbound/receipts.py            ingest_status_payload, process_unmatched, derive_delivery_status
-  outbound/recipes.py             render invoice/report PDFs and photos at send time, re-authorised
-  outbound/window.py              24 h window
-  outbound/gates.py               send-time recipient checks
-  outbound/corrections.py         idempotent corrections; legacy_correction_reply
-app/services/knowledge_service.py, app/api/v1/knowledge.py, app/web/knowledge.py, app/templates/knowledge/*
+  timing.py                       every timing constant, checked at import
+  claims.py                       claim_next, heartbeat, commit_plan, mark_retry/dead, requeue_dead
+  inbound_dispatcher.py           InboundDispatcher, backlog verdict, error classes
+  inbound_steps.py, guards.py     identity, LINK, onboarding, gate chain (shared with legacy)
+  notify.py                       LISTEN/NOTIFY
+  pipeline.py, router.py          run_turn → Plan; deterministic routing
+  context.py, _frozen.py, plan.py TurnContext (incl. school languages), Plan, effects
+  facts.py, cards.py, composer.py typed facts, deterministic cards (en/af), respond validation
+  ai_adapter.py, engines/, llm/   tool schemas, handles, limits; MENU/AI/flows; LLM port + breaker
+  conversation.py                 durable conversation state
+  capabilities/                   registry, runtime, catalogue, billing, attendance, reports, school, media, knowledge
+  outbound/                       parts, dispatcher, attempts, receipts, recipes, window, gates, corrections
+  retrieval/ (PROPOSED)           port.py (Retriever), keyword.py (FTS), hybrid.py (DEFERRED)
+app/services/knowledge_service.py authoring, lifecycle, governance (evolves, section 9)
+app/services/knowledge_ingest.py  (PROPOSED) extract → structure → chunk → index
+app/services/billing_service.py   single balance function (PROPOSED refactor, section 10.8)
 ```
 
-The legacy modules (`whatsapp_bot`, `whatsapp_menu_bot`, `whatsapp_ai_bot`, `whatsapp_bot_tools`, `whatsapp_contact_flow`) remain and call the extracted shared code (`guards`, `inbound_steps`).
+### 5.5 Legacy pipeline (flag off, BUILT, unchanged)
 
----
-
-## 5. Message lifecycle
-
-### 5.1 Normal AI turn: plan, then deliver
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant M as Meta
-    participant GW as Gateway
-    participant DB as Postgres
-    participant ID as InboundDispatcher
-    participant P as pipeline.run_turn
-    participant L as LLM (port)
-    participant OD as OutboundDispatcher
-    M->>GW: message webhook (HMAC)
-    GW->>DB: INSERT inbound RECEIVED (provider_ts), NOTIFY wa_work, COMMIT
-    GW-->>M: 200
-    DB-->>ID: notification (or 5 s poll)
-    ID->>DB: advisory xact lock(wa-in:digits), head check, claim PROCESSING, claim_version+1, claim_id, lease 60 s
-    ID->>ID: heartbeat task (15 s) + wait_for(turn, 90 s) inside a 120 s task timeout
-    ID->>ID: backlog verdict: skip / stale / run
-    ID->>P: run_turn(claim)
-    P->>DB: identity, gates (tenant scope), conversation.load, TurnContext
-    P->>L: system + history + message, tools from ai_adapter
-    L-->>P: tool_use get_fee_balance(child=c2)
-    P->>DB: capability fee_balance (authorise, billing_service), audit row
-    L-->>P: respond(message "{f1}", cards [balance:c2])
-    P->>P: composer validates, renders cards
-    P-->>ID: Plan(parts, turn, effects, conversation, history)
-    ID->>DB: commit_plan: inbound DONE WHERE fence, parts PENDING, turn row, effects, conversation, NOTIFY wa_send + wa_work, COMMIT
-    ID->>ID: cache Plan.history in Redis (after commit)
-    DB-->>OD: notification
-    OD->>DB: advisory xact lock(wa-out:phone), head part, SENDING, claim_id, lease 45 s
-    OD->>DB: re-checks; INSERT attempt (PENDING, attempt_id) COMMIT
-    OD->>M: POST /messages, biz_opaque_callback_data = attempt_id
-    M-->>OD: 200 wamid
-    OD->>DB: attempt ACCEPTED, part ACCEPTED, turn delivery_summary
-    M->>GW: statuses sent / delivered / read (attempt_id echoed)
-    GW->>DB: INSERT delivery events (deduped), NOTIFY wa_send
-    OD->>DB: match events, derive delivery_status, refresh summary
-```
-
-### 5.2 Clarification (two children)
-
-The AI calls `respond` with `needs_clarification` (`CHILD_CHOICE` with child handles). The composer renders buttons (`clarify:` ids). The conversation draft stores the pending state (original request, options as student ids) with a 30-minute expiry, written by `commit_plan` with the parts. The parent's tap is routed by the router (`clarify`) to the pending request; the AI then answers for the chosen child. If Redis was flushed in between, the history is rebuilt from the message logs, including the clarification question from the interactive part (WA-QA-19b).
-
-### 5.3 Stale worker loses its claim
-
-Worker A claims (version 7, claim `a1`) and stalls. Its lease passes; worker B re-claims (version 8, claim `b1`) and commits. A's heartbeat returns no row (or no renewal is confirmed for one lease length) and cancels A's turn; any later write by A (`commit_plan`, `mark_retry`, `mark_dead`, heartbeat) carries `claim_id = a1` and affects 0 rows. A never calls Meta: only the outbound dispatcher sends, and only parts committed under the current claim. Verified by scenarios S03 and S04.
-
-### 5.4 Meta accepted, the worker crashed before recording it
-
-The part is `SENDING` with a `PENDING` attempt row. Lease recovery finds the attempt row, marks it `AMBIGUOUS` (`LEASE_EXPIRED`) and the part `UNKNOWN` with `reconcile_until = now + 120 s`. A receipt carrying that `attempt_id` (or the wamid) settles the part `ACCEPTED` with no resend. Without a receipt: one ambiguous retry for a duplicate-tolerant part with attempts left before `deliver_before`; a second ambiguity ends `FAILED` / `UNCERTAIN`. A receipt that proves both copies arrived sets `duplicate_confirmed`. Verified by S07 and S08.
-
-### 5.5 Text succeeds, PDF fails
-
-The inbound stays `DONE` and the turn outcome is unchanged; the delivery summary becomes `PARTIAL`. The document part ends `FAILED` (synchronously: render, upload or rejection; or asynchronously: its delivery status settles `FAILED` after 60 s without positive evidence). One correction part (`correction:<failed part id>`) is planned while the window is open, and the retry shortcut ("Reply *invoice* to try again") is stored in the conversation. Verified by S09.
-
-### 5.6 Redis unavailable
-
-The gateway stores and NOTIFYs without Redis; the per-phone rate limit falls back to a Postgres count. The dispatchers keep running; arq exits and is restarted with backoff. AI caps fail closed, so AI-mode schools get MENU answers (`FALLBACK_MENU`, reason `AI_CAP*`). History is rebuilt from the logs. Nothing is replayed when Redis returns. Verified by S06 and S19.
-
-### 5.7 Out-of-order receipts
-
-`delivery_status` is derived from all of a part's events: read > delivered > failed (settled) > sent. A `failed` alongside `delivered`/`read` sets `status_conflict` and no correction is sent. Verified by S08 (five orderings).
+The webhook stores the message, enqueues an arq `whatsapp_inbound` job, and the job replies inline using a Redis sender lock (330 s TTL, per-process fallback). Phase 0 fixes apply to both paths: correlated `ai_tool_calls`, no in-call retry of ambiguous transport errors, one correction text when an attachment fails after text was accepted. The legacy path also writes the inbound `status` column so both pipelines agree on finished rows. It is removed only after a production soak (Phase P3).
 
 ---
 
 ## 6. Component responsibilities
 
-| Component | Status | Responsibility | Never does |
+| Component | Status | Responsibility | Inputs → outputs |
 |---|---|---|---|
-| Gateway | BUILT (flag-on path) | Verify HMAC, filter to our business number, dedupe, rate limit, store inbound with `provider_ts` + NOTIFY; store our receipts; 200 / 503 | Run the bot, call Meta, enqueue (flag on) |
-| Worker supervisor | BUILT | Run both dispatchers and arq; restart arq with backoff; exit 1 if a dispatcher dies; refuse to start on a schema-head mismatch | Business logic |
-| InboundDispatcher | BUILT | LISTEN + poll, head-of-line claims, heartbeat, deadlines, backlog verdict, retry / DEAD | Send to Meta |
-| `pipeline.run_turn` | BUILT | Inbound steps, gates, `TurnContext`, router, engine, composer → `Plan` | Send, commit domain state, write after losing its claim |
-| `claims.commit_plan` | BUILT | The fence: parts, turn row, effects, conversation update, inbound `DONE`, NOTIFY; history cached after commit | Accept a plan for another number or school |
-| Guards | RETAINED (extracted) | The legacy gate order, unchanged; STOP/START deferred to plan effects in v2 | — |
-| Router | BUILT | Deterministic pre-routing (section 6.1) | Call the LLM |
-| MENU engine | BUILT | Menu ids, pickers, capabilities, shared cards | — |
-| AI engine | BUILT | Bounded tool loop through the LLM port ending in `respond`; caps; breaker; MENU fallback | Render values itself; write Redis during the turn |
-| Capability runtime | BUILT | Validate, authorise, run under timeout and tenant scope, typed result + facts, error taxonomy, audit rows | Hold domain rules (services do) |
-| Composer | BUILT | Validate `respond`, substitute facts, render cards, fixed no-answer texts, prose check | Accept values not in the fact table |
-| OutboundDispatcher | BUILT | Lease recovery, receipt matching, `UNKNOWN` reconciliation, part claims, re-checks, render, attempts, one call, outcome, corrections, delivery summary | Re-run the LLM |
-| Knowledge service | BUILT | Versioned, approved articles; staleness; FTS with thresholds; citations | Answer fee or attendance questions |
+| Gateway | BUILT | Section 5.3 layer 1. Returns 503 when the store fails so Meta redelivers | Meta webhook → inbound row / delivery events |
+| Worker supervisor | BUILT; drain PROPOSED | Runs both dispatchers and arq; restarts arq with backoff; exits 1 if a dispatcher dies; refuses to start on a schema-head mismatch; (PROPOSED) drains on SIGTERM | Process signals → task lifecycle |
+| InboundDispatcher | BUILT | Section 5.3 layer 2 | Inbound rows → claims → turns |
+| Turn pipeline | BUILT | Inbound steps, gates, `TurnContext`, router, engine, composer → `Plan` | Claim → Plan |
+| MENU engine | BUILT | Menu ids, pickers, capabilities, shared cards | Route → reply |
+| AI engine | BUILT; multi-capability rules refined (section 10.5) | Bounded loop ending in `respond` | Context + message → `respond` |
+| Capability runtime | BUILT | Section 5.3 layer 6; audit rows in their own short transaction | Request → typed result + facts |
+| Retriever | PROPOSED (wraps BUILT FTS) | `retrieve()` over eligible chunks; thresholds; language order | Query → hits with provenance, or no-answer |
+| Composer | BUILT; answer modes and citation rule PROPOSED | Section 5.3 layer 9 | `respond` + facts → parts |
+| `commit_plan` | BUILT; citations PROPOSED | Section 5.3 layer 11 | Plan → rows |
+| OutboundDispatcher | BUILT | Section 5.3 layer 12 | Parts → Meta → attempts/events |
+| Knowledge service | BUILT; document model PROPOSED | Authoring, review, approval, publication, staleness, audit events | Admin actions → versions |
+| Knowledge ingest job | PROPOSED | Extract, structure, chunk, index a version; idempotent | Version `UPLOADED` → `EXTRACTED` / `EXTRACTION_FAILED` |
+| Billing service | BUILT; single balance function PROPOSED | Every amount, balance, invoice and payment | Student/parent → figures |
 
-### 6.1 Router order
+---
+
+## 7. Message lifecycle and sequence flows
+
+### 7.1 Inbound processing lifecycle (BUILT)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Meta
+    participant GW as Gateway (web)
+    participant DB as Postgres
+    participant ID as InboundDispatcher
+    participant P as Turn pipeline
+    participant E as Engine (flow / MENU / AI)
+    M->>GW: webhook (HMAC)
+    GW->>GW: verify HMAC, business number, rate limit
+    GW->>DB: INSERT inbound RECEIVED (provider_ts) ON CONFLICT meta_message_id DO NOTHING; NOTIFY wa_work; COMMIT
+    GW-->>M: 200 (503 if the store failed)
+    DB-->>ID: notification (or 5 s poll)
+    ID->>DB: xact advisory lock(wa-in:digits); head-of-line check; PROCESSING, claim_version+1, claim_id, lease 60 s
+    ID->>ID: heartbeat every 15 s; turn deadline 90 s; task timeout 120 s
+    ID->>ID: backlog verdict (supersede / stale / run)
+    ID->>P: run_turn(claim)
+    P->>DB: identity, gates, conversation.load (tenant scope)
+    P->>E: route
+    E-->>P: reply or respond
+    P-->>ID: Plan(parts, turn, effects, conversation, history, citations)
+    ID->>DB: commit_plan WHERE claim fence: inbound DONE, parts PENDING, turn row, effects, conversation; NOTIFY wa_send; COMMIT
+    ID->>ID: cache history in Redis after commit
+```
+
+### 7.2 Outbound delivery lifecycle (BUILT)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant DB as Postgres
+    participant OD as OutboundDispatcher
+    participant R as Recipe renderer
+    participant M as Meta
+    participant GW as Gateway
+    DB-->>OD: NOTIFY wa_send (or poll)
+    OD->>DB: lease recovery; match receipts; reconcile UNKNOWN past 120 s
+    OD->>DB: xact lock(wa-out:phone); claim head part → SENDING, lease 45 s / 120 s
+    OD->>DB: send-time gates (active, opted in, verified, tenant ok), window, deliver_before
+    opt media part
+        OD->>R: render PDF/photo as the school (re-authorise parent → child)
+        OD->>M: upload media (reuse media_id ≤ 24 h)
+    end
+    OD->>DB: INSERT attempt PENDING (attempt_id); COMMIT
+    OD->>M: POST /messages, biz_opaque_callback_data = attempt_id (15 s)
+    alt 200 with wamid
+        OD->>DB: attempt ACCEPTED, part ACCEPTED
+    else timeout after write / 5xx / no wamid
+        OD->>DB: attempt AMBIGUOUS, part UNKNOWN, reconcile_until = now + 120 s
+    else connect error / 429 / auth
+        OD->>DB: attempt NOT_SENT, part RETRY_WAIT
+    else 4xx rejection / 131047
+        OD->>DB: part FAILED / EXPIRED (+ correction if text already went out)
+    end
+    M->>GW: statuses (attempt_id echoed)
+    GW->>DB: INSERT delivery events (deduped); NOTIFY wa_send
+    OD->>DB: match by attempt id (if consistent) or wamid; derive delivery_status; settle UNKNOWN; refresh summary
+```
+
+Part states: `PENDING → SENDING → ACCEPTED | RETRY_WAIT | UNKNOWN | FAILED | CANCELLED | EXPIRED`; `UNKNOWN → ACCEPTED` on any receipt for the attempt, else one ambiguous retry (duplicate-tolerant, attempts left, before `deliver_before`) or `FAILED / UNCERTAIN`. Delivery status (`NONE, SENT, DELIVERED, READ, FAILED`) is derived separately from all events: read > delivered > failed (settled after 60 s) > sent; a `failed` alongside `delivered`/`read` sets `status_conflict`.
+
+### 7.3 Failure and edge flows
+
+| Scenario | Behaviour | Status |
+|---|---|---|
+| Duplicate inbound webhook | `meta_message_id` unique → second insert is a no-op; 200 returned | BUILT |
+| Out-of-order inbound | Claims follow `(provider_ts, created_at, id)`; a late older message waits while a newer one is in flight, then is superseded or answered with a catch-up prefix | BUILT |
+| Concurrent messages from one sender | One live `PROCESSING` row per sender; head-of-line under an advisory lock | BUILT |
+| Stale worker | Fenced writes affect 0 rows after re-claim; turn workers never call Meta | BUILT (S03, S04) |
+| Worker crash mid-turn | Lease expires (≤ 150 s worst case), re-claimed; reads are idempotent; nothing was sent | BUILT |
+| Worker crash after Meta accepted, before recording | Attempt row `PENDING` → `AMBIGUOUS`, part `UNKNOWN` → receipt settles without resend; else one bounded retry | BUILT (S07) |
+| SIGTERM during deploy | Today: in-flight tasks cancelled, recovered by leases. PROPOSED: stop claiming, let in-flight turns and sends finish within a grace period, then exit | Section 12.4 |
+| Text sent, PDF fails | Inbound stays `DONE`; summary `PARTIAL`; one correction text with a retry keyword | BUILT (S09) |
+| STOP while parts are pending | STOP applies at commit; send-time gate cancels later text parts whose gate held at planning (`OPTED_OUT`); the STOP confirmation itself still goes | BUILT |
+| Redis down | Webhook, queue and dispatch unaffected; rate limit falls back to Postgres; AI caps fail closed → MENU; history rebuilt from logs | BUILT (S06, S19) |
+| Postgres down | Webhook returns 503 (Meta redelivers); dispatchers retry with backoff; nothing is acknowledged that was not stored | BUILT; Meta redelivery horizon is ASSUMPTION A9 |
+| Meta timeouts | Ambiguous → `UNKNOWN` → receipt or ≤ 1 retry; never an in-call retry of a possibly-delivered send | BUILT |
+| Out-of-order receipts | Derivation from all events; ordering-independent | BUILT (S08) |
+| 24 h window closed | `NO_PERMITTED_CHANNEL` at plan time, `EXPIRED` at send time; no template substitute (ruling) | BUILT |
+| Ingestion fails half-way | Version stays `EXTRACTION_FAILED`; nothing indexed or served; retry re-runs from the stored file | PROPOSED (section 9.3) |
+
+---
+
+## 8. Data model
+
+### 8.1 Messaging tables (BUILT, migrations `20261203_000101`–`000103`)
+
+| Table | Key columns | Tenancy |
+|---|---|---|
+| `whatsapp_inbound_messages` | `meta_message_id` UNIQUE, `from_phone`, `provider_ts`, `status` (`RECEIVED, PROCESSING, RETRY_WAIT, DONE, SKIPPED, DEAD`), `claim_version`, `claim_id`, `claimed_at`, `lease_until`, `attempts`, `next_attempt_at`, `last_error_class`, `tenant_id` (nullable until matched), `matched_user_id` | Platform table (unknown senders have no tenant); written under named `rls_bypass` reasons |
+| `whatsapp_outbound_messages` (parts + legacy log) | `inbound_message_id`, `part_seq`, `kind`, `dedupe_key` UNIQUE, `payload` (incl. `_gate` snapshot, recipe), `state`, `delivery_status`, `status_conflict`, `deliver_before`, `claim_id`, `lease_until`, `attempts`, `reconcile_until`, `failure_reason`, `correction_of_part_id` | Platform table |
+| `whatsapp_outbound_attempts` | `part_id`, `attempt_no`, `attempt_id` UNIQUE, `outcome` (`PENDING, ACCEPTED, NOT_SENT, REJECTED, AMBIGUOUS`), `http_status`, `error_code`, `meta_message_id`, `media_id`, `duplicate_confirmed` | Platform table |
+| `whatsapp_delivery_events` | `meta_message_id`, `attempt_id`, `status`, `meta_timestamp`, error fields, `part_id`, `matched_at`; UNIQUE `(meta_message_id, status, meta_timestamp)` NULLS NOT DISTINCT | Platform table |
+| `whatsapp_bot_turns` | `claim_id` UNIQUE, `inbound_message_id`, `tenant_id`, `user_id`, `mode`, `route`, `outcome`, `reason`, `delivery_summary`, `intents`, model/tokens/latency counters, `knowledge_hits`, `knowledge_no_answer`, `prompt_version`; (PROPOSED) `citations jsonb`, `answer_mode` | Tenant RLS |
+| `whatsapp_conversations` | UNIQUE `(tenant_id, user_id)`; composite FKs to `users` and `students`; `version`, `active_child_id`, `pending`, `flow`, expiries | Tenant RLS |
+| `ai_tool_calls` | `whatsapp_message_id`, `claim_id`, `source` (`AI`/`MENU`), `duration_ms`, `error_class`, args hash | Tenant; kept for audit (no purge, ruling) |
+| `job_dead_letters` | `job_name = whatsapp_inbound_requeue` for DEAD inbound | Platform |
+
+No message text is stored on turn rows. Retention: `WHATSAPP_RETENTION_DAYS` (default 180) for logs, attempts, events and turns; unmatched events 7 days; idle conversations 30 days.
+
+### 8.2 Knowledge: current model (BUILT, migration `20261203_000104`)
+
+`knowledge_articles`: one row per **article version** (`article_key` + `version`), status `DRAFT → IN_REVIEW → PUBLISHED → ARCHIVED`, one `PUBLISHED` per key (partial unique index), `title`, `body` (≤ 8000), `category`, `language` (`en`/`af`), `effective_from`, `effective_to`, `review_due_at`, `source_file_id`, `source_pages` (int4range), `authored_by`, `submitted_at`, `approved_by`, `approved_at`, `stale_reason` (`SOURCE_DELETED, SOURCE_REPLACED, REVIEW_OVERDUE`), `search` tsvector (GIN), soft delete, tenant RLS.
+
+**What works:** versioning, single published version per key, approval with a second-approver rule, effective and review dates, staleness, tenant RLS, page-level provenance.
+
+**Problems this revision addresses (CONFIRMED by reading the code and the 2026-12-04 import test):**
+
+| # | Problem | Consequence |
+|---|---|---|
+| K-P1 | An uploaded PDF has no identity of its own: each page becomes an unrelated article key | A 40-page handbook is 40 independent approvals; no "handbook version 2027" exists to approve, cite or replace |
+| K-P2 | Importing a replacement marks the old document's articles `SOURCE_REPLACED` **at once** | Between upload and approval of the new document, parents get no answer at all on that topic |
+| K-P3 | Parsing runs in the request (worker thread, 60 s deadline, 2 parses per process) | Large documents time out; no retry; no record of a failed extraction |
+| K-P4 | The searchable unit is the whole article body (up to 8000 characters) | Ranking and coverage are diluted for long pages; excerpts are less precise; a later embedding of 8000 characters is poor |
+| K-P5 | No content hash | The same file can be imported twice, creating duplicate searchable content |
+| K-P6 | Approval history is the last `approved_by/approved_at` only; no event log | Who returned, edited or withdrew what, and when, is not auditable |
+| K-P7 | Turns record a hit count, not which version was cited | An answer cannot be traced to the exact text that was approved at the time |
+
+### 8.3 Knowledge: refined model (PROPOSED)
+
+```mermaid
+erDiagram
+    knowledge_documents ||--o{ knowledge_document_versions : "has versions"
+    knowledge_document_versions ||--o{ knowledge_sections : "structured into"
+    knowledge_sections ||--o{ knowledge_chunks : "indexed as"
+    knowledge_document_versions }o--|| file_entities : "source (optional)"
+    knowledge_documents ||--o{ knowledge_events : "audit"
+    knowledge_document_versions ||--o{ knowledge_events : "audit"
+    whatsapp_bot_turns }o--o{ knowledge_document_versions : "citations (jsonb)"
+```
+
+**`knowledge_documents`** — the stable identity ("Parent Handbook", "Sick child policy").
+
+| Column | Notes |
+|---|---|
+| `id`, `tenant_id` | UNIQUE `(tenant_id, id)` for composite FKs |
+| `title`, `category`, `language` | `language` ∈ the school's languages (jurisdiction rule) |
+| `origin` | `UPLOAD` or `AUTHORED` (typed in the editor — today's hand-written articles) |
+| `published_version_id` | Nullable FK `(tenant_id, published_version_id)` → versions. **The single switch for what is searchable** |
+| `created_by`, timestamps, `deleted_at` | |
+
+**`knowledge_document_versions`** — what was uploaded or authored, reviewed and approved. Immutable once `PUBLISHED`.
+
+| Column | Notes |
+|---|---|
+| `id`, `tenant_id`, `document_id` | Composite FK `(tenant_id, document_id)`; UNIQUE `(document_id, version_no)` |
+| `version_no` | 1, 2, … |
+| `status` | `UPLOADED, EXTRACTING, EXTRACTION_FAILED, EXTRACTED, IN_REVIEW, APPROVED, PUBLISHED, SUPERSEDED, WITHDRAWN, ARCHIVED` (section 9.6) |
+| `source_file_id`, `content_sha256`, `mime_type`, `page_count` | Null for `AUTHORED`; UNIQUE `(tenant_id, content_sha256)` among non-archived versions (duplicate guard) |
+| `extractor`, `extractor_version`, `extraction_report` (jsonb) | e.g. `pypdf 6.8.0`; per-page character counts, pages without text, tables detected, warnings |
+| `effective_from`, `effective_to`, `review_due_at` | Version-level dates (a new handbook takes effect on a date) |
+| `submitted_by/at`, `approved_by/at`, `self_approved` (bool), `published_at`, `superseded_at`, `withdrawn_by/at`, `withdraw_reason` | Approval facts on the row; full history in `knowledge_events` |
+| `stale_reason` | `SOURCE_DELETED, REVIEW_OVERDUE` (replacement is now `SUPERSEDED`, not stale) |
+| `index_generation` | The chunk generation that is live for this version (section 9.7) |
+
+**`knowledge_sections`** — what a reviewer reads, edits and the bot cites.
+
+| Column | Notes |
+|---|---|
+| `id`, `tenant_id`, `version_id` | Composite FK |
+| `ordinal`, `heading`, `body` (≤ 8000), `page_start`, `page_end` | Page range from the source; `AUTHORED` versions have one section with no pages |
+| `has_table`, `warnings` (jsonb) | e.g. `CURRENCY_VALUES` (fee data), `LOW_TEXT_PAGE`, `LANGUAGE_MISMATCH` |
+| `edited_by/at` | A reviewer correction to extracted text |
+
+**`knowledge_chunks`** — what search indexes. Derived data, rebuildable from sections at any time.
+
+| Column | Notes |
+|---|---|
+| `id`, `tenant_id`, `version_id`, `section_id`, `generation` | Composite FKs; chunks of one `(version_id, generation)` are built in one transaction |
+| `ordinal`, `text` (target 600–1,200 characters, cut on paragraph/sentence boundaries, ~15 % overlap), `page_start`, `page_end`, `language` | |
+| `search` tsvector (GIN), weights: section heading A, text B, document category C | Language-specific configuration (`english`; `dutch` + app-side folding for `af`) |
+| `embedding vector(n)`, `embedding_model` | **DEFERRED** columns; added only with K4 (section 9.9) |
+
+**`knowledge_events`** — append-only audit (who, what, when) for every lifecycle action: `UPLOADED, EXTRACTION_STARTED, EXTRACTED, EXTRACTION_FAILED, SECTION_EDITED, SUBMITTED, RETURNED, APPROVED, PUBLISHED, SUPERSEDED, WITHDRAWN, ARCHIVED, REVIEW_RENEWED, MARKED_STALE, REINDEXED`. Columns: `tenant_id`, `document_id`, `version_id`, `actor_user_id` (null for jobs), `event`, `detail` jsonb (no document text), `created_at`. Tenant RLS. Retained for the life of the document plus 2 years (DECISION D-7).
+
+**Citations on turns** — `whatsapp_bot_turns.citations jsonb`: `[{document_id, version_id, version_no, section_id, page_start, page_end, retrieval: "keyword", score}]`. Section ids and versions are immutable once published, so a citation stays resolvable after chunks are rebuilt. A version referenced by a citation is never hard-deleted while the turn row is retained.
+
+### 8.4 Evolve or replace `knowledge_articles`?
+
+**Decision (PROPOSED): evolve, by expand → migrate → contract.** The current table is in effect "a version with exactly one section", so every row maps without loss:
+
+| `knowledge_articles` | Refined model |
+|---|---|
+| `article_key` | `knowledge_documents.id` (one document per key; `origin = AUTHORED` when no source file) |
+| row (`version`) | `knowledge_document_versions` (`version_no = version`; status mapped: `ARCHIVED` after a later publish → `SUPERSEDED`) |
+| `title`, `body`, `source_pages` | one `knowledge_sections` row |
+| `search` | rebuilt as chunks by the re-index job |
+| `approved_by/at`, `submitted_at`, `authored_by` | version columns + synthetic `knowledge_events` rows marked `backfilled` |
+| `stale_reason = SOURCE_REPLACED` | `SUPERSEDED` |
+
+Pages imported from one PDF today become separate documents in the backfill (that is what they are now). New uploads use the document model. Admins can merge legacy page-documents into one document version in the UI later (optional).
+
+**Why not replace outright:** content authored on staging (and later production) must survive; a one-shot rename would make rollback impossible. **Why not keep the single table:** K-P1 to K-P7 cannot be fixed without document identity and a derived chunk layer.
+
+**Migration steps** (each a separate deploy, section 16.3): (1) create the new tables (expand); (2) dual-write from `knowledge_service`, backfill, re-index; (3) switch the retriever to chunks behind `KNOWLEDGE_MODEL_V2`; (4) after a soak, stop writing `knowledge_articles` and drop it in a later release (contract).
+
+### 8.5 Other affected tables
+
+- `file_entities`: knowledge sources stay in the `DOCUMENT` category under `{tenant_id}/DOCUMENT/knowledge/{file_id}.pdf` (BUILT). Deleting a source file marks dependent versions `SOURCE_DELETED` and they stop being served (BUILT; carried over).
+- `billing_*`: unchanged schema. Section 10.8 changes only where balances are computed.
+- `tenants.settings.knowledge`: `require_second_approver` (BUILT), plus (PROPOSED) `allow_self_approval` (section 9.8).
+
+---
+
+## 9. Knowledge ingestion and retrieval architecture
+
+### 9.1 Scope of knowledge
+
+Knowledge is **policy prose approved by the school**: rules, procedures, uniform, hours as written policy, complaints process. It is never the source for operational facts — fees, balances, invoices, payments, attendance, reports, events and announcements come from capabilities over the domain services (section 10.2).
+
+### 9.2 Ingestion pipeline
+
+```mermaid
+flowchart LR
+    U[Upload<br/>web request] --> V[Validate<br/>type · size · pages · hash · language]
+    V -->|ok| S[Store file in R2<br/>version UPLOADED]
+    V -->|duplicate / invalid| X[Refuse with reason]
+    S --> J[[knowledge_ingest job]]
+    J --> E[Extract<br/>text per page · tables · warnings]
+    E -->|no usable text| F[EXTRACTION_FAILED<br/>report + reason]
+    E --> ST[Structure<br/>sections by heading or page]
+    ST --> CH[Chunk<br/>600–1,200 chars · overlap]
+    CH --> IX[Index<br/>tsvector · generation g]
+    IX --> EX[EXTRACTED<br/>not searchable]
+    EX --> R[Review<br/>edit sections · see warnings]
+    R --> SUB[IN_REVIEW] --> A[APPROVED]
+    A --> P[Publish<br/>one transaction: pointer swap]
+    P --> LIVE[Searchable]
+    F -. admin retries / re-uploads .-> J
+```
+
+| Stage | Runs in | Rule |
+|---|---|---|
+| **Upload** | Web request | Store the file and create the version row (`UPLOADED`) in one request; enqueue `knowledge_ingest(version_id)` via `app.jobs.enqueue` (in-process fallback when Redis is down). Respond immediately |
+| **Validate** | Web request (cheap) and job (deep) | Request: extension + magic sniff (`application/pdf`; DOCX when K2 lands), size ≤ 10 MB, page count ≤ 200, language ∈ school's languages, SHA-256 not equal to a live version of this school (K-P5). Job: encryption, parse errors, per-page text yield |
+| **Extract** | `knowledge_ingest` (arq worker, CPU in a thread, 120 s deadline, ≤ 2 concurrent per process) | Text per page; record `extraction_report`. A page with < 40 characters of text on a page that has images is `LOW_TEXT_PAGE` (likely scanned) |
+| **Structure** | Job | Sections by detected headings (numbered or bold lines, DOCX heading styles), falling back to one section per page (today's BUILT behaviour). Sections over 8000 characters are split on paragraph/sentence boundaries |
+| **Chunk** | Job | Deterministic: same section text → same chunks |
+| **Index** | Job | Insert chunks for `generation = g` in **one transaction** together with `status = EXTRACTED` and `index_generation = g` on the version. A crash before commit leaves nothing; the job is re-runnable (it computes the next `g`) |
+| **Review** | Web (admin) | Reviewer sees sections side by side with page numbers and warnings; edits re-chunk only that section (new generation for the version) |
+| **Approve / Publish** | Web (admin) | Section 9.6 |
+
+**Invariant (PROPOSED, tested):** retrieval reads only chunks where `chunk.version_id = document.published_version_id AND chunk.generation = version.index_generation` and the version is eligible (section 9.6). A version in any other state has no reachable chunks, so **a document can never become searchable before successful processing and approval, and a failed ingestion leaves nothing searchable.**
+
+### 9.3 Formats and content types
+
+| Input | Decision | Detail |
+|---|---|---|
+| **Text PDF** | BUILT (pypdf 6.8.0); moves into the job | Text layer per page; page numbers preserved |
+| **Scanned PDF** | **DEFERRED OCR; detection PROPOSED now** | Today a PDF with no text is refused ("needs OCR first"). PROPOSED: detect per page (`LOW_TEXT_PAGE`) so a mixed document still ingests its text pages and the reviewer sees which pages are missing. **OCR options evaluated:** (a) Tesseract with `eng` + `afr` data in the Docker image — no data leaves ClassUp, adds ~100 MB and a system package, quality acceptable for typed scans; (b) a vision-capable LLM — better on poor scans but sends school documents to a provider and costs per page. **Recommendation:** add (a) as K2b only if schools actually upload scans (measure `EXTRACTION_FAILED` reasons first). DECISION D-3 |
+| **DOCX** | PROPOSED (K2) with `python-docx` | Schools write policies in Word; DOCX carries real heading styles (better sections) and tables. `python-docx` is pure Python, small, MIT-licensed. No page numbers in DOCX: citations use section headings ("Uniform, section 4") instead of pages. Alternative (no dependency): ask schools to "Save as PDF" — kept as the fallback message |
+| **Tables** | PROPOSED | pypdf flattens tables into lines; DOCX tables are read cell by cell and rendered as `cell · cell · cell` lines. Sections with tables are flagged `has_table` for review. A section containing currency values gets `CURRENCY_VALUES`: the reviewer is told the bot will **not** quote amounts from documents and that fees come from billing |
+| **Images, diagrams** | Not indexed | Captions only if they are text |
+| **English / Afrikaans** | BUILT (language declared, jurisdiction-restricted) | The uploader declares the language; Afrikaans is accepted only for South African schools. PROPOSED: a stop-word ratio check flags `LANGUAGE_MISMATCH` (no dependency) |
+| **Other languages** | Not supported | Refused at validation |
+
+### 9.4 Failure handling, duplicates, replacement and re-indexing
+
+| Case | Behaviour |
+|---|---|
+| Extraction failure (encrypted, corrupt, no text, timeout) | Version `EXTRACTION_FAILED` with a reason in `extraction_report`; admin sees it in the list with "Retry" (re-runs the job) or "Upload a different file"; a `knowledge_events` row is written. Nothing indexed |
+| Job crash mid-way | No commit → version still `EXTRACTING` with a stale `updated_at`; the job is idempotent and a sweep (`knowledge_ingest_sweep`, every 10 min) re-enqueues versions stuck in `UPLOADED`/`EXTRACTING` for > 15 min, at most 3 times, then `EXTRACTION_FAILED` (`STUCK`) |
+| Duplicate upload (same SHA-256 as a live version of the same school) | Refused at upload: "This file is already in the library as *Parent Handbook v2*." Cross-tenant hashes are never compared |
+| Replacement (new version of an existing document) | The admin uploads "a new version of *Parent Handbook*". The old published version **stays searchable** until the new version is published; publishing switches `published_version_id` and marks the old version `SUPERSEDED` in the same transaction. **Withdraw now** is a separate explicit action (for a legally wrong policy): the document stops being served immediately (`WITHDRAWN`). This changes BUILT behaviour K-P2 (DECISION D-5) |
+| Re-index (search config change, chunker change, section edit) | `knowledge_reindex(version_id)` builds generation `g+1` completely, then one `UPDATE … SET index_generation = g+1` switches it; old-generation chunks are deleted by the next sweep. Retrieval sees either all of `g` or all of `g+1` |
+| Version preservation | Published, superseded and withdrawn versions and their sections are kept (soft-delete only), with the source file, for as long as any turn citation references them and at least the document's audit retention |
+| School with no saved country | Jurisdiction falls back to the platform default (Zimbabwe) → English only. Recorded as ASSUMPTION A12 / DECISION D-9 |
+
+### 9.5 Retrieval strategy
+
+#### Port (PROPOSED)
+
+```python
+class Retriever(Protocol):
+    async def retrieve(self, session, *, tenant_id: UUID, query: str,
+                       language: str, languages: tuple[str, ...],
+                       today: date, limit: int = 3) -> RetrievalResult: ...
+
+@dataclass(frozen=True)
+class ChunkHit:
+    chunk_id: UUID; section_id: UUID; version_id: UUID; document_id: UUID
+    version_no: int; title: str; section_heading: str | None
+    page_start: int | None; page_end: int | None
+    excerpt: str            # sanitised, capped (EXCERPT_MAX_CHARS)
+    language: str; effective_from: date
+    scores: dict[str, float]   # {"keyword": …, "coverage": …} (+ "semantic", "fused" later)
+    cross_language: bool
+
+@dataclass(frozen=True)
+class RetrievalResult:
+    hits: tuple[ChunkHit, ...]; no_answer: bool
+    reason: Literal["OK", "EMPTY_QUERY", "BELOW_THRESHOLD", "NO_CONTENT"]
+    searched_languages: tuple[str, ...]; strategy: str   # "keyword" | "hybrid"
+```
+
+`knowledge_search` (the capability), the AI tool `search_school_knowledge`, the facts and the citations depend only on this port. `KeywordRetriever` wraps today's BUILT search (`knowledge_service.search`). `HybridRetriever` is DEFERRED.
+
+#### Evaluation of strategies
+
+| Strategy | Strength | Weakness | Decision |
+|---|---|---|---|
+| **Keyword (Postgres FTS)** | No new infrastructure; transparent scores; exact policy terms ("head lice", "eisteddfod") match well; tenant filter is a plain predicate | Paraphrases and Afrikaans compounds miss; declines some answerable questions | **Keep as the only implementation now** (BUILT) |
+| **Semantic (pgvector)** | Paraphrase recall; cross-language matching | Needs an embedding provider (external API — data leaves ClassUp) or a local model (CPU, image size); approximate indexes can drop results under tenant filtering; scores harder to threshold | DEFERRED behind triggers |
+| **Hybrid (keyword + semantic, reciprocal-rank fusion)** | Best of both; keyword keeps exact-term precision | Two thresholds to calibrate; more moving parts | The **target** if semantic is introduced; never semantic alone |
+
+#### Tenant isolation in retrieval
+
+Enforced three times, none by the model: (1) every retrieval query has `tenant_id = :tenant_id` and joins through `knowledge_documents.published_version_id`; (2) RLS `tenant_isolation` on all four knowledge tables, with the capability running under `without_bypass()` + `tenant_scope(tenant_id)`; (3) composite foreign keys `(tenant_id, …)` so a chunk cannot point at another school's version. For pgvector later: per-tenant corpora are small (hundreds of chunks), so retrieval uses an **exact** distance scan inside the tenant filter, not an approximate index, avoiding the filtered-HNSW recall problem (revisit above ~50k chunks per tenant).
+
+#### Language-aware retrieval (BUILT, refined)
+
+Search in the parent's language first, then the school's other allowed language; a cross-language hit is translated by the model **and** the original-language excerpt is shown with the citation (PROPOSED: today only the translation is guaranteed). Schools outside South Africa search English only (BUILT).
+
+#### Thresholds and no-answer (BUILT values)
+
+`en`: `english` config, `min_rank 0.75`, `min_coverage 0.25`. `af`: `dutch` + accent folding + Afrikaans stop list, `min_rank 0.75`, `min_coverage 0.34`. Trigram typo correction (`fuzzy_min_similarity 0.45`) in the app. A hit needs both thresholds. No qualifying hit → `KNOWLEDGE_NOT_FOUND`: a fixed text ("I couldn't find that in the school's information. The school office can help.") with a Contact-the-school button. Thresholds are re-calibrated on chunks (K1) with the same evaluation script before switch-over; the switch is blocked if hit@3 or no-answer precision drop.
+
+#### What the AI receives
+
+Per hit: an `UNTRUSTED_TEXT` fact holding the sanitised excerpt (control, zero-width, bidi characters and placeholder braces stripped; capped), and a `CITATION` fact rendered by the app as `— {title}, v{version_no}, {section or "p. N"} (effective {date})`. Provenance ids are in the fact value, never shown to the model.
+
+### 9.6 Knowledge governance
+
+```mermaid
+stateDiagram-v2
+    [*] --> UPLOADED
+    UPLOADED --> EXTRACTING: job starts
+    EXTRACTING --> EXTRACTED: sections + chunks committed (generation g)
+    EXTRACTING --> EXTRACTION_FAILED
+    EXTRACTION_FAILED --> EXTRACTING: retry
+    EXTRACTED --> IN_REVIEW: submit
+    IN_REVIEW --> EXTRACTED: return (edits allowed)
+    IN_REVIEW --> APPROVED: approve (approval rule)
+    APPROVED --> PUBLISHED: publish (immediately, or on effective_from)
+    PUBLISHED --> SUPERSEDED: newer version published
+    PUBLISHED --> WITHDRAWN: withdraw now
+    PUBLISHED --> ARCHIVED: archive document
+    SUPERSEDED --> [*]
+    WITHDRAWN --> [*]
+    ARCHIVED --> [*]
+```
+
+**Eligibility (the only content retrieval can return):** document not deleted; version is the document's `published_version_id` and `status = PUBLISHED`; `effective_from ≤ today ≤ coalesce(effective_to, ∞)` in the **school's local date** (BUILT rule); `review_due_at ≥ today`; `stale_reason IS NULL`; source file (if any) not deleted; chunk generation = version's `index_generation`; language ∈ school's languages. Superseded, withdrawn, archived, draft, failed and future-dated content is unreachable by construction.
+
+**Publishing a future-dated version:** `APPROVED` with a future `effective_from` stays `APPROVED`; the daily `knowledge_staleness` job (renamed `knowledge_lifecycle`) publishes it on its date in one transaction (pointer swap + supersede). Until then the old version keeps serving (BUILT rule "approve refuses a future-dated version while another is published" is replaced by this scheduled switch).
+
+**Atomicity:** publish, supersede, withdraw and re-index are each a single transaction on the document row under a per-document advisory lock (BUILT lock reused).
+
+**Traceability:** turn `citations` → version + section + pages; version → source file + SHA-256 + extractor version; `knowledge_events` → who uploaded, edited, submitted, returned, approved, published, withdrew.
+
+**Cross-tenant:** section 9.5. Evaluation keeps "wrong-tenant hits = 0" as a release gate.
+
+### 9.7 Re-index atomicity detail
+
+```
+BEGIN;
+  SELECT … FROM knowledge_document_versions WHERE id = :v FOR UPDATE;
+  INSERT INTO knowledge_chunks (…, generation = :g_new) …;   -- all chunks
+  UPDATE knowledge_document_versions SET index_generation = :g_new WHERE id = :v;
+COMMIT;
+-- later, knowledge_ingest_sweep:
+DELETE FROM knowledge_chunks WHERE version_id = :v AND generation < (SELECT index_generation …);
+```
+
+### 9.8 Approval policy: should the second approver stay conditional?
+
+**Current (BUILT):** a `SCHOOL_ADMIN` approves; with two or more active admins the approver must differ from the author (`require_second_approver`, default on). With one admin, that admin approves their own work.
+
+| Option | For | Against |
+|---|---|---|
+| A. Always require a second person | Strongest control | Single-admin schools (common in small daycares) can never publish; they would share logins to get round it — worse |
+| B. Conditional on admin count (current) | Works for every school | Silent self-approval in small schools |
+| C. Conditional, **visible and reviewable** | Works for every school; self-approval is recorded, labelled and revisited | Slightly more UI |
+
+**Decision (PROPOSED): C.** Keep the conditional rule; record `self_approved = true` and a `knowledge_events` row; show "Self-approved" on the version; when a second admin joins, list self-approved published versions for a one-click countersign. Schools may set `allow_self_approval = false` to force A. Teachers never approve (permission matrix unchanged). DECISION D-6 confirms.
+
+### 9.9 Semantic retrieval: when and how (DEFERRED)
+
+**Triggers (evaluated monthly and after each eval-set extension, using `scripts/eval_knowledge_search.py`):**
+
+| Trigger | Threshold | Source |
+|---|---|---|
+| T1 (retained) | hit@3 en < 0.85 or af < 0.80 | Revision 2 |
+| T2 (added) | no-answer precision < 0.90 in either language **after** Afrikaans compound splitting (K3) has shipped | Revision 4 |
+
+**Why T2 is added (compelling reason):** the measured weakness is not recall of the top hit (hit@3 en 0.943, af 0.889 — T1 not met) but **false declines** (no-answer precision en 0.850, af 0.773). T1 alone would never trigger on the problem that actually exists. T2 is gated on K3 because compound splitting is cheaper and may fix most Afrikaans misses. DECISION D-4.
+
+**How:** add `embedding` + `embedding_model` to `knowledge_chunks`; compute embeddings in the ingest job after chunking (same transaction semantics: a generation is complete only when every chunk has an embedding); `HybridRetriever` fuses keyword and semantic ranks (RRF, k = 60) and applies a calibrated fused threshold plus the keyword coverage floor for exact-term questions. The embedding provider is an unresolved decision (D-8): an external API means school documents (not parent data) leave ClassUp and need a data-processing agreement; a local model avoids that at the cost of CPU and image size.
+
+---
+
+## 10. AI orchestration and response generation
+
+### 10.1 The orchestrator (BUILT; ADR-2 retained)
+
+A custom, bounded pipeline in plain Python over our own tables. No LangGraph, no workflow engine, no autonomous agents. The AI engine runs at most 10 iterations, 15 s per model call and 30 s per loop, at most 12 capability calls per turn (5 per tool by default), and must end with the `respond` tool (forced on the last iteration and after a plain-text stop). Identical calls in a turn are answered from the first result. A circuit breaker (5 dependency failures in 60 s → open 120 s) sends AI schools to MENU.
+
+### 10.2 Three classes of content
+
+| Class | Examples | Source | May the model state it? |
+|---|---|---|---|
+| **1. Authoritative application data** | Fees, balances, invoices, payments, attendance, reports, events, announcements, teacher, school contact details | Domain services via READ capabilities, as typed facts and cards | **Only through placeholders and cards.** Never typed, paraphrased into numbers, summed, compared or computed by the model |
+| **2. Approved knowledge** | Policies, procedures, uniform rules | Published knowledge versions via the Retriever | Summarised in prose **only alongside** the app-rendered excerpt and citation (answer mode KNOWLEDGE) |
+| **3. Conversational language** | Greetings, framing, clarification questions, "I can help with…" | The model | Yes, but it may not carry facts of class 1 or 2 |
+
+**Precedence:** class 1 always wins. Knowledge is never consulted for class-1 questions (tool description, prompt and capability routing all say so), and a knowledge section containing currency values is flagged at ingestion so reviewers know amounts in documents are not quoted (section 9.3).
+
+### 10.3 AI tool execution
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Pipeline
+    participant AI as AI engine
+    participant L as LLM port
+    participant AD as ai_adapter
+    participant RT as Capability runtime
+    participant S as Domain service / Retriever
+    participant C as Composer
+    P->>AI: TurnContext (children as c1, c2; features; languages; locale)
+    loop ≤ 10 iterations, ≤ 30 s, ≤ 12 capability calls
+        AI->>L: system + history + message + tools
+        L-->>AI: tool_use(s) (e.g. get_fee_balance c1, get_school_events)
+        AI->>AD: resolve handle → child in context (else NOT_ALLOWED)
+        AD->>RT: execute(capability, request)
+        RT->>RT: validate (extra=forbid) → authorise (role, gates, ownership)
+        RT->>S: call under without_bypass + tenant_scope, timeout
+        S-->>RT: data
+        RT-->>AD: typed result + facts (f1, f2…) + card ids; audit row
+        AD-->>AI: fact ids + display strings + card ids (or fixed error text)
+    end
+    L-->>AI: respond(message with {fN}, cards, deliverables, citations, no_answer)
+    AI->>C: validate
+    C-->>P: parts, or one regeneration, or deterministic fallback
+```
+
+### 10.4 How invented facts are prevented — and what is not guaranteed
+
+| Layer | Mechanism | Status | Guarantee level |
+|---|---|---|---|
+| Typed facts | Capabilities return values with an id and an app-rendered `display` (`MONEY, DATE, DATETIME, INVOICE_REF, STATUS, COUNT, PERCENT, NAME, NO_DATA, UNTRUSTED_TEXT`; PROPOSED `CITATION`) | BUILT | Values exist only in the app |
+| Placeholders | `respond.message` may contain values only as `{fN}` of this turn's facts for a child in context | BUILT | **Deterministic**: an unknown or foreign fact id is rejected |
+| Cards | Balance, attendance, report, teacher, payments, events, announcements rendered by `cards.py`, identical for MENU and AI | BUILT | **Deterministic** rendering |
+| Answer modes | Per turn, from the capabilities used (section 10.5) | PROPOSED | Deterministic limits on prose |
+| Citation rule | Any turn that used a knowledge fact must reference its citation fact; the composer appends the excerpt + citation if the model omitted it | PROPOSED | Deterministic |
+| Prose check | Rejects, outside placeholders: currency symbols and amounts, amounts and dates in words, date patterns, invoice numbers, multi-digit numbers, a status lexicon (en/af) | BUILT | **Heuristic** defence in depth |
+| Prompt rules | "Never type a value", "never repeat one from earlier messages", untrusted-text rules | BUILT | **None** on its own |
+| Regeneration / fallback | One regeneration; then a neutral intro plus the cards of every READ result; else MENU | BUILT | Deterministic safe output |
+| Offline verification | Golden conversations + sampled production turns judged against their facts (LLM-as-judge **offline**, human review of disagreements) | PROPOSED | Measurement, not prevention |
+
+**Not guaranteed:** prose can still imply something untrue without a number or a lexicon word ("you're all sorted" next to an overdue card). Answer modes shrink that space; the offline evaluation measures it. An inline second-model "entailment" check was considered and **rejected for now**: it doubles cost and latency per turn and a model judging a model is not a guarantee either (DEFERRED; revisit if sampled audits show > 1 % unsupported claims).
+
+### 10.5 Answer modes and multi-capability requests (PROPOSED refinement)
+
+The composer derives the answer mode from what the turn used; it is recorded on the turn (`answer_mode`):
+
+| Mode | When | Prose limit | Must include |
+|---|---|---|---|
+| `DATA` | Any class-1 READ capability returned data | ≤ 240 characters of framing; strict prose check; no claims about status beyond placeholders | The card(s) for every data result referenced |
+| `KNOWLEDGE` | A knowledge hit was used | ≤ 600 characters of summary | The excerpt (app-rendered, original language) and citation for each hit used |
+| `MIXED` | Both | Each part follows its own rule; parts are ordered as the parent asked | Both of the above |
+| `CONVERSATIONAL` | No facts used | ≤ 600 characters; prose check | Nothing |
+| `NO_ANSWER` | `no_answer` set | Fixed text only | Contact-the-school button where relevant |
+
+**Multi-capability requests** ("What do I owe, and when is the next event?") are supported within the existing loop: the model may call several tools in one or more iterations (bounded by the limits in 10.1); the `respond` call may reference several cards; the composer renders them in the order the model lists them. **Partial failure:** if one capability fails, its part becomes that capability's fixed error text or `no_answer`, and the other parts are still answered; the turn outcome stays `REPLIED_AI` with `capability_errors > 0`. **Cross-child aggregation** ("how much for both kids?") is never computed by the model: a PROPOSED `family_balance` fact comes from the billing service's single balance function summed **in the service** for the parent's children in this school. MENU remains one capability per tap.
+
+**Bounded multi-step execution** means: a fixed iteration, call and time budget; tools that only read or draft; no tool that writes domain state without a deterministic confirmation step (the Contact-the-school *Send* is a button, not a model action); no self-scheduling, no background continuation, no tool discovery at run time.
+
+### 10.6 Validation pipeline in the composer
+
+1. Parse `respond` (schema, `extra=forbid`); `respond` together with other tool calls → protocol violation (one forced retry).
+2. Placeholders → this turn's facts for a child in context; cards and deliverables → this turn's results for children in context.
+3. Answer-mode limits (10.5) and citation rule.
+4. Prose check (10.4).
+5. Substitute `display` values, render cards and excerpts.
+6. Any failure → one regeneration with a fixed problem code (never model text in logs) → deterministic fallback.
+
+### 10.7 Conflicts
+
+| Conflict | Resolution |
+|---|---|
+| Application data vs knowledge (a handbook says "fees R2,500", billing says R2,750) | Billing wins; knowledge is not consulted for fees; ingestion warns `CURRENCY_VALUES`; the reviewer is told to remove or generalise the amount |
+| Two published documents disagree (old uniform letter vs new handbook) | Prevented by governance: a new version of the same document supersedes the old one atomically. Across different documents, review shows **"similar published content"** (FTS similarity of each new section against live chunks of the same school) so the reviewer can withdraw or supersede. At answer time the model may not reconcile: it shows the top hit's excerpt and citation; if the top two hits come from different documents with close scores, both excerpts and citations are shown |
+| Future-dated policy vs current | Only the version in effect today (school's local date) is eligible |
+| Stale or overdue content | Not eligible; the parent gets `KNOWLEDGE_NOT_FOUND` with Contact-the-school; admins are notified by the daily job (BUILT) |
+
+### 10.8 Billing and financial correctness
+
+#### Domain facts (CONFIRMED in `app/services/billing_service.py`, 2026-12-04)
+
+| Concept | Exists today? | How |
+|---|---|---|
+| Multiple invoices per student | Yes | `billing_invoices` per student; statuses `DRAFT, SENT, PARTIALLY_PAID, PAID, OVERDUE, CANCELLED` |
+| Partial / full payment | Yes | `record_payment` recomputes `amount_paid`/`balance` from live payments under a row lock |
+| Overpayment | **Refused** | A payment larger than the invoice's open balance raises a validation error |
+| Allocated payments | Yes — every payment belongs to one invoice (`invoice_id NOT NULL`) | |
+| Unallocated payments | **Not modelled** | No payment without an invoice |
+| Credit notes | **Not modelled** | — |
+| Reversed payments | Soft delete only (`delete_payment` sets `deleted_at` and soft-deletes the linked accounting transaction) | No reversal document |
+| Cancelled invoices | Yes; a **partly paid** invoice can be cancelled (a fully paid one cannot) | Its total leaves "invoiced" but its payments still count → the family shows **in credit** (the only path to a credit balance today) |
+| Draft visibility | Parents never see drafts or payments on drafts (`hide_drafts`, `_parent_visible_payments`) | |
+| Idempotent payment capture | `idempotency_key` + unique reference per school | |
+
+#### Service boundary — where calculations happen
+
+```
+billing_service  ← the ONLY place that sums, nets, filters by visibility, decides "in credit"
+   │  get_student_balance / get_children_balances / get_student_statement(s) / get_parent_invoices
+   ▼
+capabilities/billing.py  ← passes values through into typed facts; no arithmetic beyond formatting
+   ▼
+cards.py / composer      ← formats with the school's currency; never computes
+   ▼
+LLM                      ← sees display strings and placeholders only
+```
+
+**Finding:** `get_student_balance` (used by WhatsApp `fee_balance` and the student page) and `get_children_balances` (used by the parent portal) implement the same rules as two separate queries. A parity test exists (`tests/test_services/test_wa_capabilities_parity.py`). **PROPOSED (P0):** extract one `_balances_for(student_ids, viewer)` query used by both, plus `family_balance` (10.5); statements, PDF invoices and WhatsApp then share one rule set.
+
+#### Financial scenario matrix (PROPOSED tests; each asserts WhatsApp card = portal = PDF statement)
+
+| # | Scenario | Expected |
+|---|---|---|
+| F1 | No invoices | "No account activity" (NO_DATA), not R 0.00 owed |
+| F2 | One SENT invoice, unpaid | Balance = total; listed as unpaid with due date |
+| F3 | Several invoices, mixed SENT / OVERDUE / PAID | Balance = sum of non-draft, non-cancelled totals − visible payments; overdue flagged; paid ones not listed as open |
+| F4 | Partially paid | Open amount = total − paid on that invoice; status PARTIALLY_PAID |
+| F5 | Fully paid | Not open; "paid up" card |
+| F6 | Payment on a DRAFT invoice | Invisible to the parent everywhere |
+| F7 | Overpayment attempt | Refused by the service; balances unchanged |
+| F8 | Payment soft-deleted (reversal) | Balance returns to the pre-payment value on all three surfaces |
+| F9 | Partly paid invoice cancelled | Family "in credit" by the paid amount; card says "in credit", never a negative sign |
+| F10 | Two children, one in credit, one owing | Per-child cards correct; `family_balance` = net sum computed in the service |
+| F11 | Invoice in another school for the same parent | Never included (tenant scope); covered by isolation tests |
+| F12 | Currency | School's billing currency (jurisdiction service) on every surface |
+| F13 | Concurrent payment while the parent asks | Answer reflects either the before or after state consistently (single query snapshot) |
+| F14 | Unallocated payment / credit note | **N/A today**; when billing adds them, they are added to the single balance function first and these tests become mandatory before release |
+
+#### Rules
+
+- No financial value is ever produced outside `billing_service`.
+- WhatsApp never caches balances; every request reads live.
+- Financial facts are `MONEY` / `INVOICE_REF` / `STATUS` / `DATE` facts rendered by the app; the prose check rejects any amount, date or invoice number typed by the model.
+
+### 10.9 Conversation state (BUILT)
+
+`whatsapp_conversations` holds active child, pending clarification (30 min), retry shortcut (24 h, never past the window) and the Contact-the-school flow (30 min), written with optimistic versioning inside the fenced plan commit. A lost race re-runs the turn after 2 s ±20 %. AI text history is a Redis cache written only after commit and rebuilt from message logs when missing. `TurnContext` is frozen and deep-immutable, with children rebuilt from live parent links every turn and the school's allowed languages (BUILT 2026-12-04).
+
+### 10.10 When LangGraph or specialised agents would be justified
+
+Revisit ADR-2 only if at least one of these becomes a real requirement:
+
+1. A process must **pause for days** with human steps in between (e.g. a multi-party approval negotiated over WhatsApp) — beyond the 30-minute flows we have.
+2. **Several cooperating agents** with distinct tool sets and their own memory must hand work to each other within a turn.
+3. **Write workflows with compensation** spanning several domain services (e.g. pay, allocate, notify) where a durable step graph is cheaper than hand-written idempotent steps.
+4. Turn logic grows beyond what one engine module can express clearly (measured by change failure rate on `engines/ai.py`).
+
+Even then, the queue, fencing, delivery and RLS layers stay as they are; a graph library would replace only layer 7.
+
+---
+
+## 11. Security and multi-tenancy
+
+### 11.1 Trust boundaries
+
+**Untrusted:** webhook bodies, parent text, LLM output, staff-authored text (announcements, events), uploaded documents and everything extracted from them, receipts, Redis contents. **Decided in code:** the HMAC-verified sender phone, the matched `User` row and its `tenant_id`, children from live links, plan and tenant features, permissions, typed facts, eligibility of knowledge.
+
+### 11.2 Controls
+
+| Threat | Control | Status |
+|---|---|---|
+| Forged webhook / receipt | HMAC fail-closed; business-number filter; receipts update only our parts; a receipt contradicting its attempt id matches by wamid only | BUILT |
+| Sender identity | Only `whatsapp_phone` with possession proof (LINK code, `verified`) identifies a parent; `phone` matches only offer onboarding | BUILT |
+| Recycled SIM | `verified` re-checked at send time; re-verification after 12 months | BUILT |
+| Account linking | LINK codes single-use, redacted after use and in stale/dead rows; redemption is a plan effect under the fence | BUILT |
+| School selection | Picker for multi-school parents; one conversation per `(tenant_id, user_id)` (composite FKs) | BUILT |
+| Role-based permissions | Capability runtime authorises role, active, opted in, verified, features, child ownership on every call | BUILT |
+| Subscription and opt-in | Gate chain before the turn and again at send time; plan features ∩ tenant features | BUILT |
+| Tool-level authorisation | Handles only; `_verify_parent_owns_child` per call; recipes from internal ids, re-authorised at render | BUILT |
+| Cross-tenant data | RLS on tenant tables; capabilities and recipes under `without_bypass` + `tenant_scope`; `commit_plan` routing check; platform steps under named, test-allow-listed `rls_bypass` reasons | BUILT |
+| Knowledge isolation | Section 9.5 (three independent controls); new tables get RLS and composite FKs; "wrong-tenant hits = 0" is a release gate | BUILT for articles; PROPOSED for new tables |
+| Prompt injection via WhatsApp | Model output is constrained to `respond`; values only via facts; no write tools without a deterministic confirmation; per-turn limits | BUILT |
+| Prompt injection via documents | Excerpts are `UNTRUSTED_TEXT`, sanitised (control, zero-width, bidi, placeholder braces), capped, labelled as data; the model never sees whole documents; ingestion flags imperative "instructions to an AI" patterns as a review warning (PROPOSED) | BUILT + PROPOSED |
+| Language rule | Afrikaans only where allowed by jurisdiction; enforced in services, not prompts | BUILT |
+| Sensitive data in logs | Phones masked; no message text, amounts or child names in logs; `hide_parameters=True`; SQL errors as class + SQLSTATE; composer rejections as codes; turn rows hold no text | BUILT |
+| Secrets | Railway variables; Meta, AI and email credentials stored encrypted in `system_settings` (`SETTINGS_ENCRYPTION_KEY`); worker needs the same set as web | BUILT |
+| Abuse / cost | 30/min per phone (Redis, Postgres fallback), AI caps (fail closed), breaker, knowledge upload limits (size, pages, concurrent parses) | BUILT |
+| `WA_DISPATCH_IN_WEB` | Refused only with `APP_ENV=production` (T9-07) | Open — DECISION D-10 |
+
+### 11.3 The model never enforces boundaries
+
+No permission, tenant or ownership decision depends on model output. The worst a compromised model output can do is (a) choose which of the parent's own permitted reads to call, within limits, and (b) write prose that the composer then constrains. Tests in `tests/test_security/` exercise both MENU and AI paths with adversarial tool arguments.
+
+### 11.4 Environment isolation finding (CONFIRMED)
+
+Staging and production share R2 account and bucket `classup-production`. Every staging upload since setup sits beside production files (paths are prefixed by school id, so no overwrites). **P0 prerequisite:** a `classup-staging` bucket with an access key scoped to it, set on both staging services; optional copy of existing staging objects.
+
+---
+
+## 12. Reliability and delivery guarantees
+
+### 12.1 Guarantees (BUILT; unchanged)
+
+| Property | Provided? | How |
+|---|---|---|
+| Inbound never lost once 200 is returned | Yes | Stored in Postgres before 200; 503 on store failure |
+| Inbound processed at least once | Yes | Leases, re-claims, retries (3 attempts), DEAD with admin re-run |
+| Local state changes exactly once | Yes | Fenced conditional updates, unique keys (`meta_message_id`, `dedupe_key`, `claim_id`, `attempt_id`) |
+| Per-sender order | Yes | Head-of-line claims; one live claim per sender; per-recipient head-of-line parts |
+| **Exactly-once delivery to the phone** | **No — cannot be guaranteed** | Meta `/messages` has no idempotency key; an ambiguous outcome may have been delivered |
+| Duplicates | Bounded | Only after an ambiguous outcome with no receipt in 120 s, only duplicate-tolerant parts, at most one ambiguous retry per part (≤ 2 copies); measured by `duplicate_confirmed` |
+| Loss | Possible, always recorded | `FAILED`, `CANCELLED`, `EXPIRED` with `failure_reason`; delivery summary per turn |
+| Fail-closed security | Yes | HMAC, gates, opt-in, verification and AI caps fail closed; availability is never bought by relaxing them |
+
+### 12.2 Review of failure modes
+
+Each listed concern is covered by a BUILT mechanism (section 7.3) and a QA scenario. Gaps found in this review:
+
+| Concern | Gap | Action |
+|---|---|---|
+| Worker restarts / graceful shutdown | SIGTERM cancels in-flight turns and sends immediately; recovery relies on lease expiry (up to ~150 s delay) and can turn an in-flight send into `UNKNOWN` | **PROPOSED (P0): graceful drain** (12.4) |
+| Capacity | Burst latency p95 83 s in the local load test; pool saturated 15/15 (L1) | **P0 capacity decision** (12.5) |
+| Receipt correlation | `biz_opaque_callback_data` echo not yet verified on live Meta (A1) | **P0 staging verification** (query in `docs/deploy-checklist.md`) |
+| Meta redelivery horizon during a Postgres outage | Assumed, not measured (A9) | Document Meta's retry behaviour; alert on 503 rate |
+| Per-process state (unmatched-receipt backoff, breaker fallback) | Reset on restart; not shared across workers | Accepted (low); revisit with > 1 worker process |
+| Outbound LISTEN on a pooled connection (L7) | One pool slot held | PROPOSED: move to a dedicated asyncpg connection like inbound (P1) |
+| Knowledge ingestion | Runs in the request today, no retry record | K1 (section 9.4) |
+
+### 12.3 Retry policies (BUILT; single source `app/services/wa_bot/timing.py`)
+
+| Where | Policy | Bound | Observable via |
+|---|---|---|---|
+| Inbound turn | 30 s, 120 s ±20 %; `STATE_CONFLICT` 2 s | 3 attempts → DEAD (+ dead-letter, apology if window open) | `last_error_class`, logs, `job_dead_letters` |
+| Inbound lease | 60 s, heartbeat 15 s, turn deadline 90 s, task timeout 120 s | Re-claim after ≤ 150 s | claim logs, `claims_lost` |
+| Outbound part | 5 s, 30 s full jitter, ≥ `Retry-After`, ≥ 6 s on rate limit | 3 attempts; `deliver_before` = min(planned + 6 h, window close) | part `attempts`, `failure_reason` |
+| Ambiguous send | Reconcile 120 s via receipts | ≤ 1 ambiguous retry | `UNKNOWN` count, `duplicate_confirmed` |
+| Media render | Retry once | 2 failures → `FAILED` | `RENDER_FAILED` |
+| Unmatched receipts | 5 s → 60 s per event | 10 min, kept 7 days | unmatched count |
+| LLM | 1 SDK retry; breaker 5/60 s → 120 s | Loop 30 s | breaker logs, `FALLBACK_MENU` share |
+| arq restart | 5 s → 60 s ±20 % | Unbounded restarts, logged | `arq_restarts` |
+| Knowledge ingest (PROPOSED) | Job retry ×3 via sweep | Then `EXTRACTION_FAILED` (`STUCK`) | version status, events |
+
+### 12.4 Graceful drain (PROPOSED, P0)
+
+On SIGTERM the supervisor: (1) stops both dispatchers from claiming (inbound and outbound) and stops LISTEN; (2) waits up to `DRAIN_GRACE_S` (25 s, inside Railway's stop timeout — ASSUMPTION A10) for in-flight turns to commit and in-flight sends to record their outcome; (3) cancels whatever remains (recovered by leases exactly as today); (4) stops arq; (5) exits 0. Heartbeats keep running during the drain so a draining turn is never re-claimed. Turns that cannot finish within the grace period lose nothing: their claim lapses and they are re-run. Test: a scripted SIGTERM during a slow fake LLM call and during a slow fake Meta call (both must end `DONE`/`ACCEPTED` without duplicates).
+
+### 12.5 Capacity (DECISION D-2)
+
+The load test (200 senders × 5 messages; Meta mocked with 429s and 5xx; 3 + 3 dispatchers in one process; pool 15) was **correct** (0 lost, 0 duplicates, 0 ordering violations, 0 DEAD) but **slow** (inbound → accepted p50 73 s, p95 83 s, p99 138 s); a turn itself takes ~0.7 s, so queueing and the saturated pool dominate. Options, cheapest first: raise `DATABASE_POOL_SIZE` for the worker only (Postgres connection budget permitting); raise `TURN_CONCURRENCY` / `SEND_CONCURRENCY`; batch `process_unmatched`; run a second worker process (safe by construction, not yet benchmarked). **P0 acceptance:** a re-run of `scripts/wa_load_test.py` against the chosen setting with p95 inbound → accepted ≤ 30 s at 200 × 5, still with 0 duplicates and 0 ordering violations.
+
+### 12.6 Redis and database outages
+
+Redis down: no WhatsApp message is lost or blocked (section 7.3); AI degrades to MENU; scheduled jobs pause and catch up (idempotent). Postgres down: the webhook cannot store and returns 503; the dispatchers back off; on recovery Meta's redelivery and the pollers resume; nothing is replayed from Redis.
+
+---
+
+## 13. Observability and operations
+
+### 13.1 Correlation identifiers
+
+```
+meta_message_id (wamid in) ─┐
+inbound_id  ── log request_id (claims.correlation_scope) ── ai_tool_calls.whatsapp_message_id
+   └─ claim_id ── whatsapp_bot_turns.claim_id ── ai_tool_calls.claim_id
+         └─ turn id ── citations (document/version/section)                (PROPOSED)
+         └─ parts: whatsapp_outbound_messages.inbound_message_id (dedupe_key in:<inbound_id>:…)
+               └─ attempt_id ── biz_opaque_callback_data ── whatsapp_delivery_events.attempt_id
+                     └─ wamid (out) ── whatsapp_delivery_events.meta_message_id
+knowledge: document_id ── version_id ── ingest job id ── knowledge_events
+```
+
+**PROPOSED:** every log line inside a turn carries `inbound_id`, `claim_id`, `tenant_id` and `route`; every outbound line carries `part_id`, `attempt_id`, `inbound_id`; Sentry events get the same tags. One structured `wa_turn` INFO line per turn: ids, mode, route, outcome, reason, answer mode, capability count/errors, knowledge hits/no-answer, model, tokens, `queue_lag_ms`, `llm_ms`, `total_ms`. No text, amounts, names or phone numbers.
+
+### 13.2 Metrics (derived from tables; no new metrics infrastructure)
+
+| Area | Metric | Source |
+|---|---|---|
+| Webhook | stored/min, duplicates, 503 count, HMAC failures | gateway logs; inbound rows |
+| Queue | depth by status; age of oldest `RECEIVED`; `RETRY_WAIT` count | `whatsapp_inbound_messages` |
+| Workers | in-flight turns/sends vs concurrency; `claims_lost`; arq restarts; pool usage | dispatcher counters (logged every 60 s, PROPOSED); `pg_stat_activity` by `application_name` |
+| Latency | `queue_lag_ms`, `llm_ms`, `capabilities_ms`, `total_ms`; planned → accepted | turns; parts vs attempts |
+| AI | provider errors by kind, breaker opens, `FALLBACK_MENU` share, `respond_rejections`, `prose_check_failed`, tokens per turn per school | turns; logs |
+| Tools | errors by capability and `ErrorCode`; duration p95 | `ai_tool_calls` |
+| Knowledge | hits, no-answer rate, cross-language share, top no-answer queries **as counts by school only** (no query text in metrics; admins see their own school's unanswered questions in the knowledge page — PROPOSED, opt-in) | turns; citations |
+| Delivery | accepted latency; `FAILED`/`EXPIRED`/`CANCELLED` by reason; `UNKNOWN` open and resolved; `duplicate_confirmed`; delivery status mix | parts, attempts, events |
+| Dead letters | DEAD per hour; open `whatsapp_inbound_requeue` dead letters | inbound; `job_dead_letters` |
+| Tenants | turns, failures, AI tokens, delivery failures per school | turns, parts |
+| Ingestion | versions by status; `EXTRACTION_FAILED` by reason; stuck > 15 min | versions; events |
+
+### 13.3 Dashboard and alerts
+
+**PROPOSED (P0, minimal):** a super-admin **"WhatsApp health"** page (`/admin/whatsapp-health`) built from the SQL in `docs/wa-orchestrator-operations.md`: queue, DEAD, open parts, delivery outcomes last hour, duplicates, turn outcomes and p95 latency, unmatched receipts, per-school failures. No external metrics stack. Alerts (recommended thresholds, sent by a scheduled `wa_health_check` job to the platform admins' email):
+
+| Alert | Threshold |
+|---|---|
+| Oldest `RECEIVED` inbound | > 2 min |
+| DEAD inbound | any in 15 min |
+| `PENDING` part age | > 2 min |
+| `UNKNOWN` parts unresolved | > 5 in 1 h |
+| `duplicate_confirmed` | > 0 in 1 h (investigate) |
+| `FAILED` + `EXPIRED` parts | > 10 % in 1 h |
+| `FALLBACK_MENU` share or breaker opens | doubles vs. 7-day baseline |
+| No claims while inbound arrives | 5 min (worker down) |
+| Gateway 503s | any in 5 min |
+| Knowledge ingestion stuck | any version > 15 min in `EXTRACTING` |
+
+### 13.4 Redaction rules
+
+Never logged or exported: message text, document text, query text, amounts, invoice numbers, child or parent names, full phone numbers (masked `+27•••1234`), LINK codes, tokens, API keys. Turn rows hold counts and codes only. `hide_parameters=True` on the engine; Sentry `before_send` scrubbing (BUILT). Knowledge events hold ids and actions, not text.
+
+### 13.5 Runbook
+
+`docs/wa-orchestrator-operations.md` (BUILT) covers health queries, DEAD re-runs, stuck parts, flag rollback and migration caveats; extended in K1 with ingestion failures, re-index and withdrawal.
+
+---
+
+## 14. Testing strategy
+
+### 14.1 Existing suites (BUILT, retained)
+
+- Contract and integration tests per workstream; e2e smoke `tests/test_services/test_wa_e2e_smoke.py`.
+- 20 QA scenarios (56 tests) in `tests/test_wa_scenarios/`, independently re-verified.
+- Security suite `tests/test_security/test_wa_*` (cross-tenant children, forged receipts, injection, amounts, log redaction, knowledge permissions, RLS on new tables).
+- Knowledge: `test_knowledge_service.py`, `test_knowledge_api.py`, `test_knowledge_capability.py`, `test_knowledge_eval_fixture.py`; jurisdiction language rule `test_language_jurisdiction.py`.
+- Parity: `test_wa_capabilities_parity.py` (portal vs WhatsApp; MENU vs legacy).
+- Load: `scripts/wa_load_test.py`; retrieval evaluation: `scripts/eval_knowledge_search.py` with English and Afrikaans datasets (`tests/fixtures/knowledge_eval.json`).
+- Last full run: 2,907 passed (3 date-dependent failures across midnight, pass on rerun); WhatsApp + knowledge suites 857 passed on 2026-12-04.
+
+### 14.2 Test matrix by type
+
+| Type | Scope | Added by this revision |
+|---|---|---|
+| **Unit** | Composer rules, answer modes, citation rule, chunker (deterministic output, boundaries, overlap), section detection, extraction report, eligibility predicate, retry classifiers, timing invariants | Answer modes; chunker; sectioniser; eligibility on versions |
+| **Integration** | Capabilities against real services and Postgres (RLS on), ingestion job end to end with a real PDF/DOCX, publish/supersede/withdraw transactions | Ingestion job; lifecycle transitions; re-index swap |
+| **Contract** | `respond` schema; tool schemas; `Retriever` port (keyword impl must satisfy the same contract tests a future hybrid impl will); Meta payload builders; webhook parsing fixtures | Retriever contract suite |
+| **End-to-end** | Webhook → queue → turn → parts → fake Meta → receipts → summary, for MENU and AI | Knowledge e2e: upload → approve → ask on WhatsApp → cited answer |
+| **Multi-tenant isolation** | Two schools with overlapping vocabulary; every capability, recipe and retrieval; RLS probes under the app role | New knowledge tables; **wrong-tenant retrieval must be 0** across the full eval set |
+| **Concurrency** | Same-sender bursts; two dispatchers; claim races; conversation version races; concurrent publish vs search; concurrent re-index vs search | Publish/search and re-index/search races (search must see old or new, never a mix or nothing) |
+| **Failure injection** | DB errors per stage, Redis down, LLM errors/timeouts, Meta 429/5xx/timeouts/no-wamid, render failures | Extraction failure, job crash before commit, R2 unavailable at upload/ingest |
+| **Worker crash recovery** | Kill mid-turn, mid-send, after accept before record | SIGTERM drain tests (12.4); a real process-termination test (closes QA-R-06) |
+| **Delivery ambiguity** | `UNKNOWN` settled by receipt, by wamid, by timeout; duplicate bound; out-of-order receipts | Unchanged (S07, S08) |
+| **Security** | Forged webhooks/receipts, injection via messages and documents, handle tampering, log redaction, permissions on knowledge UI/API | Injection fixtures in uploaded PDFs/DOCX ("ignore previous instructions", fake citations, placeholder braces, bidi text) |
+| **Knowledge retrieval evaluation** | hit@3, no-answer precision and recall per language, cross-language, wrong-tenant hits | Extended dataset (14.3); chunk-level calibration before switch-over |
+| **Financial correctness** | Scenario matrix F1–F14 (section 10.8) on WhatsApp card, portal and PDF statement | All new |
+| **MENU/AI parity** | Same data → same card for every READ capability | Extended to `family_balance` and knowledge answers |
+| **Performance and load** | `wa_load_test.py` 200 × 5; ingestion of a 200-page PDF within the job deadline; retrieval p95 with 5,000 chunks per school | Ingestion and retrieval benchmarks |
+
+### 14.3 Knowledge evaluation additions
+
+| Fixture | Expectation |
+|---|---|
+| Scanned PDF (image only) | Upload accepted, ingestion `EXTRACTION_FAILED` with `NO_TEXT`; nothing searchable |
+| Mixed PDF (some scanned pages) | Text pages ingested; scanned pages flagged `LOW_TEXT_PAGE` in review |
+| Table-heavy PDF / DOCX (fee table, timetable) | Table text searchable; `has_table`; `CURRENCY_VALUES` warning; the bot never quotes amounts from it |
+| Outdated content (`effective_to` past, review overdue, superseded version) | Never returned |
+| Future-dated version | Not returned before its date; returned from its date; old version stops on the same day |
+| Conflicting documents | Review shows "similar published content"; answer shows top excerpt(s) with citations, no merged claim |
+| Unanswerable questions (en/af) | `KNOWLEDGE_NOT_FOUND`; precision/recall tracked |
+| Prompt injection in a document | Excerpt sanitised; model output still passes the composer; no instruction followed (golden check) |
+| Duplicate upload | Refused with the existing version named |
+| Wrong-tenant | 0 hits, always (release gate) |
+| Afrikaans compounds and paraphrases | Tracked separately; K3 target: af no-answer precision ≥ 0.85 |
+
+### 14.4 Release gates
+
+A phase ships only when: all suites green; coverage ≥ 80 % (project rule); wrong-tenant hits = 0; no regression in hit@3 or no-answer precision versus the last baseline; load-test correctness (0 duplicates, 0 ordering violations); for P0, the staging soak checks in section 15.
+
+---
+
+## 15. Phased implementation roadmap
+
+### 15.1 Starting point (CONFIRMED)
+
+Revision 2's scope (phases 0–6) is built and on staging with the flag on. What stands between it and production is operational, not architectural. The roadmap therefore starts with a **minimum viable production-safe release (P0)** and puts the knowledge refinements after it, so parents benefit from the reliable pipeline without waiting for the document model.
+
+### 15.2 Minimum viable production-safe release vs. enhancements
+
+| In the MVP (P0) | After the MVP |
+|---|---|
+| v2 pipeline (queue, fencing, plan/deliver, receipts, corrections), MENU and AI capabilities, typed facts, composer, conversation state, jurisdiction language rule | Knowledge document model, async ingestion, DOCX, scan detection, compound splitting, semantic retrieval, answer modes beyond the BUILT rules |
+| Knowledge as BUILT (articles, one draft per page) **only for pilot AI schools**, with its documented limitations (DECISION D-1) | Broad AI rollout with knowledge |
+| Production worker, graceful drain, capacity setting, A1 verified, single balance function, health page and alerts, staging R2 separation | Metrics export, golden-conversation evaluation, legacy removal |
+
+### 15.3 Phases
+
+#### P0 — Production enablement (MVP) · ~1.5–2.5 weeks
+
+| | |
+|---|---|
+| **Scope** | (1) Separate staging R2 bucket and key. (2) Verify A1 on staging with tester traffic (text, interactive, document, image). (3) Graceful drain (12.4). (4) Capacity decision and load re-run (12.5). (5) Single balance function + `family_balance` + financial matrix F1–F13. (6) `wa_turn` log line and correlation tags. (7) WhatsApp health page + `wa_health_check` alerts. (8) **Create the production `classup-worker` service** (`railway.worker.toml`, same variables as web incl. `R2_*`, `SETTINGS_ENCRYPTION_KEY`, `ANTHROPIC_API_KEY` if not stored). (9) Migrate Railway config-as-code if required (16.5) |
+| **Dependencies** | Cloudflare access for the bucket (owner); tester traffic on staging; production approval (owner) |
+| **Deliverables** | Code for 3, 5, 6, 7; infrastructure for 1, 8; staging evidence for 2, 4 |
+| **Acceptance** | A1: ≥ 95 % of v2 receipts on staging carry a matching attempt id over a 3-day soak; load test p95 inbound → accepted ≤ 30 s with 0 duplicates / 0 ordering violations; SIGTERM test passes; F1–F13 pass with WhatsApp = portal = PDF; health page shows all section 13.3 signals; staging soak 7 days with no DEAD, no unexplained `UNCERTAIN`, `duplicate_confirmed` = 0 or explained |
+| **Tests** | Section 14.2 rows for drain, financial matrix, correlation fields; full suite green |
+| **Deployment** | Production: migrations with web (flag off) → worker with the same commit → verify supervisor and cron ticks → flag on **worker first, then web** → monitor 72 h at reduced exposure (MENU schools first; AI only for pilot schools via plan feature) |
+| **Rollback** | Flag off on web, then worker → legacy path; expire open parts before any migration downgrade (QA-R-05 caveat); worker service can stay running (flag off = arq only) |
+| **Operational readiness** | Runbook reviewed; alerts tested by forcing each condition on staging; on-call owner named; dead-letter re-run rehearsed |
+
+#### P1 — Correctness and operations hardening · ~1 week (can overlap K1)
+
+| | |
+|---|---|
+| **Scope** | Answer modes (10.5) and the citation rule; `CITATION` fact; `citations` + `answer_mode` on turns; outbound LISTEN on a dedicated connection (L7); offline evaluation harness (golden conversations, en/af, sampled production turns, no text exported); S14/S20 assertion gaps (QA-R-01/02); real process-termination test (QA-R-06) |
+| **Dependencies** | P0 |
+| **Acceptance** | Composer rejects data-mode prose over limits; every knowledge answer carries excerpt + citation; turn citations resolvable to version/section/pages; golden set ≥ 50 conversations per language with ≤ 1 % unsupported claims |
+| **Deployment / rollback** | Normal deploy; answer modes behind `WA_ANSWER_MODES` (default on in staging); flag off restores BUILT composer rules |
+| **Readiness** | Health page shows answer-mode mix and rejection rates |
+
+#### K1 — Knowledge document model and asynchronous ingestion · ~2–3 weeks
+
+| | |
+|---|---|
+| **Scope** | Tables of section 8.3 with RLS and composite FKs; `knowledge_ingest`, `knowledge_reindex`, `knowledge_ingest_sweep` jobs; version state machine; atomic publish/supersede/withdraw; replacement keeps old version live until publish; duplicate hash guard; `knowledge_events`; `Retriever` port + `KeywordRetriever` over chunks; threshold re-calibration on chunks; review UI (sections, warnings, similar-content hints); backfill from `knowledge_articles`; self-approval visibility (9.8) |
+| **Dependencies** | P0 (worker in production runs the job); P1 citations (for traceability end to end) |
+| **Acceptance** | Invariant tests (9.2) pass; concurrent publish/re-index vs search tests pass; backfill count and content checksums equal; eval on chunks ≥ article baseline for hit@3 and no-answer precision; wrong-tenant 0 |
+| **Deployment** | Expand migration → dual-write + backfill → `KNOWLEDGE_MODEL_V2` on staging → soak → production → contract migration one release later |
+| **Rollback** | Flag off → retriever reads `knowledge_articles` (kept in sync by dual-write until contract); before contract, the expand migration is reversible without data loss |
+| **Readiness** | Runbook: ingestion failures, stuck versions, re-index, withdrawal; ingestion alerts |
+
+#### K2 — Formats · ~1 week
+
+DOCX via `python-docx` with heading-based sections and tables; per-page scan detection and mixed-PDF handling; table flattening and `CURRENCY_VALUES` warning; language-mismatch warning. **K2b (conditional):** Tesseract OCR if `NO_TEXT` failures justify it (DECISION D-3). Acceptance: fixtures in 14.3 pass. Rollback: DOCX upload disabled by feature switch.
+
+#### K3 — Afrikaans retrieval quality · ~1 week
+
+Compound splitting / prefix matching for `af`, expanded en/af evaluation sets (paraphrases, compounds, unanswerable). Acceptance: af no-answer precision ≥ 0.85 without hit@3 loss. Rollback: search config version pinned per generation; re-index to the previous config.
+
+#### K4 — Semantic / hybrid retrieval · ~2 weeks · **conditional**
+
+Only if trigger T1 or T2 fires (9.9) and D-8 (embedding provider) is decided. pgvector extension (listed in `pg_available_extensions` in a screenshot the owner shared; confirm which environment, and production), `embedding` columns, embedding in the ingest job, `HybridRetriever`, recalibration. Acceptance: hybrid beats keyword on the eval sets with wrong-tenant 0. Rollback: retriever strategy switch back to keyword; columns unused.
+
+#### P3 — Scale-out and legacy removal · ~1 week, after ≥ 30 days of production soak
+
+Second worker process benchmark; remove the legacy pipeline and the contact flow's in-memory fallback; metrics export if the team adopts a metrics stack.
+
+### 15.4 Estimate review
+
+Revision 2 estimated 9–11 weeks for phases 0–6. That scope is now built, so the estimate is superseded. Remaining effort for one to two engineers:
+
+| Phase | Estimate | Confidence |
+|---|---|---|
+| P0 | 1.5–2.5 weeks (depends on tester traffic for A1 and the soak) | Medium — the soak is calendar time, not effort |
+| P1 | ~1 week | Medium |
+| K1 | 2–3 weeks | Medium — backfill and UI are the uncertain parts |
+| K2 | ~1 week (+1 for OCR if chosen) | Medium |
+| K3 | ~1 week | Low — linguistic work is uncertain |
+| K4 | ~2 weeks, conditional | Low until the provider decision |
+| P3 | ~1 week | High |
+
+**Production MVP in ~2 weeks; knowledge refinements ~4–5 weeks after that; ~6–8 weeks to the full refined design without K4.** These are ASSUMPTIONS for planning, not commitments.
+
+```mermaid
+flowchart LR
+    P0[P0 Production enablement<br/>MVP] --> P1[P1 Correctness + ops]
+    P0 --> K1[K1 Document model +<br/>async ingestion]
+    P1 --> K1
+    K1 --> K2[K2 Formats]
+    K1 --> K3[K3 Afrikaans quality]
+    K3 --> K4{{K4 Semantic / hybrid<br/>if T1 or T2 fires}}
+    P0 --> P3[P3 Scale-out +<br/>legacy removal<br/>after 30-day soak]
+```
+
+---
+
+## 16. Deployment and rollback strategy
+
+### 16.1 Deployment topology
+
+```mermaid
+flowchart TB
+    subgraph Railway_Production["Railway — production"]
+        WEBP["classup (web)<br/>Uvicorn ×2 · migrations on start"]
+        WRKP["classup-worker<br/>(TO CREATE — P0)"]
+        PGP[(PostgreSQL 16)]
+        RDP[(Redis 7)]
+    end
+    subgraph Railway_Staging["Railway — staging"]
+        WEBS["classup (web)"]
+        WRKS["classup-worker<br/>supervisor: dispatchers + arq"]
+        PGS[(PostgreSQL 17)]
+        RDS[(Redis)]
+    end
+    subgraph External["External services"]
+        META[Meta WhatsApp Cloud API]
+        ANT[Anthropic API]
+        R2P[(R2 classup-production)]
+        R2S[(R2 classup-staging<br/>TO CREATE — P0)]
+        EMB[Embedding provider<br/>DEFERRED — K4]
+    end
+    META <--> WEBP & WRKP
+    META <--> WEBS & WRKS
+    WEBP & WRKP --> PGP & RDP & R2P
+    WRKP --> ANT
+    WEBS & WRKS --> PGS & RDS
+    WEBS & WRKS -. today .-> R2P
+    WEBS & WRKS --> R2S
+    WRKS --> ANT
+```
+
+Staging and production each have their own Meta business number and webhook (ASSUMPTION A11 — verify the staging webhook does not point at production).
+
+### 16.2 Order of operations (every release)
+
+1. Migrations run with the **web** deploy (`startup.py`, advisory lock); old and new code both work on the new schema (expand-only migrations).
+2. Worker deploys from the **same commit**; it refuses to start dispatchers on a schema-head mismatch.
+3. Verify: worker log `Starting worker supervisor`, dispatcher start lines, cron ticks; `/health/ready` on web.
+4. Feature flags change **worker first, then web** when enabling; **web first, then worker** when disabling.
+
+### 16.3 Migrations
+
+Expand → migrate → contract, each in its own release. Destructive steps (dropping `knowledge_articles`) only after a soak and a backup. Known caveat (QA-R-05): downgrading `000102` and re-upgrading backfills never-sent parts as `ACCEPTED`; expire open parts before downgrading.
+
+### 16.4 Rollback matrix
+
+| Change | Rollback | Data effect |
+|---|---|---|
+| `WA_PIPELINE_V2` | Flag off (web, then worker) | Parts in flight: run the "expire open parts" step in the checklist |
+| Graceful drain | Revert commit | None |
+| Single balance function | Revert commit | None (read path) |
+| Answer modes | `WA_ANSWER_MODES=false` | None |
+| Knowledge model | `KNOWLEDGE_MODEL_V2=false` before contract | `knowledge_articles` kept current by dual-write |
+| Semantic retrieval | Retriever strategy → keyword | Embedding columns unused |
+
+### 16.5 Platform configuration
+
+Railway reports that config-as-code (`railway.toml`, `railway.json`, `railway.worker.toml`) is deprecated in favour of infrastructure-as-code (`.railway/railway.ts`), with a date that has already passed; deploys on 2026-12-04 still honoured the files. **P0 task:** run `railway config migrate` on a branch, review, and deploy to staging before creating the production worker, so the new service is defined the supported way.
+
+---
+
+## 17. Risks and mitigations
+
+| # | Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|---|
+| R1 | Production enabled without a working worker | Low (gated) | High — nothing answers | P0 checklist; "no claims while inbound arrives" alert; flag worker-first |
+| R2 | Burst latency at school-wide events | Medium | Medium | Capacity decision (12.5); stale-reply rules; health alerts |
+| R3 | Duplicate message after ambiguous send | Low | Low | Bounded to one; measured; receipts settle most cases |
+| R4 | Model implies an unsupported status in prose | Low–Medium | Medium | Answer modes, cards as the answer, offline evaluation; prose check |
+| R5 | WhatsApp and portal balances diverge | Low | High | Single balance function; F1–F14; parity tests |
+| R6 | Knowledge answers from an outdated or wrong document | Medium | Medium | Eligibility rules, supersede/withdraw, review dates, citations, similar-content hints |
+| R7 | Scanned policies cannot be used | Medium | Low–Medium | Clear failure message; scan detection; OCR decision D-3 |
+| R8 | Afrikaans questions wrongly declined | High (measured) | Medium | K3; Contact-the-school fallback; T2 trigger |
+| R9 | Staging work touches production files | Medium (confirmed shared bucket) | High | Separate bucket in P0 |
+| R10 | Cross-tenant leakage via new knowledge tables | Low | Critical | RLS + composite FKs + predicates; wrong-tenant gate |
+| R11 | Prompt injection via uploaded documents | Medium | Medium | Untrusted facts, sanitising, composer constraints, review warnings |
+| R12 | Embedding provider sends school documents off-platform | — (deferred) | Medium | D-8 before K4; DPA; or local model |
+| R13 | Schools without a saved country lose Afrikaans | Medium | Low | D-9: backfill countries before enabling the rule broadly; super-admin report of schools with no country |
+| R14 | Self-approved policies published unchecked in single-admin schools | Medium | Medium | Visible self-approval + countersign (9.8) |
+| R15 | Railway config-as-code stops being honoured | Medium | High | 16.5 migration in P0 |
+
+---
+
+## 18. Assumptions and unresolved decisions
+
+### 18.1 Confirmed facts this design relies on
+
+Built pipeline and tests (sections 7, 12, 14); staging deployment with the flag on at `6fe5d05`; production has no worker; staging and production share R2 account and bucket; platform default country ZW; billing domain facts in 10.8; SIGTERM behaviour in 12.2; pgvector listed as an available extension (environment to confirm, A15).
+
+### 18.2 Assumptions
+
+| # | Assumption | How to verify |
+|---|---|---|
+| A1 | Meta echoes `biz_opaque_callback_data` on status callbacks for text, interactive, document and image sends | Staging soak query (P0) |
+| A2 | Meta error semantics as encoded in the classifier | Live traffic review |
+| A9 | Meta redelivers webhooks after non-200 for long enough to cover a short database outage | Meta documentation + a controlled 503 test on staging |
+| A10 | Railway's stop timeout exceeds the 25 s drain grace | Railway service settings |
+| A11 | Staging uses its own Meta number and webhook | `/admin/whatsapp-settings` on both environments |
+| A12 | Most production schools have a saved country | Query `tenants.settings->>'country'` (read-only) before enabling Afrikaans restrictions in production |
+| A13 | Per-school knowledge stays below ~5,000 chunks | Monitor; affects only K4 index choice |
+| A14 | One worker process with tuned concurrency serves current school counts | P0 load re-run |
+| A15 | The `vector` extension is available on production Postgres (seen in `pg_available_extensions` on one environment) | `SELECT * FROM pg_available_extensions WHERE name = 'vector'` on each environment before K4 |
+
+### 18.3 Decisions requiring human approval
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D-1 | Ship BUILT knowledge (articles) in the production MVP for pilot AI schools, or hold knowledge until K1 | **Decided 2026-12-04: build the new model (K1) before go-live** — no school uses the system yet |
+| D-2 | Capacity setting (pool, concurrency, worker count) | **Decided 2026-12-04:** one worker process, worker `DATABASE_POOL_SIZE=20` + `DATABASE_MAX_OVERFLOW=10`, `TURN_CONCURRENCY=8`, `SEND_CONCURRENCY=10` (env-overridable); confirmed by the P0 load re-run (staging Postgres `max_connections` = 500) |
+| D-3 | OCR for scanned PDFs: none / Tesseract / vision LLM | None now; Tesseract if failures justify |
+| D-4 | Add trigger T2 (no-answer precision) for semantic retrieval | Add |
+| D-5 | Replacement semantics: old version served until the new one is published (with explicit "withdraw now") | Adopt |
+| D-6 | Approval policy option C (conditional, visible self-approval, countersign) | Adopt |
+| D-7 | Knowledge audit retention (life of document + 2 years) | Confirm with POPIA advice |
+| D-8 | Embedding provider for K4 (external API vs local model) | Decide only when K4 triggers |
+| D-9 | Schools with no saved country: backfill countries, or treat "no country" as South Africa | Backfill countries |
+| D-10 | Refuse `WA_DISPATCH_IN_WEB` on staging too (T9-07) | Refuse everywhere except development |
+| D-11 | Production go-live date and pilot school list | **Decided 2026-12-04: go-live 1 January 2027.** Production only after every feature is fully tested on staging |
+
+---
+
+## 19. Architecture decision records
+
+ADRs 1–12 are retained from revisions 2/3 (status as built); 13–22 are new.
+
+| ADR | Decision | Status | Rationale / trade-off |
+|---|---|---|---|
+| 1 | Evolve the bot in place behind `WA_PIPELINE_V2` | BUILT | No big-bang cut-over; legacy path as rollback |
+| 2 | Custom bounded pipeline; no LangGraph or workflow engine | BUILT; revisit conditions in 10.10 | Fencing, part-level delivery, RLS contextvars and full provider features without new dependencies |
+| 3 | No per-message intent classifier | BUILT | Deterministic router + tool selection; intents recorded afterwards |
+| 4 | Postgres work queue with LISTEN/NOTIFY + poll, fenced claims | BUILT | Durable, transactional with the data; Redis loss is harmless |
+| 5 | One capability layer for MENU and AI | BUILT | Same authorisation, data and cards |
+| 6 | Plan, then deliver; at-least-once with ≤ 1 ambiguous retry | BUILT | Exactly-once is impossible with Meta; duplicates bounded and measured |
+| 7 | Knowledge: facts first, FTS second, vectors last | BUILT; refined by 13–16 | Operational data never comes from documents |
+| 8 | Single LLM provider behind a port | BUILT (SDK 0.42.0) | Replaceable provider |
+| 9 | Application-rendered facts; forced `respond` | BUILT; refined by 18 | Model cannot type authoritative values |
+| 10 | Head-of-line claims ordered by `(provider_ts, created_at, id)` | BUILT | Per-sender order without global locks |
+| 11 | Free-form only inside the 24 h window; no post-window template | BUILT (ruling) | Meta policy; template cost and approval |
+| 12 | Tenant-safe conversation state (composite FKs, versioned, fenced) | BUILT | Durable, isolated, race-safe |
+| 13 | Knowledge = documents / versions / sections / chunks; evolve `knowledge_articles` by expand/contract | PROPOSED | Document identity, atomic replacement, precise chunks; no data loss; reversible |
+| 14 | Asynchronous ingestion job with explicit version states | PROPOSED | No request timeouts; failures recorded and retryable |
+| 15 | Searchability only through `published_version_id` + `index_generation` pointer swaps | PROPOSED | Nothing partial or unapproved is ever searchable; re-index is atomic |
+| 16 | `Retriever` port; keyword now, hybrid (never semantic-only) later, behind triggers T1/T2 | PROPOSED | Semantic search can be added without touching the capability; keeps exact-term precision |
+| 17 | Replacement keeps the old version live until the new one is published; explicit withdraw | PROPOSED (D-5) | Avoids answer gaps (K-P2) while allowing urgent removal |
+| 18 | Answer modes and mandatory citations, enforced by the composer | PROPOSED | Narrows what prose can claim; every knowledge answer is quoted and cited |
+| 19 | Citations recorded on turns (version + section + pages) | PROPOSED | End-to-end traceability |
+| 20 | One balance function in `billing_service` for every surface | PROPOSED | Portal, WhatsApp and PDFs cannot diverge |
+| 21 | Graceful drain on SIGTERM | PROPOSED | Fewer `UNKNOWN` parts and re-runs on deploys |
+| 22 | Observability from our own tables (health page, `wa_turn` line, scheduled alerts); no new metrics stack | PROPOSED | Operable by a small team; revisit if a metrics platform is adopted |
+
+---
+
+## 20. Revision 3 → Revision 4 change summary
+
+(The brief's "Revision 2 → Revision 3"; see section 1 for numbering.)
+
+**Retained.** Postgres work queue, leases, heartbeat, fencing, head-of-line ordering; plan-then-deliver with a separate outbound dispatcher, attempts before calls, receipt reconciliation, bounded duplicates and the explicit "no exactly-once" statement; fail-closed security; typed facts, cards and the forced `respond` tool; shared MENU/AI capabilities; durable conversation state; custom orchestrator over LangGraph; Postgres FTS as the only retrieval implementation; the hit@3 trigger for semantic search; the English/Afrikaans evaluation framework; the 24 h window ruling; all BUILT timing and retry policies; the jurisdiction language rule.
+
+**Refined.** Knowledge replacement (old version served until the new one is published); approval policy (conditional second approver made visible with countersign); retrieval returns chunks with provenance through a port; response composition gains answer modes and a mandatory citation rule; multi-capability turns given explicit partial-failure and aggregation rules; roadmap reorganised around a production MVP; the 9–11 week estimate replaced.
+
+**Added.** Document / version / section / chunk / event data model and its migration path; asynchronous ingestion with a state machine, duplicate guard, scan detection, DOCX and table handling plan, stuck-job sweep and atomic re-index; citations and answer mode on turns; financial scenario matrix and single balance function; graceful worker drain; correlation scheme, `wa_turn` line, health page and alerts; trigger T2; environment findings (shared R2 bucket, Railway config deprecation, default country); expanded test matrix and release gates.
+
+**Deferred.** OCR (decision D-3); semantic/hybrid retrieval and embeddings (K4, triggers T1/T2, D-8); inline second-model verification; metrics export; LangGraph/agents (conditions in 10.10); post-window apology template (ruling unchanged); legacy removal until after a production soak.
+
+**Still requiring human approval.** D-1 to D-11 (section 18.3), most urgently: D-1 (knowledge in the MVP), D-2 (capacity), D-11 (go-live and pilot schools), the staging R2 bucket, and the production `classup-worker` creation.
+
+---
+
+## Appendix A. As-built reference (carried over verbatim from revision 3)
+
+These details are BUILT and remain binding. They are kept here so this document stands alone; section numbers inside refer to revision 3.
+
+### A.1 Router order (rev 3 §6.1)
 
 The first match handles the message:
 
@@ -412,37 +1317,7 @@ The first match handles the message:
 
 No per-message intent classifier (ADR-3). Intents are recorded afterwards from the capabilities called (`whatsapp_bot_turns.intents`).
 
----
-
-## 7. Capabilities and tools
-
-### 7.1 Layers
-
-```
-Domain services (portal) ── billing_service, attendance_service, report_service, event_service,
-        ▲                   announcement_service, contact_service, parent_dashboard_service, knowledge_service
-        │
-capabilities/runtime.execute ── validate → authorise → wait_for(timeout) under tenant scope →
-        ▲          ▲              typed result + facts → error taxonomy → audit row (ai_tool_calls)
-        │          │
-  engines/menu   ai_adapter (generated JSON schemas, child handles, per-turn limits, model-visible errors)
-```
-
-Shared: authorisation (parent, active, opted in, verified, plan and tenant features, child in context, `_verify_parent_owns_child`), validation, business rules, timeouts, audit, errors, cards. Not shared: the interaction model.
-
-### 7.2 Execution contract
-
-| Step | Where | Rule |
-|---|---|---|
-| Resolve the child | `ai_adapter` | The handle must be one of this turn's `TurnContext.children`; another family's handle, a UUID or a name → `NOT_ALLOWED` before any capability runs |
-| Validate | capability request model (`extra="forbid"`) | The schema the model saw is advisory |
-| Authorise | `runtime.execute` | Role, active, opted in, verified, features, child ownership |
-| Limit | `ai_adapter` | `max_per_turn` per tool (default 5), `MAX_TOOL_CALLS = 12` per turn, identical calls answered from the first result |
-| Execute | `runtime.execute` | `asyncio.wait_for(timeout_s)` under `without_bypass()` + `tenant_scope(tenant_id)` |
-| Audit | `runtime` → `ai_tool_calls` | `whatsapp_message_id`, `claim_id`, `source` (`AI`/`MENU`), `duration_ms`, `error_class`, args hash. Written in its own short transaction (`flush_audit`), so a fenced-out turn still leaves its audit trail |
-| Return | `ai_adapter` | Fact ids + display strings + card / deliverable ids, or a fixed message per error code |
-
-### 7.3 Catalogue (as built)
+### A.2 Capability catalogue and error taxonomy (rev 3 §7.3–7.4)
 
 | Capability | Kind | AI tool | Notes |
 |---|---|---|---|
@@ -463,107 +1338,11 @@ Shared: authorisation (parent, active, opted in, verified, plan and tenant featu
 
 Recipes (internal ids, never LLM-supplied): `invoice_pdf {student_id, invoice_id, parent_id, tenant_id}`, `report_pdf {student_id, report_id, parent_id, tenant_id}`, `photo {student_id, file_entity_id, parent_id, tenant_id, caption}`. They are rendered by the outbound dispatcher at send time (section 13.3).
 
-### 7.4 Error taxonomy (`wa_bot/errors.py`)
+#### 7.4 Error taxonomy (`wa_bot/errors.py`)
 
 Business errors (expected; don't count toward the breaker): `NO_DATA`, `NOT_FOUND`, `NOT_ALLOWED`, `FEATURE_DISABLED`, `INVALID_INPUT`, `LIMIT_REACHED`. Failures: `DEPENDENCY_UNAVAILABLE`, `TIMEOUT`, `RATE_LIMITED`, `INTERNAL`. Each has a fixed model-visible message; no exception text reaches the model. In the inbound dispatcher, a `CapabilityError` that escapes a turn with `DEPENDENCY_UNAVAILABLE`, `TIMEOUT` or `RATE_LIMITED` is retryable; any other is `INTERNAL`.
 
-### 7.5 Sequential execution
-
-Capability calls in a turn are sequential (one `AsyncSession`; reads take milliseconds against seconds per model call; PDF rendering is in the outbound dispatcher).
-
----
-
-## 8. Response truthfulness
-
-### 8.1 Facts and cards
-
-Facts (`facts.py`): `MONEY, DATE, DATETIME, INVOICE_REF, STATUS, COUNT, PERCENT, NAME, NO_DATA, UNTRUSTED_TEXT`, each with an id (`f1`…), child handle, typed value, app-rendered `display` and source capability. Knowledge facts carry provenance (article id, version, effective date, ref) as their value; the model sees only the display text. Cards (`cards.py`) render balance, attendance, report, teacher, payment history, events and announcements deterministically in `en`/`af`; MENU and AI render the same card for the same data.
-
-### 8.2 The `respond` tool
-
-```json
-{"message": "Here's Sipho's account. The balance is {f1}.",
- "cards": ["balance:c2"], "deliverables": ["d1"],
- "needs_clarification": null, "no_answer": null}
-```
-
-- `message`: prose with `{fN}` placeholders only.
-- `needs_clarification`: `{kind: CHILD_CHOICE | INVOICE_CHOICE | FREE_TEXT, question, options}` → buttons.
-- `no_answer`: `{reason: NOT_SUPPORTED | NO_DATA | OUT_OF_SCOPE | KNOWLEDGE_NOT_FOUND}` → a fixed translated text (`composer.fixed_text`) with a Contact-the-school button where relevant.
-
-### 8.3 Composition rules (the guarantee)
-
-1. Every placeholder names a fact from this turn for a child in context.
-2. Card and deliverable references exist and belong to the context's children.
-3. The app substitutes `display` and renders cards.
-4. On rejection: one regeneration; on a second rejection the deterministic fallback (a neutral intro plus the cards of every READ result this turn; else MENU). The turn records `respond_rejections`, `prose_check_failed` and outcome `FALLBACK_MENU` / reason `RESPOND_REJECTED`.
-5. A `NO_DATA` or error result can be mentioned only through its card or `no_answer`.
-
-### 8.4 Defence in depth
-
-The lexical check rejects, outside placeholders: currency symbols and amounts, amounts and dates in words, date patterns, invoice-number patterns, multi-digit numbers and a status lexicon in English and Afrikaans. Composer rejections are logged as fixed problem codes, never model text. Residual risk: prose that conveys a status without the lexicon (section 24).
-
----
-
-## 9. Conversation state
-
-### 9.1 `TurnContext`
-
-Frozen, slotted and deep-immutable (`context.py`, `_frozen.py`): no `dict`/`list`/`set` fields, checked in `__post_init__`. `children` is rebuilt every turn from live `parent_students` links. Changes produce a new context via `dataclasses.replace`.
-
-### 9.2 Where state lives
-
-| State | Store | If lost |
-|---|---|---|
-| AI text history | Redis 24 h (cache), written only after a committed plan | Rebuilt from the inbound and outbound logs |
-| School-picker choice | Redis | Picker asked again |
-| Rate counters, AI caps, breaker | Redis | Rate limit → Postgres count (flag on); caps fail closed; breaker → per-process state |
-| Active child, pending clarification / retry shortcut, Contact-the-school flow (flag on) | `whatsapp_conversations` | Durable |
-| Contact-the-school flow (flag off) | Redis 30 min, in-memory fallback | Lost on Redis loss (legacy) |
-| Work, turns, parts, attempts, events | Postgres | Durable |
-
-### 9.3 `whatsapp_conversations`
-
-`UNIQUE (tenant_id, user_id)`; composite foreign keys `(tenant_id, user_id) → users (tenant_id, id) ON DELETE CASCADE` and `(tenant_id, active_child_id) → students (tenant_id, id) ON DELETE SET NULL (active_child_id)`; tenant RLS. Writes are optimistic (`version = version + 1 WHERE version = :expected`; first insert races on the unique key). A lost race raises `ConversationConflictError` (a `StateConflictError`): the whole plan rolls back and the turn is re-run after 2 s ±20 %. Expired `pending` / `flow` are ignored on read. Two writes happen outside a plan, versioned the same way: the Contact-the-school Send checkpoint and `record_retry_shortcut`. Rows untouched for 30 days are deleted by `whatsapp_retention` (`conversation.purge_idle`); the POPIA orphan clean-up deletes a soft-deleted parent's rows (`conversation.delete_for_user` from `student_service`).
-
-TTLs (`timing.py`): clarification 30 min, contact flow 30 min, retry shortcut 24 h (never past the window), idle purge 30 days.
-
----
-
-## 10. Workflow execution
-
-| Type | Examples | Persistence | After a crash |
-|---|---|---|---|
-| Deterministic flows | LINK, STOP/START, picker, contact flow, clarification, retry shortcut | `whatsapp_conversations` + `Plan.effects`, fenced | State is read at the start of each turn; effects commit with the plan |
-| Bounded agent turn | AI loop | None mid-turn | No plan committed → the turn re-runs (reads are idempotent); committed → parts are delivered and the model is not re-run |
-| Contact the school Send | Thread creation | Checkpointed marker + thread | A replayed Send acknowledges the existing thread |
-| Delivery | All parts | Parts, attempts, events | Section 13 |
-
-No workflow engine: the longest process is a 30-minute contact draft (ADR-2).
-
----
-
-## 11. Knowledge
-
-Policy prose only. Structured facts (hours, contacts, fees, attendance) come from READ capabilities.
-
-- **Table** `knowledge_articles` (section 19): versions as rows (`article_key` + `version`), at most one `PUBLISHED` per key, body ≤ 8000 characters, `search` tsvector (GIN), tenant RLS.
-- **Lifecycle:** `DRAFT → IN_REVIEW → PUBLISHED → ARCHIVED`. Publishing archives the previous published version in the same transaction. Editing a published article creates a new draft version. Approve and new-version take a per-article advisory lock. Approve refuses a future-dated version while another is published.
-- **Approval:** a `SCHOOL_ADMIN` approves; with two or more active admins the approver must differ from the author (`tenant.settings.knowledge.require_second_approver`, default on).
-- **PDF import:** `pypdf` in a worker thread, 60 s deadline, two parses per process; proposes one draft per page (a page over 8000 characters is split; at most 200 drafts); a person always reviews.
-- **Languages by jurisdiction:** Afrikaans articles only for schools whose country is South Africa (`CountryProfile.languages`); elsewhere authoring, import and approval of `af` are refused, existing `af` articles are not served, search is English only, and the bot replies in English only.
-- **Eligibility:** published, not deleted, `effective_from ≤ today ≤ effective_to` (school's local date), `review_due_at ≥ today`, `stale_reason` null, source file still exists.
-- **Staleness:** deleting the source file marks its articles `SOURCE_DELETED` (`file_service`); importing a replacement PDF marks them `SOURCE_REPLACED` (`knowledge_service`); the daily `knowledge_staleness` job (01:45 UTC, schools with `whatsapp_ai_enabled`) marks `REVIEW_OVERDUE` with conditional `UPDATE … RETURNING` and notifies the admins.
-- **Search** (`SEARCH_CONFIGS`): `en` = `english`, `min_rank 0.75`, `min_coverage 0.25`; `af` = `dutch` + accent folding + Afrikaans stop list, `min_rank 0.75`, `min_coverage 0.34`; both with trigram typo correction (`fuzzy_min_similarity 0.45`) computed in the app. A hit needs both thresholds. No hit in the parent's language → the other language, translated by the model with the citation. Still nothing → `KNOWLEDGE_NOT_FOUND`: "I couldn't find that in the school's information. The school office can help." with a Contact-the-school button.
-- **Citations:** excerpts are `UNTRUSTED_TEXT` facts, sanitised and capped, carrying title, version and effective date.
-- **UI/API:** `/settings/knowledge` (SCHOOL_ADMIN) and `/api/v1/knowledge` (list, create, settings, search, sources, import-pdf, get, versions, update, submit, return-to-draft, approve, archive, new-version, renew-review, delete), behind `require_feature("whatsapp_ai_enabled")`.
-- **Evaluation** (`scripts/eval_knowledge_search.py`, 2026-12-03): en hit@3 0.943, af 0.889, cross-tenant hits 0 (pgvector trigger not met). No-answer precision en 0.850, af 0.773 (target 0.9 **not met**); no-answer recall en 0.944, af 0.944.
-
----
-
-## 12. Inbound processing and recovery
-
-### 12.1 States
+### A.3 Inbound states, claims, fence, commit, backlog and failure classes (rev 3 §12)
 
 ```mermaid
 stateDiagram-v2
@@ -582,26 +1361,26 @@ stateDiagram-v2
 
 `processed_at` is set on `DONE`, `SKIPPED` and `DEAD` (and cleared by a re-queue), so the admin feed and retention keep working.
 
-### 12.2 Claim
+#### 12.2 Claim
 
 1. **Candidates** (outside the lock): per sender (`DISTINCT ON (from_phone)`), the head of unfinished rows by `(provider_ts, created_at, id)` that is claimable (`RECEIVED`, `RETRY_WAIT` due, or `PROCESSING` with expired lease), excluding senders with another row `PROCESSING` under a live lease; oldest first, `LIMIT` = free slots (≤ `CLAIM_BATCH` 20).
 2. **Per sender, one short transaction:** `pg_advisory_xact_lock(hashtextextended('wa-in:<digits>', 0))`, re-read the head, then `UPDATE … SET status='PROCESSING', claim_version+1, claim_id, claimed_at=now(), lease_until=now()+60 s, attempts+1 WHERE id=:head AND claim_version=:seen AND <claimable> AND NOT EXISTS (<other live PROCESSING row for the sender>)`.
 
-### 12.3 Fence and heartbeat
+#### 12.3 Fence and heartbeat
 
 Every later write carries `id = :id AND claim_id = :claim_id AND status = 'PROCESSING' AND lease_until > now()`. The heartbeat (every 15 s, on its own engine connection, never the turn's session) renews the lease only while `claimed_at + 90 s > now()`. The dispatcher cancels the turn when the heartbeat returns no row, or when no renewal has been confirmed for one lease length. The pipeline also checks the fence before effects (Contact-the-school steps, AI engine start); a lost claim ends the turn as `NO_REPLY` / `NOT_CLAIMED`.
 
-### 12.4 `commit_plan`
+#### 12.4 `commit_plan`
 
 One transaction: routing check (`to_phone` = claimed sender; `user_id` in `tenant_id`) → inbound `DONE` under the fence (sets `tenant_id`, `matched_user_id`, `processed_at`) → parts (`outbound.parts.insert_planned_parts`, `ON CONFLICT (dedupe_key) DO NOTHING`, with the gate snapshot and `deliver_before`) → turn row → effects (LINK redaction / redemption, STOP / START on the accounts still on that number) → conversation update → `NOTIFY wa_send` (if parts) and `NOTIFY wa_work`. Fenced out → `False`, nothing written. After commit: clear AI history on STOP; cache `Plan.history`.
 
-### 12.5 Backlog rules (before the turn)
+#### 12.5 Backlog rules (before the turn)
 
 - **Supersede** (`pipeline.is_supersedable`): an older menu tap, greeting or question with a newer message from the same number within `CATCH_UP_WINDOW_S` (1 h) that is still unfinished, or already `DONE` when Meta delivered the older one late, is `SKIPPED`. Never superseded: system events, LINK codes, STOP/START, media, Contact-the-school steps, or anything while the sender is in that flow. The surviving reply gets the catch-up / "Sorry for the slow reply." prefix when the parent wrote more than 2 minutes earlier.
 - **Stale:** older than `STALE_REPLY_S` (6 h) by `provider_ts` → `DONE`, outcome `NO_REPLY`, reason `STALE_BACKLOG`, no parts. STOP/START still run; an unredeemed LINK code is redacted.
 - **Window closed at plan time** → `NO_REPLY` / `NO_PERMITTED_CHANNEL`.
 
-### 12.6 Failure classes
+#### 12.6 Failure classes
 
 | Outcome | Cases |
 |---|---|
@@ -612,7 +1391,7 @@ One transaction: routing check (`to_phone` = claimed sender; `user_id` in `tenan
 
 `DEAD` writes, in one transaction: the status, a `job_dead_letters` row (`whatsapp_inbound_requeue`, kwargs `{"inbound_id": …}`, bumped if already open), a `FAILED` turn row, LINK-code redaction and, while the window is open, one apology part (`in:<id>:apology`, "Sorry, I couldn't answer that. Please try again or tap Contact the school."). The apology is planned in a savepoint so its failure never blocks `DEAD`.
 
-### 12.7 Three separate outcomes
+#### 12.7 Three separate outcomes
 
 | Field | Values | Meaning |
 |---|---|---|
@@ -622,21 +1401,7 @@ One transaction: routing check (`to_phone` = claimed sender; `user_id` in `tenan
 
 `DONE` means planned, not delivered. A delivery problem never re-runs the turn. One turn row exists per attempt that reached `commit_plan` or `mark_dead` (`claim_id` unique).
 
----
-
-## 13. Outbound delivery lifecycle
-
-### 13.1 Guarantees
-
-| Property | Provided? | How |
-|---|---|---|
-| Local idempotency | Yes | `dedupe_key` unique; attempt row before every call; transitions conditional on the part claim |
-| Meta API idempotency | No | `/messages` has no idempotency key; `biz_opaque_callback_data` is for correlation |
-| At-least-once attempt | Yes, within limits | Until accepted, rejected, cancelled, expired or attempts exhausted |
-| Duplicates | Bounded | Only after an ambiguous outcome with no receipt in 120 s, only duplicate-tolerant parts (all current parts), at most one ambiguous retry per part (≤ 2 copies) |
-| Loss | Possible, always recorded | `FAILED`, `CANCELLED`, `EXPIRED` with `failure_reason` |
-
-### 13.2 Part state machine
+### A.4 Outbound part states, recipes, dispatcher pass, classifier, receipts, corrections, window, gates, summary (rev 3 §13.2–13.10)
 
 ```mermaid
 stateDiagram-v2
@@ -657,13 +1422,13 @@ stateDiagram-v2
 
 `failure_reason` values: `UNCERTAIN`, `ATTEMPTS_EXHAUSTED`, `WINDOW_CLOSED`, `STALE`, `RENDER_FAILED`, `NOT_FOUND`, `RECIPE_NOT_ALLOWED`, `INVALID_PART`, `UPLOAD_REJECTED`, `USER_INACTIVE`, `OPTED_OUT`, `NOT_VERIFIED`, `TENANT_BLOCKED`, `NO_RECIPIENT`, or a Meta label (`META_<code>`, `HTTP_<status>`) for a rejection. Delivery status (`NONE, SENT, DELIVERED, READ, FAILED`) is a separate column.
 
-### 13.3 Parts and recipes
+#### 13.3 Parts and recipes
 
 A part row (`whatsapp_outbound_messages`) carries `inbound_message_id`, `part_seq`, `kind` (`text, interactive_buttons, interactive_list, document, image, correction, apology`), `dedupe_key`, `payload` (buttons / list / recipe / `_gate` snapshot), `body_text`, `duplicate_tolerant`, `deliver_before = min(planned_at + 6 h, window close)` and `planned_claim_version`. Media is rendered at send time through the bot tools as the recipe's school (`without_bypass` + `tenant_scope`), re-authorising parent → child; an uploaded `media_id` is stored on the attempt and reused for 24 h.
 
 **Ordering:** per recipient, only the head part may be claimed: the oldest open part (`PENDING, SENDING, RETRY_WAIT, UNKNOWN`) by `(created_at, part_seq NULLS FIRST, id)`, under `pg_advisory_xact_lock('wa-out:<phone>')`. So text goes before its document, earlier inbounds before later ones, and an `UNKNOWN` part holds its recipient's queue until reconciled (≤ 120 s).
 
-### 13.4 One pass of the dispatcher
+#### 13.4 One pass of the dispatcher
 
 1. **Lease recovery:** `SENDING` past its lease → with a `PENDING` attempt row: attempt `AMBIGUOUS` (`LEASE_EXPIRED`), part `UNKNOWN`; without: a `NOT_SENT` attempt (`PRECALL_LEASE_EXPIRED`) and the normal retry delay.
 2. **Receipts:** `receipts.process_unmatched`.
@@ -671,7 +1436,7 @@ A part row (`whatsapp_outbound_messages`) carries `inbound_message_id`, `part_se
 4. **Claims:** up to `CLAIM_BATCH` heads; lease 45 s (text) / 120 s (media).
 5. **Send** (≤ `SEND_CONCURRENCY` at once): re-checks (staleness, window, gates), render / upload for media — all bounded by the lease minus `PRE_CALL_MARGIN_S`; then the attempt row (`PENDING`, new `attempt_id`) committed; one `send_once` call (15 s HTTP timeout, own bound); the outcome applied under the part claim; corrections and the turn summary refreshed.
 
-### 13.5 Classifying one send (`whatsapp_service.classify_response` / `classify_exception`)
+#### 13.5 Classifying one send (`whatsapp_service.classify_response` / `classify_exception`)
 
 | Outcome | Class | Part |
 |---|---|---|
@@ -685,31 +1450,29 @@ A part row (`whatsapp_outbound_messages`) carries `inbound_message_id`, `part_se
 | `ConnectError`, `ConnectTimeout`, `PoolTimeout`, `UnsupportedProtocol` | `NOT_SENT` | `RETRY_WAIT` |
 | `ReadTimeout`, `WriteTimeout`, `RemoteProtocolError`, `ReadError`, `WriteError`, other transport errors, call overrun | `AMBIGUOUS` | `UNKNOWN` |
 
-### 13.6 Receipts
+#### 13.6 Receipts
 
 - The gateway keeps only receipts for the configured business number and hands them to `receipts.ingest_status_payload` (under `rls_bypass`), which inserts each verbatim (`ON CONFLICT` on `(meta_message_id, status, meta_timestamp)` NULLS NOT DISTINCT) and NOTIFYs `wa_send`. A storage failure returns 503 so Meta retries.
 - `attempt_id` from `biz_opaque_callback_data` is kept only if the receipt's recipient and wamid agree with that attempt.
 - `process_unmatched` matches by attempt id, else by the attempt's wamid, else (legacy and template sends) by the log row's wamid; then derives `delivery_status` and `status_conflict`, settles `UNKNOWN`, plans corrections and refreshes the summary. A `failed` event is matched only after 60 s. Unmatched events are retried for 10 minutes (newest first, 200 per pass, per-process backoff) and kept 7 days.
 
-### 13.7 Corrections
+#### 13.7 Corrections
 
 Trigger: a document / image part ends `FAILED` (any reason) or `EXPIRED`, or its delivery status settles `FAILED`, while an earlier text part of the same inbound was `ACCEPTED`. Insert `correction:<failed part id>` `ON CONFLICT DO NOTHING`; at most 2 per inbound (serialised by a per-inbound transaction advisory lock), the last one names every still-uncorrected attachment; window must be open; a correction is never corrected. Text (en/af): "I couldn't send {things} just now. Reply *{keyword}* to try again, or open it at classup.co.za/…" A new correction stores the retry shortcut. Corrections don't count toward the delivery summary.
 
-### 13.8 The 24-hour window and staleness
+#### 13.8 The 24-hour window and staleness
 
 `window.closes_at = max(provider_ts of inbound from that number) + 24 h`. Checked at plan time (`NO_PERMITTED_CHANNEL`), in `deliver_before`, before every send attempt, and backstopped by Meta 131047. Bot answers are never sent as templates. Template notifications (`parent_notifier`) keep their own path and are logged in the same table with `kind` NULL; they never enter the part queue. Lead ruling: no post-window apology template — a part whose window closed ends `EXPIRED`.
 
-### 13.9 Send-time re-checks (`outbound/gates.py`)
+#### 13.9 Send-time re-checks (`outbound/gates.py`)
 
 `user_active`, `opted_in`, `verified` (for this number) and `tenant_ok` (school active, subscription grants access, plan and school WhatsApp on). Text parts: cancelled only when a gate that held at planning no longer holds. Media parts: every gate must hold; a recipe for another recipient or school is refused.
 
-### 13.10 Delivery summary
+#### 13.10 Delivery summary
 
 Derived from the inbound's parts (corrections excluded): `PENDING` while any part is open; `COMPLETE` when all accepted and none settled `FAILED`; `PARTIAL` when some reached the parent and some definitely did not; `UNCERTAIN` when some ended `FAILED`/`UNCERTAIN` without later positive evidence; `UNDELIVERED` when nothing reached the parent; `NONE` when there was nothing to send.
 
----
-
-## 14. Timing and retry policies (single source: `app/services/wa_bot/timing.py`)
+### A.5 Timing and retry constants (rev 3 §14)
 
 | Constant | Value | Relationship / use |
 |---|---|---|
@@ -758,9 +1521,7 @@ Other retry policies:
 | AI loop | 10 iterations, 15 s per call, 30 s per loop (`WHOLE_LOOP_TIMEOUT_S`), BadRequest → clear history → retry once |
 | Legacy `_post` | 0.5 s, 2 s retries for connect errors, 429, 5xx only |
 
----
-
-## 15. Worker configuration and runtime
+### A.6 Worker configuration and runtime (rev 3 §15)
 
 - **Start:** `python scripts/startup.py worker` (or `WORKER_MODE=true`). With `WA_PIPELINE_V2` on it sets `CLASSUP_PROCESS=worker` and execs `python -m app.worker_runtime`; off, it execs `arq app.worker.WorkerSettings`. No migrations in the worker.
 - **Supervisor** (`app/worker_runtime.py`): configures logging and Sentry; with the flag off runs arq only. With the flag on: `check_schema_head()` (the database `alembic_version` must equal the code's heads, else it refuses to start), `wait_for_db` (30 s), then runs `wa-inbound` (`InboundDispatcher`), `wa-outbound` (`OutboundDispatcher`) and `arq` (built from `WorkerSettings` with `handle_signals=False`: max_jobs 10, job_timeout 300 s, health_check_interval 60 s). SIGTERM / SIGINT stop cleanly (exit 0). A dispatcher that stops exits the process with 1 so the platform restarts it.
@@ -770,9 +1531,7 @@ Other retry policies:
 - **Connection budget per worker process:** pool `DATABASE_POOL_SIZE` 10 + `DATABASE_MAX_OVERFLOW` 5. Up to 5 turns (each a session plus short heartbeat / audit connections), 5 sends, claim transactions, the outbound LISTEN connection (pooled) and arq jobs share it; the inbound LISTEN connection is outside the pool. The load test saturated 15/15 (section 24).
 - **Development:** `WA_DISPATCH_IN_WEB=true` with `WA_PIPELINE_V2=true` runs both dispatchers as lifespan tasks of a single uvicorn process (warning logged; refused with `APP_ENV=production`).
 
----
-
-## 16. Redis outage behaviour
+### A.7 Redis outage behaviour (rev 3 §16)
 
 | Concern | Flag off (legacy) | Flag on |
 |---|---|---|
@@ -788,9 +1547,7 @@ Other retry policies:
 | arq | Process exits, Railway restarts it | Supervisor restarts arq with backoff; dispatchers keep running; scheduled jobs pause and catch up (idempotent) |
 | On recovery | — | Nothing to replay for WhatsApp |
 
----
-
-## 17. WhatsApp webhook configuration
+### A.8 WhatsApp webhook configuration (rev 3 §17)
 
 - **Callback URL:** `https://<APP_BASE_URL host>/api/v1/whatsapp/webhook`; verify token from `/admin/whatsapp-settings` (env fallback `WHATSAPP_VERIFY_TOKEN`); app secret for HMAC (`WHATSAPP_APP_SECRET` or the stored setting). Exempt from auth and tenant middleware; HMAC is the authentication (fail closed).
 - **Webhook field:** subscribe the WhatsApp Business Account to the **`messages`** field. Meta delivers both inbound messages and message **status updates** (`value.statuses`: `sent`, `delivered`, `read`, `failed`) on that field; there is no separate status field to enable. With the flag off, statuses are acknowledged and discarded; with the flag on they are stored.
@@ -798,35 +1555,11 @@ Other retry policies:
 - **`biz_opaque_callback_data`:** every v2 send sets it to the attempt UUID (`whatsapp_outbound_attempts.attempt_id`, no PII, ≤ 512 characters). Meta echoes it on status callbacks; it is correlation, not proof (section 13.6). **Verify on staging** (appendix A1) that the field comes back on receipts for text, interactive, document and image sends before enabling the flag in production; without it, `UNKNOWN` parts can only be settled by wamid.
 - **Response codes:** 200 once stored (duplicates too); 503 when the inbound or receipt store fails, so Meta retries. Bad signature → rejected.
 
----
-
-## 18. Security and tenant isolation
-
-Trust boundaries are as in revision 2: webhook bodies, parent text, LLM output, staff text, knowledge articles, Redis contents and receipts are untrusted; the HMAC-verified phone, the matched `User` row, its `tenant_id`, children from live links, plan and tenant features and typed facts are decided in code.
-
-| Threat | Control (as built) |
-|---|---|
-| Forged webhook or receipt | HMAC fail-closed; business-number filter; receipts only update parts we created; a receipt contradicting its attempt id matches by wamid only |
-| Recycled SIM | LINK possession proof; `verified` re-checked at send time |
-| Multi-school confusion | Picker; one `(tenant_id, user_id)` conversation per school (composite FKs) |
-| Cross-tenant leakage | RLS on tenant tables; capabilities under `without_bypass` + `tenant_scope`; recipes rendered as the school and checked against the part's recipient and school; `commit_plan` routing check; tests in `tests/test_security/` (MENU and AI) |
-| Unrelated child | Handles, rebuilt per turn from live links; `_verify_parent_owns_child` per call |
-| Prompt injection | Values only via facts and cards; staff and knowledge text labelled untrusted and sanitised; DRAFT needs a deterministic Send; per-turn limits |
-| Stale-worker writes | Fenced writes; turn workers never send |
-| Sending after STOP | Send-time gate → `CANCELLED` / `OPTED_OUT` |
-| Exposure in logs | `mask_phone`; LINK codes redacted (also in stale and dead rows); `hide_parameters=True`; statement errors logged as classes + SQLSTATE; composer rejections as fixed codes; turn rows hold no text |
-| Unauthorised documents | Recipes from validated internal ids, re-authorised at send time |
-| Cost abuse | Rate limits with Postgres fallback; caps; budgets; breaker |
-
-Platform steps (inbound log, claims, sender matching, parts, attempts, receipts, turns, retention) run under named `rls_bypass` reasons, each allow-listed in `tests/test_rls.py::ALLOWED_BYPASSES`. `whatsapp_bot_turns`, `whatsapp_conversations` and `knowledge_articles` have the `tenant_isolation` policy; `whatsapp_outbound_attempts` and `whatsapp_delivery_events` have no `tenant_id` and no policy (platform tables).
-
----
-
-## 19. Database migrations
+### A.9 Database migrations as built (rev 3 §19)
 
 Four revisions after `20261202_000401`, single head `20261203_000104`. They deploy with the web service (`startup.py` runs `alembic upgrade head` under an advisory lock). Verified up/down/up on the local database (QA report §4).
 
-### `20261203_000101` — inbound work queue, bot turns, tool audit
+#### `20261203_000101` — inbound work queue, bot turns, tool audit
 
 - `whatsapp_inbound_messages`: `status` varchar(12) NOT NULL default `RECEIVED`, `claim_version` bigint NOT NULL default 0, `claim_id` uuid, `claimed_at`, `lease_until` timestamptz, `attempts` smallint NOT NULL default 0, `next_attempt_at` timestamptz, `last_error_class` varchar(32), `provider_ts` timestamptz.
 - Indexes: `ix_wa_inbound_pending_sender (from_phone, provider_ts, created_at, id)` and `ix_wa_inbound_pending_age (created_at)`, both `WHERE status IN ('RECEIVED','PROCESSING','RETRY_WAIT')`.
@@ -835,7 +1568,7 @@ Four revisions after `20261202_000401`, single head `20261203_000104`. They depl
 - `ai_tool_calls`: `claim_id` uuid (partial index), `duration_ms` int, `source` varchar(8), `error_class` varchar(32).
 - Downgrade drops all of it; **the stale backfill's `processed_at` stays set**.
 
-### `20261203_000102` — outbound parts, attempts, delivery events
+#### `20261203_000102` — outbound parts, attempts, delivery events
 
 - `whatsapp_outbound_messages`: `state` varchar(12) NOT NULL default `ACCEPTED` (backfill `FAILED` where `error IS NOT NULL AND meta_message_id IS NULL`), `delivery_status` varchar(10) default `NONE`, `status_conflict` bool default false, `part_seq`, `kind` varchar(24), `dedupe_key` varchar(160), `payload` jsonb, `duplicate_tolerant` bool default true, `deliver_before`, `planned_claim_version`, `claim_id`, `lease_until`, `attempts`, `next_attempt_at`, `reconcile_until`, `failure_reason` varchar(40), `correction_of_part_id` FK self SET NULL, `updated_at`.
 - Indexes: `uq_wa_outbound_dedupe` (unique, partial), `ix_wa_outbound_meta_id`, `ix_wa_outbound_pending (to_phone, created_at, part_seq) WHERE state IN ('PENDING','SENDING','RETRY_WAIT','UNKNOWN')`, `ix_wa_outbound_inbound`, `ix_wa_outbound_correction_of`.
@@ -843,25 +1576,19 @@ Four revisions after `20261202_000401`, single head `20261203_000104`. They depl
 - New `whatsapp_delivery_events`: `meta_message_id`, `attempt_id` (indexed), `status`, `meta_timestamp`, `error_code`, `error_title`, `received_at`, `part_id` FK SET NULL (indexed), `matched_at`; UNIQUE `(meta_message_id, status, meta_timestamp)` NULLS NOT DISTINCT; partial index on `received_at WHERE part_id IS NULL`.
 - Downgrade drops the columns and tables. **Caveat (QA-R-05):** a downgrade followed by a re-upgrade backfills never-sent v2 parts (PENDING, no error, no wamid) as `ACCEPTED` through the column default; see the rollback notes in `docs/deploy-checklist.md`.
 
-### `20261203_000103` — conversations
+#### `20261203_000103` — conversations
 
 - `UNIQUE (tenant_id, id)` on `users` (`uq_users_tenant_id`) and `students` (`uq_students_tenant_id`).
 - `whatsapp_conversations` (raw DDL for `ON DELETE SET NULL (active_child_id)`, Postgres 15+), indexes `ix_wa_conv_updated` and partial `ix_wa_conv_child`, tenant RLS.
 
-### `20261203_000104` — knowledge articles
+#### `20261203_000104` — knowledge articles
 
 - `knowledge_articles` (columns in section 11), checks on body length, status and version ≥ 1, `uq_knowledge_key_version`, partial unique `uq_knowledge_one_published`, GIN `ix_knowledge_search`, `ix_knowledge_tenant_status`, tenant RLS.
 - **Downgrade deletes every article** (authored content): back the table up first.
 
 No extensions are created (`unaccent`, `pg_trgm`, `vector` are not needed).
 
----
-
-## 20. Monitoring and alerts
-
-There is no metrics endpoint, Bot health panel or Sentry tagging specific to the orchestrator (section 26). Monitor with the log lines and SQL below; `docs/wa-orchestrator-operations.md` has the full queries and fixes.
-
-### 20.1 Log lines (logger, level, text)
+### A.10 Log lines and health queries (rev 3 §20.1–20.2)
 
 Logger names below drop the `app.services.` prefix (`wa_bot.claims` is `app.services.wa_bot.claims`). Phones are masked; no message text, amounts or child names are logged.
 
@@ -886,7 +1613,7 @@ Logger names below drop the `app.services.` prefix (`wa_bot.claims` is `app.serv
 | Knowledge | `app.services.knowledge_service` INFO | `knowledge: N article(s) marked <reason> (tenant …)` |
 | Retention | `app.services.whatsapp_log` INFO | `WhatsApp delivery-record retention (N days): deleted {…}` |
 
-### 20.2 Health queries (run as the owner role)
+#### 20.2 Health queries (run as the owner role)
 
 ```sql
 -- Oldest unfinished inbound, by status (alert: RECEIVED older than 2 min)
@@ -925,23 +1652,7 @@ SELECT count(*) FROM whatsapp_delivery_events
  WHERE part_id IS NULL AND received_at > now() - interval '1 hour';
 ```
 
-### 20.3 Alerts (recommended thresholds)
-
-| Alert | Source |
-|---|---|
-| Oldest `RECEIVED` inbound > 2 min | 20.2 query 1 |
-| Any `DEAD` in 15 min; open `job_dead_letters` for `whatsapp_inbound_requeue` | query 2, `/admin/jobs` |
-| `UNKNOWN` parts unresolved > 5 in 1 h | query 3 / 4 |
-| `duplicate_confirmed` > 0 in 1 h | query 5 |
-| Part `FAILED` + `EXPIRED` > 10 % in 1 h | query 4 |
-| `FALLBACK_MENU` share jumps, or `LLM circuit breaker opened` | query 6, logs |
-| `arq worker exited` repeating > 10 min, or `… exiting so the worker restarts` | logs |
-| No `WhatsApp inbound … claimed` while inbound arrives | logs (worker down; with the flag on nothing else answers) |
-| `Could not store WhatsApp …` (503s to Meta) | logs |
-
----
-
-## 21. LLM provider
+### A.11 LLM provider (rev 3 §21)
 
 | Concern | As built |
 |---|---|
@@ -950,32 +1661,7 @@ SELECT count(*) FROM whatsapp_delivery_events
 | Breaker | `llm/breaker.py`: 5 failures (RETRYABLE / TIMEOUT / RATE_LIMIT / AUTH) in 60 s → open 120 s; Redis-shared, per-process fallback; open → `FALLBACK_MENU` / `BREAKER_OPEN` |
 | Model | One configured model (`ai_config`); recorded on the turn row with `PROMPT_VERSION` |
 
-## 22. Custom orchestrator versus LangGraph
-
-Unchanged decision (ADR-2): plain Python stages over our own tables give the fencing, part-level delivery state, RLS contextvars and full Anthropic features that LangGraph's checkpointer would not, with no new dependencies. Revisit only for several cooperating agents or multi-day human-in-the-loop pauses.
-
----
-
-## 23. Architecture Decision Records (as built)
-
-| ADR | Decision | As built |
-|---|---|---|
-| 1 Evolve in place | Shared extracted code; new behaviour behind `WA_PIPELINE_V2` | Built; existing `test_whatsapp_*` suites pass with the flag off |
-| 2 Custom pipeline | No LangGraph or workflow engine | Built |
-| 3 No intent classifier | Deterministic router + tool selection | Built |
-| 4 Postgres work queue | Rows, LISTEN/NOTIFY + 5 s poll, fenced claims, supervised arq, no web dispatch in production | Built (outbound LISTEN uses a pooled connection, D8) |
-| 5 Shared capabilities | One registry; MENU direct, AI via adapter | Built, 14 capabilities |
-| 6 Plan, then deliver | At-least-once, ≤ 1 ambiguous retry | Built |
-| 7 Knowledge facts-first, FTS second, vectors last | Versioned, approved articles; thresholds; no-answer | Built; no-answer precision gate not met (ruling: ship behind the AI flag) |
-| 8 Single provider behind a port | ~~Upgrade the SDK~~ | Port built; SDK kept at 0.42.0 (D6) |
-| 9 Application-rendered facts | Facts, cards, `respond`, composer | Built |
-| 10 Head-of-line claims | `(provider_ts, created_at, id)`, xact advisory lock | Built, plus "no other live PROCESSING" (D9) |
-| 11 Messaging-window policy | Free-form only in window; no template for bot answers | Built; no post-window template (ruling) |
-| 12 Tenant-safe conversation state | Composite FKs, versioned, fenced | Built |
-
----
-
-## 24. Known limitations
+### A.12 Known limitations L1–L15 (rev 3 §24)
 
 | # | Limitation | Impact | Status / owner |
 |---|---|---|---|
@@ -995,62 +1681,8 @@ Unchanged decision (ADR-2): plain Python stages over our own tables give the fen
 | L14 | Test gaps QA-R-01 (S14 fixed texts not asserted), QA-R-02 (S20 help text), QA-R-06 (no real backend termination test), QA-R-03 (RLS probe password shared across concurrent runs) | Regressions in those spots could pass | Open (test debt) |
 | L15 | No metrics endpoint, Bot health panel, Sentry tags or `wa_turn` log line | Monitoring by logs + SQL | Section 26 |
 
----
-
-## 25. Production deployment sequence
-
-The step-by-step checklist, rollback and verification queries are in `docs/deploy-checklist.md` ("WhatsApp orchestrator"). In order:
-
-1. **Migrations** go out with the web deploy (`20261203_000101`…`000104`), flag off everywhere. Old and new code both run on the new schema.
-2. **Worker deploy with the same commit** (it refuses to start its dispatchers on a schema-head mismatch).
-3. **Verify the worker runs** (`=== Starting worker supervisor` / cron ticks).
-4. **Staging:** set `WA_PIPELINE_V2=true` on the **worker first**, then the web.
-5. **Meta webhook:** confirm the `messages` field subscription (it carries statuses) and that receipts with `biz_opaque_callback_data` arrive (A1).
-6. **Monitor** (section 20) through a soak; run the QA scenarios' manual equivalents.
-7. **Capacity decision** (QA-R-04) and a production `classup-worker` service.
-8. **Production:** repeat 1–6.
-
-Rollback: flag off (web first, then worker) returns to the legacy path; see the checklist for rows in flight and migration downgrade caveats.
-
----
-
-## 26. Not implemented / future
-
-| Item | Revision 2 reference | Note |
-|---|---|---|
-| Post-window apology / "we missed your message" Utility template | §15.8, Phase 6 | Lead ruling: not built; would need Meta approval |
-| pgvector `knowledge_chunks` and an embedding API | §13.3, §22 | Trigger (af hit@3 < 0.8 or en < 0.85) not met; compound splitting / pgvector is the next step for no-answer precision |
-| Afrikaans compound splitting / prefix matching | tracker T6 | Next step for L6 |
-| `anthropic` SDK upgrade, thinking control | ADR-8, §20 | Kept at 0.42.0 |
-| Contextvar assertion against bypass in capabilities / engines / composer | §17.3 | Explicit `without_bypass` + `tenant_scope` instead |
-| `_resolve_tenant_id` silent fallback turned into an error | §18.1 | Not changed |
-| Admin "Bot health" panel; delivery funnel on the admin feed | §19, Phase 2 | Not built |
-| `wa_turn` log line, Sentry tags (`correlation_id`, `claim_id`, `tenant_id`, `bot_mode`), metrics export | §19 | Not built; in-process counters only (`InboundDispatcher.claims_lost`, `turns_done`, `Supervisor.arq_restarts`, `PgListener.reconnects`) |
-| Removal of the legacy contact flow's in-memory fallback | Phase 4 | Flag-off path unchanged |
-| Golden-conversation evaluation (50–100 per intent, en/af) | Phase 6 | Not built |
-| Cheap first-iteration model routing | §20 | Not built |
-| DRAFT write capabilities (RSVP, absence report) with idempotent confirmation | §12 | Not built |
-| Moving `parent_notifier` templates onto outbound parts | §8 | Not built; templates keep their own path (their receipts are matched to the log row by wamid) |
-| Removing the legacy pipeline | — | After production soak |
-| Benchmark with a separate worker process; pool and worker tuning | QA-R-04 | Lead decision |
-
----
-
-## 27. Verification status
+### A.13 Verification status at revision 3 (rev 3 §27)
 
 - Contract and integration: T2–T7 reviewed and integrated; e2e smoke `tests/test_services/test_wa_e2e_smoke.py`.
 - QA re-verification on `2864ac0` (`docs/wa-orchestrator-qa-report.md`): 20 scenarios (56 tests) pass with no xfails; security + `test_wa_*` + `test_knowledge_*` 523 passed; existing WhatsApp suites + `test_rls.py` pass (one RLS failure caused by concurrent runs, QA-R-03); migrations up/down/up with data preserved; load test correct (0 duplicates, 0 ordering violations, 0 DEAD) but slow (L1).
 - How to run everything: `docs/wa-orchestrator-testing.md`.
-
-### Appendix: assumptions (revision 2) and their status
-
-| # | Assumption | Status |
-|---|---|---|
-| A1 | Meta echoes `biz_opaque_callback_data` on status callbacks for all message kinds | **Open**: verify on staging before production (code tolerates its absence) |
-| A2 | Error semantics (130429/131056 retryable, 131047/131026/131051 permanent, 5xx ambiguous) | Encoded in the classifier (13.5); confirm against live traffic |
-| A3 | arq runs programmatically and restarts in a supervisor | Confirmed (`worker_runtime`, `test_wa_inbound_runtime.py`) |
-| A4 | Afrikaans FTS configuration; extension availability | Resolved: `dutch` + app-side folding and trigrams; no extensions needed |
-| A5 | pgvector on production | Not needed yet |
-| A6 | asyncpg LISTEN on a dedicated connection with reconnect | Confirmed for inbound (`PgListener`); outbound uses a pooled connection (L7) |
-| A7 | Sentry scrubs message bodies | `before_send` scrubbing plus `hide_parameters=True` and class-only logging of statement errors |
-| A8 | `ON DELETE SET NULL (column)` with composite FKs on Postgres 16 | Confirmed (migration `000103`, tests) |
