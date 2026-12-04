@@ -222,8 +222,28 @@ def test_warning_labels():
 
 def test_failure_labels():
     assert kl.failure_label({"code": "NO_TEXT"}, "en") == (
-        "This PDF has no readable text — it may be a scan. Save it from Word/Google Docs as "
-        "PDF, or type the policy instead.")
+        "This PDF has no readable text — it looks like a scan, and scanned documents can't be "
+        "read yet. Upload the Word document, save it from Word or Google Docs as PDF, or type "
+        "the policy instead.")
+    # Word documents get their own wording where the PDF one would mislead.
+    assert kl.failure_label({"code": "UNREADABLE"}, "en", fmt="docx").startswith(
+        "This Word document couldn't be opened")
+    assert "Word document" in kl.failure_label({"code": "NO_TEXT"}, "en", fmt="docx")
+    assert "isn't a Word document" in kl.failure_label({"code": "NOT_DOCX"}, "en", fmt="docx")
+    assert "PDF" not in kl.failure_label({"code": "WHO_KNOWS"}, "en", fmt="docx")
+    assert kl.failure_label({"code": "STUCK"}, "en", fmt="docx") == kl.failure_label(
+        {"code": "STUCK"}, "en")
+    assert "Word-dokument" in kl.failure_label({"code": "UNREADABLE"}, "af", fmt="docx")
+    for code in kl.DOCX_FAILURE_CODES:
+        assert "PDF" not in kl.failure_label({"code": code}, "en", fmt="docx").split(".")[0]
+
+
+def test_scanned_pages_notice():
+    assert kl.scanned_pages_notice([4, 7], "en") == (
+        "Pages 4, 7 look like scans — their text wasn't read.")
+    assert kl.scanned_pages_notice([4], "en") == "Page 4 looks like a scan — its text wasn't read."
+    assert kl.scanned_pages_notice([], "en") is None
+    assert "skandering" in kl.scanned_pages_notice([2], "af")
     assert "200" in kl.failure_label({"code": "TOO_MANY_PAGES"}, "en")
     assert "password" in kl.failure_label({"code": "ENCRYPTED"}, "en")
     assert kl.failure_label(None, "en") == kl.failure_label({"code": "WHO_KNOWS"}, "en")
