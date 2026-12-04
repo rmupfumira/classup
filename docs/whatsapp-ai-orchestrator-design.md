@@ -20,6 +20,7 @@
 | 2 | 2026-12-02 | Proposal (approved) | Postgres work queue, plan-then-deliver, typed facts, shared capabilities, knowledge articles with FTS; 9–11 week plan |
 | 3 | 2026-12-03 | As-built record | Revision 2 as implemented on `wa-orchestrator`; deviations D1–D51; limitations L1–L15 |
 | — | 2026-12-04 | As-built amendments | Afrikaans only for South African schools (jurisdiction rule); PDF import proposes one draft per page (`6fe5d05`) |
+| — | 2026-12-05 | As-built amendment (K1) | Knowledge document model, asynchronous ingestion, retrieval port, citations on turns built on branch `worktree-agent-af152cdc6c7e67a1c` (migration `20261205_000101`); simplified migration (no dual-write) per section 8.4 |
 | **4** | 2026-12-04 | **Refinement (this document)** | Knowledge split into documents / versions / sections / chunks with asynchronous ingestion and atomic re-indexing; retrieval port ready for semantic search; answer modes and citation traceability; billing single source and financial test matrix; bounded multi-capability turns; graceful worker drain; correlation and observability; production-first roadmap |
 
 ### How to read this document
@@ -358,14 +359,16 @@ Part states: `PENDING → SENDING → ACCEPTED | RETRY_WAIT | UNKNOWN | FAILED |
 | `whatsapp_outbound_messages` (parts + legacy log) | `inbound_message_id`, `part_seq`, `kind`, `dedupe_key` UNIQUE, `payload` (incl. `_gate` snapshot, recipe), `state`, `delivery_status`, `status_conflict`, `deliver_before`, `claim_id`, `lease_until`, `attempts`, `reconcile_until`, `failure_reason`, `correction_of_part_id` | Platform table |
 | `whatsapp_outbound_attempts` | `part_id`, `attempt_no`, `attempt_id` UNIQUE, `outcome` (`PENDING, ACCEPTED, NOT_SENT, REJECTED, AMBIGUOUS`), `http_status`, `error_code`, `meta_message_id`, `media_id`, `duplicate_confirmed` | Platform table |
 | `whatsapp_delivery_events` | `meta_message_id`, `attempt_id`, `status`, `meta_timestamp`, error fields, `part_id`, `matched_at`; UNIQUE `(meta_message_id, status, meta_timestamp)` NULLS NOT DISTINCT | Platform table |
-| `whatsapp_bot_turns` | `claim_id` UNIQUE, `inbound_message_id`, `tenant_id`, `user_id`, `mode`, `route`, `outcome`, `reason`, `delivery_summary`, `intents`, model/tokens/latency counters, `knowledge_hits`, `knowledge_no_answer`, `prompt_version`; (PROPOSED) `citations jsonb`, `answer_mode` | Tenant RLS |
+| `whatsapp_bot_turns` | `claim_id` UNIQUE, `inbound_message_id`, `tenant_id`, `user_id`, `mode`, `route`, `outcome`, `reason`, `delivery_summary`, `intents`, model/tokens/latency counters, `knowledge_hits`, `knowledge_no_answer`, `prompt_version`, `citations jsonb` (BUILT K1), `answer_mode` (column BUILT K1; filled by P1) | Tenant RLS |
 | `whatsapp_conversations` | UNIQUE `(tenant_id, user_id)`; composite FKs to `users` and `students`; `version`, `active_child_id`, `pending`, `flow`, expiries | Tenant RLS |
 | `ai_tool_calls` | `whatsapp_message_id`, `claim_id`, `source` (`AI`/`MENU`), `duration_ms`, `error_class`, args hash | Tenant; kept for audit (no purge, ruling) |
 | `job_dead_letters` | `job_name = whatsapp_inbound_requeue` for DEAD inbound | Platform |
 
 No message text is stored on turn rows. Retention: `WHATSAPP_RETENTION_DAYS` (default 180) for logs, attempts, events and turns; unmatched events 7 days; idle conversations 30 days.
 
-### 8.2 Knowledge: current model (BUILT, migration `20261203_000104`)
+### 8.2 Knowledge: article model (LEGACY since K1, migration `20261203_000104`)
+
+Since K1 the table is backfilled into the document model (section 8.4) and no code reads or writes it; it is dropped in a later release. The rest of this section describes it as it was.
 
 `knowledge_articles`: one row per **article version** (`article_key` + `version`), status `DRAFT → IN_REVIEW → PUBLISHED → ARCHIVED`, one `PUBLISHED` per key (partial unique index), `title`, `body` (≤ 8000), `category`, `language` (`en`/`af`), `effective_from`, `effective_to`, `review_due_at`, `source_file_id`, `source_pages` (int4range), `authored_by`, `submitted_at`, `approved_by`, `approved_at`, `stale_reason` (`SOURCE_DELETED, SOURCE_REPLACED, REVIEW_OVERDUE`), `search` tsvector (GIN), soft delete, tenant RLS.
 
@@ -383,7 +386,7 @@ No message text is stored on turn rows. Retention: `WHATSAPP_RETENTION_DAYS` (de
 | K-P6 | Approval history is the last `approved_by/approved_at` only; no event log | Who returned, edited or withdrew what, and when, is not auditable |
 | K-P7 | Turns record a hit count, not which version was cited | An answer cannot be traced to the exact text that was approved at the time |
 
-### 8.3 Knowledge: refined model (PROPOSED)
+### 8.3 Knowledge: refined model (BUILT, K1, migration `20261205_000101`)
 
 ```mermaid
 erDiagram
@@ -440,32 +443,45 @@ erDiagram
 
 **`knowledge_events`** — append-only audit (who, what, when) for every lifecycle action: `UPLOADED, EXTRACTION_STARTED, EXTRACTED, EXTRACTION_FAILED, SECTION_EDITED, SUBMITTED, RETURNED, APPROVED, PUBLISHED, SUPERSEDED, WITHDRAWN, ARCHIVED, REVIEW_RENEWED, MARKED_STALE, REINDEXED`. Columns: `tenant_id`, `document_id`, `version_id`, `actor_user_id` (null for jobs), `event`, `detail` jsonb (no document text), `created_at`. Tenant RLS. Retained for the life of the document plus 2 years (DECISION D-7).
 
-**Citations on turns** — `whatsapp_bot_turns.citations jsonb`: `[{document_id, version_id, version_no, section_id, page_start, page_end, retrieval: "keyword", score}]`. Section ids and versions are immutable once published, so a citation stays resolvable after chunks are rebuilt. A version referenced by a citation is never hard-deleted while the turn row is retained.
+**As built (K1, 2026-12-05) — additions and deviations from the tables above:**
+
+| Item | As built | Reason |
+|---|---|---|
+| `knowledge_documents.archived_at` | Added | "Archive document" needs a document-level state; archived documents are never eligible |
+| `knowledge_document_versions.countersigned_by/at`, `archived_at`, `ingest_attempts`, `created_by` | Added | Countersign (9.8) needs its own facts; the sweep counts re-queues (max 3); the uploader / author is an approval "author" |
+| Actor columns | Composite FKs `(tenant_id, user)` → `users (tenant_id, id)` `ON DELETE SET NULL (col)`; `knowledge_events.actor_user_id` plain FK `SET NULL` | Cross-school actors impossible; user hard-deletes do not break the audit |
+| `knowledge_sections.page_offsets` (jsonb) | Added | Where each page starts in a multi-page section, so chunks get exact page ranges; cleared by a reviewer edit (chunks then use the section range) |
+| `uq_kdv_one_open` | Added: one version per document in `UPLOADED…APPROVED` | Replacement is one prepared version at a time; two open versions would race at publish |
+| Duplicate guard | `UNIQUE (tenant_id, content_sha256) WHERE content_sha256 IS NOT NULL AND status <> 'ARCHIVED' AND deleted_at IS NULL` | As specified; a deleted draft frees the hash |
+| Event types | Spec list + `CREATED` (typed document / new typed version), `COUNTERSIGNED`, `DELETED` (draft version removed) | Every action audited |
+| Chunk index | `ix_kchunk_eligible (tenant_id, version_id, generation, language)`, GIN on `search`, `ix_kdoc_published (tenant_id, published_version_id)` | The eligibility join (9.6) |
+| Embeddings | Not added | DEFERRED (K4) |
+
+**Citations on turns** — `whatsapp_bot_turns.citations jsonb` (BUILT; K1 records every hit `knowledge_search` returned in the turn, deduplicated by version + section, because the composer does not yet report which hits the reply used — P1 narrows it): `[{document_id, version_id, version_no, section_id, page_start, page_end, retrieval: "keyword", score}]`. Section ids and versions are immutable once published, so a citation stays resolvable after chunks are rebuilt. A version referenced by a citation is never hard-deleted while the turn row is retained.
 
 ### 8.4 Evolve or replace `knowledge_articles`?
 
-**Decision (PROPOSED): evolve, by expand → migrate → contract.** The current table is in effect "a version with exactly one section", so every row maps without loss:
+**Decision (BUILT, simplified 2026-12-04 by the owner):** no school uses the system yet, so there is no production content to protect and no dual-write / `KNOWLEDGE_MODEL_V2` flag. One migration (`20261205_000101`) creates the new tables, backfills every live `knowledge_articles` row and leaves `knowledge_articles` in place, **unused**, to be dropped in a later release. All code uses the new model from that release on.
 
-| `knowledge_articles` | Refined model |
+The old table is in effect "a version with exactly one section", so every row maps without loss:
+
+| `knowledge_articles` | Refined model (backfill) |
 |---|---|
-| `article_key` | `knowledge_documents.id` (one document per key; `origin = AUTHORED` when no source file) |
-| row (`version`) | `knowledge_document_versions` (`version_no = version`; status mapped: `ARCHIVED` after a later publish → `SUPERSEDED`) |
-| `title`, `body`, `source_pages` | one `knowledge_sections` row |
-| `search` | rebuilt as chunks by the re-index job |
-| `approved_by/at`, `submitted_at`, `authored_by` | version columns + synthetic `knowledge_events` rows marked `backfilled` |
-| `stale_reason = SOURCE_REPLACED` | `SUPERSEDED` |
+| `article_key` | `knowledge_documents.id` (one document per key; title/category/language of the published version, else the latest; `origin = UPLOAD` when any version had a source file or pages, else `AUTHORED`) |
+| row (`version`) | `knowledge_document_versions` with the same id (`version_no = version`); `DRAFT → EXTRACTED`, `IN_REVIEW → IN_REVIEW`, `PUBLISHED → PUBLISHED` (and the document's pointer), `ARCHIVED` after a later publish → `SUPERSEDED`, other `ARCHIVED → ARCHIVED` |
+| `title`, `body`, `source_pages` | one `knowledge_sections` row (heading = the version's title when it differs from the document's) |
+| `search` | rebuilt as chunks by `knowledge_ingest_sweep` (versions are backfilled with `index_generation = 0`; the first sweep indexes them with the app's per-language text configuration) |
+| `approved_by/at`, `submitted_at`, `authored_by` | version columns (`self_approved = approved_by = authored_by`) + synthetic `knowledge_events` rows (`CREATED`/`UPLOADED`, `SUBMITTED`, `APPROVED`, `PUBLISHED`) with `detail.backfilled = true` |
+| `stale_reason = SOURCE_REPLACED` | `SUPERSEDED` (published) or `ARCHIVED` (draft / in review); other stale reasons carried over |
+| deleted rows | not migrated |
 
-Pages imported from one PDF today become separate documents in the backfill (that is what they are now). New uploads use the document model. Admins can merge legacy page-documents into one document version in the UI later (optional).
-
-**Why not replace outright:** content authored on staging (and later production) must survive; a one-shot rename would make rollback impossible. **Why not keep the single table:** K-P1 to K-P7 cannot be fixed without document identity and a derived chunk layer.
-
-**Migration steps** (each a separate deploy, section 16.3): (1) create the new tables (expand); (2) dual-write from `knowledge_service`, backfill, re-index; (3) switch the retriever to chunks behind `KNOWLEDGE_MODEL_V2`; (4) after a soak, stop writing `knowledge_articles` and drop it in a later release (contract).
+Verified on a test database: section bodies' checksum equals the live articles' checksum; `alembic downgrade -1 && upgrade head` works. Pages imported from one PDF before K1 become separate documents (that is what they were). **Rollback:** downgrade drops the new tables and columns; `knowledge_articles` still holds the pre-K1 content, but anything created after the upgrade is lost (acceptable before go-live; after go-live a rollback would need a forward fix instead).
 
 ### 8.5 Other affected tables
 
 - `file_entities`: knowledge sources stay in the `DOCUMENT` category under `{tenant_id}/DOCUMENT/knowledge/{file_id}.pdf` (BUILT). Deleting a source file marks dependent versions `SOURCE_DELETED` and they stop being served (BUILT; carried over).
 - `billing_*`: unchanged schema. Section 10.8 changes only where balances are computed.
-- `tenants.settings.knowledge`: `require_second_approver` (BUILT), plus (PROPOSED) `allow_self_approval` (section 9.8).
+- `tenants.settings.knowledge`: `require_second_approver` (BUILT), `allow_self_approval` (BUILT K1, default true; section 9.8).
 
 ---
 
@@ -475,7 +491,7 @@ Pages imported from one PDF today become separate documents in the backfill (tha
 
 Knowledge is **policy prose approved by the school**: rules, procedures, uniform, hours as written policy, complaints process. It is never the source for operational facts — fees, balances, invoices, payments, attendance, reports, events and announcements come from capabilities over the domain services (section 10.2).
 
-### 9.2 Ingestion pipeline
+### 9.2 Ingestion pipeline (BUILT, K1)
 
 ```mermaid
 flowchart LR
@@ -499,29 +515,30 @@ flowchart LR
 | Stage | Runs in | Rule |
 |---|---|---|
 | **Upload** | Web request | Store the file and create the version row (`UPLOADED`) in one request; enqueue `knowledge_ingest(version_id)` via `app.jobs.enqueue` (in-process fallback when Redis is down). Respond immediately |
-| **Validate** | Web request (cheap) and job (deep) | Request: extension + magic sniff (`application/pdf`; DOCX when K2 lands), size ≤ 10 MB, page count ≤ 200, language ∈ school's languages, SHA-256 not equal to a live version of this school (K-P5). Job: encryption, parse errors, per-page text yield |
+| **Validate** | Web request (cheap) and job (deep) | Request: magic sniff (`%PDF-`; DOCX when K2 lands), size ≤ 10 MB, page count ≤ 200 (*as built: checked in the job, `TOO_MANY_PAGES`, so the request never parses the PDF*), language ∈ school's languages, SHA-256 not equal to a live version of this school (K-P5). Job: encryption, parse errors, per-page text yield |
 | **Extract** | `knowledge_ingest` (arq worker, CPU in a thread, 120 s deadline, ≤ 2 concurrent per process) | Text per page; record `extraction_report`. A page with < 40 characters of text on a page that has images is `LOW_TEXT_PAGE` (likely scanned) |
 | **Structure** | Job | Sections by detected headings (numbered or bold lines, DOCX heading styles), falling back to one section per page (today's BUILT behaviour). Sections over 8000 characters are split on paragraph/sentence boundaries |
 | **Chunk** | Job | Deterministic: same section text → same chunks |
 | **Index** | Job | Insert chunks for `generation = g` in **one transaction** together with `status = EXTRACTED` and `index_generation = g` on the version. A crash before commit leaves nothing; the job is re-runnable (it computes the next `g`) |
+| *As built* | `app/services/knowledge_text.py` (pure), `knowledge_ingest.py` (jobs), `knowledge_service.py` (governance) | Headings = numbered (`3.2 Uniform`, `Section 4 Fees`) or ALL-CAPS short lines, at least two per document, else one section per page; chunks are the original text between sentence boundaries, target 1,000 / max 1,200 characters, a remainder that fits is never split off, overlap = trailing sentences up to 15 % of the previous chunk. Tables: a pypdf-text heuristic (≥ 3 lines with ≥ 3 cells or numeric tokens → `has_table`, `TABLE` warning). Extra warning `INSTRUCTIONS_TO_AI` (imperative text aimed at an AI, 11.2) |
 | **Review** | Web (admin) | Reviewer sees sections side by side with page numbers and warnings; edits re-chunk only that section (new generation for the version) |
 | **Approve / Publish** | Web (admin) | Section 9.6 |
 
-**Invariant (PROPOSED, tested):** retrieval reads only chunks where `chunk.version_id = document.published_version_id AND chunk.generation = version.index_generation` and the version is eligible (section 9.6). A version in any other state has no reachable chunks, so **a document can never become searchable before successful processing and approval, and a failed ingestion leaves nothing searchable.**
+**Invariant (BUILT, tested):** retrieval reads only chunks where `chunk.version_id = document.published_version_id AND chunk.generation = version.index_generation` and the version is eligible (section 9.6). A version in any other state has no reachable chunks, so **a document can never become searchable before successful processing and approval, and a failed ingestion leaves nothing searchable.**
 
 ### 9.3 Formats and content types
 
 | Input | Decision | Detail |
 |---|---|---|
 | **Text PDF** | BUILT (pypdf 6.8.0); moves into the job | Text layer per page; page numbers preserved |
-| **Scanned PDF** | **DEFERRED OCR; detection PROPOSED now** | Today a PDF with no text is refused ("needs OCR first"). PROPOSED: detect per page (`LOW_TEXT_PAGE`) so a mixed document still ingests its text pages and the reviewer sees which pages are missing. **OCR options evaluated:** (a) Tesseract with `eng` + `afr` data in the Docker image — no data leaves ClassUp, adds ~100 MB and a system package, quality acceptable for typed scans; (b) a vision-capable LLM — better on poor scans but sends school documents to a provider and costs per page. **Recommendation:** add (a) as K2b only if schools actually upload scans (measure `EXTRACTION_FAILED` reasons first). DECISION D-3 |
+| **Scanned PDF** | **DEFERRED OCR; detection BUILT (K1)** | Today a PDF with no text is refused ("needs OCR first"). PROPOSED: detect per page (`LOW_TEXT_PAGE`) so a mixed document still ingests its text pages and the reviewer sees which pages are missing. **OCR options evaluated:** (a) Tesseract with `eng` + `afr` data in the Docker image — no data leaves ClassUp, adds ~100 MB and a system package, quality acceptable for typed scans; (b) a vision-capable LLM — better on poor scans but sends school documents to a provider and costs per page. **Recommendation:** add (a) as K2b only if schools actually upload scans (measure `EXTRACTION_FAILED` reasons first). DECISION D-3 |
 | **DOCX** | PROPOSED (K2) with `python-docx` | Schools write policies in Word; DOCX carries real heading styles (better sections) and tables. `python-docx` is pure Python, small, MIT-licensed. No page numbers in DOCX: citations use section headings ("Uniform, section 4") instead of pages. Alternative (no dependency): ask schools to "Save as PDF" — kept as the fallback message |
-| **Tables** | PROPOSED | pypdf flattens tables into lines; DOCX tables are read cell by cell and rendered as `cell · cell · cell` lines. Sections with tables are flagged `has_table` for review. A section containing currency values gets `CURRENCY_VALUES`: the reviewer is told the bot will **not** quote amounts from documents and that fees come from billing |
+| **Tables** | PDF heuristic + `CURRENCY_VALUES` BUILT (K1); DOCX tables K2 | pypdf flattens tables into lines; DOCX tables are read cell by cell and rendered as `cell · cell · cell` lines. Sections with tables are flagged `has_table` for review. A section containing currency values gets `CURRENCY_VALUES`: the reviewer is told the bot will **not** quote amounts from documents and that fees come from billing |
 | **Images, diagrams** | Not indexed | Captions only if they are text |
-| **English / Afrikaans** | BUILT (language declared, jurisdiction-restricted) | The uploader declares the language; Afrikaans is accepted only for South African schools. PROPOSED: a stop-word ratio check flags `LANGUAGE_MISMATCH` (no dependency) |
+| **English / Afrikaans** | BUILT (language declared, jurisdiction-restricted) | The uploader declares the language; Afrikaans is accepted only for South African schools. BUILT (K1): a stop-word ratio check flags `LANGUAGE_MISMATCH` (no dependency) |
 | **Other languages** | Not supported | Refused at validation |
 
-### 9.4 Failure handling, duplicates, replacement and re-indexing
+### 9.4 Failure handling, duplicates, replacement and re-indexing (BUILT, K1)
 
 | Case | Behaviour |
 |---|---|
@@ -535,7 +552,7 @@ flowchart LR
 
 ### 9.5 Retrieval strategy
 
-#### Port (PROPOSED)
+#### Port (BUILT, K1: `app/services/wa_bot/retrieval/`)
 
 ```python
 class Retriever(Protocol):
@@ -560,7 +577,9 @@ class RetrievalResult:
     searched_languages: tuple[str, ...]; strategy: str   # "keyword" | "hybrid"
 ```
 
-`knowledge_search` (the capability), the AI tool `search_school_knowledge`, the facts and the citations depend only on this port. `KeywordRetriever` wraps today's BUILT search (`knowledge_service.search`). `HybridRetriever` is DEFERRED.
+`knowledge_search` (the capability), the AI tool `search_school_knowledge`, the facts and the citations depend only on this port. `KeywordRetriever` is the article search ported to eligible chunks (ranking, coverage, fuzzy, accent folding, cross-language order unchanged; at most one hit per section; ties broken by `ts_rank`). `HybridRetriever` is DEFERRED.
+
+*As built, additions to the sketch:* `RetrievalResult.query_language` (the parent's language after the jurisdiction restriction, needed for the citation language), `Retriever.has_content(...)` (the "offer the tool" check), `ChunkHit.score`; `retrieval.school_scope(session, tenant_id)` returns the school's languages and local date; `KeywordRetriever.candidates(...)` (pre-threshold scores) for evaluation.
 
 #### Evaluation of strategies
 
@@ -582,11 +601,13 @@ Search in the parent's language first, then the school's other allowed language;
 
 `en`: `english` config, `min_rank 0.75`, `min_coverage 0.25`. `af`: `dutch` + accent folding + Afrikaans stop list, `min_rank 0.75`, `min_coverage 0.34`. Trigram typo correction (`fuzzy_min_similarity 0.45`) in the app. A hit needs both thresholds. No qualifying hit → `KNOWLEDGE_NOT_FOUND`: a fixed text ("I couldn't find that in the school's information. The school office can help.") with a Contact-the-school button. Thresholds are re-calibrated on chunks (K1) with the same evaluation script before switch-over; the switch is blocked if hit@3 or no-answer precision drop.
 
-#### What the AI receives
+**Re-calibration on chunks (BUILT K1, 2026-12-05):** same fixture (`tests/fixtures/knowledge_eval.json`), same script, both schools in South Africa. Phase 1 picks the same configurations and thresholds on chunks as on articles (en `english+fuzzy` 0.75 / 0.25; af `dutch+unaccent+trgm` 0.75 / 0.34), so `SEARCH_CONFIGS` is unchanged. Phase 2 (production retriever, all questions): articles (base commit code, measured today) en hit@3 0.943, no-answer precision 0.850, no-answer recall 0.944, answer precision 0.941; af 0.889 / 0.773 / 0.944 / 0.940. Chunks, one document per article: en 0.943 / 0.850 / 0.944 / 0.922; af 0.889 / 0.773 / 0.944 / 0.920. Chunks, one multi-section handbook per school and language (`--handbook`): en 0.943 / 0.850 / 0.944 / 0.941; af 0.889 / 0.773 / 0.944 / 0.940. Cross-tenant hits 0 in every run. The answer-precision difference (one question per language) is a tie between two documents with identical rank, coverage and term frequency; which one comes first depends on chunk ids, so it varies between runs (0.920–0.941). hit@3 and no-answer precision/recall do not move. Caveat: every fixture article is shorter than one chunk (max 412 characters), so the set does not yet exercise long multi-chunk sections; extending it is part of K3.
 
-Per hit: an `UNTRUSTED_TEXT` fact holding the sanitised excerpt (control, zero-width, bidi characters and placeholder braces stripped; capped), and a `CITATION` fact rendered by the app as `— {title}, v{version_no}, {section or "p. N"} (effective {date})`. Provenance ids are in the fact value, never shown to the model.
+#### What the AI receives (BUILT, K1)
 
-### 9.6 Knowledge governance
+Per hit: an `UNTRUSTED_TEXT` fact holding the sanitised excerpt (control, zero-width, bidi characters and placeholder braces stripped; capped), and a `CITATION` fact rendered by the app as `— {title}, v{version_no}, {section or "p. N"} (effective {date})` (Afrikaans: `w{n}`, `bl. N`, `geldig vanaf`). Provenance ids (document, version, section, chunk, pages, score) are in the fact value, never shown to the model; CITATION facts are labelled untrusted to the model (the title is staff text). Fact labels are unchanged (`school_article_excerpt_kN` / `school_article_citation_kN`) so prompts and tests stay stable.
+
+### 9.6 Knowledge governance (BUILT, K1)
 
 ```mermaid
 stateDiagram-v2
@@ -609,9 +630,11 @@ stateDiagram-v2
 
 **Eligibility (the only content retrieval can return):** document not deleted; version is the document's `published_version_id` and `status = PUBLISHED`; `effective_from ≤ today ≤ coalesce(effective_to, ∞)` in the **school's local date** (BUILT rule); `review_due_at ≥ today`; `stale_reason IS NULL`; source file (if any) not deleted; chunk generation = version's `index_generation`; language ∈ school's languages. Superseded, withdrawn, archived, draft, failed and future-dated content is unreachable by construction.
 
-**Publishing a future-dated version:** `APPROVED` with a future `effective_from` stays `APPROVED`; the daily `knowledge_staleness` job (renamed `knowledge_lifecycle`) publishes it on its date in one transaction (pointer swap + supersede). Until then the old version keeps serving (BUILT rule "approve refuses a future-dated version while another is published" is replaced by this scheduled switch).
+**Publishing a future-dated version:** `APPROVED` with a future `effective_from` stays `APPROVED`; the daily `knowledge_lifecycle` job (was `knowledge_staleness`; BUILT) publishes it on its date in one transaction (pointer swap + supersede). Until then the old version keeps serving (BUILT rule "approve refuses a future-dated version while another is published" is replaced by this scheduled switch).
 
 **Atomicity:** publish, supersede, withdraw and re-index are each a single transaction on the document row under a per-document advisory lock (BUILT lock reused).
+
+*As built:* `APPROVED → PUBLISHED` is a separate admin action (`publish`), refused with a clear message for a future `effective_from` (the lifecycle job publishes it). Other transitions built: `EXTRACTED`/`EXTRACTION_FAILED`/`UPLOADED` versions can be deleted (soft), "archive document" also archives an open version, section edits only in `EXTRACTED` (return from review first), "retry" for `EXTRACTION_FAILED` or a stuck upload. Concurrency tests show a search racing a publish or a re-index sees the old or the new content, never a mix or nothing.
 
 **Traceability:** turn `citations` → version + section + pages; version → source file + SHA-256 + extractor version; `knowledge_events` → who uploaded, edited, submitted, returned, approved, published, withdrew.
 
@@ -639,7 +662,7 @@ DELETE FROM knowledge_chunks WHERE version_id = :v AND generation < (SELECT inde
 | B. Conditional on admin count (current) | Works for every school | Silent self-approval in small schools |
 | C. Conditional, **visible and reviewable** | Works for every school; self-approval is recorded, labelled and revisited | Slightly more UI |
 
-**Decision (PROPOSED): C.** Keep the conditional rule; record `self_approved = true` and a `knowledge_events` row; show "Self-approved" on the version; when a second admin joins, list self-approved published versions for a one-click countersign. Schools may set `allow_self_approval = false` to force A. Teachers never approve (permission matrix unchanged). DECISION D-6 confirms.
+**Decision (BUILT in K1, pending D-6 confirmation): C.** Keep the conditional rule; record `self_approved = true` and a `knowledge_events` row; show "Self-approved" on the version; when a second admin joins, list self-approved published versions for a one-click countersign. Schools may set `allow_self_approval = false` to force A. Teachers never approve (permission matrix unchanged). DECISION D-6 confirms. *As built:* "author" = the version's creator, submitter and every section editor; the approver cannot countersign; `GET /api/v1/knowledge/documents?needs_countersign=true` lists what waits for a countersignature.
 
 ### 9.9 Semantic retrieval: when and how (DEFERRED)
 
@@ -705,7 +728,7 @@ sequenceDiagram
 
 | Layer | Mechanism | Status | Guarantee level |
 |---|---|---|---|
-| Typed facts | Capabilities return values with an id and an app-rendered `display` (`MONEY, DATE, DATETIME, INVOICE_REF, STATUS, COUNT, PERCENT, NAME, NO_DATA, UNTRUSTED_TEXT`; PROPOSED `CITATION`) | BUILT | Values exist only in the app |
+| Typed facts | Capabilities return values with an id and an app-rendered `display` (`MONEY, DATE, DATETIME, INVOICE_REF, STATUS, COUNT, PERCENT, NAME, NO_DATA, UNTRUSTED_TEXT`, `CITATION` BUILT K1) | BUILT | Values exist only in the app |
 | Placeholders | `respond.message` may contain values only as `{fN}` of this turn's facts for a child in context | BUILT | **Deterministic**: an unknown or foreign fact id is rejected |
 | Cards | Balance, attendance, report, teacher, payments, events, announcements rendered by `cards.py`, identical for MENU and AI | BUILT | **Deterministic** rendering |
 | Answer modes | Per turn, from the capabilities used (section 10.5) | PROPOSED | Deterministic limits on prose |
@@ -844,9 +867,9 @@ Even then, the queue, fencing, delivery and RLS layers stay as they are; a graph
 | Subscription and opt-in | Gate chain before the turn and again at send time; plan features ∩ tenant features | BUILT |
 | Tool-level authorisation | Handles only; `_verify_parent_owns_child` per call; recipes from internal ids, re-authorised at render | BUILT |
 | Cross-tenant data | RLS on tenant tables; capabilities and recipes under `without_bypass` + `tenant_scope`; `commit_plan` routing check; platform steps under named, test-allow-listed `rls_bypass` reasons | BUILT |
-| Knowledge isolation | Section 9.5 (three independent controls); new tables get RLS and composite FKs; "wrong-tenant hits = 0" is a release gate | BUILT for articles; PROPOSED for new tables |
+| Knowledge isolation | Section 9.5 (three independent controls); new tables get RLS and composite FKs; "wrong-tenant hits = 0" is a release gate | BUILT (K1 tables included; RLS probes and composite-FK tests) |
 | Prompt injection via WhatsApp | Model output is constrained to `respond`; values only via facts; no write tools without a deterministic confirmation; per-turn limits | BUILT |
-| Prompt injection via documents | Excerpts are `UNTRUSTED_TEXT`, sanitised (control, zero-width, bidi, placeholder braces), capped, labelled as data; the model never sees whole documents; ingestion flags imperative "instructions to an AI" patterns as a review warning (PROPOSED) | BUILT + PROPOSED |
+| Prompt injection via documents | Excerpts are `UNTRUSTED_TEXT`, sanitised (control, zero-width, bidi, placeholder braces), capped, labelled as data; the model never sees whole documents; ingestion flags imperative "instructions to an AI" patterns as a review warning (`INSTRUCTIONS_TO_AI`, BUILT K1) | BUILT |
 | Language rule | Afrikaans only where allowed by jurisdiction; enforced in services, not prompts | BUILT |
 | Sensitive data in logs | Phones masked; no message text, amounts or child names in logs; `hide_parameters=True`; SQL errors as class + SQLSTATE; composer rejections as codes; turn rows hold no text | BUILT |
 | Secrets | Railway variables; Meta, AI and email credentials stored encrypted in `system_settings` (`SETTINGS_ENCRYPTION_KEY`); worker needs the same set as web | BUILT |
@@ -1079,8 +1102,9 @@ Revision 2's scope (phases 0–6) is built and on staging with the flag on. What
 | **Scope** | Tables of section 8.3 with RLS and composite FKs; `knowledge_ingest`, `knowledge_reindex`, `knowledge_ingest_sweep` jobs; version state machine; atomic publish/supersede/withdraw; replacement keeps old version live until publish; duplicate hash guard; `knowledge_events`; `Retriever` port + `KeywordRetriever` over chunks; threshold re-calibration on chunks; review UI (sections, warnings, similar-content hints); backfill from `knowledge_articles`; self-approval visibility (9.8) |
 | **Dependencies** | P0 (worker in production runs the job); P1 citations (for traceability end to end) |
 | **Acceptance** | Invariant tests (9.2) pass; concurrent publish/re-index vs search tests pass; backfill count and content checksums equal; eval on chunks ≥ article baseline for hit@3 and no-answer precision; wrong-tenant 0 |
-| **Deployment** | Expand migration → dual-write + backfill → `KNOWLEDGE_MODEL_V2` on staging → soak → production → contract migration one release later |
-| **Rollback** | Flag off → retriever reads `knowledge_articles` (kept in sync by dual-write until contract); before contract, the expand migration is reversible without data loss |
+| **Deployment (as built, simplified 2026-12-04)** | No school uses the system yet, so no dual-write and no `KNOWLEDGE_MODEL_V2` flag: one migration (`20261205_000101`) creates the tables and backfills `knowledge_articles`; all code switches at once. Deploy web + worker with the same commit, then run `python -m app.jobs run knowledge_ingest_sweep` once (indexes the backfilled versions; otherwise the 10-minute sweep does it). `knowledge_articles` is dropped one release later |
+| **Rollback** | Redeploy the previous commit and `alembic downgrade 20261203_000104`: the new tables go, `knowledge_articles` still holds the pre-K1 content; documents created after the upgrade are lost (acceptable before go-live) |
+| **Status** | BUILT 2026-12-05 except the review UI (sections side by side, similar-content hints), which is a follow-up on top of the API; the existing `/settings/knowledge` pages were minimally adapted |
 | **Readiness** | Runbook: ingestion failures, stuck versions, re-index, withdrawal; ingestion alerts |
 
 #### K2 — Formats · ~1 week
@@ -1271,13 +1295,13 @@ ADRs 1–12 are retained from revisions 2/3 (status as built); 13–22 are new.
 | 10 | Head-of-line claims ordered by `(provider_ts, created_at, id)` | BUILT | Per-sender order without global locks |
 | 11 | Free-form only inside the 24 h window; no post-window template | BUILT (ruling) | Meta policy; template cost and approval |
 | 12 | Tenant-safe conversation state (composite FKs, versioned, fenced) | BUILT | Durable, isolated, race-safe |
-| 13 | Knowledge = documents / versions / sections / chunks; evolve `knowledge_articles` by expand/contract | PROPOSED | Document identity, atomic replacement, precise chunks; no data loss; reversible |
-| 14 | Asynchronous ingestion job with explicit version states | PROPOSED | No request timeouts; failures recorded and retryable |
-| 15 | Searchability only through `published_version_id` + `index_generation` pointer swaps | PROPOSED | Nothing partial or unapproved is ever searchable; re-index is atomic |
-| 16 | `Retriever` port; keyword now, hybrid (never semantic-only) later, behind triggers T1/T2 | PROPOSED | Semantic search can be added without touching the capability; keeps exact-term precision |
-| 17 | Replacement keeps the old version live until the new one is published; explicit withdraw | PROPOSED (D-5) | Avoids answer gaps (K-P2) while allowing urgent removal |
+| 13 | Knowledge = documents / versions / sections / chunks; `knowledge_articles` backfilled and left unused (no dual-write: no school used it) | BUILT (K1) | Document identity, atomic replacement, precise chunks; no data loss; reversible |
+| 14 | Asynchronous ingestion job with explicit version states | BUILT (K1) | No request timeouts; failures recorded and retryable |
+| 15 | Searchability only through `published_version_id` + `index_generation` pointer swaps | BUILT (K1) | Nothing partial or unapproved is ever searchable; re-index is atomic |
+| 16 | `Retriever` port; keyword now, hybrid (never semantic-only) later, behind triggers T1/T2 | BUILT (port + keyword, K1) | Semantic search can be added without touching the capability; keeps exact-term precision |
+| 17 | Replacement keeps the old version live until the new one is published; explicit withdraw | BUILT (K1; D-5) | Avoids answer gaps (K-P2) while allowing urgent removal |
 | 18 | Answer modes and mandatory citations, enforced by the composer | PROPOSED | Narrows what prose can claim; every knowledge answer is quoted and cited |
-| 19 | Citations recorded on turns (version + section + pages) | PROPOSED | End-to-end traceability |
+| 19 | Citations recorded on turns (version + section + pages) | BUILT (K1: all hits of the turn; P1 narrows to the hits used) | End-to-end traceability |
 | 20 | One balance function in `billing_service` for every surface | PROPOSED | Portal, WhatsApp and PDFs cannot diverge |
 | 21 | Graceful drain on SIGTERM | PROPOSED | Fewer `UNKNOWN` parts and re-runs on deploys |
 | 22 | Observability from our own tables (health page, `wa_turn` line, scheduled alerts); no new metrics stack | PROPOSED | Operable by a small team; revisit if a metrics platform is adopted |
