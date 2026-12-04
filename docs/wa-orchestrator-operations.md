@@ -248,30 +248,93 @@ SELECT status, count(*), min(received_at), max(received_at)
 
 Unmatched receipts are retried for 10 minutes and kept 7 days. Some are normal (receipts for sends that predate the log, or for template sends whose log row has no wamid). A growing count of recent unmatched `sent` events for v2 parts means matching is behind (`process_unmatched` cost under load, QA-R-04) or the attempt id/wamid is missing. `failed` receipts are matched only after the 60 s settle delay.
 
-## 11. Knowledge staleness
+## 11. Knowledge (documents, ingestion, staleness)
 
-Articles stop being served when the review date passes, the source file is deleted or replaced, or they are not yet effective.
+Since K1 (migration `20261205_000101`) knowledge is documents → versions → sections → chunks (design §8.3). Only chunks of a document's **published** version, of that version's **live generation**, in effect today and not stale are ever searched (§9.6). `knowledge_articles` is legacy and unused; do not edit it.
+
+### 11.1 Ingestion failures
+
+An upload creates a version `UPLOADED` and queues `knowledge_ingest` (in-process when Redis or the worker is down). The job sets `EXTRACTING`, reads the file from R2, extracts with pypdf (120 s deadline, 2 parses per process) and commits sections + chunks + `EXTRACTED` in one transaction.
 
 ```sql
--- Published articles that are not servable, per school
-SELECT tenant_id, stale_reason, count(*)
-  FROM knowledge_articles
- WHERE status = 'PUBLISHED' AND deleted_at IS NULL
-   AND (stale_reason IS NOT NULL OR review_due_at < current_date
-        OR effective_from > current_date OR (effective_to IS NOT NULL AND effective_to < current_date))
+-- Failed extractions in the last 7 days, by reason
+SELECT tenant_id, extraction_report -> 'failure' ->> 'code' AS code, count(*)
+  FROM knowledge_document_versions
+ WHERE status = 'EXTRACTION_FAILED' AND updated_at > now() - interval '7 days'
+ GROUP BY 1, 2 ORDER BY 3 DESC;
+```
+
+| Code | Meaning | Fix |
+|---|---|---|
+| `NO_TEXT` | No text layer (scanned) | The school uploads a text PDF ("Save as PDF" from Word). OCR is not available (K2b, decision D-3); count these to decide |
+| `ENCRYPTED` | Password-protected | Upload an unprotected copy |
+| `UNREADABLE` / `NOT_PDF` | Corrupt or not a PDF | Re-export the PDF |
+| `TOO_MANY_PAGES` / `TOO_LARGE` | > 200 pages / > 500 sections | Split the document |
+| `TIMEOUT` | Parse took > 120 s | Re-save as a simpler PDF or split it |
+| `SOURCE_MISSING` | The file row was deleted before the job ran | Upload again |
+| `STUCK` | The sweep re-queued it 3 times without a result | See 11.2 |
+
+The admin retries from the version page (`POST /api/v1/knowledge/versions/{id}/retry`) or uploads a different file. Logs: `knowledge: extraction failed for version … (CODE, tenant …)`; success logs `knowledge: extracted version …: N sections, M chunks`.
+
+### 11.2 Stuck versions
+
+`knowledge_ingest_sweep` (every 10 minutes) re-queues versions in `UPLOADED`/`EXTRACTING` with `updated_at` older than 15 minutes, at most 3 times (`ingest_attempts`), then marks them `EXTRACTION_FAILED` / `STUCK`.
+
+```sql
+SELECT id, tenant_id, status, ingest_attempts, updated_at
+  FROM knowledge_document_versions
+ WHERE status IN ('UPLOADED', 'EXTRACTING') AND deleted_at IS NULL
+   AND updated_at < now() - interval '15 minutes';
+```
+
+Usual causes: no worker (the job then runs in the web process; check `No background worker is running; running job knowledge_ingest in-process`), R2 unreachable (`ConnectionError` in the job log; the job is retried), or a crash mid-job (nothing was committed; the re-run starts again). Run the sweep by hand: `python -m app.jobs run knowledge_ingest_sweep`. Dead-lettered `knowledge_ingest` jobs appear at `/admin/jobs`; re-running one is safe (idempotent).
+
+### 11.3 Re-index
+
+A re-index builds generation g+1 and switches `index_generation` in one transaction; searches see all of g or all of g+1. Old generations are deleted by the sweep.
+
+- One version: `knowledge_reindex(version_id, tenant_id)` (queue it, or `python -c "import asyncio; from app.services.knowledge_ingest import reindex_version; print(asyncio.run(reindex_version('<version>', '<tenant>')))"`).
+- After changing `SEARCH_CONFIGS` or the chunker: `knowledge_ingest.reindex_tenant(tenant_id)` per school, then re-run `scripts/eval_knowledge_search.py`.
+- After the K1 deploy: backfilled versions have `index_generation = 0` and are not searchable until the first sweep indexes them (run `python -m app.jobs run knowledge_ingest_sweep` right after the migration).
+
+```sql
+-- Versions with sections but no live chunks (should be empty after a sweep)
+SELECT v.id, v.tenant_id, v.status FROM knowledge_document_versions v
+ WHERE v.deleted_at IS NULL AND v.status IN ('EXTRACTED','IN_REVIEW','APPROVED','PUBLISHED')
+   AND NOT EXISTS (SELECT 1 FROM knowledge_chunks c
+                    WHERE c.version_id = v.id AND c.generation = v.index_generation);
+```
+
+### 11.4 Withdrawal and replacement
+
+- A new version (typed, or an upload with `document_id`) does **not** stop the published one: the old version answers until the new one is published, then it is `SUPERSEDED` in the same transaction.
+- **Withdraw now** (`POST /api/v1/knowledge/versions/{id}/withdraw` with a reason) stops serving immediately (document has no published version until another is published). Use it for a legally wrong policy. It is recorded in `knowledge_events` (`WITHDRAWN`, actor, reason).
+- A version with a future `effective_from` stays `APPROVED`; `knowledge_lifecycle` publishes it on that date (school's local date).
+- Never change `published_version_id`, `status` or `index_generation` by SQL: the transitions take a per-document advisory lock and write the audit row.
+
+### 11.5 Staleness and reviews
+
+`knowledge_lifecycle` (daily 01:45 UTC, schools with `whatsapp_ai_enabled`; was `knowledge_staleness`) publishes due versions, marks published versions `REVIEW_OVERDUE` (review date passed) or `SOURCE_DELETED` (file deleted), writes `MARKED_STALE` events and notifies the school's admins (link to `/settings/knowledge/<document id>`).
+
+```sql
+-- Published versions that are not servable, per school
+SELECT v.tenant_id, v.stale_reason, count(*)
+  FROM knowledge_documents d JOIN knowledge_document_versions v ON v.id = d.published_version_id
+ WHERE d.deleted_at IS NULL AND d.archived_at IS NULL
+   AND (v.stale_reason IS NOT NULL OR v.review_due_at < current_date
+        OR v.effective_from > current_date OR (v.effective_to IS NOT NULL AND v.effective_to < current_date))
  GROUP BY 1, 2;
 
--- Reviews due in the next 30 days
-SELECT tenant_id, count(*) FROM knowledge_articles
- WHERE status = 'PUBLISHED' AND deleted_at IS NULL AND stale_reason IS NULL
-   AND review_due_at BETWEEN current_date AND current_date + 30
+-- Self-approved versions still waiting for a countersignature
+SELECT tenant_id, count(*) FROM knowledge_document_versions
+ WHERE self_approved AND countersigned_at IS NULL AND status IN ('APPROVED','PUBLISHED')
  GROUP BY 1;
 ```
 
-- The `knowledge_staleness` job runs daily at 01:45 UTC for schools with `whatsapp_ai_enabled` and logs `knowledge: N article(s) marked <reason> (tenant …)`; admins get a notification linking to `/settings/knowledge/<id>`.
-- Fix: the school admin renews the review date ("Renew review", `POST /api/v1/knowledge/{id}/renew-review`) or publishes a new version. Do not clear `stale_reason` by SQL: a stale article may quote an outdated policy.
-- Missed job: `python -m app.jobs run knowledge_staleness` (idempotent).
-- Many `KNOWLEDGE_NOT_FOUND` turns for a school (`SELECT count(*) FROM whatsapp_bot_turns WHERE knowledge_no_answer AND tenant_id = :t AND created_at > now() - interval '7 days';`) usually means missing or stale articles. Known limit: no-answer precision en 0.85 / af 0.77, so some answerable Afrikaans questions are declined.
+- Fix: the admin renews the review (`POST /api/v1/knowledge/versions/{id}/renew-review`) or publishes a new version. Do not clear `stale_reason` by SQL.
+- Missed job: `python -m app.jobs run knowledge_lifecycle` (idempotent).
+- Many `KNOWLEDGE_NOT_FOUND` turns for a school (`SELECT count(*) FROM whatsapp_bot_turns WHERE knowledge_no_answer AND tenant_id = :t AND created_at > now() - interval '7 days';`) usually means missing, unpublished or stale documents. Known limit: no-answer precision en 0.85 / af 0.77 (unchanged on chunks).
+- Traceability: `whatsapp_bot_turns.citations` lists the version, section and pages each answer drew on; `knowledge_events` holds who uploaded, edited, submitted, returned, approved, published, withdrew.
 
 ## 12. Turning the pipeline off in an incident
 

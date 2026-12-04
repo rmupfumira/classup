@@ -1,12 +1,14 @@
 """T9 security: row-level security on the orchestrator's tables.
 
 - Every new table with a ``tenant_id`` (``whatsapp_bot_turns``,
-  ``whatsapp_conversations``, ``knowledge_articles``) has the
+  ``whatsapp_conversations``, ``knowledge_articles`` (legacy) and the K1
+  knowledge tables ``knowledge_documents`` / ``_document_versions`` /
+  ``_sections`` / ``_chunks`` / ``_events``) has the
   ``tenant_isolation`` policy with RLS on; the platform tables
   (``whatsapp_outbound_attempts``, ``whatsapp_delivery_events``) carry no
   tenant id at all (no school data to isolate: ids, statuses, timings).
 - Connected as a role bound by the policies, a school sees only its own
-  turns, conversations and articles, and cannot write into another's.
+  turns, conversations and knowledge rows, and cannot write into another's.
 """
 
 from __future__ import annotations
@@ -19,12 +21,25 @@ import pytest_asyncio
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
-from app.models import KnowledgeArticle, WhatsAppBotTurn, WhatsAppConversation
+from app.models import (
+    KnowledgeArticle,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeDocumentVersion,
+    KnowledgeEvent,
+    KnowledgeSection,
+    WhatsAppBotTurn,
+    WhatsAppConversation,
+)
 from app.models.base import Base
 from app.utils.rls import tenant_scope
 from tests.test_services import wa_c_support as s
 
-NEW_TENANT_TABLES = ("whatsapp_bot_turns", "whatsapp_conversations", "knowledge_articles")
+NEW_TENANT_TABLES = ("whatsapp_bot_turns", "whatsapp_conversations", "knowledge_articles",
+                     "knowledge_documents", "knowledge_document_versions",
+                     "knowledge_sections", "knowledge_chunks", "knowledge_events")
+KNOWLEDGE_MODELS = (KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeSection,
+                    KnowledgeChunk, KnowledgeEvent)
 PLATFORM_TABLES = ("whatsapp_outbound_attempts", "whatsapp_delivery_events")
 
 
@@ -70,7 +85,7 @@ async def two_schools(db):
         tokens = (_tenant_id.set(fam.tenant_id), _current_user_id.set(fam.admin.id),
                   _current_user_role.set(fam.admin.role))
         try:
-            article = await get_knowledge_service().create_draft(
+            version = await get_knowledge_service().create_authored(
                 db, title="Gate times", language="en", body="The gate opens at seven.",
                 effective_from=date.today() - timedelta(days=1))
         finally:
@@ -84,7 +99,8 @@ async def two_schools(db):
         db.add_all([turn, conv])
         await db.commit()
         made.append({"tenant_id": fam.tenant_id, "user_id": fam.parent.id,
-                     "article": article.id, "turn": turn.id, "conv": conv.id})
+                     "version": version.id, "document": version.document_id,
+                     "turn": turn.id, "conv": conv.id})
     try:
         yield made
     finally:
@@ -96,15 +112,20 @@ async def test_each_school_sees_only_its_own_rows(probe_factory, enforce, two_sc
     a, b = two_schools
     async with probe_factory() as session:
         with tenant_scope(a["tenant_id"]):
-            for model in (KnowledgeArticle, WhatsAppBotTurn, WhatsAppConversation):
+            for model in (*KNOWLEDGE_MODELS, WhatsAppBotTurn, WhatsAppConversation):
                 tenants = set((await session.execute(select(model.tenant_id))).scalars())
                 assert tenants == {a["tenant_id"]}, model.__tablename__
-            assert await session.get(KnowledgeArticle, b["article"]) is None
+            assert await session.get(KnowledgeDocumentVersion, b["version"]) is None
+            assert await session.get(KnowledgeDocument, b["document"]) is None
             assert await session.get(WhatsAppBotTurn, b["turn"]) is None
             assert await session.get(WhatsAppConversation, b["conv"]) is None
             changed = await session.execute(
-                text("UPDATE knowledge_articles SET body = 'hacked' WHERE id = :i"),
-                {"i": b["article"]})
+                text("UPDATE knowledge_sections SET body = 'hacked' WHERE version_id = :i"),
+                {"i": b["version"]})
+            assert changed.rowcount == 0
+            changed = await session.execute(
+                text("UPDATE knowledge_documents SET published_version_id = NULL WHERE id = :i"),
+                {"i": b["document"]})
             assert changed.rowcount == 0
             with pytest.raises(DBAPIError, match="row-level security"):
                 session.add(WhatsAppBotTurn(id=uuid.uuid4(), claim_id=uuid.uuid4(),
@@ -115,5 +136,6 @@ async def test_each_school_sees_only_its_own_rows(probe_factory, enforce, two_sc
 
 async def test_no_school_context_sees_nothing(probe_factory, enforce, two_schools):
     async with probe_factory() as session:
-        for model in (KnowledgeArticle, WhatsAppBotTurn, WhatsAppConversation):
+        for model in (KnowledgeArticle, *KNOWLEDGE_MODELS, WhatsAppBotTurn,
+                      WhatsAppConversation):
             assert (await session.execute(select(func.count(model.id)))).scalar() == 0

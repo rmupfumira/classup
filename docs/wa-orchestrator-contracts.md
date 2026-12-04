@@ -122,6 +122,8 @@ Indexes:
 - `knowledge_no_answer` bool
 - `queue_lag_ms`, `llm_ms`, `capabilities_ms`, `total_ms`: int
 - `prompt_version` varchar(20)
+- `citations` jsonb (K1): `[{document_id, version_id, version_no, section_id, page_start, page_end, retrieval, score}]`, from `TurnRecord.citations`
+- `answer_mode` varchar(16), nullable (K1 column; written by P1)
 - `created_at`
 
 **`ai_tool_calls`:** add `claim_id` uuid, `duration_ms` int, `source` varchar(8) (`AI | MENU`), `error_class` varchar(32).
@@ -133,7 +135,9 @@ Indexes:
 - Add `UNIQUE (tenant_id, id)` on `users` and `students`.
 - Tenant RLS policy, copying the pattern in `alembic/versions/20261202_000101_tenant_rls.py`.
 
-**New `knowledge_articles`** (design §13.1):
+**Knowledge (K1, migration `20261205_000101`, design §8.3):** `knowledge_documents`, `knowledge_document_versions`, `knowledge_sections`, `knowledge_chunks`, `knowledge_events`; tenant RLS on each, composite `(tenant_id, …)` FKs, `UNIQUE (tenant_id, content_sha256)` among non-archived versions, GIN on `knowledge_chunks.search`. Retrieval goes only through `app/services/wa_bot/retrieval` (`Retriever` port, `KeywordRetriever`). `FactKind.CITATION` (value = provenance JSON, `untrusted` to the model). `knowledge_articles` below is **legacy** (backfilled, unused, dropped later).
+
+**Legacy `knowledge_articles`** (design §13.1 of rev 3):
 - One published version per `article_key` (partial unique).
 - GIN on `search`. `search` is a **plain tsvector column maintained by the service** (no generated column), because the text-search config differs per language and is decided by evaluation.
 - RLS.
@@ -328,7 +332,8 @@ def reply_to_parts(reply: MenuResponse) -> tuple[PlannedPart, ...]   # existing 
 - `app/services/wa_bot/capabilities/knowledge.py` (registered via `registry.register`)
 - `app/api/v1/knowledge.py`, `app/web/knowledge.py`, `app/templates/knowledge/*`
 - the router include and nav link edits (minimal hunks)
-- a scheduled job `knowledge_staleness` in `app/job_definitions.py`
+- scheduled jobs `knowledge_lifecycle` (was `knowledge_staleness`) and `knowledge_ingest_sweep`, background jobs `knowledge_ingest` and `knowledge_reindex` in `app/job_definitions.py` (K1)
+- `app/services/knowledge_text.py`, `app/services/knowledge_ingest.py`, `app/services/wa_bot/retrieval/*` (K1)
 - tests `tests/test_services/test_knowledge_*.py`
 
 **Behaviour:** design §13 in full:
@@ -337,7 +342,7 @@ def reply_to_parts(reply: MenuResponse) -> tuple[PlannedPart, ...]   # existing 
 - thresholds and no-answer
 - citations
 - UNTRUSTED_TEXT facts
-- PDF → draft with page ranges
+- PDF → draft with page ranges (K1: PDF → version with sections, chunks and page ranges via the ingest job)
 
 `pypdf`: if not importable, add `pypdf==5.1.0` to `requirements.txt` and install that single pinned package.
 

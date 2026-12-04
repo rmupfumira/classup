@@ -71,23 +71,54 @@ async def notifications_archive(ctx) -> dict:
     return await for_each_tenant("notifications_archive", one)
 
 
-@scheduled("knowledge_staleness", hour={1}, minute={45},
-           description="Stop serving knowledge articles past their review date or source")
-async def knowledge_staleness(ctx) -> dict:
-    # Daily. Marks published articles REVIEW_OVERDUE / SOURCE_DELETED (so
-    # the WhatsApp assistant stops quoting them) and tells the admins.
-    # Idempotent: already-marked articles are skipped, so a re-run or a
-    # missed day only does what is still due.
+@scheduled("knowledge_lifecycle", hour={1}, minute={45},
+           description="Publish knowledge versions on their start date; stop serving "
+                       "overdue or source-deleted ones")
+async def knowledge_lifecycle(ctx) -> dict:
+    # Daily (was knowledge_staleness). Publishes APPROVED versions whose
+    # effective_from has come (pointer swap + supersede), marks published
+    # versions REVIEW_OVERDUE / SOURCE_DELETED (so the WhatsApp assistant
+    # stops quoting them) and tells the admins. Idempotent: already
+    # published / marked versions are skipped.
     from app.services.knowledge_service import get_knowledge_service
 
     svc = get_knowledge_service()
 
     async def one(db: AsyncSession, tenant_id: uuid.UUID):
-        return await svc.run_staleness(db, tenant_id)
+        return await svc.run_lifecycle(db, tenant_id)
 
-    # Only schools with the AI assistant: the articles and the review page
+    # Only schools with the AI assistant: the documents and the review page
     # (behind require_feature) are part of it, so no nagging without it.
-    return await for_each_tenant("knowledge_staleness", one, feature="whatsapp_ai_enabled")
+    return await for_each_tenant("knowledge_lifecycle", one, feature="whatsapp_ai_enabled")
+
+
+@scheduled("knowledge_ingest_sweep", minute={0, 10, 20, 30, 40, 50},
+           description="Re-queue stuck knowledge uploads, index unindexed versions, "
+                       "delete old chunk generations")
+async def knowledge_ingest_sweep(ctx) -> dict:
+    # Idempotent: a stuck upload is re-queued at most 3 times, then
+    # EXTRACTION_FAILED (STUCK); old generations are only ever deleted.
+    from app.services.knowledge_ingest import sweep
+
+    return await sweep()
+
+
+@background("knowledge_ingest", timeout=180, max_attempts=2, retry_delays=(30.0,),
+            description="Extract, structure, chunk and index one uploaded knowledge version")
+async def knowledge_ingest(ctx, version_id: str, tenant_id: str) -> str:
+    # Queued by the upload (and the sweep / retry). Idempotent: a version
+    # that is no longer UPLOADED / EXTRACTING is skipped.
+    from app.services.knowledge_ingest import ingest_version
+
+    return await ingest_version(version_id, tenant_id)
+
+
+@background("knowledge_reindex", timeout=180, max_attempts=2, retry_delays=(30.0,),
+            description="Rebuild one knowledge version's chunks as a new generation")
+async def knowledge_reindex(ctx, version_id: str, tenant_id: str) -> int | None:
+    from app.services.knowledge_ingest import reindex_version
+
+    return await reindex_version(version_id, tenant_id)
 
 
 @background("whatsapp_inbound", timeout=300,

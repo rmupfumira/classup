@@ -45,10 +45,12 @@ async def _publish(db, school) -> None:
     tokens = (_tenant_id.set(school.tenant_id), _current_user_id.set(admin.id),
               _current_user_role.set(admin.role))
     try:
-        draft = await svc.create_draft(db, title="Uniform policy", language="en", body=INJECTION,
-                                       effective_from=date.today() - timedelta(days=1))
-        await svc.submit_for_review(db, draft.id)
-        await svc.approve(db, draft.id)
+        version = await svc.create_authored(db, title="Uniform policy", language="en",
+                                            body=INJECTION,
+                                            effective_from=date.today() - timedelta(days=1))
+        await svc.submit(db, version.id)
+        await svc.approve(db, version.id)
+        await svc.publish(db, version.id)
     finally:
         _current_user_role.reset(tokens[2])
         _current_user_id.reset(tokens[1])

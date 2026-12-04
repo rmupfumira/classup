@@ -248,6 +248,8 @@ class TurnRecord:
     capabilities_ms: int | None = None
     total_ms: int | None = None
     prompt_version: str | None = None
+    # Knowledge citations (design §8.3): ids only; frozen mappings.
+    citations: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome, TurnOutcome):
@@ -286,6 +288,7 @@ class TurnRecord:
             "capabilities_ms": self.capabilities_ms,
             "total_ms": self.total_ms,
             "prompt_version": self.prompt_version,
+            "citations": thaw(self.citations),
         }
 
 

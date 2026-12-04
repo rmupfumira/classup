@@ -1,13 +1,15 @@
-"""Evaluate knowledge search configurations (design §13.3, Phase 5 gate).
+"""Evaluate knowledge search configurations (design §9.5, §14.3; K1 chunks).
 
-Seeds two throw-away schools with the articles in
-``tests/fixtures/knowledge_eval.json``, asks every question and reports,
-per language and configuration:
+Seeds two throw-away schools (South Africa, so both languages are allowed)
+with the documents in ``tests/fixtures/knowledge_eval.json`` (one
+published authored document per fixture article, indexed as chunks), asks
+every question through the retrieval port and reports, per language and
+configuration:
 
-- **hit@3**: answerable questions whose expected article is in the top 3
+- **hit@3**: answerable questions whose expected document is in the top 3
   qualifying hits;
 - **answer precision**: questions that got an answer whose top hit is a
-  right article;
+  right document;
 - **no-answer precision**: declined questions that really had no answer;
 - **no-answer recall**: unanswerable questions that were declined;
 - **cross-tenant hits**: hits from the other school (must be 0).
@@ -17,17 +19,27 @@ questions only, no fallback) and calibrates ``min_rank`` / ``min_coverage``
 on a grid: the best hit@3 with no-answer recall >= 0.9 (ties: answer
 precision, then the stricter thresholds). It also reports a 2-fold
 cross-validated hit@3 so over-fitting shows. Phase 2 runs the real
-``knowledge_service.search`` (with cross-language fallback) using the
+``KeywordRetriever.retrieve`` (with cross-language fallback) using the
 configurations in ``SEARCH_CONFIGS`` (or, with ``--use-best``, the phase 1
 winners) over every question.
+
+Results on chunks (K1, 2026-12-05), unchanged from the article model: en
+hit@3 0.943, no-answer precision 0.850, recall 0.944; af 0.889 / 0.773 /
+0.944; cross-tenant hits 0 (details in design §9.5 and
+``knowledge_service.SEARCH_CONFIGS``.
 
 The Postgres extensions ``unaccent`` and ``pg_trgm`` are only *reported*
 (``pg_available_extensions``); the candidates fold accents and compute
 trigram similarity in the app, so nothing needs installing.
 
+``--handbook`` seeds one multi-section document per school and language
+instead (one section per fixture article, heading = its title), so the
+ranking and the per-section dedupe run inside one document.
+
 Usage::
 
     python scripts/eval_knowledge_search.py [--fixture PATH] [--json OUT] [--use-best]
+                                            [--handbook]
 
 The schools are deleted afterwards (also on failure).
 """
@@ -51,15 +63,22 @@ from sqlalchemy import delete, text  # noqa: E402
 
 from app.database import async_session_factory  # noqa: E402
 from app.models import Tenant, User  # noqa: E402
-from app.models.knowledge_article import KnowledgeArticle, KnowledgeStatus  # noqa: E402
+from app.models.knowledge import (  # noqa: E402
+    DocumentOrigin,
+    KnowledgeDocument,
+    KnowledgeDocumentVersion,
+    KnowledgeSection,
+    VersionStatus,
+)
 from app.models.user import Role  # noqa: E402
+from app.services import knowledge_ingest  # noqa: E402
 from app.services.knowledge_service import (  # noqa: E402
     AF_STOPWORDS,
     LANGUAGES,
     SEARCH_CONFIGS,
     SearchConfig,
-    get_knowledge_service,
 )
+from app.services.wa_bot.retrieval.keyword import KeywordRetriever  # noqa: E402
 from app.utils.rls import tenant_scope  # noqa: E402
 from app.utils.security import hash_password  # noqa: E402
 from app.utils.tenant_dates import tenant_today  # noqa: E402
@@ -161,9 +180,16 @@ def cross_validated_hit3(scored: list[Scored]) -> float | None:
     return round(hits / total, 3) if total else None
 
 
-async def seed(fixture: dict) -> dict:
-    """Two schools with an admin each and every fixture article published."""
-    svc = get_knowledge_service()
+HANDBOOK_TITLES = {"en": "Parent Handbook", "af": "Ouerhandleiding"}
+
+
+async def seed(fixture: dict, *, handbook: bool = False) -> dict:
+    """Two schools with an admin each and every fixture article published
+    as an authored document (one section), then indexed as chunks.
+
+    ``handbook``: instead, one document per school and language ("Parent
+    Handbook") with one section per article (heading = the article
+    title), so ranking runs across sections of the same document."""
     made: dict[str, dict] = {}
     async with async_session_factory() as db:
         for key in ("A", "B"):
@@ -171,7 +197,8 @@ async def seed(fixture: dict) -> dict:
             slug = f"kb-eval-{key.lower()}-{tid.hex[:8]}"
             tenant = Tenant(id=tid, name=f"Knowledge Eval {key}", slug=slug,
                             email=f"eval@{slug}.test", education_type="PRIMARY_SCHOOL",
-                            settings={"features": {}, "timezone": "Africa/Johannesburg"},
+                            settings={"features": {}, "timezone": "Africa/Johannesburg",
+                                      "country": "ZA"},
                             is_active=True, onboarding_completed=True)
             db.add(tenant)
             await db.flush()
@@ -182,24 +209,49 @@ async def seed(fixture: dict) -> dict:
             await db.flush()
             made[key] = {"tenant_id": tid, "admin_id": admin.id, "tenant": tenant, "keys": {}}
         today = tenant_today(made["A"]["tenant"])
+
+        async def new_document(school: dict, title: str, category, language: str):
+            doc = KnowledgeDocument(id=uuid.uuid4(), tenant_id=school["tenant_id"], title=title,
+                                    category=category, language=language,
+                                    origin=DocumentOrigin.AUTHORED.value,
+                                    created_by=school["admin_id"])
+            db.add(doc)
+            await db.flush()
+            version = KnowledgeDocumentVersion(
+                id=uuid.uuid4(), tenant_id=school["tenant_id"], document_id=doc.id,
+                version_no=1, status=VersionStatus.PUBLISHED.value,
+                effective_from=today - timedelta(days=30),
+                review_due_at=today + timedelta(days=365), created_by=school["admin_id"],
+                approved_by=school["admin_id"])
+            db.add(version)
+            await db.flush()
+            doc.published_version_id = version.id
+            return version
+
+        handbooks: dict[tuple[str, str], tuple] = {}
         for art in fixture["articles"]:
             school = made[art["tenant"]]
-            row = KnowledgeArticle(
-                id=uuid.uuid4(), tenant_id=school["tenant_id"], article_key=uuid.uuid4(),
-                version=1, status=KnowledgeStatus.PUBLISHED.value, title=art["title"],
-                body=art["body"], category=art.get("category"), language=art["language"],
-                effective_from=today - timedelta(days=30), review_due_at=today + timedelta(days=365),
-                authored_by=school["admin_id"], approved_by=school["admin_id"],
-            )
-            db.add(row)
-            school["keys"][row.id] = art["key"]
-        await db.flush()
-        for school in made.values():
-            with tenant_scope(school["tenant_id"]):
-                await svc.reindex(db, school["tenant_id"])
+            if handbook:
+                slot = (art["tenant"], art["language"])
+                if slot not in handbooks:
+                    handbooks[slot] = (await new_document(
+                        school, HANDBOOK_TITLES[art["language"]], None, art["language"]), [0])
+                version, counter = handbooks[slot]
+                counter[0] += 1
+                section = KnowledgeSection(id=uuid.uuid4(), tenant_id=school["tenant_id"],
+                                           version_id=version.id, ordinal=counter[0],
+                                           heading=art["title"], body=art["body"])
+            else:
+                version = await new_document(school, art["title"], art.get("category"),
+                                             art["language"])
+                section = KnowledgeSection(id=uuid.uuid4(), tenant_id=school["tenant_id"],
+                                           version_id=version.id, ordinal=1, body=art["body"])
+            db.add(section)
+            school["keys"][section.id] = art["key"]
         await db.commit()
     for school in made.values():
         school["today"] = today
+        await knowledge_ingest.reindex_tenant(school["tenant_id"], reason="eval")
     return made
 
 
@@ -211,14 +263,11 @@ async def cleanup(made: dict) -> None:
 
 
 async def reindex_language(made: dict, language: str, cfg: SearchConfig) -> None:
-    svc = get_knowledge_service()
-    async with async_session_factory() as db:
-        for school in made.values():
-            with tenant_scope(school["tenant_id"]):
-                configs = dict(SEARCH_CONFIGS)
-                configs[language] = cfg
-                await svc.reindex(db, school["tenant_id"], configs)
-        await db.commit()
+    configs = dict(SEARCH_CONFIGS)
+    configs[language] = cfg
+    for school in made.values():
+        await knowledge_ingest.reindex_tenant(school["tenant_id"], configs=configs,
+                                              reason="eval")
 
 
 def _tenant_key(made: dict, tenant_id: uuid.UUID) -> str:
@@ -230,35 +279,36 @@ def _tenant_key(made: dict, tenant_id: uuid.UUID) -> str:
 
 async def score_config(made: dict, questions: list[dict], language: str,
                        cfg: SearchConfig) -> list[Scored]:
-    svc = get_knowledge_service()
+    retriever = KeywordRetriever()
     keymap = {k: v for s in made.values() for k, v in s["keys"].items()}
     out = []
     async with async_session_factory() as db:
         for q in questions:
             school = made[q["tenant"]]
             with tenant_scope(school["tenant_id"]):
-                cands = await svc.search_candidates(
+                cands = await retriever.candidates(
                     db, school["tenant_id"], q["q"], language, cfg, today=school["today"])
             out.append(Scored(q, [
-                (keymap.get(c.hit.article_id, "?"), _tenant_key(made, c.tenant_id),
-                 c.hit.rank, c.hit.coverage) for c in cands
+                (keymap.get(c.hit.section_id, "?"), _tenant_key(made, c.tenant_id),
+                 c.rank, c.coverage) for c in cands
             ]))
     return out
 
 
 async def run_full(made: dict, questions: list[dict], configs: dict[str, SearchConfig]):
-    """Phase 2: the production search (thresholds + fallback)."""
-    svc = get_knowledge_service()
+    """Phase 2: the production retriever (thresholds + fallback)."""
+    retriever = KeywordRetriever(configs)
     keymap = {k: v for s in made.values() for k, v in s["keys"].items()}
     rows = []
     async with async_session_factory() as db:
         for q in questions:
             school = made[q["tenant"]]
             with tenant_scope(school["tenant_id"]):
-                result = await svc.search(db, school["tenant_id"], q["q"], q["language"],
-                                          today=school["today"], configs=configs)
-            keys = [keymap.get(h.article_id, "?") for h in result.hits]
-            cross = sum(1 for h in result.hits if h.article_id not in made[q["tenant"]]["keys"])
+                result = await retriever.retrieve(
+                    db, tenant_id=school["tenant_id"], query=q["q"], language=q["language"],
+                    languages=LANGUAGES, today=school["today"])
+            keys = [keymap.get(h.section_id, "?") for h in result.hits]
+            cross = sum(1 for h in result.hits if h.section_id not in made[q["tenant"]]["keys"])
             rows.append((q, keys, cross))
     return rows
 
@@ -285,6 +335,8 @@ async def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
     parser.add_argument("--json", type=Path, default=None, help="write the full report here")
+    parser.add_argument("--handbook", action="store_true",
+                        help="one multi-section document per school and language")
     parser.add_argument("--use-best", action="store_true",
                         help="phase 2 uses the phase 1 winners instead of SEARCH_CONFIGS")
     args = parser.parse_args(argv)
@@ -297,7 +349,7 @@ async def main(argv: list[str] | None = None) -> int:
     fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
     report: dict = {"extensions": await extensions(), "phase1": {}, "phase2": {}}
     print("Extensions:", report["extensions"])
-    made = await seed(fixture)
+    made = await seed(fixture, handbook=args.handbook)
     try:
         best: dict[str, SearchConfig] = {}
         for language in LANGUAGES:

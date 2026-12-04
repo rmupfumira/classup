@@ -90,7 +90,11 @@ from app.models.whatsapp_outbound_attempt import WhatsAppOutboundAttempt
 from app.models.whatsapp_delivery_event import WhatsAppDeliveryEvent
 from app.models.whatsapp_bot_turn import WhatsAppBotTurn
 from app.models.whatsapp_conversation import WhatsAppConversation
-from app.models.knowledge_article import KnowledgeArticle
+from app.models.knowledge_article import KnowledgeArticle  # legacy, unused (K1)
+from app.models.knowledge import (
+    KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeEvent,
+    KnowledgeSection,
+)
 from app.models.ai_tool_calls import AIToolCall
 from app.models.job_dead_letter import JobDeadLetter
 from app.models.notification_outbox import NotificationOutbox
@@ -248,6 +252,11 @@ __all__ = [
     "WhatsAppBotTurn",
     "WhatsAppConversation",
     "KnowledgeArticle",
+    "KnowledgeChunk",
+    "KnowledgeDocument",
+    "KnowledgeDocumentVersion",
+    "KnowledgeEvent",
+    "KnowledgeSection",
     "AIToolCall",
     "JobDeadLetter",
     "NotificationOutbox",

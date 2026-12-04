@@ -1,5 +1,9 @@
 """School knowledge articles for the WhatsApp assistant (design §13).
 
+LEGACY (K1, 2026-12-05): replaced by app.models.knowledge (documents,
+versions, sections, chunks). The table stays, unused, until a later
+release drops it; migration 20261205_000101 backfilled its rows.
+
 Policy prose only (structured facts come from READ capabilities). Versions
 are rows: ``article_key`` is the stable identity, ``version`` increments,
 and at most one version per key is ``PUBLISHED`` (partial unique index).

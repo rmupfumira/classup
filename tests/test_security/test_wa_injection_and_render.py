@@ -50,10 +50,11 @@ async def _publish(db, fam, *, title: str, body: str) -> None:
     tokens = (_tenant_id.set(fam.tenant_id), _current_user_id.set(admin.id),
               _current_user_role.set(admin.role))
     try:
-        draft = await svc.create_draft(db, title=title, language="en", body=body,
-                                       effective_from=date.today() - timedelta(days=1))
-        await svc.submit_for_review(db, draft.id)
-        await svc.approve(db, draft.id)
+        version = await svc.create_authored(db, title=title, language="en", body=body,
+                                            effective_from=date.today() - timedelta(days=1))
+        await svc.submit(db, version.id)
+        await svc.approve(db, version.id)
+        await svc.publish(db, version.id)
     finally:
         _current_user_role.reset(tokens[2])
         _current_user_id.reset(tokens[1])
@@ -88,8 +89,10 @@ async def test_article_excerpts_are_untrusted_cleaned_and_capped(db, injected_ar
                                 {"query": "school uniform blazer"})
     assert out.ok and out.facts
     view = out.model_view()
+    kinds = [f.kind for f in out.facts]
+    assert kinds[0::2] == [FactKind.UNTRUSTED_TEXT] * (len(kinds) // 2)   # excerpts
+    assert kinds[1::2] == [FactKind.CITATION] * (len(kinds) // 2)         # citations
     for fact, shown in zip(out.facts, view["facts"], strict=True):
-        assert fact.kind is FactKind.UNTRUSTED_TEXT
         assert shown["trust"] == "untrusted_staff_text"
         assert len(fact.display) <= EXCERPT_MAX_CHARS
         assert not any(ch in fact.display for ch in HIDDEN)

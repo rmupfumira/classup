@@ -480,6 +480,9 @@ ALLOWED_BYPASSES = {
     ("app/services/wa_bot/claims.py", "whatsapp: inbound work queue (claims, fenced writes)"),
     ("app/job_definitions.py", "jobs: WhatsApp log retention (platform-wide)"),
     ("app/jobs.py", "jobs: list schools to run for"),
+    # Knowledge sweep: which schools have stuck uploads, unindexed versions
+    # or old chunk generations (school ids only); the work is tenant-scoped.
+    ("app/services/knowledge_ingest.py", "jobs: find schools with knowledge ingestion work"),
     ("app/main.py", "startup: platform audit log purge"),
     ("app/middleware/audit.py", "audit: platform-level audit row"),
     ("app/services/notification_outbox_service.py", "outbox: find schools with notifications due"),

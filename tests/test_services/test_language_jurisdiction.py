@@ -1,7 +1,7 @@
 """Jurisdiction language rule (owner ruling 2026-12-04): Afrikaans only for
 South African schools; every other country is English only.
 
-Covers the rule itself, school knowledge (authoring, PDF import, approval,
+Covers the rule itself, school knowledge (authoring, PDF upload, approval,
 search), the WhatsApp bot's reply language, and the language settings."""
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.exceptions import ValidationException
 from app.models import Tenant, User
-from app.models.knowledge_article import KnowledgeArticle
 from app.models.user import Role
 from app.services import whatsapp_ai_bot
 from app.services.jurisdiction_service import (
@@ -108,56 +107,69 @@ async def test_knowledge_languages_follow_country(db, zw_school, za_school):
     assert await svc.languages_for(db, tenant) == ("en",)
 
 
-async def test_afrikaans_article_refused_outside_za(db, zw_school):
+async def _search(db, tenant_id, query, language):
+    from app.services.wa_bot import retrieval
+
+    languages, today = await retrieval.school_scope(db, tenant_id)
+    return await retrieval.get_retriever().retrieve(
+        db, tenant_id=tenant_id, query=query, language=language, languages=languages,
+        today=today)
+
+
+async def test_afrikaans_document_refused_outside_za(db, zw_school):
     with pytest.raises(ValidationException) as exc:
-        await svc.create_draft(db, title="Skooldrag", body="Leerders dra swart skoene.",
-                               language="af")
+        await svc.create_authored(db, title="Skooldrag", body="Leerders dra swart skoene.",
+                                  language="af")
     assert "South Africa" in str(exc.value.errors)
-    draft = await svc.create_draft(db, title="Uniform", body="Learners wear black shoes.",
-                                   language="en")
-    with pytest.raises(ValidationException):
-        await svc.update_draft(db, draft.id, {"language": "af"})
-    # Editing other fields of an English draft still works.
-    edited = await svc.update_draft(db, draft.id, {"body": "Learners wear black school shoes."})
-    assert edited.language == "en"
+    version = await svc.create_authored(db, title="Uniform", body="Learners wear black shoes.",
+                                        language="en")
+    # A document's language is fixed; editing its text still works.
+    [section] = await svc.sections(db, version.id)
+    edited = await svc.edit_section(db, version.id, section.id,
+                                    body="Learners wear black school shoes.")
+    assert "school shoes" in edited.body
 
 
-async def test_afrikaans_pdf_import_refused_outside_za(db, zw_school):
+async def test_afrikaans_pdf_upload_refused_outside_za(db, zw_school):
     with pytest.raises(ValidationException) as exc:
-        await svc.import_pdf(db, content=b"%PDF-1.4 not parsed", filename="beleid.pdf",
-                             language="af")
+        await svc.upload(db, content=b"%PDF-1.4 not parsed", filename="beleid.pdf",
+                         language="af")
     assert any(e["field"] == "language" for e in exc.value.errors)
 
 
-async def test_afrikaans_article_allowed_in_za(db, za_school):
-    draft = await svc.create_draft(db, title="Skooldrag", body="Leerders dra swart skoene.",
-                                   language="af")
-    assert draft.language == "af"
+async def test_afrikaans_document_allowed_in_za(db, za_school):
+    version = await svc.create_authored(db, title="Skooldrag", body="Leerders dra swart skoene.",
+                                        language="af")
+    doc = await svc.get_document(db, version.document_id)
+    assert doc.language == "af"
 
 
-async def test_existing_afrikaans_articles_stop_serving_after_move(db, za_school):
-    """An Afrikaans article published while the school was South African is
-    neither approved nor served once the school is elsewhere."""
-    draft = await svc.create_draft(db, title="Eisteddfod", language="af",
-                                   body="Alle leerders neem deel aan die eisteddfod.")
-    await svc.submit_for_review(db, draft.id)
-    pending = await svc.create_draft(db, title="Sportdag", language="af",
-                                     body="Sportdag is in die derde kwartaal.")
-    await svc.submit_for_review(db, pending.id)
-    await svc.approve(db, draft.id)
-    found = await svc.search(db, za_school.id, "When is the eisteddfod?", "en")
+async def test_existing_afrikaans_documents_stop_serving_after_move(db, za_school):
+    """An Afrikaans document published while the school was South African
+    is neither approved, published nor served once the school is elsewhere."""
+    from app.models.knowledge import KnowledgeDocumentVersion
+
+    version = await svc.create_authored(db, title="Eisteddfod", language="af",
+                                        body="Alle leerders neem deel aan die eisteddfod.")
+    await svc.submit(db, version.id)
+    pending = await svc.create_authored(db, title="Sportdag", language="af",
+                                        body="Sportdag is in die derde kwartaal.")
+    await svc.submit(db, pending.id)
+    await svc.approve(db, version.id)
+    await svc.publish(db, version.id)
+    found = await _search(db, za_school.id, "When is the eisteddfod?", "en")
     assert len(found.hits) == 1 and found.searched_languages == ("en", "af")
 
     await _set_country(db, za_school.id, "ZW")
-    gone = await svc.search(db, za_school.id, "When is the eisteddfod?", "en")
+    gone = await _search(db, za_school.id, "When is the eisteddfod?", "en")
     assert gone.no_answer and gone.searched_languages == ("en",)
     # A parent whose profile says Afrikaans is searched in English only.
-    as_af = await svc.search(db, za_school.id, "eisteddfod", "af")
+    as_af = await _search(db, za_school.id, "eisteddfod", "af")
     assert as_af.query_language == "en" and as_af.searched_languages == ("en",)
-    assert not await svc.has_servable_articles(db, za_school.id)
+    assert not await svc.has_servable_documents(db, za_school.id)
     with pytest.raises(ValidationException):
         await svc.approve(db, pending.id)
-    row = await db.get(KnowledgeArticle, pending.id)
+    row = await db.get(KnowledgeDocumentVersion, pending.id)
     await db.refresh(row)
     assert row.status == "IN_REVIEW"
 
@@ -173,10 +185,10 @@ async def test_knowledge_api_rejects_afrikaans_outside_za(db, zw_school):
     await db.commit()
     admin = await _admin(db, zw_school.id)
     async with client_for(admin) as c:
-        r = await c.post("/api/v1/knowledge",
+        r = await c.post("/api/v1/knowledge/documents",
                          json={"title": "Skooldrag", "body": "Swart skoene.", "language": "af"})
         assert r.status_code == 422
-        r = await c.post("/api/v1/knowledge",
+        r = await c.post("/api/v1/knowledge/documents",
                          json={"title": "Uniform", "body": "Black shoes.", "language": "en"})
         assert r.status_code == 200
         page = await c.get("/settings/knowledge/new")
