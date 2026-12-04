@@ -1325,6 +1325,7 @@ Built pipeline and tests (sections 7, 12, 14); staging deployment with the flag 
 | D-9 | Schools with no saved country: backfill countries, or treat "no country" as South Africa | Backfill countries |
 | D-10 | Refuse `WA_DISPATCH_IN_WEB` on staging too (T9-07) | Refuse everywhere except development |
 | D-11 | Production go-live date and pilot school list | **Decided 2026-12-04: go-live 1 January 2027.** Production only after every feature is fully tested on staging |
+| D-12 | Afrikaans retrieval work (K3: compound splitting, Afrikaans golden cases and tuning) | **Decided 2026-12-04: on hold — focus on English.** Afrikaans support stays as built (jurisdiction rule, `af` search config, cards); it is not extended |
 
 ---
 
