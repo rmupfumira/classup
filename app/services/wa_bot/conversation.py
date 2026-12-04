@@ -54,6 +54,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from sqlalchemy import delete, func, null, select, update
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -332,25 +333,37 @@ async def _last_intents(session: AsyncSession, tenant_id: uuid.UUID,
     return tuple(str(i) for i in (row or ()) if isinstance(i, str))
 
 
-async def _locale(session: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.UUID) -> str:
+async def _locale(session: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.UUID, *,
+                  user: User | None = None, tenant: Tenant | None = None) -> str:
     from app.services.wa_bot.cards import norm_locale
 
-    language = (await session.execute(
-        select(User.language).where(User.id == user_id, User.tenant_id == tenant_id)
-    )).scalar_one_or_none()
-    if not language:
-        settings = (await session.execute(
-            select(Tenant.settings).where(Tenant.id == tenant_id)
+    if (user is not None and "language" not in sa_inspect(user).unloaded
+            and user.id == user_id and user.tenant_id == tenant_id):
+        language = user.language
+    else:
+        language = (await session.execute(
+            select(User.language).where(User.id == user_id, User.tenant_id == tenant_id)
         )).scalar_one_or_none()
+    if not language:
+        if (tenant is not None and "settings" not in sa_inspect(tenant).unloaded
+                and tenant.id == tenant_id):
+            settings = tenant.settings
+        else:
+            settings = (await session.execute(
+                select(Tenant.settings).where(Tenant.id == tenant_id)
+            )).scalar_one_or_none()
         language = (settings or {}).get("language")
     return norm_locale(language)
 
 
 async def load(session: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.UUID, *,
                now: datetime | None = None,
-               linked_student_ids: Collection[uuid.UUID] | None = None) -> ConversationState:
+               linked_student_ids: Collection[uuid.UUID] | None = None,
+               user: User | None = None, tenant: Tenant | None = None) -> ConversationState:
     """The parent's conversation at the start of a turn (see module doc).
-    ``linked_student_ids`` (live links) is loaded when not given."""
+    ``linked_student_ids`` (live links) is loaded when not given. ``user``
+    / ``tenant``: the rows the turn already read (this turn's fresh user
+    row), used for the locale instead of reading them again."""
     now = _now(now)
     row = (await session.execute(
         select(WhatsAppConversation).where(
@@ -361,7 +374,7 @@ async def load(session: AsyncSession, tenant_id: uuid.UUID, user_id: uuid.UUID, 
     linked = (tuple(linked_student_ids) if linked_student_ids is not None
               else await _linked_student_ids(session, tenant_id, user_id))
     last_intents = await _last_intents(session, tenant_id, user_id)
-    locale = await _locale(session, tenant_id, user_id)
+    locale = await _locale(session, tenant_id, user_id, user=user, tenant=tenant)
     if row is None:
         return ConversationState(
             tenant_id=tenant_id, user_id=user_id, conversation_id=None, version=0,

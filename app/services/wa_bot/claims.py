@@ -402,7 +402,9 @@ UPDATE whatsapp_inbound_messages
        tenant_id = COALESCE(CAST(:tenant_id AS uuid), tenant_id),
        matched_user_id = COALESCE(CAST(:user_id AS uuid), matched_user_id)
  WHERE {_FENCE}
-RETURNING id
+RETURNING id,
+          EXISTS (SELECT 1 FROM users u WHERE u.id = CAST(:user_id AS uuid)) AS user_found,
+          (SELECT u.tenant_id FROM users u WHERE u.id = CAST(:user_id AS uuid)) AS user_tenant_id
 """
 
 
@@ -554,17 +556,11 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
     with _platform():
         async with _session() as s:
             async with s.begin():
-                if plan.user_id is not None:
-                    owner = (await s.execute(text(
-                        "SELECT tenant_id FROM users WHERE id = CAST(:uid AS uuid)"
-                    ), {"uid": str(plan.user_id)})).first()
-                    if owner is None or (
-                        str(owner[0]) if owner[0] is not None else None
-                    ) != (str(plan.tenant_id) if plan.tenant_id is not None else None):
-                        raise PlanRoutingError(
-                            f"plan for inbound {claim.inbound_id} names a user outside its school"
-                        )
-                done =(await s.execute(text(_DONE_SQL), {
+                # The fenced DONE update also returns the plan user's school
+                # (one statement instead of a read before it). A mismatch
+                # raises inside the transaction, so the update rolls back
+                # and nothing is written, as before.
+                done = (await s.execute(text(_DONE_SQL), {
                     **_fence_params(claim),
                     "tenant_id": plan.tenant_id,
                     "user_id": plan.user_id,
@@ -575,6 +571,14 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
                         claim.inbound_id, claim.claim_id,
                     )
                     return False
+                if plan.user_id is not None and (
+                    not done.user_found
+                    or (str(done.user_tenant_id) if done.user_tenant_id is not None else None)
+                    != (str(plan.tenant_id) if plan.tenant_id is not None else None)
+                ):
+                    raise PlanRoutingError(
+                        f"plan for inbound {claim.inbound_id} names a user outside its school"
+                    )
                 if plan.parts:
                     window = await _outbound_window().window_closes_at(s, plan.to_phone)
                     await _outbound_parts().insert_planned_parts(
