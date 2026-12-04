@@ -135,31 +135,28 @@ async def messages_thread(
     service = get_message_service()
 
     try:
-        messages_list, total = await service.get_conversation_messages(
+        root_msg, messages_list, total = await service.load_thread(
             db, thread_id, page=1, page_size=100,
         )
     except Exception:
         return RedirectResponse(url="/messages", status_code=302)
 
-    # Get student and other user info from the root message
+    # Student (with class name) and the other side, as plain rows: the
+    # page shows names only, so no relationship graph is loaded.
     from sqlalchemy import select
-    from app.models.message import Message, MessageRecipient
+    from app.models.file_entity import FileEntity
+    from app.models.message import MessageAttachment, MessageType
+    from app.models.school_class import SchoolClass
     from app.models.student import Student
     from app.models.user import User
-    from sqlalchemy.orm import selectinload
+    from app.utils.tenant_context import get_tenant_id
 
-    root_result = await db.execute(
-        select(Message)
-        .options(selectinload(Message.recipients))
-        .where(Message.id == thread_id)
-    )
-    root_msg = root_result.scalar_one_or_none()
-
-    if not root_msg:
-        return RedirectResponse(url="/messages", status_code=302)
-
-    student_result = await db.execute(select(Student).where(Student.id == root_msg.student_id))
-    student = student_result.scalar_one_or_none()
+    tenant_id = get_tenant_id()
+    student = (await db.execute(
+        select(Student.first_name, Student.last_name, SchoolClass.name.label("class_name"))
+        .outerjoin(SchoolClass, SchoolClass.id == Student.class_id)
+        .where(Student.id == root_msg.student_id, Student.tenant_id == tenant_id)
+    )).one_or_none() if root_msg.student_id else None
 
     # Determine the other user
     if root_msg.sender_id == user.id:
@@ -169,13 +166,14 @@ async def messages_thread(
 
     other_user = None
     if other_id:
-        other_result = await db.execute(select(User).where(User.id == other_id))
-        other_user = other_result.scalar_one_or_none()
+        other_user = (await db.execute(
+            select(User.first_name, User.last_name, User.role).where(User.id == other_id)
+        )).one_or_none()
 
     student_name = f"{student.first_name} {student.last_name}" if student else "Unknown"
     other_user_name = f"{other_user.first_name} {other_user.last_name}" if other_user else "Unknown"
     other_user_role = other_user.role if other_user else ""
-    class_name = student.school_class.name if student and student.school_class else None
+    class_name = student.class_name if student else None
 
     thread_subject = root_msg.subject
 
@@ -184,7 +182,6 @@ async def messages_thread(
     contact = None
     can_reply = True
     closed_reason = None
-    from app.models.message import MessageAttachment, MessageType
     if root_msg.message_type == MessageType.SCHOOL_CONTACT.value:
         from app.services import contact_service
 
@@ -205,17 +202,22 @@ async def messages_thread(
     attachments: dict = {}
     if messages_list:
         att_rows = (await db.execute(
-            select(MessageAttachment)
-            .where(MessageAttachment.message_id.in_([m.id for m in messages_list]))
+            select(
+                MessageAttachment.message_id, FileEntity.id, FileEntity.original_name,
+                FileEntity.content_type,
+            )
+            .join(FileEntity, FileEntity.id == MessageAttachment.file_entity_id)
+            .where(
+                MessageAttachment.message_id.in_([m.id for m in messages_list]),
+                FileEntity.tenant_id == tenant_id,
+                FileEntity.deleted_at.is_(None),
+            )
             .order_by(MessageAttachment.display_order)
-        )).scalars().all()
+        )).all()
         for a in att_rows:
-            f = a.file_entity
-            if f is None or f.deleted_at is not None:
-                continue
             attachments.setdefault(a.message_id, []).append({
-                "id": str(f.id), "name": f.original_name,
-                "is_image": f.content_type.startswith("image/"),
+                "id": str(a.id), "name": a.original_name,
+                "is_image": a.content_type.startswith("image/"),
             })
 
     # Teacher class context for nav

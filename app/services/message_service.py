@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.models.message import Message, MessageRecipient, MessageType
 from app.models.school_class import SchoolClass, TeacherClass
@@ -204,53 +204,76 @@ class MessageService:
         thread_id_expr = func.coalesce(Message.parent_message_id, Message.id)
 
         # Messages where user is sender or recipient
-        recipient_msg_ids = (
-            select(MessageRecipient.message_id)
-            .where(MessageRecipient.user_id == user_id)
-            .subquery()
+        my_message_ids = select(MessageRecipient.message_id).where(
+            MessageRecipient.user_id == user_id,
         )
-
         base_filter = and_(
             Message.tenant_id == tenant_id,
             Message.deleted_at.is_(None),
             Message.student_id.isnot(None),
             or_(
                 Message.sender_id == user_id,
-                Message.id.in_(select(recipient_msg_ids.c.message_id)),
+                Message.id.in_(my_message_ids),
             ),
         )
 
-        # Get distinct threads with last message time
+        # One statement: this page of threads (latest activity first), the
+        # total number of threads and my unread count in each thread.
+        unread_for_me = (
+            select(MessageRecipient.id)
+            .where(
+                MessageRecipient.message_id == Message.id,
+                MessageRecipient.user_id == user_id,
+                MessageRecipient.is_read.is_(False),
+            )
+            .exists()
+        )
         threads_q = (
             select(
                 thread_id_expr.label("thread_id"),
                 func.max(Message.created_at).label("last_message_at"),
+                func.count().filter(unread_for_me).label("unread"),
+                func.count().over().label("total"),
             )
             .where(base_filter)
             .group_by(thread_id_expr)
+            .order_by(func.max(Message.created_at).desc(), thread_id_expr)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
         )
-
-        # Count total threads
-        count_q = select(func.count()).select_from(threads_q.subquery())
-        total = (await db.execute(count_q)).scalar() or 0
-
-        # Paginated
-        threads_q = threads_q.order_by(func.max(Message.created_at).desc())
-        threads_q = threads_q.offset((page - 1) * page_size).limit(page_size)
         thread_rows = (await db.execute(threads_q)).all()
 
         if not thread_rows:
+            total = 0
+            if page > 1:  # past the last page: still report the real total
+                total = (await db.execute(
+                    select(func.count()).select_from(
+                        select(thread_id_expr).where(base_filter)
+                        .group_by(thread_id_expr).subquery()
+                    )
+                )).scalar() or 0
             return [], total
 
+        total = thread_rows[0].total
         thread_ids = [row.thread_id for row in thread_rows]
+        unread_map = {row.thread_id: row.unread for row in thread_rows}
 
-        # Fetch root messages (gives us student_id, subject, sender, recipient)
-        root_msgs_result = await db.execute(
-            select(Message)
-            .options(selectinload(Message.recipients))
-            .where(Message.id.in_(thread_ids))
+        # Root messages (student, subject, sender, first recipient). Only the
+        # message's own columns: no sender / student / class graph.
+        first_recipient = (
+            select(MessageRecipient.user_id)
+            .where(MessageRecipient.message_id == Message.id)
+            .order_by(MessageRecipient.id)
+            .limit(1)
+            .scalar_subquery()
         )
-        root_msgs = {m.id: m for m in root_msgs_result.scalars().all()}
+        root_rows = (await db.execute(
+            select(Message, first_recipient.label("first_recipient_id"))
+            .options(lazyload("*"))
+            .where(Message.id.in_(thread_ids), Message.tenant_id == tenant_id)
+        )).all()
+        root_msgs = {m.id: m for m, _ in root_rows}
+        first_recipient_map = {m.id: r for m, r in root_rows}
 
         # Determine other_user per thread
         other_user_map: dict[uuid.UUID, uuid.UUID | None] = {}
@@ -266,47 +289,41 @@ class MessageService:
                 # school", never one named staff member.
                 other_user_map[tid] = None
             elif root.sender_id == user_id:
-                other_user_map[tid] = root.recipients[0].user_id if root.recipients else None
+                other_user_map[tid] = first_recipient_map.get(tid)
             else:
                 other_user_map[tid] = root.sender_id
 
-        student_ids = list(student_ids_set)
         other_user_ids = list({uid for uid in other_user_map.values() if uid})
 
-        # Batch-fetch students and users
-        students_result = await db.execute(
-            select(Student).where(Student.id.in_(student_ids))
-        )
-        students_map = {s.id: s for s in students_result.scalars().all()}
-
-        users_result = await db.execute(
-            select(User).where(User.id.in_(other_user_ids))
-        )
-        users_map = {u.id: u for u in users_result.scalars().all()}
-
-        # Batch-fetch unread counts per thread
-        unread_thread_expr = func.coalesce(Message.parent_message_id, Message.id)
-        unread_q = (
+        # Students (with their class name) and the other side, as plain rows.
+        students_map = {r.id: r for r in (await db.execute(
             select(
-                unread_thread_expr.label("thread_id"),
-                func.count(MessageRecipient.id).label("cnt"),
+                Student.id, Student.first_name, Student.last_name, Student.photo_path,
+                SchoolClass.name.label("class_name"),
             )
-            .join(Message, Message.id == MessageRecipient.message_id)
-            .where(
-                MessageRecipient.user_id == user_id,
-                MessageRecipient.is_read == False,
-                Message.tenant_id == tenant_id,
-                Message.deleted_at.is_(None),
-                unread_thread_expr.in_(thread_ids),
-            )
-            .group_by(unread_thread_expr)
-        )
-        unread_rows = (await db.execute(unread_q)).all()
-        unread_map = {r.thread_id: r.cnt for r in unread_rows}
+            .outerjoin(SchoolClass, SchoolClass.id == Student.class_id)
+            .where(Student.id.in_(list(student_ids_set)), Student.tenant_id == tenant_id)
+        )).all()} if student_ids_set else {}
 
-        # Fetch last message per thread
-        last_msg_q = (
-            select(Message)
+        users_map = {r.id: r for r in (await db.execute(
+            select(User.id, User.first_name, User.last_name, User.role)
+            .where(
+                User.id.in_(other_user_ids),
+                or_(User.tenant_id == tenant_id, User.tenant_id.is_(None)),
+            )
+        )).all()} if other_user_ids else {}
+
+        # Latest message per thread in one statement (DISTINCT ON), with the
+        # sender's name. Reads one row per thread, however long it is.
+        last_rows = (await db.execute(
+            select(
+                thread_id_expr.label("thread_id"),
+                func.substr(Message.body, 1, 100).label("body"),
+                Message.sender_id,
+                User.first_name.label("sender_first_name"),
+                User.last_name.label("sender_last_name"),
+            )
+            .outerjoin(User, User.id == Message.sender_id)
             .where(
                 Message.tenant_id == tenant_id,
                 Message.deleted_at.is_(None),
@@ -315,16 +332,10 @@ class MessageService:
                     Message.parent_message_id.in_(thread_ids),
                 ),
             )
-            .order_by(Message.created_at.desc())
-        )
-        last_msg_result = await db.execute(last_msg_q)
-        all_thread_msgs = last_msg_result.scalars().unique().all()
-
-        last_msg_map: dict[uuid.UUID, Message] = {}
-        for msg in all_thread_msgs:
-            tid = msg.parent_message_id if msg.parent_message_id else msg.id
-            if tid not in last_msg_map:
-                last_msg_map[tid] = msg
+            .order_by(thread_id_expr, Message.created_at.desc(), Message.id.desc())
+            .distinct(thread_id_expr)
+        )).all()
+        last_msg_map = {r.thread_id: r for r in last_rows}
 
         # Build response
         conversations = []
@@ -348,8 +359,8 @@ class MessageService:
             if is_contact:
                 from app.services import contact_service as _cs
                 last_name = ""
-                if last_msg is not None and last_msg.sender is not None:
-                    last_name = f"{last_msg.sender.first_name} {last_msg.sender.last_name}"
+                if last_msg is not None and last_msg.sender_first_name is not None:
+                    last_name = f"{last_msg.sender_first_name} {last_msg.sender_last_name}"
                 contact = {
                     "reference": root.reference,
                     "topic_label": _cs.topic_label(root.topic),
@@ -362,16 +373,12 @@ class MessageService:
                     ),
                 }
 
-            class_name = None
-            if student.school_class:
-                class_name = student.school_class.name
-
             conversations.append({
                 "thread_id": tid,
                 "student_id": s_id,
                 "student_name": f"{student.first_name} {student.last_name}",
-                "student_photo_path": student.photo_path if hasattr(student, "photo_path") else None,
-                "class_name": class_name,
+                "student_photo_path": student.photo_path,
+                "class_name": student.class_name,
                 "other_user_id": o_id,
                 "other_user_name": (
                     f"{other_user.first_name} {other_user.last_name}" if other_user
@@ -381,7 +388,7 @@ class MessageService:
                 "is_contact": is_contact,
                 "contact": contact,
                 "subject": root.subject,
-                "last_message_body": last_msg.body[:100] if last_msg else "",
+                "last_message_body": last_msg.body if last_msg else "",
                 "last_message_at": row.last_message_at,
                 "last_message_sender_id": last_msg.sender_id if last_msg else None,
                 "unread_count": unread_map.get(tid, 0),
@@ -398,46 +405,91 @@ class MessageService:
     ) -> tuple[list[Message], int]:
         """Get all messages in a thread, ordered ASC (chat-style).
 
-        Also marks unread messages as read for the current user.
+        Also marks unread messages as read for the current user. Each
+        message carries its sender, student, class and recipients (the API
+        response reads them).
+        """
+        _, messages, total = await self.load_thread(
+            db, thread_id, page=page, page_size=page_size, with_context=True,
+        )
+        return messages, total
+
+    async def load_thread(
+        self,
+        db: AsyncSession,
+        thread_id: uuid.UUID,
+        page: int = 1,
+        page_size: int = 50,
+        *,
+        with_context: bool = False,
+    ) -> tuple[Message, list[Message], int]:
+        """Load a visible thread: ``(root, messages, total)``.
+
+        ``root`` carries its recipients. Every message carries its sender;
+        ``with_context`` also loads each message's student, class and
+        recipients. Nothing else is loaded (touching another relationship
+        raises), so the statement count stays flat as the thread grows.
+        Unread messages are marked read; a thread with nothing unread for
+        the viewer is not written to.
         """
         tenant_id = get_tenant_id()
-        await self._get_visible_thread_root(db, thread_id)
+        user_id = get_current_user_id()
+        root = await self._get_visible_thread_root(db, thread_id)
 
-        # All messages in this thread (root + replies)
-        query = (
-            select(Message)
-            .where(
-                Message.tenant_id == tenant_id,
-                Message.deleted_at.is_(None),
-                or_(
-                    Message.id == thread_id,
-                    Message.parent_message_id == thread_id,
-                ),
-            )
+        in_thread = and_(
+            Message.tenant_id == tenant_id,
+            Message.deleted_at.is_(None),
+            or_(
+                Message.id == thread_id,
+                Message.parent_message_id == thread_id,
+            ),
         )
 
-        # Count
-        count_q = select(func.count()).select_from(query.subquery())
-        total = (await db.execute(count_q)).scalar() or 0
+        # Count, and "anything unread for me?", in one statement.
+        unread_for_me = (
+            select(MessageRecipient.id)
+            .where(
+                MessageRecipient.message_id == Message.id,
+                MessageRecipient.user_id == user_id,
+                MessageRecipient.is_read.is_(False),
+            )
+            .exists()
+        )
+        total, unread = (await db.execute(
+            select(
+                func.count(),
+                func.count().filter(and_(Message.sender_id != user_id, unread_for_me)),
+            ).where(in_thread)
+        )).one()
 
-        # Paginate (most recent messages last)
-        query = query.order_by(Message.created_at.asc())
-        # For chat, we want the latest page to show recent messages
+        # Paginate (most recent messages last). For chat, page 1 is the
+        # latest page.
         if page == 1 and total > page_size:
             offset = total - page_size
-            if offset < 0:
-                offset = 0
         else:
             offset = (page - 1) * page_size
-        query = query.offset(offset).limit(page_size)
 
-        result = await db.execute(query)
+        opts = [lazyload("*"), selectinload(Message.sender).lazyload("*")]
+        if with_context:
+            opts += [
+                selectinload(Message.student).lazyload("*"),
+                selectinload(Message.school_class).lazyload("*"),
+                selectinload(Message.recipients).lazyload("*"),
+            ]
+        result = await db.execute(
+            select(Message)
+            .where(in_thread)
+            .options(*opts)
+            .order_by(Message.created_at.asc(), Message.id.asc())
+            .offset(offset)
+            .limit(page_size)
+        )
         messages = list(result.scalars().unique().all())
 
-        # Mark unread as read
-        await self.mark_conversation_read(db, thread_id)
+        if unread:
+            await self.mark_conversation_read(db, thread_id)
 
-        return messages, total
+        return root, messages, total
 
     async def mark_conversation_read(
         self,
@@ -733,7 +785,9 @@ class MessageService:
         from app.exceptions import NotFoundException
 
         root = (await db.execute(
-            select(Message).where(
+            select(Message)
+            .options(lazyload("*"), selectinload(Message.recipients).lazyload("*"))
+            .where(
                 Message.id == thread_id,
                 Message.tenant_id == get_tenant_id(),
                 Message.deleted_at.is_(None),
