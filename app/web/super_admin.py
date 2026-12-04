@@ -632,6 +632,39 @@ async def whatsapp_conversations_page(request: Request, db: AsyncSession = Depen
     )
 
 
+@router.get("/whatsapp-health", response_class=HTMLResponse)
+async def whatsapp_health_page(request: Request, db: AsyncSession = Depends(get_db)):
+    """Super admin: WhatsApp orchestrator health (design §13.3), read from
+    the queue, part, attempt, receipt and turn tables."""
+    from app.config import settings
+    from app.services.wa_bot import health
+
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login?next=/admin/whatsapp-health", status_code=302)
+    user = await _get_current_user(db)
+    if not user:
+        return RedirectResponse(url="/login?next=/admin/whatsapp-health", status_code=302)
+    _require_super_admin()
+
+    # Cross-school by design: the super admin's own RLS context sees every
+    # school, so no bypass is needed here.
+    snap = await health.snapshot(db)
+    return templates.TemplateResponse(
+        "super_admin/whatsapp_health.html",
+        {
+            "request": request,
+            "user": user,
+            "current_language": get_current_language(),
+            "permissions": PermissionChecker(user.role),
+            "snap": snap,
+            "alerts": health.evaluate(snap) if settings.wa_pipeline_v2 else [],
+            "pipeline_on": settings.wa_pipeline_v2,
+            "fmt_age": health.fmt_age,
+        },
+    )
+
+
 @router.get("/whatsapp-conversations/{phone}", response_class=HTMLResponse)
 async def whatsapp_conversation_thread_page(
     phone: str, request: Request, db: AsyncSession = Depends(get_db),
