@@ -386,13 +386,14 @@ async def _publish_article(db, school: School) -> None:
     tokens = (_tenant_id.set(school.fam.tenant_id), _current_user_id.set(admin.id),
               _current_user_role.set(admin.role))
     try:
-        draft = await svc.create_draft(
+        version = await svc.create_authored(
             db, title="Sick child policy", language="en",
             body="Children with a fever must stay at home for 24 hours after the fever "
                  "has gone. Please tell the office if your child is sick.",
             effective_from=date.today() - timedelta(days=1))
-        await svc.submit_for_review(db, draft.id)
-        await svc.approve(db, draft.id)
+        await svc.submit(db, version.id)
+        await svc.approve(db, version.id)
+        await svc.publish(db, version.id)
     finally:
         _current_user_role.reset(tokens[2])
         _current_user_id.reset(tokens[1])
@@ -445,8 +446,12 @@ async def test_knowledge_answer_round_trip(db, ai_school, v2, ai_runtime):
     assert turn["outcome"] == TurnOutcome.REPLIED_AI.value
     assert turn["intents"] == ["knowledge_search"]
     assert turn["knowledge_hits"] >= 1 and turn["knowledge_no_answer"] is False
+    # The turn records which version and section the answer quoted.
+    assert len(turn["citations"]) == turn["knowledge_hits"]
+    assert turn["citations"][0]["version_no"] == 1
+    assert turn["citations"][0]["retrieval"] == "keyword"
     [part] = await parts_for(inbound_id)
-    assert "fever" in part.body_text and "Sick child policy" in part.body_text
+    assert "fever" in part.body_text and "— Sick child policy, v1" in part.body_text
 
     await _deliver_all(school, inbound_id)
     assert [m["type"] for m in school.meta.messages] == ["text"]
@@ -468,3 +473,55 @@ async def test_flag_off_keeps_the_legacy_queue(menu_school, v2, monkeypatch):
                      ts=int(datetime.now(UTC).timestamp()))
     assert (await _post(body)).status_code == 200
     assert [name for name, _ in queued] == ["whatsapp_inbound"]
+
+
+async def test_knowledge_upload_to_cited_whatsapp_answer(db, ai_school, v2, ai_runtime,
+                                                         monkeypatch):
+    """K1 end to end: an admin uploads a PDF → the knowledge_ingest job
+    extracts it → review, approve, publish → a parent asks on WhatsApp →
+    knowledge_search returns a cited hit → the reply carries the excerpt
+    and the app-rendered citation → the turn records version, section and
+    pages."""
+    from app import jobs
+    from app.services.knowledge_service import get_knowledge_service
+    from tests.knowledge_helpers import FakeR2, acting_as, make_pdf
+
+    FakeR2().install(monkeypatch)
+    school = ai_school
+    svc = get_knowledge_service()
+    pdf = make_pdf([
+        "1. Welcome\nThe school day starts at 07:30.",
+        "2. Sick children\nChildren with a fever must stay at home for 24 hours after the "
+        "fever has gone. Please tell the office if your child is sick.",
+    ], title="Parent Handbook")
+    with acting_as(school.fam.admin):
+        version = await svc.upload(db, content=pdf, filename="handbook.pdf", language="en",
+                                   title="Parent Handbook",
+                                   effective_from=date.today() - timedelta(days=1))
+    await jobs.drain_inline()
+    with acting_as(school.fam.admin):
+        for step in (svc.submit, svc.approve, svc.publish):
+            await step(db, version.id)
+
+    search = s.tool_use("search_school_knowledge", {"query": "sick child fever"}, "t_k")
+
+    def build(results):
+        facts = results["t_k"]["facts"]
+        excerpt = next(f for f in facts if f["label"] == "school_article_excerpt_k1")
+        citation = next(f for f in facts if f["label"] == "school_article_citation_k1")
+        assert citation["kind"] == "CITATION"
+        return {"message": f"{{{excerpt['id']}}}\n\n{{{citation['id']}}}"}
+
+    inbound_id, llm = await _ai_turn(school, "What is the sick child policy?",
+                                     [s.result(search), _respond_from(build)])
+    assert "search_school_knowledge" in _tool_names(llm.requests[0])
+    [turn] = await turns_for(inbound_id)
+    assert turn["outcome"] == TurnOutcome.REPLIED_AI.value
+    [cited] = turn["citations"]
+    assert cited["version_id"] == str(version.id) and cited["version_no"] == 1
+    assert cited["document_id"] == str(version.document_id)
+    assert (cited["page_start"], cited["page_end"]) == (2, 2)
+    assert cited["retrieval"] == "keyword" and cited["score"] > 0
+    [part] = await parts_for(inbound_id)
+    assert "fever" in part.body_text
+    assert "— Parent Handbook, v1, 2. Sick children (effective" in part.body_text

@@ -1,10 +1,11 @@
 """T9 security: the knowledge API and pages are for SCHOOL_ADMINs of the
-school that owns the article, behind the ``whatsapp_ai_enabled`` feature.
+school that owns the document, behind the ``whatsapp_ai_enabled`` feature.
 
 - TEACHER and PARENT get 403 on every endpoint (and are sent away from
   the pages);
-- another school's admin cannot see, change, approve, archive or delete
-  an article (404, the row is untouched) nor find it through search;
+- another school's admin cannot see, change, submit, approve, publish,
+  withdraw, archive or delete a document or version (404, the rows are
+  untouched) nor find it through search;
 - uploads that are not PDFs are refused before anything is stored.
 """
 
@@ -17,11 +18,12 @@ import httpx
 import pytest_asyncio
 from sqlalchemy import select
 
-from app.models.knowledge_article import KnowledgeArticle
+from app.models.knowledge import KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeSection
 from app.utils.security import create_access_token
 from tests.test_services import wa_c_support as s
 
 BASE = "/api/v1/knowledge"
+BODY = "Lunch boxes are labelled with the learner's name."
 
 
 @asynccontextmanager
@@ -54,78 +56,97 @@ async def school_b(db):
         await s.cleanup(fam)
 
 
-async def _article(fam) -> str:
+async def _document(fam) -> dict:
     async with client_for(fam.admin) as c:
-        r = await c.post(BASE, json={"title": "Lunch boxes", "language": "en",
-                                     "body": "Lunch boxes are labelled with the learner's name."})
+        r = await c.post(f"{BASE}/documents", json={"title": "Lunch boxes", "language": "en",
+                                                    "body": BODY})
         assert r.status_code == 200, r.text
-        return r.json()["data"]["id"]
+        data = r.json()["data"]
+        return {"doc": data["document_id"], "version": data["id"],
+                "section": data["sections"][0]["id"]}
 
 
-def _calls(aid: str):
+def _calls(ids: dict):
     pdf = {"file": ("policy.pdf", b"%PDF-1.4 not really", "application/pdf")}
+    d, v, sec = ids["doc"], ids["version"], ids["section"]
     return [
-        ("GET", BASE, {}), ("POST", BASE, {"json": {"title": "T", "body": "B", "language": "en"}}),
+        ("GET", f"{BASE}/documents", {}),
+        ("POST", f"{BASE}/documents", {"json": {"title": "T", "body": "B", "language": "en"}}),
+        ("POST", f"{BASE}/documents/upload", {"files": pdf, "data": {"language": "en"}}),
         ("GET", f"{BASE}/settings", {}),
         ("PUT", f"{BASE}/settings", {"json": {"require_second_approver": False}}),
         ("GET", f"{BASE}/search", {"params": {"q": "lunch"}}),
-        ("GET", f"{BASE}/sources", {}),
-        ("POST", f"{BASE}/import-pdf", {"files": pdf, "data": {"language": "en"}}),
-        ("GET", f"{BASE}/{aid}", {}), ("GET", f"{BASE}/{aid}/versions", {}),
-        ("PUT", f"{BASE}/{aid}", {"json": {"body": "Changed by an outsider."}}),
-        ("POST", f"{BASE}/{aid}/submit", {}), ("POST", f"{BASE}/{aid}/return-to-draft", {}),
-        ("POST", f"{BASE}/{aid}/approve", {}), ("POST", f"{BASE}/{aid}/archive", {}),
-        ("POST", f"{BASE}/{aid}/new-version", {}),
-        ("POST", f"{BASE}/{aid}/renew-review", {"json": {}}),
-        ("DELETE", f"{BASE}/{aid}", {}),
+        ("GET", f"{BASE}/documents/{d}", {}),
+        ("PUT", f"{BASE}/documents/{d}", {"json": {"title": "Renamed by an outsider"}}),
+        ("POST", f"{BASE}/documents/{d}/versions", {"json": {}}),
+        ("POST", f"{BASE}/documents/{d}/archive", {}),
+        ("GET", f"{BASE}/versions/{v}", {}),
+        ("PUT", f"{BASE}/versions/{v}", {"json": {"review_due_at": "2099-01-01"}}),
+        ("PUT", f"{BASE}/versions/{v}/sections/{sec}", {"json": {"body": "Changed."}}),
+        ("POST", f"{BASE}/versions/{v}/submit", {}),
+        ("POST", f"{BASE}/versions/{v}/return", {}),
+        ("POST", f"{BASE}/versions/{v}/approve", {}),
+        ("POST", f"{BASE}/versions/{v}/publish", {}),
+        ("POST", f"{BASE}/versions/{v}/withdraw", {"json": {"reason": "outsider"}}),
+        ("POST", f"{BASE}/versions/{v}/countersign", {}),
+        ("POST", f"{BASE}/versions/{v}/renew-review", {"json": {}}),
+        ("POST", f"{BASE}/versions/{v}/retry", {}),
+        ("DELETE", f"{BASE}/versions/{v}", {}),
     ]
 
 
-async def _body(db, aid: str) -> tuple[str, str]:
+async def _state(ids: dict) -> tuple:
     from app.database import async_session_factory
 
     async with async_session_factory() as fresh:   # what the API committed
-        row = (await fresh.execute(select(KnowledgeArticle.body, KnowledgeArticle.status)
-                                   .where(KnowledgeArticle.id == uuid.UUID(aid)))).one()
-    return row.body, row.status
+        doc = await fresh.get(KnowledgeDocument, uuid.UUID(ids["doc"]))
+        version = await fresh.get(KnowledgeDocumentVersion, uuid.UUID(ids["version"]))
+        body = (await fresh.execute(select(KnowledgeSection.body).where(
+            KnowledgeSection.id == uuid.UUID(ids["section"])))).scalar_one()
+    return doc.title, doc.archived_at, version.status, version.deleted_at, body
+
+
+UNTOUCHED = ("Lunch boxes", None, "EXTRACTED", None, BODY)
 
 
 async def test_teacher_and_parent_get_403_everywhere(db, school_a):
-    aid = await _article(school_a)
+    ids = await _document(school_a)
     for user in (school_a.teacher, school_a.parent):
         async with client_for(user) as c:
-            for method, url, kw in _calls(aid):
+            for method, url, kw in _calls(ids):
                 r = await c.request(method, url, **kw)
                 assert r.status_code == 403, (user.role, method, url, r.status_code)
             for page in ("/settings/knowledge", "/settings/knowledge/new",
-                         f"/settings/knowledge/{aid}"):
+                         f"/settings/knowledge/{ids['doc']}"):
                 r = await c.get(page, follow_redirects=False)
                 assert r.status_code == 302 and r.headers["location"] == "/dashboard"
-    assert await _body(db, aid) == ("Lunch boxes are labelled with the learner's name.",
-                                    "DRAFT")
+    assert await _state(ids) == UNTOUCHED
 
 
-async def test_other_schools_admin_cannot_reach_an_article(db, school_a, school_b):
-    aid = await _article(school_a)
+async def test_other_schools_admin_cannot_reach_a_document(db, school_a, school_b):
+    ids = await _document(school_a)
     async with client_for(school_b.admin) as c:
-        for method, url, kw in _calls(aid):
-            if aid not in url:
+        for method, url, kw in _calls(ids):
+            if ids["doc"] not in url and ids["version"] not in url:
                 continue
             r = await c.request(method, url, **kw)
             assert r.status_code == 404, (method, url, r.status_code)
-        listed = (await c.get(BASE)).json()["data"]
-        assert aid not in {a["id"] for a in listed}
-        page = await c.get(f"/settings/knowledge/{aid}", follow_redirects=False)
+        listed = (await c.get(f"{BASE}/documents")).json()["data"]
+        assert ids["doc"] not in {d["id"] for d in listed}
+        page = await c.get(f"/settings/knowledge/{ids['doc']}", follow_redirects=False)
         assert page.status_code == 302 and page.headers["location"] == "/settings/knowledge"
-    assert await _body(db, aid) == ("Lunch boxes are labelled with the learner's name.",
-                                    "DRAFT")
+        # A new upload "into" the other school's document is refused too.
+        r = await c.post(f"{BASE}/documents/upload", data={"document_id": ids["doc"]},
+                         files={"file": ("p.pdf", b"%PDF-1.4 x", "application/pdf")})
+        assert r.status_code == 404
+    assert await _state(ids) == UNTOUCHED
 
 
-async def test_published_article_is_not_searchable_by_another_school(db, school_a, school_b):
-    aid = await _article(school_a)
+async def test_published_document_is_not_searchable_by_another_school(db, school_a, school_b):
+    ids = await _document(school_a)
     async with client_for(school_a.admin) as c:
-        assert (await c.post(f"{BASE}/{aid}/submit")).status_code == 200
-        r = await c.post(f"{BASE}/{aid}/approve")
+        assert (await c.post(f"{BASE}/versions/{ids['version']}/submit")).status_code == 200
+        r = await c.post(f"{BASE}/versions/{ids['version']}/approve")
         if r.status_code == 403:            # a second approver is required
             from app.models import User
             from app.models.user import Role
@@ -138,8 +159,9 @@ async def test_published_article_is_not_searchable_by_another_school(db, school_
             db.add(second)
             await db.commit()
             async with client_for(second) as c2:
-                r = await c2.post(f"{BASE}/{aid}/approve")
+                r = await c2.post(f"{BASE}/versions/{ids['version']}/approve")
         assert r.status_code == 200, r.text
+        assert (await c.post(f"{BASE}/versions/{ids['version']}/publish")).status_code == 200
         own = (await c.get(f"{BASE}/search", params={"q": "lunch boxes labelled",
                                                      "language": "en"})).json()["data"]
         assert own["no_answer"] is False
@@ -147,23 +169,23 @@ async def test_published_article_is_not_searchable_by_another_school(db, school_
         other = (await c.get(f"{BASE}/search", params={"q": "lunch boxes labelled",
                                                        "language": "en"})).json()["data"]
         assert other["no_answer"] is True and other["hits"] == []
+        assert other["reason"] == "NO_CONTENT"
 
 
 async def test_non_pdf_upload_is_refused(db, school_a):
     async with client_for(school_a.admin) as c:
         for name, content in (("evil.pdf", b"<script>alert(1)</script>"),
                               ("doc.exe", b"MZ\x90\x00binary")):
-            r = await c.post(f"{BASE}/import-pdf", data={"language": "en"},
+            r = await c.post(f"{BASE}/documents/upload", data={"language": "en"},
                              files={"file": (name, content, "application/pdf")})
             assert r.status_code == 422, r.text
-        sources = (await c.get(f"{BASE}/sources")).json()["data"]
-        assert sources == []
+        assert (await c.get(f"{BASE}/documents")).json()["data"] == []
 
 
 async def test_feature_off_is_402(db):
     fam = await s.make_family(db, ai=False, with_data=False)
     try:
         async with client_for(fam.admin) as c:
-            assert (await c.get(BASE)).status_code == 402
+            assert (await c.get(f"{BASE}/documents")).status_code == 402
     finally:
         await s.cleanup(fam)

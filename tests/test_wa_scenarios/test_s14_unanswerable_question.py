@@ -51,12 +51,13 @@ async def test_knowledge_search_with_no_hit(db, world, v2, ai_runtime):
     tokens = (_tenant_id.set(school.tenant_id), _current_user_id.set(admin.id),
               _current_user_role.set(admin.role))
     try:
-        draft = await svc.create_draft(
+        version = await svc.create_authored(
             db, title="Sick child policy", language="en",
             body="Children with a fever must stay at home for 24 hours after the fever.",
             effective_from=date.today() - timedelta(days=1))
-        await svc.submit_for_review(db, draft.id)
-        await svc.approve(db, draft.id)
+        await svc.submit(db, version.id)
+        await svc.approve(db, version.id)
+        await svc.publish(db, version.id)
     finally:
         _current_user_role.reset(tokens[2])
         _current_user_id.reset(tokens[1])
@@ -77,6 +78,7 @@ async def test_knowledge_search_with_no_hit(db, world, v2, ai_runtime):
     assert found["k"].get("ok", True) is not False
     assert not [f for f in found["k"].get("facts", []) if "excerpt" in f["label"]]
     assert turn.knowledge_no_answer is True and turn.knowledge_hits == 0
+    assert turn.citations == []
     assert turn.outcome == "REPLIED_AI" and texts
     assert "fever" not in " ".join(texts)
 

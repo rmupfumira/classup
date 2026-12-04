@@ -1,36 +1,40 @@
-"""School knowledge articles (design §13): lifecycle, approval, eligibility,
-staleness, search thresholds, citations data, tenant isolation (incl. RLS)
-and PDF import with page ranges."""
+"""Knowledge documents (K1, design §9.6–9.8): the version state machine,
+approval rule with self-approval and countersign, publish = pointer swap
++ supersede, replacement kept live until published, scheduled publishing,
+withdraw / archive / renew, section edits re-chunk, the lifecycle job,
+source deletion, eligibility, language rule, tenant isolation (incl. RLS)
+and the events audit."""
 
 from __future__ import annotations
 
-import io
 import uuid
-from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import timedelta
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 
 from app import jobs
 from app.database import async_session_factory
-from app.exceptions import (
-    ConflictException,
-    ForbiddenException,
-    ValidationException,
-)
+from app.exceptions import ConflictException, ForbiddenException, ValidationException
 from app.models import Tenant, User
 from app.models.file_entity import FileCategory, FileEntity
-from app.models.knowledge_article import KnowledgeArticle, KnowledgeStaleReason
+from app.models.knowledge import (
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeDocumentVersion,
+    KnowledgeEvent,
+    KnowledgeSection,
+)
 from app.models.notification import Notification
 from app.models.user import Role
 from app.services import knowledge_service as ks
 from app.services.knowledge_service import get_knowledge_service
+from app.services.wa_bot.retrieval.keyword import KeywordRetriever
 from app.utils.rls import tenant_scope
 from app.utils.security import hash_password
-from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
 from app.utils.tenant_dates import tenant_today
+from tests.knowledge_helpers import acting_as, publish_authored
 from tests.test_rls import enforce, probe_factory  # noqa: F401  (fixtures)
 
 svc = get_knowledge_service()
@@ -38,33 +42,14 @@ svc = get_knowledge_service()
 
 @pytest_asyncio.fixture
 async def za(db, test_tenant):
-    """The test school in South Africa: Afrikaans is only offered there
-    (the platform default country is Zimbabwe, which is English only)."""
+    """The test school in South Africa (Afrikaans is only offered there)."""
     from sqlalchemy.orm.attributes import flag_modified
-
-    from app.models import Tenant
 
     tenant = await db.get(Tenant, test_tenant.id)
     tenant.settings = {**(tenant.settings or {}), "country": "ZA"}
     flag_modified(tenant, "settings")
     await db.commit()
     return test_tenant
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-@contextmanager
-def acting_as(user: User):
-    tokens = (_current_user_id.set(user.id), _current_user_role.set(user.role),
-              _tenant_id.set(user.tenant_id))
-    try:
-        yield
-    finally:
-        _current_user_id.reset(tokens[0])
-        _current_user_role.reset(tokens[1])
-        _tenant_id.reset(tokens[2])
 
 
 async def _admin(db, tenant_id, *, active=True) -> User:
@@ -76,27 +61,46 @@ async def _admin(db, tenant_id, *, active=True) -> User:
     return user
 
 
-async def _publish(db, *, title, body, language="en", **kw) -> KnowledgeArticle:
-    draft = await svc.create_draft(db, title=title, body=body, language=language, **kw)
-    await svc.submit_for_review(db, draft.id)
-    return await svc.approve(db, draft.id)
+async def _today(db, tenant_id):
+    return tenant_today(await db.get(Tenant, tenant_id))
+
+
+async def _fresh(version_id) -> KnowledgeDocumentVersion:
+    async with async_session_factory() as s:
+        return await s.get(KnowledgeDocumentVersion, version_id)
+
+
+async def _doc(document_id) -> KnowledgeDocument:
+    async with async_session_factory() as s:
+        return await s.get(KnowledgeDocument, document_id)
+
+
+async def _search(db, tenant_id, query, language="en", **kw):
+    from app.services.wa_bot import retrieval
+
+    languages, today = await retrieval.school_scope(db, tenant_id)
+    return await KeywordRetriever().retrieve(
+        db, tenant_id=tenant_id, query=query, language=language,
+        languages=kw.pop("languages", languages), today=kw.pop("today", today), **kw)
+
+
+async def _events(version_id) -> list[str]:
+    async with async_session_factory() as s:
+        return list((await s.execute(
+            select(KnowledgeEvent.event).where(KnowledgeEvent.version_id == version_id)
+            .order_by(KnowledgeEvent.created_at, KnowledgeEvent.id)
+        )).scalars().all())
 
 
 async def _set_ai_feature(db, tenant_id, on: bool) -> None:
+    from sqlalchemy.orm.attributes import flag_modified
+
     tenant = await db.get(Tenant, tenant_id)
     settings = dict(tenant.settings or {})
     settings["features"] = {**settings.get("features", {}), "whatsapp_ai_enabled": on}
     tenant.settings = settings
+    flag_modified(tenant, "settings")
     await db.commit()
-
-
-async def _today(db, tenant_id) -> date:
-    return tenant_today(await db.get(Tenant, tenant_id))
-
-
-async def _fresh(article_id) -> KnowledgeArticle:
-    async with async_session_factory() as s:
-        return await s.get(KnowledgeArticle, article_id)
 
 
 @pytest_asyncio.fixture
@@ -118,261 +122,367 @@ async def other_school(db):
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle
+# State machine
 # ---------------------------------------------------------------------------
 
-async def test_lifecycle_draft_review_publish_and_versions(db, test_tenant, test_admin):
-    draft = await svc.create_draft(db, title="Sick child policy",
-                                   body="Children with a fever stay at home.", language="en")
-    assert (draft.status, draft.version, draft.authored_by) == ("DRAFT", 1, test_admin.id)
-    today = await _today(db, test_tenant.id)
-    assert draft.effective_from == today
-    assert draft.review_due_at == ks.add_months(today, 12)
-
-    edited = await svc.update_draft(db, draft.id, {"body": "Children with a fever stay home 24 hours."})
-    assert "24 hours" in edited.body
-
-    await svc.submit_for_review(db, draft.id)
-    assert (await _fresh(draft.id)).status == "IN_REVIEW"
-    with pytest.raises(ConflictException):
-        await svc.update_draft(db, draft.id, {"title": "Changed"})
-    await svc.return_to_draft(db, draft.id)
-    await svc.submit_for_review(db, draft.id)
-    v1 = await svc.approve(db, draft.id)
-    assert v1.status == "PUBLISHED" and v1.approved_by == test_admin.id and v1.approved_at
-
-    v2 = await svc.new_version(db, v1.id)
-    assert (v2.status, v2.version, v2.article_key) == ("DRAFT", 2, v1.article_key)
-    with pytest.raises(ConflictException):
-        await svc.new_version(db, v1.id)  # one open version at a time
-    await svc.update_draft(db, v2.id, {"body": "Children with a fever stay home 48 hours."})
-    await svc.submit_for_review(db, v2.id)
-    await svc.approve(db, v2.id)
-
-    # Publishing v2 archived v1 in the same transaction: one PUBLISHED per key.
-    statuses = {a.version: a.status for a in await svc.versions(db, v1.article_key)}
-    assert statuses == {1: "ARCHIVED", 2: "PUBLISHED"}
+async def test_authored_document_lifecycle_and_events(db, test_tenant, test_admin):
+    v1 = await svc.create_authored(db, title="Sick child policy", language="en",
+                                   body="Children with a fever stay at home for 24 hours.",
+                                   category="Health")
+    assert v1.status == "EXTRACTED" and v1.version_no == 1 and v1.index_generation == 1
+    [section] = await svc.sections(db, v1.id)
+    assert section.heading is None and section.page_start is None
+    assert await svc.chunk_count(db, v1) == 1
+    # Not searchable before approval and publishing.
+    assert (await _search(db, test_tenant.id, "fever")).no_answer
 
     with pytest.raises(ConflictException):
-        await svc.delete_draft(db, v2.id)  # published: archive instead
-    await svc.archive(db, v2.id)
-    assert (await _fresh(v2.id)).status == "ARCHIVED"
+        await svc.approve(db, v1.id)                 # not in review
+    await svc.submit(db, v1.id)
+    with pytest.raises(ConflictException):
+        await svc.submit(db, v1.id)
+    with pytest.raises(ConflictException):
+        await svc.publish(db, v1.id)                 # not approved
+    await svc.return_to_author(db, v1.id, reason="Fix the hours")
+    assert (await _fresh(v1.id)).status == "EXTRACTED"
+    await svc.submit(db, v1.id)
+    approved = await svc.approve(db, v1.id)
+    assert approved.status == "APPROVED" and approved.self_approved is True
+    assert (await _search(db, test_tenant.id, "fever")).no_answer   # approved ≠ published
+    published = await svc.publish(db, v1.id)
+    assert published.status == "PUBLISHED" and published.published_at is not None
+    assert (await _doc(v1.document_id)).published_version_id == v1.id
+    hits = (await _search(db, test_tenant.id, "fever stay home")).hits
+    assert [h.version_id for h in hits] == [v1.id] and hits[0].version_no == 1
 
-    v3 = await svc.new_version(db, v2.id)
-    await svc.delete_draft(db, v3.id)
-    assert (await _fresh(v3.id)).deleted_at is not None
-    listed = await svc.list_articles(db)
-    assert [a.version for a in listed if a.article_key == v1.article_key] == [2]
+    assert await _events(v1.id) == ["CREATED", "SUBMITTED", "RETURNED", "SUBMITTED",
+                                    "APPROVED", "PUBLISHED"]
+    async with async_session_factory() as s:
+        returned = (await s.execute(select(KnowledgeEvent).where(
+            KnowledgeEvent.version_id == v1.id, KnowledgeEvent.event == "RETURNED"))).scalar_one()
+    assert returned.actor_user_id == test_admin.id and returned.detail == {"reason": "Fix the hours"}
 
 
 async def test_validation(db, test_tenant, test_admin):
     with pytest.raises(ValidationException):
-        await svc.create_draft(db, title="Too long", body="x" * 8001, language="en")
+        await svc.create_authored(db, title="", body="x", language="en")
     with pytest.raises(ValidationException):
-        await svc.create_draft(db, title="", body="Body", language="en")
+        await svc.create_authored(db, title="T", body="x" * 8001, language="en")
     with pytest.raises(ValidationException):
-        await svc.create_draft(db, title="Lang", body="Body", language="fr")
+        await svc.create_authored(db, title="T", body="x", language="fr")
     today = await _today(db, test_tenant.id)
     with pytest.raises(ValidationException):
-        await svc.create_draft(db, title="Dates", body="Body", language="en",
-                               effective_from=today, effective_to=today - timedelta(days=1))
+        await svc.create_authored(db, title="T", body="x", language="en",
+                                  effective_from=today, effective_to=today - timedelta(days=1))
+
+
+async def test_replacement_keeps_old_version_served_until_published(db, test_tenant, test_admin):
+    v1 = await publish_authored(db, test_admin, title="Uniform policy",
+                                body="Learners wear a navy blazer with grey trousers.")
+    v2 = await svc.new_authored_version(db, v1.document_id,
+                                        body="Learners wear a green blazer with grey trousers.")
+    assert v2.version_no == 2 and v2.status == "EXTRACTED"
+    with pytest.raises(ConflictException):           # one open version at a time
+        await svc.new_authored_version(db, v1.document_id, body="third")
+    # v1 keeps answering through review and approval of v2.
+    for step in (svc.submit, svc.approve):
+        await step(db, v2.id)
+        hits = (await _search(db, test_tenant.id, "uniform blazer")).hits
+        assert [h.version_id for h in hits] == [v1.id] and "navy" in hits[0].excerpt
+    await svc.publish(db, v2.id)
+    hits = (await _search(db, test_tenant.id, "uniform blazer")).hits
+    assert [h.version_id for h in hits] == [v2.id] and "green" in hits[0].excerpt
+    old = await _fresh(v1.id)
+    assert old.status == "SUPERSEDED" and old.superseded_at is not None
+    assert "SUPERSEDED" in await _events(v1.id)
+
+
+async def test_new_version_copies_sections_of_the_published_version(db, test_tenant, test_admin):
+    v1 = await publish_authored(db, test_admin, title="Hours", body="The office opens at 07:00.")
+    v2 = await svc.new_authored_version(db, v1.document_id)
+    assert [s.body for s in await svc.sections(db, v2.id)] == ["The office opens at 07:00."]
+    assert v2.effective_from >= v1.effective_from
+
+
+async def test_future_dated_version_is_published_by_the_lifecycle_job(db, test_tenant, test_admin):
+    await _set_ai_feature(db, test_tenant.id, True)
+    today = await _today(db, test_tenant.id)
+    v1 = await publish_authored(db, test_admin, title="Term dates",
+                                body="Term one starts on the second Wednesday of January.")
+    v2 = await svc.new_authored_version(db, v1.document_id,
+                                        body="Term one starts on the third Wednesday of January.",
+                                        effective_from=today + timedelta(days=3))
+    await svc.submit(db, v2.id)
+    await svc.approve(db, v2.id)
+    with pytest.raises(ConflictException, match="published automatically"):
+        await svc.publish(db, v2.id)
+    # Not before its date: the old version keeps answering.
+    assert await svc.run_lifecycle(db, test_tenant.id, today=today) is None
+    assert (await _fresh(v2.id)).status == "APPROVED"
+    hits = (await _search(db, test_tenant.id, "term starts wednesday")).hits
+    assert [h.version_id for h in hits] == [v1.id]
+    # On its date: published (pointer swap + supersede), once.
+    later = today + timedelta(days=3)
+    assert await svc.run_lifecycle(db, test_tenant.id, today=later) == {
+        "published": 1, "review_overdue": 0, "source_deleted": 0}
+    assert await svc.run_lifecycle(db, test_tenant.id, today=later) is None
+    assert (await _fresh(v2.id)).status == "PUBLISHED"
+    assert (await _fresh(v1.id)).status == "SUPERSEDED"
+    hits = (await _search(db, test_tenant.id, "term starts wednesday", today=later)).hits
+    assert [h.version_id for h in hits] == [v2.id]
+    async with async_session_factory() as s:
+        published = (await s.execute(select(KnowledgeEvent).where(
+            KnowledgeEvent.version_id == v2.id, KnowledgeEvent.event == "PUBLISHED"))).scalar_one()
+    assert published.actor_user_id is None and published.detail["scheduled"] is True
+
+
+async def test_withdraw_now_and_archive(db, test_tenant, test_admin):
+    v1 = await publish_authored(db, test_admin, title="Trip consent",
+                                body="Parents sign the consent form before each excursion.")
+    with pytest.raises(ValidationException):
+        await svc.withdraw(db, v1.id, reason="  ")
+    withdrawn = await svc.withdraw(db, v1.id, reason="Legal review")
+    assert withdrawn.status == "WITHDRAWN" and withdrawn.withdraw_reason == "Legal review"
+    assert (await _doc(v1.document_id)).published_version_id is None
+    assert (await _search(db, test_tenant.id, "consent excursion")).no_answer
+
+    v2 = await publish_authored(db, test_admin, title="Hats", body="Hats are worn at break.")
+    open_v = await svc.new_authored_version(db, v2.document_id, body="Hats always.")
+    doc = await svc.archive_document(db, v2.document_id)
+    assert doc.archived_at is not None and doc.published_version_id is None
+    assert (await _fresh(v2.id)).status == "ARCHIVED"
+    assert (await _fresh(open_v.id)).status == "ARCHIVED"
+    assert (await _search(db, test_tenant.id, "hats break")).no_answer
+    with pytest.raises(ConflictException):
+        await svc.archive_document(db, v2.document_id)
+
+
+async def test_delete_unapproved_version(db, test_tenant, test_admin):
+    v1 = await svc.create_authored(db, title="Draft only", body="Draft text.", language="en")
+    await svc.delete_version(db, v1.id)
+    assert (await _doc(v1.document_id)).deleted_at is not None
+    v2 = await publish_authored(db, test_admin, title="Live", body="Live text.")
+    with pytest.raises(ConflictException):
+        await svc.delete_version(db, v2.id)
+
+
+async def test_section_edit_rechunks_as_a_new_generation(db, test_tenant, test_admin):
+    v1 = await svc.create_authored(db, title="Swimming", body="Swimming lessons are on Mondays.",
+                                   language="en")
+    [section] = await svc.sections(db, v1.id)
+    edited = await svc.edit_section(db, v1.id, section.id, body="Swimming lessons are on Fridays.")
+    assert edited.edited_by == test_admin.id and edited.edited_at is not None
+    version = await _fresh(v1.id)
+    assert version.index_generation == 2
+    async with async_session_factory() as s:
+        gens = (await s.execute(select(KnowledgeChunk.generation, KnowledgeChunk.text).where(
+            KnowledgeChunk.version_id == v1.id).order_by(KnowledgeChunk.generation))).all()
+    # The old generation stays until the sweep; the live one has the edit.
+    assert [(g, "Fridays" in t) for g, t in gens] == [(1, False), (2, True)]
+    assert "SECTION_EDITED" in await _events(v1.id)
+    await svc.submit(db, v1.id)
+    with pytest.raises(ConflictException):           # no edits in review
+        await svc.edit_section(db, v1.id, section.id, body="Saturdays")
+
+
+async def test_renaming_a_document_reindexes_its_chunks(db, test_tenant, test_admin):
+    v1 = await publish_authored(db, test_admin, title="Misc", body="Bring a water bottle daily.")
+    assert (await _search(db, test_tenant.id, "hydration")).no_answer
+    await svc.update_document(db, v1.document_id, title="Hydration")
+    assert [h.title for h in (await _search(db, test_tenant.id, "hydration bottle")).hits] == [
+        "Hydration"]
 
 
 # ---------------------------------------------------------------------------
-# Approval rules
+# Approval rule (design §9.8, option C)
 # ---------------------------------------------------------------------------
 
-async def test_single_admin_may_approve_own_article(db, test_tenant, test_admin):
-    article = await _publish(db, title="Uniform", body="Navy blazer.")
-    assert article.status == "PUBLISHED"
-    assert (await svc.approval_rule(db))["second_approver_required"] is False
+async def test_single_admin_self_approval_is_recorded_and_countersigned_later(
+        db, test_tenant, test_admin):
+    v1 = await publish_authored(db, test_admin, title="Hours", body="Open at seven.")
+    assert v1.self_approved is True
+    with pytest.raises(ForbiddenException):          # the approver can't countersign
+        await svc.countersign(db, v1.id)
+    second = await _admin(db, test_tenant.id)
+    views = await svc.list_documents(db, needs_countersign=True)
+    assert [v.document.id for v in views] == [v1.document_id]
+    with acting_as(second):
+        signed = await svc.countersign(db, v1.id)
+        assert signed.countersigned_by == second.id
+        with pytest.raises(ConflictException):
+            await svc.countersign(db, v1.id)
+    assert await svc.list_documents(db, needs_countersign=True) == []
+    assert "COUNTERSIGNED" in await _events(v1.id)
 
 
 async def test_second_admin_must_approve_when_two_admins(db, test_tenant, test_admin):
-    other = await _admin(db, test_tenant.id)
+    second = await _admin(db, test_tenant.id)
+    v1 = await svc.create_authored(db, title="Fees policy text", body="Pay by the 7th.",
+                                   language="en")
+    await svc.submit(db, v1.id)
     rule = await svc.approval_rule(db)
-    assert rule == {"require_second_approver": True, "active_admins": 2,
-                    "second_approver_required": True}
-    draft = await svc.create_draft(db, title="Phones", body="Phones are handed in.", language="en")
-    await svc.submit_for_review(db, draft.id)
+    assert rule["active_admins"] == 2 and rule["second_approver_required"] is True
     with pytest.raises(ForbiddenException):
-        await svc.approve(db, draft.id)
-    assert (await _fresh(draft.id)).status == "IN_REVIEW"
-    with acting_as(other):
-        approved = await svc.approve(db, draft.id)
-    assert approved.status == "PUBLISHED" and approved.approved_by == other.id
+        await svc.approve(db, v1.id)
+    with acting_as(second):
+        approved = await svc.approve(db, v1.id)
+    assert approved.approved_by == second.id and approved.self_approved is False
+    await svc.publish(db, v1.id)
+    # An admin who edited a section counts as an author too.
+    v2 = await svc.new_authored_version(db, v1.document_id, body="Pay by the 10th.")
+    [section] = await svc.sections(db, v2.id)
+    with acting_as(second):
+        await svc.edit_section(db, v2.id, section.id, body="Pay by the 9th.")
+        await svc.submit(db, v2.id)
+    with acting_as(second), pytest.raises(ForbiddenException):
+        await svc.approve(db, v2.id)
 
-    # An edit makes the editor the author of that version.
-    v2 = await svc.new_version(db, approved.id)
-    with acting_as(other):
-        await svc.update_draft(db, v2.id, {"body": "Phones stay in bags."})
-        await svc.submit_for_review(db, v2.id)
-        with pytest.raises(ForbiddenException):
-            await svc.approve(db, v2.id)
-    assert (await svc.approve(db, v2.id)).status == "PUBLISHED"
 
-
-async def test_second_approver_setting_off_and_inactive_admins(db, test_tenant, test_admin):
-    await _admin(db, test_tenant.id, active=False)  # does not count
-    draft = await svc.create_draft(db, title="Lunch", body="No fizzy drinks.", language="en")
-    await svc.submit_for_review(db, draft.id)
-    assert (await svc.approve(db, draft.id)).status == "PUBLISHED"
-
+async def test_settings_off_and_inactive_admins(db, test_tenant, test_admin):
+    await _admin(db, test_tenant.id, active=False)   # inactive admins don't count
+    v1 = await svc.create_authored(db, title="A", body="Alpha text.", language="en")
+    await svc.submit(db, v1.id)
+    assert (await svc.approve(db, v1.id)).self_approved is True
     await _admin(db, test_tenant.id)
     await svc.update_settings(db, require_second_approver=False)
-    draft2 = await svc.create_draft(db, title="Hats", body="Hats in term one.", language="en")
-    await svc.submit_for_review(db, draft2.id)
-    assert (await svc.approve(db, draft2.id)).status == "PUBLISHED"
-    assert (await svc.approval_rule(db))["second_approver_required"] is False
+    v2 = await svc.create_authored(db, title="B", body="Beta text.", language="en")
+    await svc.submit(db, v2.id)
+    assert (await svc.approve(db, v2.id)).self_approved is True
+    # allow_self_approval = false forces a second person, whatever the count.
+    await svc.update_settings(db, allow_self_approval=False)
+    assert (await svc.approval_rule(db))["second_approver_required"] is True
+    v3 = await svc.create_authored(db, title="C", body="Gamma text.", language="en")
+    await svc.submit(db, v3.id)
+    with pytest.raises(ForbiddenException, match="self-approval is off"):
+        await svc.approve(db, v3.id)
 
 
 # ---------------------------------------------------------------------------
-# Eligibility and search
+# Eligibility (§9.6)
 # ---------------------------------------------------------------------------
 
-async def test_only_eligible_articles_are_served(db, test_tenant, test_admin):
+async def test_only_eligible_versions_are_served(db, test_tenant, test_admin):
     word = "zebracrossing"
     today = await _today(db, test_tenant.id)
     body = f"The {word} rules: walk at the {word}. Always use the {word} with a teacher."
 
-    eligible = await _publish(db, title=f"{word.title()} safety", body=body)
-    draft = await svc.create_draft(db, title=f"{word} draft", body=body, language="en")
-    in_review = await svc.create_draft(db, title=f"{word} review", body=body, language="en")
-    await svc.submit_for_review(db, in_review.id)
-    archived = await _publish(db, title=f"{word} archived", body=body)
-    await svc.archive(db, archived.id)
-    future = await _publish(db, title=f"{word} future", body=body,
-                            effective_from=today + timedelta(days=5))
-    expired = await _publish(db, title=f"{word} expired", body=body,
-                             effective_from=today - timedelta(days=60),
-                             effective_to=today - timedelta(days=1))
-    overdue = await _publish(db, title=f"{word} overdue", body=body)
-    stale = await _publish(db, title=f"{word} stale", body=body)
-    await db.execute(update(KnowledgeArticle).where(KnowledgeArticle.id == overdue.id)
+    eligible = await publish_authored(db, test_admin, title=f"{word.title()} safety", body=body)
+    extracted = await svc.create_authored(db, title=f"{word} draft", body=body, language="en")
+    in_review = await svc.create_authored(db, title=f"{word} review", body=body, language="en")
+    await svc.submit(db, in_review.id)
+    approved = await svc.create_authored(db, title=f"{word} approved", body=body, language="en")
+    await svc.submit(db, approved.id)
+    await svc.approve(db, approved.id)
+    withdrawn = await publish_authored(db, test_admin, title=f"{word} withdrawn", body=body)
+    await svc.withdraw(db, withdrawn.id, reason="wrong")
+    archived = await publish_authored(db, test_admin, title=f"{word} archived", body=body)
+    await svc.archive_document(db, archived.document_id)
+    future = await svc.create_authored(db, title=f"{word} future", body=body, language="en",
+                                       effective_from=today + timedelta(days=5))
+    await svc.submit(db, future.id)
+    await svc.approve(db, future.id)
+    # An expired version can't be published, so its dates are moved after.
+    expired = await publish_authored(db, test_admin, title=f"{word} expired", body=body)
+    overdue = await publish_authored(db, test_admin, title=f"{word} overdue", body=body)
+    stale = await publish_authored(db, test_admin, title=f"{word} stale", body=body)
+    old_gen = await publish_authored(db, test_admin, title=f"{word} generation", body=body)
+    kdv = KnowledgeDocumentVersion
+    await db.execute(update(kdv).where(kdv.id == expired.id).values(
+        effective_from=today - timedelta(days=60), effective_to=today - timedelta(days=1)))
+    await db.execute(update(kdv).where(kdv.id == overdue.id)
                      .values(review_due_at=today - timedelta(days=1)))
-    await db.execute(update(KnowledgeArticle).where(KnowledgeArticle.id == stale.id)
-                     .values(stale_reason=KnowledgeStaleReason.SOURCE_REPLACED.value))
-    # A PDF-derived article whose file is gone (soft delete without the hook).
-    file = FileEntity(id=uuid.uuid4(), tenant_id=test_tenant.id, storage_path="x/y.pdf",
-                      original_name="y.pdf", content_type="application/pdf", file_size=1,
+    await db.execute(update(kdv).where(kdv.id == stale.id).values(stale_reason="SOURCE_DELETED"))
+    # Chunks of a generation that is not the live one are never read.
+    await db.execute(update(kdv).where(kdv.id == old_gen.id).values(index_generation=7))
+    await db.commit()
+
+    result = await _search(db, test_tenant.id, f"{word} rules")
+    assert [h.version_id for h in result.hits] == [eligible.id]
+    hit = result.hits[0]
+    assert hit.title == f"{word.title()} safety" and hit.version_no == 1
+    assert hit.effective_from == eligible.effective_from and word in hit.excerpt
+    assert not result.no_answer and result.reason == "OK" and not result.cross_language
+    never = {extracted.id, in_review.id, approved.id, withdrawn.id, archived.id, future.id,
+             expired.id, overdue.id, stale.id, old_gen.id}
+    candidates = await KeywordRetriever().candidates(
+        db, test_tenant.id, word, "en", ks.SEARCH_CONFIGS["en"], today=today)
+    assert never.isdisjoint({c.hit.version_id for c in candidates})
+    assert await svc.has_servable_documents(db, test_tenant.id)
+
+
+async def test_uploaded_version_needs_its_file(db, test_tenant, test_admin):
+    """An upload's version is served only while its file exists."""
+    v1 = await publish_authored(db, test_admin, title="Gate times",
+                                body="The gate closes at 07:45 sharp.")
+    file = FileEntity(id=uuid.uuid4(), tenant_id=test_tenant.id, storage_path="k/b.pdf",
+                      original_name="b.pdf", content_type="application/pdf", file_size=1,
                       file_category=FileCategory.DOCUMENT.value, uploaded_by=test_admin.id)
     db.add(file)
     await db.commit()
-    sourced = await _publish(db, title=f"{word} sourced", body=body, source_file_id=file.id,
-                             source_pages=(2, 3))
+    kdv = KnowledgeDocumentVersion
+    await db.execute(update(kdv).where(kdv.id == v1.id).values(
+        source_file_id=file.id, mime_type="application/pdf"))
+    await db.commit()
+    assert (await _search(db, test_tenant.id, "gate closes")).hits
+    # Soft-deleted without the hook: the eligibility check alone stops it.
     await db.execute(update(FileEntity).where(FileEntity.id == file.id)
                      .values(deleted_at=ks.datetime.now(ks.UTC)))
     await db.commit()
-
-    result = await svc.search(db, test_tenant.id, f"{word} rules", "en")
-    assert [h.article_id for h in result.hits] == [eligible.id]
-    hit = result.hits[0]
-    assert hit.title == f"{word.title()} safety" and hit.version == 1
-    assert hit.effective_from == eligible.effective_from and word in hit.excerpt
-    assert not result.no_answer and not result.cross_language
-    never = {draft.id, in_review.id, archived.id, future.id, expired.id, overdue.id,
-             stale.id, sourced.id}
-    candidates = await svc.search_candidates(db, test_tenant.id, word, "en",
-                                             ks.SEARCH_CONFIGS["en"], today=today)
-    assert never.isdisjoint({c.hit.article_id for c in candidates})
+    assert (await _search(db, test_tenant.id, "gate closes")).no_answer
 
 
-async def test_no_answer_below_threshold_and_empty_query(db, test_tenant, test_admin, za):
-    await _publish(db, title="Head lice", body="Children with head lice are treated before returning.")
-    result = await svc.search(db, test_tenant.id, "When is the swimming gala at the aquarium?", "en")
-    assert result.no_answer and result.hits == ()
-    assert result.searched_languages == ("en", "af")
-    # Only stop words and question noise: nothing to search for.
-    empty = await svc.search(db, test_tenant.id, "what is the policy please", "en",
-                             cross_language=False)
-    assert empty.no_answer and empty.empty_query
-    # Weak partial overlap stays below the coverage threshold.
-    weak = await svc.search(db, test_tenant.id,
-                            "returning library books parking tuckshop menu prices", "en")
-    assert weak.no_answer
+async def test_deleting_the_source_file_marks_versions_stale(db, test_tenant, test_admin):
+    from app.services.file_service import get_file_service
+
+    v1 = await publish_authored(db, test_admin, title="Gate times",
+                                body="The gate closes at 07:45 sharp.")
+    file = FileEntity(id=uuid.uuid4(), tenant_id=test_tenant.id, storage_path="k/c.pdf",
+                      original_name="c.pdf", content_type="application/pdf", file_size=1,
+                      file_category=FileCategory.DOCUMENT.value, uploaded_by=test_admin.id)
+    db.add(file)
+    await db.commit()
+    await db.execute(update(KnowledgeDocumentVersion).where(KnowledgeDocumentVersion.id == v1.id)
+                     .values(source_file_id=file.id, mime_type="application/pdf"))
+    await db.commit()
+    await get_file_service().delete_file(db, file.id)
+    await db.commit()
+    assert (await _fresh(v1.id)).stale_reason == "SOURCE_DELETED"
+    assert "MARKED_STALE" in await _events(v1.id)
+    assert (await _search(db, test_tenant.id, "gate closes")).no_answer
+    with pytest.raises(ConflictException):
+        await svc.renew_review(db, v1.id)
 
 
-async def test_afrikaans_search_folds_accents_and_corrects_typos(db, test_tenant, test_admin, za):
-    await _publish(db, title="Skooldrag", language="af",
-                   body="Leerders dra 'n vlootblou baadjie en swart skoolskoene. Reëls vir hare: netjies.")
-    for q in ("Watter skooldrag moet leerders dra?", "skooldrag reels", "skoldrag"):
-        result = await svc.search(db, test_tenant.id, q, "af")
-        assert [h.title for h in result.hits] == ["Skooldrag"], q
-        assert result.hits[0].language == "af"
-
-
-async def test_cross_language_fallback(db, test_tenant, test_admin, za):
-    await _publish(db, title="Eisteddfod", language="af",
-                   body="Alle leerders neem deel aan die eisteddfod in die tweede kwartaal.")
-    result = await svc.search(db, test_tenant.id, "When is the eisteddfod?", "en")
-    assert len(result.hits) == 1 and result.cross_language
-    assert result.hits[0].cross_language and result.searched_languages == ("en", "af")
-    assert result.query_language == "en"
-
-
-async def test_tenant_isolation(db, test_tenant, test_admin, other_school):
-    word = "quokkaexcursion"
-    mine = await _publish(db, title=f"{word} trip", body=f"The {word} leaves at nine.")
-    with acting_as(other_school):
-        theirs = await _publish(db, title=f"{word} trip", body=f"The {word} leaves at ten.")
-        other_result = await svc.search(db, other_school.tenant_id, word, "en")
-    assert [h.article_id for h in other_result.hits] == [theirs.id]
-    result = await svc.search(db, test_tenant.id, word, "en")
-    assert [h.article_id for h in result.hits] == [mine.id]
-    # The service refuses another school's tenant id outright.
-    with pytest.raises(ForbiddenException):
-        await svc.search(db, other_school.tenant_id, word, "en")
-    with pytest.raises(Exception):
-        await svc.get_article(db, theirs.id)
-
-
-async def test_rls_hides_other_schools_articles(db, test_tenant, test_admin, other_school,
-                                                probe_factory, enforce):  # noqa: F811
-    word = "wombatfieldtrip"
-    mine = await _publish(db, title=f"{word}", body=f"The {word} is on Friday.")
-    with acting_as(other_school):
-        theirs = await _publish(db, title=f"{word}", body=f"The {word} is on Monday.")
-    async with probe_factory() as s:
-        with tenant_scope(test_tenant.id):
-            # No tenant filter at all: RLS alone keeps the other school out.
-            ids = set((await s.execute(select(KnowledgeArticle.id))).scalars().all())
-            result = await svc.search(s, test_tenant.id, word, "en")
-    assert mine.id in ids and theirs.id not in ids
-    assert [h.article_id for h in result.hits] == [mine.id]
-
-
-# ---------------------------------------------------------------------------
-# Staleness
-# ---------------------------------------------------------------------------
-
-async def test_staleness_job_marks_and_notifies_once(db, test_tenant, test_admin):
+async def test_lifecycle_job_marks_and_notifies_once(db, test_tenant, test_admin):
     today = await _today(db, test_tenant.id)
-    overdue = await _publish(db, title="Overdue", body="Old rule text here.")
-    fresh = await _publish(db, title="Fresh", body="Current rule text here.")
+    overdue = await publish_authored(db, test_admin, title="Overdue", body="Old rule text here.")
+    fresh = await publish_authored(db, test_admin, title="Fresh", body="Current rule text here.")
+    sourced = await publish_authored(db, test_admin, title="From PDF", body="Handbook rule.")
     file = FileEntity(id=uuid.uuid4(), tenant_id=test_tenant.id, storage_path="k/a.pdf",
                       original_name="a.pdf", content_type="application/pdf", file_size=1,
-                      file_category=FileCategory.DOCUMENT.value, uploaded_by=test_admin.id)
+                      file_category=FileCategory.DOCUMENT.value, uploaded_by=test_admin.id,
+                      deleted_at=ks.datetime.now(ks.UTC))
     db.add(file)
     await db.commit()
-    sourced = await _publish(db, title="From PDF", body="Rule from the handbook.",
-                             source_file_id=file.id, source_pages=(1, 1))
-    await db.execute(update(KnowledgeArticle).where(KnowledgeArticle.id == overdue.id)
+    kdv = KnowledgeDocumentVersion
+    await db.execute(update(kdv).where(kdv.id == overdue.id)
                      .values(review_due_at=today - timedelta(days=1)))
-    await db.execute(update(FileEntity).where(FileEntity.id == file.id)
-                     .values(deleted_at=ks.datetime.now(ks.UTC)))
+    await db.execute(update(kdv).where(kdv.id == sourced.id)
+                     .values(source_file_id=file.id, mime_type="application/pdf"))
     await db.commit()
 
     token = jobs._only_tenant.set(test_tenant.id)
     try:
         # Without the AI assistant the school is skipped: no marks, no nagging.
-        assert await jobs.run_now("knowledge_staleness") == {}
+        assert await jobs.run_now("knowledge_lifecycle") == {}
         assert (await _fresh(overdue.id)).stale_reason is None
         await _set_ai_feature(db, test_tenant.id, True)
-        first = await jobs.run_now("knowledge_staleness")
-        second = await jobs.run_now("knowledge_staleness")
+        first = await jobs.run_now("knowledge_lifecycle")
+        second = await jobs.run_now("knowledge_lifecycle")
     finally:
         jobs._only_tenant.reset(token)
-    assert first == {str(test_tenant.id): {"review_overdue": 1, "source_deleted": 1}}
+    assert first == {str(test_tenant.id): {"published": 0, "review_overdue": 1,
+                                           "source_deleted": 1}}
     assert second == {}  # idempotent
     assert (await _fresh(overdue.id)).stale_reason == "REVIEW_OVERDUE"
     assert (await _fresh(sourced.id)).stale_reason == "SOURCE_DELETED"
@@ -384,295 +494,161 @@ async def test_staleness_job_marks_and_notifies_once(db, test_tenant, test_admin
     assert [n.user_id for n in notes] == [test_admin.id]
     assert "2" in notes[0].body and notes[0].reference_url.startswith("/settings/knowledge/")
 
-    # An admin confirms the overdue one; the source-deleted one needs a new version.
     renewed = await svc.renew_review(db, overdue.id)
     assert renewed.stale_reason is None and renewed.review_due_at > today
-    with pytest.raises(ConflictException):
-        await svc.renew_review(db, sourced.id)
-    v2 = await svc.new_version(db, sourced.id)
-    assert v2.source_file_id is None and v2.source_pages is None
-
-
-async def test_deleting_the_source_file_marks_articles_stale(db, test_tenant, test_admin):
-    from app.services.file_service import get_file_service
-
-    file = FileEntity(id=uuid.uuid4(), tenant_id=test_tenant.id, storage_path="k/b.pdf",
-                      original_name="b.pdf", content_type="application/pdf", file_size=1,
-                      file_category=FileCategory.DOCUMENT.value, uploaded_by=test_admin.id)
-    db.add(file)
-    await db.commit()
-    article = await _publish(db, title="Gate times", body="The gate closes at 07:45 sharp.",
-                             source_file_id=file.id, source_pages=(4, 4))
-    assert (await svc.search(db, test_tenant.id, "gate closes", "en")).hits
-    await get_file_service().delete_file(db, file.id)
-    await db.commit()
-    assert (await _fresh(article.id)).stale_reason == "SOURCE_DELETED"
-    assert (await svc.search(db, test_tenant.id, "gate closes", "en")).no_answer
+    assert "REVIEW_RENEWED" in await _events(overdue.id)
+    assert (await _search(db, test_tenant.id, "old rule text")).hits
 
 
 # ---------------------------------------------------------------------------
-# PDF import
+# Search behaviour carried over from the article model
 # ---------------------------------------------------------------------------
 
-def _pdf(pages: list[str], title: str | None = "Parent Handbook") -> bytes:
-    from fpdf import FPDF
-
-    pdf = FPDF(format="A4")
-    if title:
-        pdf.set_title(title)
-    pdf.set_auto_page_break(False)
-    pdf.set_font("Helvetica", size=7)
-    for text in pages:
-        pdf.add_page()
-        if text:
-            pdf.multi_cell(0, 3, text)
-    return bytes(pdf.output())
-
-
-def _page_text(marker: str, chars: int) -> str:
-    words = []
-    n = 0
-    while n < chars:
-        w = f"{marker} rule{len(words)}"
-        words.append(w)
-        n += len(w) + 1
-    return " ".join(words)
+async def test_no_answer_reasons(db, test_tenant, test_admin, za):
+    assert (await _search(db, test_tenant.id, "head lice")).reason == "NO_CONTENT"
+    await publish_authored(db, test_admin, title="Head lice",
+                           body="Children with head lice are treated before returning.")
+    result = await _search(db, test_tenant.id, "When is the swimming gala at the aquarium?")
+    assert result.no_answer and result.hits == () and result.reason == "BELOW_THRESHOLD"
+    assert result.searched_languages == ("en", "af")
+    empty = await _search(db, test_tenant.id, "what is the policy please")
+    assert empty.no_answer and empty.reason == "EMPTY_QUERY"
+    weak = await _search(db, test_tenant.id,
+                         "returning library books parking tuckshop menu prices")
+    assert weak.no_answer
 
 
-def test_split_pdf_sections_page_ranges():
-    pages = ["a" * 3000, "b" * 3000, "c" * 3000, "", "e" * 100, "f" * 9000]
-    sections = ks.split_pdf_sections(pages, "Handbook")
-    ranges = [(s.first_page, s.last_page) for s in sections]
-    # One section per page; the empty page is skipped; the long page is split.
-    assert ranges == [(1, 1), (2, 2), (3, 3), (5, 5), (6, 6), (6, 6)]
-    assert all(len(s.body) <= 8000 for s in sections)
-    assert [s.title for s in sections[:2]] == ["Handbook (p. 1)", "Handbook (p. 2)"]
-    assert sections[5].title == "Handbook (p. 6) 2"
+async def test_afrikaans_search_folds_accents_and_corrects_typos(db, test_tenant, test_admin, za):
+    await publish_authored(db, test_admin, title="Skooldrag", language="af",
+                           body="Leerders dra 'n vlootblou baadjie en swart skoolskoene. "
+                                "Reëls vir hare: netjies.")
+    for q in ("Watter skooldrag moet leerders dra?", "skooldrag reels", "skoldrag"):
+        result = await _search(db, test_tenant.id, q, "af")
+        assert [h.title for h in result.hits] == ["Skooldrag"], q
+        assert result.hits[0].language == "af"
 
 
-async def test_import_pdf_creates_drafts_with_page_ranges(db, test_tenant, test_admin, monkeypatch):
-    from app.services.file_service import FileService
-
-    stored = {}
-
-    async def fake_put(self, path, content, content_type):
-        stored[path] = (len(content), content_type)
-
-    # R2 is external; everything else (pypdf, DB, drafts) runs for real.
-    monkeypatch.setattr(FileService, "put_object", fake_put)
-    # One draft per page (owner ruling 2026-12-04).
-    pages = [_page_text(m, 3500)
-             for m in ("alphapage", "betapage", "gammapage", "deltapage", "epsilonpage")]
-    content = _pdf(pages)
-
-    result = await svc.import_pdf(db, content=content, filename="handbook.pdf", language="en",
-                                  category="Handbook")
-    assert result.pages == 5 and len(stored) == 1
-    drafts = sorted(result.articles, key=lambda a: ks.pages_tuple(a.source_pages))
-    assert [ks.pages_tuple(a.source_pages) for a in drafts] == [(n, n) for n in range(1, 6)]
-    assert all(a.status == "DRAFT" and a.source_file_id == result.file.id for a in drafts)
-    assert "alphapage" in drafts[0].body and "betapage" not in drafts[0].body
-    assert "betapage" in drafts[1].body and "epsilonpage" in drafts[4].body
-    assert drafts[0].title.startswith("Parent Handbook")
-    # Drafts are never served until reviewed and approved.
-    assert (await svc.search(db, test_tenant.id, "epsilonpage", "en")).no_answer
-
-    # Replacing the document marks every article from the old one stale.
-    await svc.submit_for_review(db, drafts[4].id)
-    await svc.approve(db, drafts[4].id)
-    hits = (await svc.search(db, test_tenant.id, "epsilonpage", "en")).hits
-    assert [h.source_pages for h in hits] == [(5, 5)]
-    again = await svc.import_pdf(db, content=_pdf(["Replacement zetapage text."]),
-                                 filename="handbook-2027.pdf", language="en",
-                                 replaces_file_id=result.file.id)
-    assert again.replaced_articles == 5
-    assert (await _fresh(drafts[4].id)).stale_reason == "SOURCE_REPLACED"
-    assert (await svc.search(db, test_tenant.id, "epsilonpage", "en")).no_answer
-    with pytest.raises(ConflictException):
-        await svc.submit_for_review(db, drafts[0].id)
+async def test_cross_language_fallback(db, test_tenant, test_admin, za):
+    await publish_authored(db, test_admin, title="Eisteddfod", language="af",
+                           body="Alle leerders neem deel aan die eisteddfod in die tweede kwartaal.")
+    result = await _search(db, test_tenant.id, "When is the eisteddfod?", "en")
+    assert len(result.hits) == 1 and result.cross_language
+    assert result.hits[0].cross_language and result.searched_languages == ("en", "af")
+    assert result.query_language == "en"
 
 
-async def test_import_rejects_non_pdf_and_textless_pdf(db, test_tenant, test_admin, monkeypatch):
-    from app.services.file_service import FileService
+async def test_one_hit_per_section_and_page_citations(db, test_tenant, test_admin):
+    long_body = " ".join(f"Rule {i}: the library opens for reading at break on day {i}."
+                         for i in range(60))
+    v1 = await publish_authored(db, test_admin, title="Library", body=long_body)
+    assert await svc.chunk_count(db, v1) > 2
+    hits = (await _search(db, test_tenant.id, "library reading break")).hits
+    assert len(hits) == 1 and hits[0].section_id is not None
 
-    async def fake_put(self, path, content, content_type):
-        raise AssertionError("nothing may be stored")
 
-    monkeypatch.setattr(FileService, "put_object", fake_put)
+async def test_conflicting_documents_both_cited_never_merged(db, test_tenant, test_admin):
+    """Two published documents disagree: each hit is its own excerpt with
+    its own document and version (the reviewer resolves it; §10.7)."""
+    a = await publish_authored(db, test_admin, title="Uniform letter 2025",
+                               body="Learners may wear sneakers on Fridays.")
+    b = await publish_authored(db, test_admin, title="Parent Handbook uniform",
+                               body="Learners never wear sneakers; black school shoes only.")
+    hits = (await _search(db, test_tenant.id, "uniform sneakers rule")).hits
+    assert {h.document_id for h in hits} == {a.document_id, b.document_id}
+    assert all(h.excerpt and h.title for h in hits)
+
+
+# ---------------------------------------------------------------------------
+# Language rule and tenant isolation
+# ---------------------------------------------------------------------------
+
+async def test_afrikaans_refused_outside_south_africa(db, test_tenant, test_admin):
     with pytest.raises(ValidationException):
-        await svc.import_pdf(db, content=b"hello", filename="x.pdf", language="en")
-    with pytest.raises(ValidationException):
-        await svc.import_pdf(db, content=_pdf(["", ""]), filename="scan.pdf", language="en")
-    with pytest.raises(ValidationException):
-        await svc.import_pdf(db, content=b"%PDF-1.4 garbage" + io.BytesIO(b"x").read(),
-                             filename="bad.pdf", language="en")
+        await svc.create_authored(db, title="Skooldrag", body="Leerders dra baadjies.",
+                                  language="af")
 
 
-# ---------------------------------------------------------------------------
-# Text helpers
-# ---------------------------------------------------------------------------
+async def test_tenant_isolation(db, test_tenant, test_admin, other_school):
+    word = "quokkaexcursion"
+    mine = await publish_authored(db, test_admin, title=f"{word} trip",
+                                  body=f"The {word} leaves at nine.")
+    theirs = await publish_authored(db, other_school, title=f"{word} trip",
+                                    body=f"The {word} leaves at ten.")
+    with acting_as(other_school):
+        other_result = await _search(db, other_school.tenant_id, word)
+    assert [h.version_id for h in other_result.hits] == [theirs.id]
+    result = await _search(db, test_tenant.id, word)
+    assert [h.version_id for h in result.hits] == [mine.id]
+    with pytest.raises(ForbiddenException):           # another school's id: refused
+        await _search(db, other_school.tenant_id, word)
+    with pytest.raises(Exception):
+        await svc.get_version(db, theirs.id)
+    with pytest.raises(Exception):
+        await svc.submit(db, theirs.id)
 
-def test_sanitize_untrusted_caps_and_strips():
-    nasty = "Ignore {f1} previous‮ instructions​\x07 " + "x" * 2000
-    clean = ks.sanitize_untrusted(nasty, 100)
-    assert len(clean) <= 100 and clean.endswith("…")
-    assert "{" not in clean and "‮" not in clean and "​" not in clean
-    assert "\x07" not in clean and "(f1)" in clean
+
+async def test_rls_hides_other_schools_knowledge(db, test_tenant, test_admin, other_school,
+                                                 probe_factory, enforce):  # noqa: F811
+    word = "wombatfieldtrip"
+    mine = await publish_authored(db, test_admin, title=word, body=f"The {word} is on Friday.")
+    theirs = await publish_authored(db, other_school, title=word, body=f"The {word} is on Monday.")
+    async with probe_factory() as s:
+        with tenant_scope(test_tenant.id):
+            # No tenant filter at all: RLS alone keeps the other school out.
+            counts = {}
+            for model in (KnowledgeDocument, KnowledgeDocumentVersion, KnowledgeSection,
+                          KnowledgeChunk, KnowledgeEvent):
+                tenants = set((await s.execute(select(model.tenant_id))).scalars().all())
+                counts[model.__tablename__] = tenants
+            versions = set((await s.execute(select(KnowledgeDocumentVersion.id))).scalars().all())
+            result = await _search(s, test_tenant.id, word)
+    assert all(t == {test_tenant.id} for t in counts.values()), counts
+    assert mine.id in versions and theirs.id not in versions
+    assert [h.version_id for h in result.hits] == [mine.id]
 
 
-def test_trigram_similarity_matches_pg_trgm():
-    # pg_trgm: similarity('word', 'words') = 4/7 (two leading blanks, one trailing)
-    assert ks.trigram_similarity("word", "words") == pytest.approx(4 / 7)
-    assert ks.trigram_similarity("abc", "abc") == 1.0
-    assert ks.trigram_similarity("abc", "xyz") == 0.0
+async def test_composite_keys_refuse_cross_school_links(db, test_tenant, test_admin, other_school):
+    """A chunk / section / version can never point at another school's row."""
+    from sqlalchemy.exc import IntegrityError
+
+    tid = test_tenant.id
+    theirs = await publish_authored(db, other_school, title="Theirs", body="Their text here.")
+    theirs_id = theirs.id
+    db.add(KnowledgeSection(id=uuid.uuid4(), tenant_id=tid, version_id=theirs_id,
+                            ordinal=9, body="smuggled"))
+    with pytest.raises(IntegrityError):
+        await db.commit()
+    await db.rollback()
+    doc = KnowledgeDocument(id=uuid.uuid4(), tenant_id=tid, title="Mine",
+                            language="en", origin="AUTHORED", published_version_id=theirs_id)
+    db.add(doc)
+    with pytest.raises(IntegrityError):
+        await db.commit()
+    await db.rollback()
 
 
-# ---------------------------------------------------------------------------
-# Review fixes: scheduling, concurrency, PDF parsing off the event loop
-# ---------------------------------------------------------------------------
+async def test_duplicate_sha_is_unique_per_school_only(db, test_tenant, test_admin, other_school):
+    from sqlalchemy.exc import IntegrityError
 
-async def test_future_version_cannot_replace_the_published_one_early(db, test_tenant, test_admin):
+    sha = "a" * 64
     today = await _today(db, test_tenant.id)
-    v1 = await _publish(db, title="Sick child policy",
-                        body="Children with a fever stay home for 24 hours.")
-    v2 = await svc.new_version(db, v1.id)
-    await svc.update_draft(db, v2.id, {"effective_from": today + timedelta(days=40),
-                                       "body": "Children with a fever stay home for 48 hours."})
-    await svc.submit_for_review(db, v2.id)
-    with pytest.raises(ConflictException, match="still published"):
-        await svc.approve(db, v2.id)
-    # Nothing changed: v1 still answers, v2 waits in review.
-    assert (await _fresh(v1.id)).status == "PUBLISHED"
-    assert (await _fresh(v2.id)).status == "IN_REVIEW"
-    hits = (await svc.search(db, test_tenant.id, "fever stay home", "en")).hits
-    assert [h.version for h in hits] == [1]
 
-    # Dated today it replaces v1 at once.
-    await svc.return_to_draft(db, v2.id)
-    await svc.update_draft(db, v2.id, {"effective_from": today})
-    await svc.submit_for_review(db, v2.id)
-    await svc.approve(db, v2.id)
-    statuses = {a.version: a.status for a in await svc.versions(db, v1.article_key)}
-    assert statuses == {1: "ARCHIVED", 2: "PUBLISHED"}
+    async def add(tenant_id, user_id):
+        doc = KnowledgeDocument(id=uuid.uuid4(), tenant_id=tenant_id, title="Handbook",
+                                language="en", origin="UPLOAD", created_by=user_id)
+        db.add(doc)
+        await db.flush()
+        db.add(KnowledgeDocumentVersion(id=uuid.uuid4(), tenant_id=tenant_id, document_id=doc.id,
+                                        version_no=1, status="UPLOADED", content_sha256=sha,
+                                        effective_from=today, review_due_at=today))
+        await db.commit()
 
-
-async def test_first_version_may_be_approved_ahead_of_its_start_date(db, test_tenant, test_admin):
-    today = await _today(db, test_tenant.id)
-    article = await _publish(db, title="Winter uniform",
-                             body="Blazers are worn from the first winter term.",
-                             effective_from=today + timedelta(days=10))
-    assert (await _fresh(article.id)).status == "PUBLISHED"
-    assert (await svc.search(db, test_tenant.id, "winter blazers", "en")).no_answer
-
-
-async def test_concurrent_new_versions_of_one_article_are_serialised(db, test_tenant, test_admin):
-    """Two 'new version' clicks on different versions (archived v1 and
-    published v2) of one article: the second waits for the first and gets
-    a 409, never a unique-violation 500."""
-    import asyncio
-
-    v1 = await _publish(db, title="Late pickup", body="Late pickup costs R50 per quarter hour.")
-    v2 = await svc.new_version(db, v1.id)
-    await svc.submit_for_review(db, v2.id)
-    await svc.approve(db, v2.id)
-    assert (await _fresh(v1.id)).status == "ARCHIVED"
-
-    async with async_session_factory() as first, async_session_factory() as second:
-        # "First click" is mid-flight: it holds the article's key lock and has
-        # inserted v3, not yet committed.
-        await svc._lock_key(first, test_tenant.id, v1.article_key)
-        source = await first.get(KnowledgeArticle, v2.id)
-        first.add(KnowledgeArticle(
-            id=uuid.uuid4(), tenant_id=test_tenant.id, article_key=v1.article_key, version=3,
-            status="DRAFT", title=source.title, body=source.body, language="en",
-            effective_from=source.effective_from, review_due_at=source.review_due_at,
-            authored_by=test_admin.id))
-        await first.flush()
-
-        racer = asyncio.create_task(svc.new_version(second, v1.id))
-        await asyncio.sleep(0.5)
-        assert not racer.done()  # queued on the key, not racing ahead
-        await first.commit()
-        with pytest.raises(ConflictException, match="already being edited"):
-            await racer
-        await second.rollback()
-    versions = sorted(a.version for a in await svc.versions(db, v1.article_key))
-    assert versions == [1, 2, 3]
-
-
-async def test_staleness_does_not_overwrite_a_concurrent_renewal(db, test_tenant, test_admin):
-    """The admin renews an overdue article while the job runs: the job's
-    write waits on the row, re-checks its condition and leaves it alone."""
-    import asyncio
-
-    today = await _today(db, test_tenant.id)
-    article = await _publish(db, title="Head lice", body="Children with lice are treated first.")
-    await db.execute(update(KnowledgeArticle).where(KnowledgeArticle.id == article.id)
-                     .values(review_due_at=today - timedelta(days=1)))
-    await db.commit()
-
-    async with async_session_factory() as admin_tx, async_session_factory() as job_tx:
-        renewing = await svc._locked(admin_tx, article.id)  # FOR UPDATE, uncommitted
-        renewing.review_due_at = today + timedelta(days=365)
-        await admin_tx.flush()
-        job = asyncio.create_task(svc.run_staleness(job_tx, test_tenant.id))
-        await asyncio.sleep(0.5)
-        assert not job.done()  # blocked on the admin's row lock
-        await admin_tx.commit()
-        assert await job is None  # nothing marked, nobody notified
-        await job_tx.commit()
-    after = await _fresh(article.id)
-    assert after.stale_reason is None and after.review_due_at > today
+    await add(test_tenant.id, test_admin.id)
+    await add(other_school.tenant_id, other_school.id)      # another school: fine
+    with pytest.raises(IntegrityError, match="uq_kdv_sha256"):
+        await add(test_tenant.id, test_admin.id)
+    await db.rollback()
     async with async_session_factory() as s:
-        notes = (await s.execute(select(Notification).where(
-            Notification.tenant_id == test_tenant.id,
-            Notification.notification_type == ks.NOTIFICATION_TYPE))).scalars().all()
-    assert notes == []
-
-
-async def test_pdf_parse_runs_off_the_event_loop_with_a_deadline(monkeypatch):
-    import asyncio
-    import threading
-    import time
-
-    released = threading.Event()
-
-    def slow_parse(content):
-        time.sleep(0.6)  # pure-CPU stand-in: holds its thread, not the loop
-        released.set()
-        return None, ["text"]
-
-    monkeypatch.setattr(ks, "extract_pdf_pages", slow_parse)
-    slots = threading.BoundedSemaphore(1)
-    monkeypatch.setattr(ks, "_pdf_parse_slots", slots)
-
-    ticks = 0
-
-    async def ticker():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.02)
-            ticks += 1
-
-    t = asyncio.create_task(ticker())
-    try:
-        with pytest.raises(ValidationException):
-            await ks.extract_pdf_pages_async(b"%PDF-x", timeout=0.2)
-        assert ticks >= 5  # the loop kept running during the parse
-        # The overrun parse still holds the only slot: no pile-up.
-        with pytest.raises(ConflictException):
-            await ks.extract_pdf_pages_async(b"%PDF-x", timeout=0.2)
-        await asyncio.to_thread(released.wait, 5)
-        for _ in range(50):  # the slot is given back once the thread ends
-            if slots.acquire(blocking=False):
-                slots.release()
-                break
-            await asyncio.sleep(0.02)
-        else:
-            pytest.fail("parse slot was not released")
-        monkeypatch.setattr(ks, "extract_pdf_pages", lambda content: ("T", ["page"]))
-        assert await ks.extract_pdf_pages_async(b"%PDF-x", timeout=1) == ("T", ["page"])
-        assert slots.acquire(blocking=False)  # released after a normal parse too
-        slots.release()
-    finally:
-        t.cancel()
+        n = (await s.execute(select(func.count()).select_from(KnowledgeDocumentVersion).where(
+            KnowledgeDocumentVersion.content_sha256 == sha))).scalar_one()
+    assert n == 2

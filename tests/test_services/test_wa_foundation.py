@@ -79,7 +79,7 @@ from app.services.wa_bot.plan import (
 from app.services.whatsapp_bot import BotMode
 
 ROOT = Path(__file__).resolve().parents[2]
-HEAD = "20261203_000104"
+HEAD = "20261205_000101"
 
 
 def _phone() -> str:
@@ -138,7 +138,8 @@ def test_single_migration_head():
     script = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
     assert script.get_heads() == [HEAD]
     chain = [script.get_revision(r) for r in (
-        "20261203_000101", "20261203_000102", "20261203_000103", "20261203_000104")]
+        "20261203_000101", "20261203_000102", "20261203_000103", "20261203_000104",
+        "20261205_000101")]
     assert chain[0].down_revision == "20261202_000401"
     for prev, nxt in zip(chain, chain[1:]):
         assert nxt.down_revision == prev.revision
@@ -298,6 +299,8 @@ async def test_conversation_child_delete_only_nulls_child(db: AsyncSession, two_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("table", [
     "whatsapp_conversations", "knowledge_articles", "whatsapp_bot_turns",
+    "knowledge_documents", "knowledge_document_versions", "knowledge_sections",
+    "knowledge_chunks", "knowledge_events",
 ])
 async def test_new_tenant_tables_have_rls(db: AsyncSession, table):
     row = (await db.execute(text(
