@@ -299,6 +299,7 @@ P_PROSE_TOO_LONG: Final = "PROSE_TOO_LONG"
 P_STATUS_IMPLIED: Final = "STATUS_IMPLIED"
 P_DATA_NOT_SHOWN: Final = "DATA_NOT_SHOWN"
 P_KNOWLEDGE_NOT_FOUND: Final = "KNOWLEDGE_NOT_FOUND"
+P_WRONG_CHILD: Final = "WRONG_CHILD"
 
 
 class AnswerMode(StrEnum):
@@ -647,7 +648,9 @@ def close_second(group: Sequence[KnowledgeHit]) -> KnowledgeHit | None:
         return None
     if top.score <= 0:
         return second if second.score >= top.score else None
-    return second if second.score >= CLOSE_SCORE_RATIO * top.score else None
+    # Integer-ish comparison: 0.72 vs 0.9 × 0.80 must count as close
+    # (0.9 * 0.8 is 0.7200000000000001 in floating point).
+    return second if second.score * 100 >= CLOSE_SCORE_RATIO * 100 * top.score - 1e-9 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -775,8 +778,46 @@ def _completions(use: AnswerUse, shown: set[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+# A capitalised word before 's that is a contraction or a common word, not
+# a person: "Here's Zaria's balance", "It's", "Today's".
+_POSSESSIVE_RE: Final = re.compile(r"\b([A-Z][A-Za-z\-]+)['’]s\b")
+_NOT_A_NAME: Final = frozenset({
+    "here", "there", "it", "that", "this", "what", "who", "where", "when", "how", "let",
+    "he", "she", "today", "tomorrow", "yesterday", "everyone", "everybody", "nobody",
+    "school", "term", "week", "month", "year", "teacher", "principal", "class",
+})
+_SENTENCE_RE: Final = re.compile(r"[^.!?\n]+[.!?]?")
+
+
+def wrong_child_names(message: str, ctx: TurnContext, ledger: TurnLedger) -> tuple[str, ...]:
+    """Names in a sentence that carries a child's fact placeholder but
+    don't belong to a child whose facts that sentence uses (design §10.4:
+    "Lerato's balance is {f1}" with f1 = Zaria's balance). Checks the
+    possessive form and the first names of the other children in this
+    turn. Deterministic; a name outside the possessive form is not judged."""
+    names = {c.handle: c.first_name for c in ctx.children}
+    bad: list[str] = []
+    for sentence in _SENTENCE_RE.findall(message or ""):
+        handles = {f.child for fid in PLACEHOLDER_RE.findall(sentence)
+                   if (f := ledger.facts.get(fid)) is not None and f.child}
+        if not handles:
+            continue
+        allowed = {names[h].casefold() for h in handles if h in names}
+        prose = PLACEHOLDER_RE.sub(" ", sentence)
+        for word in _POSSESSIVE_RE.findall(prose):
+            w = word.casefold()
+            if w not in allowed and w not in _NOT_A_NAME:
+                bad.append(word)
+        for h, first in names.items():
+            if h not in handles and first and re.search(
+                    rf"\b{re.escape(first)}\b", prose, re.IGNORECASE):
+                bad.append(first)
+    return tuple(dict.fromkeys(bad))
+
+
 def _mode_problems(respond: RespondInput, use: AnswerUse, *,
-                   has_draft: bool = False) -> tuple[_Problems, bool]:
+                   has_draft: bool = False,
+                   wrong_names: tuple[str, ...] = ()) -> tuple[_Problems, bool]:
     """Answer-mode limits (design §10.6 step 3) and the prose check (step
     4). Returns the problems and whether a prose check failed."""
     problems = _Problems()
@@ -792,6 +833,11 @@ def _mode_problems(respond: RespondInput, use: AnswerUse, *,
         problems.add(P_STATUS_IMPLIED,
                      "the prose implies a status (e.g. 'all sorted', 'up to date'); describe "
                      "nothing about the data yourself, let the cards show it")
+        prose_failed = True
+    if wrong_names:
+        problems.add(P_WRONG_CHILD,
+                     "a sentence names a child the facts in it don't belong to; put each "
+                     "child's facts in a sentence about that child only (or use the cards)")
         prose_failed = True
     limit = PROSE_LIMITS[use.mode]
     if prose_length(respond.message) > limit:
@@ -847,8 +893,9 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
 
     use = answer_use(respond, ledger)
     if modes:
-        mode_problems, prose_failed = _mode_problems(respond, use,
-                                                     has_draft=bool(ledger.drafts))
+        mode_problems, prose_failed = _mode_problems(
+            respond, use, has_draft=bool(ledger.drafts),
+            wrong_names=wrong_child_names(respond.message, ctx, ledger))
         if mode_problems:
             return _reject(mode_problems, prose=prose_failed)
     else:

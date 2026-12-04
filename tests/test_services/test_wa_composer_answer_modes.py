@@ -442,3 +442,52 @@ def test_wa_turn_line_carries_answer_mode():
     from app.services.wa_bot import claims
 
     assert "answer_mode" in claims.WA_TURN_FIELDS
+
+
+def test_close_rule_exact_ratio_is_not_lost_to_floating_point():
+    # 0.9 * 0.80 is 0.7200000000000001: a second hit at 0.72 is exactly 90 %.
+    hits = [_hit("Uniform Policy", "policy", 0.80, "Blazer in winter."),
+            _hit("Winter Letter", "letter", 0.72, "Jersey allowed in winter.")]
+    ctx, ledger = _turn(hits=hits)
+    comp = _compose({"message": _ph(ledger, "school_article_excerpt_k1")}, ctx, ledger)
+    assert comp.ok and "Jersey allowed in winter." in _text(comp)
+    assert len(comp.citations) == 2
+
+
+# ---------------------------------------------------------------------------
+# A child's fact attached to another name (design §10.4)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("message", [
+    "Lerato's balance is {f}.",                 # not a child on this account
+    "Lerato’s balance is {f}.",                 # curly apostrophe
+    "Thabo's balance is {f}.",                  # the other child of the family
+    "The balance for Thabo is {f}.",            # the other child, no possessive
+])
+def test_a_fact_named_for_another_child_is_rejected(message):
+    ctx, ledger = _turn(children=("Zaria", "Thabo"), balance=True)
+    comp = _compose({"message": message.replace("{f}", _ph(ledger, "total_outstanding"))},
+                    ctx, ledger)
+    assert not comp.ok and composer.P_WRONG_CHILD in comp.codes
+    assert comp.prose_check_failed
+
+
+@pytest.mark.parametrize("message", [
+    "Here's Zaria's balance: {f}.",
+    "It's {f} for Zaria.",
+    "Zaria's balance is {f}. Thabo's account is shown below.",   # other sentence, no fact
+    "Today's balance for Zaria is {f}.",
+])
+def test_a_fact_named_for_its_own_child_passes(message):
+    ctx, ledger = _turn(children=("Zaria", "Thabo"), balance=True)
+    comp = _compose({"message": message.replace("{f}", _ph(ledger, "total_outstanding")),
+                     "cards": ["balance:c1"]}, ctx, ledger)
+    assert composer.P_WRONG_CHILD not in comp.codes, comp.codes
+    assert comp.ok, comp.codes
+
+
+def test_wrong_child_check_is_off_with_answer_modes_off():
+    ctx, ledger = _turn(children=("Zaria", "Thabo"), balance=True)
+    comp = _compose({"message": "Lerato's balance is " + _ph(ledger, "total_outstanding")},
+                    ctx, ledger, answer_modes=False)
+    assert composer.P_WRONG_CHILD not in comp.codes
