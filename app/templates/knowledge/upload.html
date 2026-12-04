@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% from "knowledge/_macros.html" import kb_nav, field_error, icon_upload, i18n_json %}
+
+{% block title %}{{ t('knowledge.upload_document', current_language) }} - {{ app_name }}{% endblock %}
+
+{% block content %}
+{% set L = current_language %}
+<div class="space-y-6" data-kb-page="upload">
+    <section class="cu-hero">
+        <div class="min-w-0">
+            <a href="/settings/knowledge" class="cu-eyebrow cu-eyebrow-on-dark mb-3 inline-flex items-center min-h-[44px]">← {{ t('knowledge.title', L) }}</a>
+            <h1 class="cu-page-title leading-tight text-white">{{ t('knowledge.upload_document', L) }}</h1>
+            <p class="mt-2 text-sm text-white/80 max-w-2xl">{{ t('knowledge.upload_intro', L) }}</p>
+        </div>
+    </section>
+
+    {{ kb_nav(kb_active, L) }}
+
+    <form id="kb-upload-form" class="cu-card p-4 sm:p-6 space-y-5 max-w-3xl" novalidate
+          data-max-bytes="{{ limits.upload_bytes }}" data-max-title="{{ limits.title }}">
+        <div id="kb-upload-error" class="hidden rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800" role="alert" tabindex="-1"></div>
+
+        <div>
+            <label for="kb-file" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_file', L) }}</label>
+            <input id="kb-file" name="file" type="file" accept="application/pdf,.pdf" required
+                   class="block w-full text-sm text-navy-700 min-h-[44px] file:mr-3 file:min-h-[44px] file:rounded-full file:border-0 file:bg-navy-50 file:px-4 file:font-semibold file:text-navy-800"
+                   aria-describedby="kb-file-hint kb-file-error">
+            <p id="kb-file-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.file_hint', L, mb=limits.upload_mb) }}</p>
+            {{ field_error('kb-file-error') }}
+        </div>
+
+        <div>
+            <label for="kb-replaces" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_replaces', L) }}</label>
+            <select id="kb-replaces" name="document_id" class="cu-select min-h-[44px] w-full" aria-describedby="kb-replaces-hint">
+                <option value="">{{ t('knowledge.replaces_none', L) }}</option>
+                {% for view in replaceable %}
+                <option value="{{ view.document.id }}" data-language="{{ view.document.language }}" data-title="{{ view.document.title }}"
+                        {% if selected_document == view.document.id %}selected{% endif %}>{{ view.document.title }} ({{ t('knowledge.lang_' ~ view.document.language, L) }})</option>
+                {% endfor %}
+            </select>
+            <p id="kb-replaces-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.replaces_hint', L) }}</p>
+            {% if busy %}
+            <p class="mt-1 text-sm text-navy-500">{{ t('knowledge.replaces_busy', L) }} {% for view in busy %}<a class="underline" href="/settings/knowledge/{{ view.document.id }}">{{ view.document.title }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+            {% endif %}
+        </div>
+
+        <div data-new-document-only>
+            <label for="kb-upload-title" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_title', L) }}</label>
+            <input id="kb-upload-title" name="title" type="text" maxlength="{{ limits.title }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-title-hint kb-title-error">
+            <p id="kb-title-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.title_hint', L) }}</p>
+            {{ field_error('kb-title-error') }}
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div data-new-document-only>
+                <label for="kb-upload-lang" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_language', L) }}</label>
+                <select id="kb-upload-lang" name="language" class="cu-select min-h-[44px] w-full" aria-describedby="kb-lang-hint">
+                    {% for lang in languages %}<option value="{{ lang }}" {% if lang == L %}selected{% endif %}>{{ t('knowledge.lang_' ~ lang, L) }}</option>{% endfor %}
+                </select>
+                <p id="kb-lang-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.language_hint', L) }}</p>
+            </div>
+            <div data-new-document-only>
+                <label for="kb-upload-cat" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_category', L) }}</label>
+                <input id="kb-upload-cat" name="category" type="text" maxlength="{{ limits.category }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-cat-hint">
+                <p id="kb-cat-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.category_hint', L) }}</p>
+            </div>
+        </div>
+
+        <fieldset class="space-y-3">
+            <legend class="text-sm font-semibold text-navy-900">{{ t('knowledge.dates_legend', L) }}</legend>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                    <label for="kb-upload-from" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_from', L) }}</label>
+                    <input id="kb-upload-from" name="effective_from" type="date" value="{{ today.isoformat() }}" class="cu-input min-h-[44px] w-full" aria-describedby="kb-from-error">
+                    {{ field_error('kb-from-error') }}
+                </div>
+                <div>
+                    <label for="kb-upload-to" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_effective_to', L) }}</label>
+                    <input id="kb-upload-to" name="effective_to" type="date" class="cu-input min-h-[44px] w-full" aria-describedby="kb-to-error">
+                    {{ field_error('kb-to-error') }}
+                </div>
+                <div>
+                    <label for="kb-upload-review" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_review_due_at', L) }}</label>
+                    <input id="kb-upload-review" name="review_due_at" type="date" class="cu-input min-h-[44px] w-full" aria-describedby="kb-review-hint kb-review-error">
+                    <p id="kb-review-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.review_hint', L) }}</p>
+                    {{ field_error('kb-review-error') }}
+                </div>
+            </div>
+        </fieldset>
+
+        <div class="flex flex-col gap-2 sm:flex-row pt-1">
+            <button type="submit" class="cu-btn-primary min-h-[44px]">{{ icon_upload() }}<span data-label>{{ t('knowledge.upload_submit', L) }}</span></button>
+            <a href="/settings/knowledge" class="cu-btn-soft min-h-[44px]">{{ t('common.cancel', L) }}</a>
+        </div>
+        <p class="text-sm text-navy-500">{{ t('knowledge.upload_after', L) }}</p>
+    </form>
+</div>
+{{ i18n_json(['error_no_file', 'error_not_pdf', 'error_too_large', 'error_empty_file', 'error_title_long', 'error_to_before_from', 'error_review_before_from', 'uploading', 'upload_submit', 'error_duplicate_hint'], current_language) }}
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}" src="{{ asset_url('js/knowledge.js') }}" defer></script>
+{% endblock %}
