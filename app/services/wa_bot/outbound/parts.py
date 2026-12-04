@@ -19,11 +19,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, text, update
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import WhatsAppBotTurn, WhatsAppOutboundMessage
+from app.models import WhatsAppOutboundMessage
 from app.models.whatsapp_bot_turn import DeliverySummary
 from app.models.whatsapp_outbound import DeliveryStatus, PartState
 from app.services.wa_bot.outbound import gates
@@ -220,39 +220,81 @@ def derive_delivery_summary(parts: Iterable[PartSummaryInput]) -> DeliverySummar
     return DeliverySummary.UNDELIVERED
 
 
+def summary_key(state: str | None, delivery_status: str | None,
+                failure_reason: str | None) -> tuple[str | None, str | None, str]:
+    """What of one part the turn's delivery summary depends on
+    (``derive_delivery_summary`` reads the delivery status only as
+    "settled FAILED" / "reached the parent" / neither). Two parts states
+    with the same key give the same summary, so a change that keeps the
+    key (a ``delivered`` receipt after ``sent``) needs no refresh."""
+    if delivery_status == DeliveryStatus.FAILED.value:
+        delivery = "failed"
+    elif delivery_status in _POSITIVE_DELIVERY:
+        delivery = "positive"
+    else:
+        delivery = "none"
+    return state, failure_reason, delivery
+
+
+def _sql_in(values: Iterable[str]) -> str:
+    return ", ".join(f"'{v}'" for v in sorted(values))
+
+
+# derive_delivery_summary in one statement: aggregate the inbound's parts,
+# pick the summary, and update the latest turn only when it differs. The
+# pure function stays the reference (a test checks both agree on every
+# combination of part states).
+_REFRESH_SUMMARY_SQL = text(f"""
+WITH p AS (
+    SELECT count(*) AS n,
+           count(*) FILTER (WHERE state IN ({_sql_in(_OPEN)})) AS open_n,
+           count(*) FILTER (WHERE (state = 'ACCEPTED'
+                                   AND COALESCE(delivery_status, 'NONE') <> 'FAILED')
+                               OR (state = 'FAILED' AND failure_reason = 'UNCERTAIN'
+                                   AND delivery_status IN ({_sql_in(_POSITIVE_DELIVERY)})))
+               AS ok_n,
+           count(*) FILTER (WHERE state = 'FAILED' AND failure_reason = 'UNCERTAIN'
+                              AND COALESCE(delivery_status, 'NONE')
+                                  NOT IN ({_sql_in(_POSITIVE_DELIVERY)})) AS unc_n
+      FROM whatsapp_outbound_messages
+     WHERE inbound_message_id = :inbound_id
+       AND kind IS NOT NULL
+       AND kind NOT IN ({_sql_in(_SUMMARY_EXCLUDED_KINDS)})
+), s AS (
+    SELECT CASE
+             WHEN n = 0 THEN 'NONE'
+             WHEN open_n > 0 THEN 'PENDING'
+             WHEN n - ok_n - unc_n = 0 AND unc_n = 0 THEN 'COMPLETE'
+             WHEN ok_n > 0 AND n - ok_n - unc_n > 0 THEN 'PARTIAL'
+             WHEN unc_n > 0 THEN 'UNCERTAIN'
+             ELSE 'UNDELIVERED'
+           END AS v
+      FROM p
+), t AS (
+    SELECT id FROM whatsapp_bot_turns
+     WHERE inbound_message_id = :inbound_id
+     ORDER BY created_at DESC
+     LIMIT 1
+), u AS (
+    UPDATE whatsapp_bot_turns b
+       SET delivery_summary = s.v
+      FROM s, t
+     WHERE b.id = t.id AND b.delivery_summary <> s.v
+    RETURNING b.id
+)
+SELECT v FROM s
+""")
+
+
 async def refresh_turn_summary(session: AsyncSession, inbound_id: uuid.UUID | None) -> str | None:
     """Recompute the delivery summary of the inbound's (latest) turn and
-    store it when it changed. Returns the summary, or None without a turn."""
+    store it when it changed, in one statement. Returns the summary, or
+    None without an inbound."""
     if inbound_id is None:
         return None
-    rows = (await session.execute(
-        select(
-            WhatsAppOutboundMessage.kind, WhatsAppOutboundMessage.state,
-            WhatsAppOutboundMessage.delivery_status, WhatsAppOutboundMessage.failure_reason,
-        ).where(
-            WhatsAppOutboundMessage.inbound_message_id == inbound_id,
-            WhatsAppOutboundMessage.kind.is_not(None),
-        )
-    )).all()
-    summary = derive_delivery_summary(
-        PartSummaryInput(kind=r[0], state=r[1], delivery_status=r[2], failure_reason=r[3])
-        for r in rows
-    )
-    turn_id = (await session.execute(
-        select(WhatsAppBotTurn.id)
-        .where(WhatsAppBotTurn.inbound_message_id == inbound_id)
-        .order_by(WhatsAppBotTurn.created_at.desc())
-        .limit(1)
-    )).scalar_one_or_none()
-    if turn_id is None:
-        return summary.value
-    await session.execute(
-        update(WhatsAppBotTurn)
-        .where(WhatsAppBotTurn.id == turn_id,
-               WhatsAppBotTurn.delivery_summary != summary.value)
-        .values(delivery_summary=summary.value)
-    )
-    return summary.value
+    return (await session.execute(
+        _REFRESH_SUMMARY_SQL, {"inbound_id": inbound_id},
+    )).scalar_one()
 
 
 async def refresh_turn_summaries(session: AsyncSession, inbound_ids: Sequence[uuid.UUID | None]) -> None:

@@ -29,13 +29,14 @@ backoff), then kept for diagnosis.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, case, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,7 +44,11 @@ from app.models import WhatsAppDeliveryEvent, WhatsAppOutboundAttempt, WhatsAppO
 from app.models.whatsapp_outbound import DeliveryStatus
 from app.services.wa_bot.outbound import attempts as att
 from app.services.wa_bot.outbound import corrections
-from app.services.wa_bot.outbound.parts import NOTIFY_SEND_SQL, refresh_turn_summary
+from app.services.wa_bot.outbound.parts import (
+    NOTIFY_SEND_SQL,
+    refresh_turn_summary,
+    summary_key,
+)
 from app.services.wa_bot.outbound.window import phone_digits
 from app.services.wa_bot.timing import RECEIPT_SETTLE_S, UNMATCHED_EVENT_RETRY_S
 from app.services.whatsapp_service import parse_status_events
@@ -63,6 +68,29 @@ def _default_factory() -> SessionFactory:
     from app.database import async_session_factory
 
     return async_session_factory
+
+
+@contextlib.asynccontextmanager
+async def _pinned_session(factory: SessionFactory):
+    """A session that keeps one pooled connection for its whole life.
+
+    An ordinary session hands its connection back to the pool at every
+    commit, so a pass of N short transactions would check out (and
+    pre-ping) N connections. Bound to a connection, the session begins and
+    commits its own transaction on it each time, and the connection is
+    checked out once. A factory that is not a sessionmaker (tests) is used
+    as it is."""
+    kw = getattr(factory, "kw", None)
+    if not isinstance(kw, Mapping):
+        async with factory() as session:
+            yield session
+        return
+    bind = kw.get("bind")
+    if bind is None:
+        from app.database import engine as bind
+    async with bind.connect() as conn:
+        async with factory(bind=conn) as session:
+            yield session
 
 
 def _field(event: Any, name: str) -> Any:
@@ -213,8 +241,13 @@ async def process_unmatched(
     number of events matched."""
     now = now or datetime.now(UTC)
     factory = session_factory or _default_factory()
+    # One session on one connection for the whole pass (one pool
+    # checkout), one short transaction per event: each event is still
+    # locked FOR UPDATE SKIP LOCKED and matched, with its part locked, in
+    # its own transaction, so a matcher never holds two part locks (two
+    # workers matching receipts for the same parts cannot deadlock).
     with rls_bypass("whatsapp: delivery receipts"):
-        async with factory() as session:
+        async with _pinned_session(factory) as session:
             q = select(WhatsAppDeliveryEvent.id).where(
                 WhatsAppDeliveryEvent.part_id.is_(None),
                 WhatsAppDeliveryEvent.received_at > now - timedelta(seconds=UNMATCHED_EVENT_RETRY_S),
@@ -235,25 +268,39 @@ async def process_unmatched(
                 q.order_by(WhatsAppDeliveryEvent.received_at.desc())
                 .limit(limit + min(len(_backoff), 5 * limit))
             )).scalars().all())
-        _backoff.prune(now)
-        due = [i for i in ids if _backoff.due(i, now)][:limit]
-        matched = 0
-        for event_id in due:
-            try:
-                async with factory() as session:
+            await session.commit()
+            _backoff.prune(now)
+            due = [i for i in ids if _backoff.due(i, now)][:limit]
+            matched = 0
+            for event_id in due:
+                try:
                     hit = await _match_event(session, event_id, phones, now)
                     await session.commit()
-            except Exception:
-                # One bad event must not stop the pass; it is retried later.
-                logger.exception("wa-out: matching delivery event %s failed", event_id)
-                _backoff.missed(event_id, now)
-                continue
-            if hit:
-                matched += 1
-                _backoff.forget(event_id)
-            else:
-                _backoff.missed(event_id, now)
+                except Exception:
+                    # One bad event must not stop the pass; it is retried later.
+                    logger.exception("wa-out: matching delivery event %s failed", event_id)
+                    _backoff.missed(event_id, now)
+                    await _reset(session)
+                    continue
+                finally:
+                    # Nothing loaded for one event may be reused for the
+                    # next (each reads its rows fresh, under its own locks).
+                    session.expunge_all()
+                if hit:
+                    matched += 1
+                    _backoff.forget(event_id)
+                else:
+                    _backoff.missed(event_id, now)
     return matched
+
+
+async def _reset(session: AsyncSession) -> None:
+    """Roll back after a failed event so the session can take the next
+    one (a broken connection is replaced by the pool on next use)."""
+    try:
+        await session.rollback()
+    except Exception:
+        logger.warning("wa-out: rollback after a failed receipt match failed", exc_info=True)
 
 
 class _MatchBackoff:
@@ -297,31 +344,36 @@ _backoff = _MatchBackoff()
 async def _find_target(
     session: AsyncSession, event: WhatsAppDeliveryEvent,
 ) -> tuple[WhatsAppOutboundMessage | None, WhatsAppOutboundAttempt | None]:
-    attempt = None
+    """The attempt the event is evidence for, and its part (locked FOR
+    UPDATE), in one statement: the attempt named by the event's
+    ``attempt_id`` unless that attempt already has another wamid (one send
+    has one wamid: a receipt for another message that names this attempt,
+    stored before ingest checked it, is not evidence for it); otherwise the
+    latest attempt with the event's wamid. Only the part row is locked."""
+    attempt_cls, part_cls = WhatsAppOutboundAttempt, WhatsAppOutboundMessage
+    by_id = None
     if event.attempt_id is not None:
-        attempt = (await session.execute(
-            select(WhatsAppOutboundAttempt)
-            .where(WhatsAppOutboundAttempt.attempt_id == event.attempt_id)
-        )).scalar_one_or_none()
-        if (attempt is not None and attempt.meta_message_id
-                and attempt.meta_message_id != event.meta_message_id):
-            # One send has one wamid: a receipt for another message that
-            # names this attempt (stored before ingest checked it) is not
-            # evidence for it.
-            attempt = None
-    if attempt is None:
-        attempt = (await session.execute(
-            select(WhatsAppOutboundAttempt)
-            .where(WhatsAppOutboundAttempt.meta_message_id == event.meta_message_id)
-            .order_by(WhatsAppOutboundAttempt.attempt_no.desc())
-            .limit(1)
-        )).scalar_one_or_none()
-    if attempt is not None:
-        part = (await session.execute(
-            select(WhatsAppOutboundMessage)
-            .where(WhatsAppOutboundMessage.id == attempt.part_id)
-            .with_for_update()
-        )).scalar_one_or_none()
+        by_id = and_(
+            attempt_cls.attempt_id == event.attempt_id,
+            or_(attempt_cls.meta_message_id.is_(None),
+                attempt_cls.meta_message_id == event.meta_message_id),
+        )
+    by_wamid = attempt_cls.meta_message_id == event.meta_message_id
+    q = (
+        select(attempt_cls, part_cls)
+        .join(part_cls, part_cls.id == attempt_cls.part_id)
+        .where(or_(by_id, by_wamid) if by_id is not None else by_wamid)
+    )
+    if by_id is not None:
+        # The attempt named by id first, then the newest by wamid.
+        q = q.order_by(case((attempt_cls.attempt_id == event.attempt_id, 0), else_=1))
+    row = (await session.execute(
+        q.order_by(attempt_cls.attempt_no.desc())
+        .limit(1)
+        .with_for_update(of=part_cls)
+    )).first()
+    if row is not None:
+        attempt, part = row
         return part, attempt
     # Legacy / template sends have no attempt rows: match the log row by wamid.
     part = (await session.execute(
@@ -347,13 +399,17 @@ async def _match_event(
     part, attempt = await _find_target(session, event)
     if part is None or (phones and part.to_phone not in phones):
         return False
+    before = summary_key(part.state, part.delivery_status, part.failure_reason)
     event.part_id = part.id
     event.matched_at = now
     await session.flush()
     if attempt is not None:
         await att.accept_from_evidence(session, part, attempt, event.meta_message_id, now=now)
     await settle_delivery(session, part, now=now)
-    await refresh_turn_summary(session, part.inbound_message_id)
+    # Most receipts (``delivered`` after ``sent``, ``read`` after
+    # ``delivered``) change nothing the turn's summary depends on.
+    if summary_key(part.state, part.delivery_status, part.failure_reason) != before:
+        await refresh_turn_summary(session, part.inbound_message_id)
     return True
 
 
