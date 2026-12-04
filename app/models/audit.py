@@ -23,7 +23,9 @@ class AuditLevel(str, Enum):
 
     MINIMAL = "MINIMAL"      # Auth + 403/402 + super admin actions
     STANDARD = "STANDARD"    # + all write operations
-    VERBOSE = "VERBOSE"      # + all GET requests
+    # Retired: used to add every GET. Reads are never audited now, so a
+    # stored VERBOSE is read back as STANDARD. Kept so old rows parse.
+    VERBOSE = "VERBOSE"
 
 
 class AuditLog(Base):
