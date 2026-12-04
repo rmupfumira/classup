@@ -298,15 +298,17 @@ async def _send_invitations(
     db: AsyncSession, event: SchoolEvent, *, method: str = "REQUEST",
     kind: str | None = None,
 ) -> None:
-    """Fire the ICS email invite to every parent in the audience.
+    """Invite every parent in the audience: one in-app row each, plus an
+    ICS email and a WhatsApp ``event_invited`` row in the notification
+    outbox. Nothing is sent here; the outbox job sends after commit.
 
-    Best-effort per parent — one failing send doesn't stop the rest.
-    Runs after the create commit; nothing here can roll back the event.
-    ``kind`` (invited / updated / cancelled) also writes one in-app row
-    per parent; it defaults from ``method``.
+    Runs after the event's own commit and commits what it writes, so
+    nothing here can roll back the event. The caller then calls
+    ``notification_outbox_service.kick_pending`` (see ``_invite``).
+    ``kind`` (invited / updated / cancelled) defaults from ``method``.
     """
     from app.services import event_service as es
-    from app.services.email_service import EmailService
+    from app.services import notification_outbox_service as outbox
 
     audience = await es.resolve_audience(db, event)
     if not audience:
@@ -314,15 +316,18 @@ async def _send_invitations(
     tenant = event.tenant  # eager-loaded
     tenant_name = tenant.name if tenant else "Your school"
     tz_name = event.timezone or await es.get_tenant_timezone(db, event.tenant_id)
+    kind = kind or ("cancelled" if method == "CANCEL" else "invited")
 
+    # Built once per send, exactly as the in-request email did; stored on
+    # each row so the outbox sends this version even if the event changes
+    # again before the job runs (that change queues its own version).
     ics = es.build_ics(
         event,
         organizer_email=tenant.email if tenant else None,
         organizer_name=tenant_name,
         method=method,
-    ).encode("utf-8")
+    )
 
-    email_service = EmailService()
     app_settings = get_settings()
     base = app_settings.app_base_url.rstrip("/")
     view_url = f"{base}/events/{event.id}"
@@ -335,66 +340,85 @@ async def _send_invitations(
     )
 
     await _write_event_rows(
-        db, event, audience,
-        kind=kind or ("cancelled" if method == "CANCEL" else "invited"),
-        when_display=when_display, commit=True,
+        db, event, audience, kind=kind, when_display=when_display, commit=False,
     )
 
+    # One outbox version per create / update / cancel: the calendar
+    # SEQUENCE comes from updated_at, so each edit is a new version and a
+    # repeat of the same version is ignored by the dedupe key.
+    version = f"{kind}:{method}:{event.updated_at.isoformat() if event.updated_at else ''}"
+    common_email = {
+        "tenant_name": tenant_name,
+        "event_title": event.title,
+        "event_when": when_display,
+        "event_location": event.location,
+        "event_description": event.description,
+        "event_type_label": event_type_label,
+        "rsvp_required": event.rsvp_required,
+        "rsvp_deadline": deadline_display,
+        "view_url": view_url,
+        "ics": ics,
+        "ics_filename": f"event-{event.id}.ics",
+        "method": method,
+    }
+    wa_payload = {
+        "tenant_name": tenant_name,
+        "event_title": event.title,
+        "event_when": when_display,
+        "event_location": event.location,
+        "event_id": str(event.id),
+    }
+
+    rows = []
     for parent in audience:
-        try:
+        common = dict(
+            tenant_id=event.tenant_id, kind="event_invite", recipient_user_id=parent.id,
+            source_type="school_event", source_id=event.id, version=version,
+        )
+        if parent.email:
             # Signed one-tap RSVP links — parent clicks in email, lands
             # on /events/{id}/rsvp with (u, r, sig). We verify the HMAC
             # server-side before writing the RSVP, so a forged link
             # can't RSVP on someone else's behalf. Signature is
             # deterministic per (event, user, response), so the parent
             # can bookmark / revisit their own link freely.
-            def _rsvp_link(response: str) -> str:
+            def _rsvp_link(response: str) -> str | None:
+                if not event.rsvp_required:
+                    return None
                 sig = es.sign_rsvp_token(event.id, parent.id, response)
                 return f"{base}/events/{event.id}/rsvp?r={response}&u={parent.id}&sig={sig}"
 
-            rsvp_yes = _rsvp_link("YES")
-            rsvp_no = _rsvp_link("NO")
-            rsvp_maybe = _rsvp_link("MAYBE")
-            await email_service.send_event_invitation(
-                to=parent.email,
-                parent_name=parent.first_name or "there",
-                tenant_name=tenant_name,
-                event_title=event.title,
-                event_when=when_display,
-                event_location=event.location,
-                event_description=event.description,
-                event_type_label=event_type_label,
-                rsvp_required=event.rsvp_required,
-                rsvp_deadline=deadline_display,
-                view_url=view_url,
-                rsvp_yes_url=rsvp_yes if event.rsvp_required else None,
-                rsvp_no_url=rsvp_no if event.rsvp_required else None,
-                rsvp_maybe_url=rsvp_maybe if event.rsvp_required else None,
-                ics_bytes=ics,
-                ics_filename=f"event-{event.id}.ics",
-                method=method,
-            )
-        except Exception:
-            logger.exception(
-                "Failed to send event invitation email to %s for event %s",
-                parent.email, event.id,
-            )
-        # WhatsApp — bespoke event_invited template with announcement fallback.
-        try:
-            from app.services import parent_notifier
-            await parent_notifier.notify_event_invited(
-                db, parent,
-                tenant_name=tenant_name,
-                event_title=event.title,
-                event_when=when_display,
-                event_location=event.location,
-                event_id=str(event.id),
-            )
-        except Exception:
-            logger.exception(
-                "Failed to send event WhatsApp notification to user %s for event %s",
-                parent.id, event.id,
-            )
+            rows.append(outbox.outbox_row(channel="EMAIL", payload={
+                **common_email,
+                "rsvp_yes_url": _rsvp_link("YES"),
+                "rsvp_no_url": _rsvp_link("NO"),
+                "rsvp_maybe_url": _rsvp_link("MAYBE"),
+            }, **common))
+        # WhatsApp — bespoke event_invited template with announcement
+        # fallback; parent_notifier's gate is checked at send time.
+        if parent.whatsapp_phone and parent.whatsapp_opted_in:
+            rows.append(outbox.outbox_row(channel="WHATSAPP", payload=wa_payload, **common))
+    await outbox.queue(db, rows)
+    await db.commit()
+
+
+async def _invite(
+    db: AsyncSession, event: SchoolEvent, *, method: str = "REQUEST",
+    kind: str | None = None,
+) -> None:
+    """``_send_invitations`` for an endpoint: never fails the request,
+    and queues the outbox job once the rows are committed."""
+    from app.services import notification_outbox_service as outbox
+
+    try:
+        await _send_invitations(db, event, method=method, kind=kind)
+    except Exception:
+        logger.exception("Event %s saved but invitations (%s) were not queued", event.id, method)
+        await db.rollback()
+        outbox.forget_pending(db)
+        await db.refresh(event)
+        return
+    await outbox.kick_pending(db)
 
 
 # ─────────────────── Endpoints ───────────────────
@@ -486,12 +510,8 @@ async def create_event(
     await db.commit()
     await db.refresh(event)
 
-    # Fire invitations AFTER commit so a failing send never rolls back
-    # the created event.
-    try:
-        await _send_invitations(db, event, method="REQUEST")
-    except Exception:
-        logger.exception("Event %s created but invitations failed", event.id)
+    # Invitations AFTER commit so a failure never rolls back the event.
+    await _invite(db, event, method="REQUEST")
 
     return APIResponse(
         status="success",
@@ -563,10 +583,7 @@ async def update_event(
     await db.refresh(event)
 
     # Re-send with the same UID so calendar clients update in place.
-    try:
-        await _send_invitations(db, event, method="REQUEST", kind="updated")
-    except Exception:
-        logger.exception("Event %s updated but re-invite failed", event.id)
+    await _invite(db, event, method="REQUEST", kind="updated")
 
     return APIResponse(
         status="success",
@@ -586,10 +603,7 @@ async def cancel_event(
     await db.commit()
     await db.refresh(event)
 
-    try:
-        await _send_invitations(db, event, method="CANCEL")
-    except Exception:
-        logger.exception("Event %s cancelled but cancellation email failed", event.id)
+    await _invite(db, event, method="CANCEL")
 
     return APIResponse(
         status="success",
