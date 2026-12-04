@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -141,7 +142,7 @@ async def test_auto_offers_every_tool_and_sends_context(server):
     assert [t["function"]["name"] for t in body["tools"]] == ["get_fee_balance", "respond"]
     assert body["options"]["num_ctx"] == 8192 and body["options"]["num_predict"] == 1024
     assert body["options"]["temperature"] == 0 and body["think"] is False
-    assert body["stream"] is False
+    assert body["stream"] is True
     assert r.tool_calls[0].name == "get_fee_balance"
     assert llm.records[0]["prompt_tokens"] == 120 and llm.records[0]["forced"] is False
 
@@ -190,6 +191,45 @@ async def test_failures_become_llm_errors(server, reply, kind):
                       tools=TOOLS, tool_choice=auto())
     assert exc.value.kind is kind
     assert llm.records[-1]["error"] == kind.value
+
+
+async def test_streamed_chunks_are_merged(server):
+    """Thinking, content and tool calls arrive in pieces; the done chunk has the counts."""
+    final = _reply()
+    final["message"] = {"role": "assistant", "content": ""}
+    lines = [
+        {"message": {"role": "assistant", "content": "", "thinking": "Let me "}, "done": False},
+        {"message": {"role": "assistant", "content": "", "thinking": "check."}, "done": False},
+        {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "get_fee_balance", "arguments": {"child": "c2"}}}]},
+         "done": False},
+        final,
+    ]
+    server["replies"].append(httpx.Response(
+        200, text="\n".join(json.dumps(x) for x in lines) + "\n"))
+    r = await _llm().run(system_blocks=[], messages=[{"role": "user", "content": "hi"}],
+                         tools=TOOLS, tool_choice=auto())
+    assert r.stop == "tool_use"
+    assert [(c.name, dict(c.input)) for c in r.tool_calls] == [("get_fee_balance", {"child": "c2"})]
+    assert (r.usage.input_tokens, r.usage.output_tokens) == (120, 30)
+
+
+def test_merge_stream_rejects_a_cut_off_stream():
+    with pytest.raises(ValueError):
+        ollama.merge_stream([{"message": {"content": "Hel"}, "done": False}])
+    with pytest.raises(ValueError):
+        ollama.merge_stream([])
+
+
+async def test_overall_deadline_maps_to_timeout(server, monkeypatch):
+    async def slow(self, body):
+        await asyncio.sleep(1)
+        return []
+    monkeypatch.setattr(ollama.OllamaLLM, "_stream", slow)
+    with pytest.raises(LLMError) as exc:
+        await _llm(timeout_s=0.05).run(system_blocks=[], messages=[{"role": "user", "content": "hi"}],
+                                       tools=TOOLS, tool_choice=auto())
+    assert exc.value.kind is LLMErrorKind.TIMEOUT
 
 
 # --- provider selection and the guard -----------------------------------------
@@ -287,3 +327,15 @@ async def test_trace_file_gets_one_line_per_call(server, tmp_path):
                                          tools=TOOLS, tool_choice=auto())
     line = json.loads(path.read_text(encoding="utf-8").strip())
     assert line["prompt_tokens"] == 120 and line["tool_results"] == [] and "ts" in line
+
+
+# --- the AI loop's time limit ---------------------------------------------------
+
+def test_loop_timeout_is_30s_for_anthropic_and_configurable_for_ollama(monkeypatch):
+    from app.config import settings
+    from app.services.wa_bot.engines import ai as ai_engine
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(settings, "ollama_loop_timeout_s", 75.0)
+    assert ai_engine.loop_timeout_s(SimpleNamespace(provider="anthropic")) == 30.0
+    assert ai_engine.loop_timeout_s(SimpleNamespace(provider="ollama")) == 75.0

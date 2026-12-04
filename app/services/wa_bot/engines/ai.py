@@ -200,6 +200,15 @@ def _tool_result(call_id: str, payload: Any, *, is_error: bool = False) -> dict[
     return block
 
 
+def loop_timeout_s(cfg) -> float:
+    """30 s, except a local Ollama model in development (design §21)."""
+    if getattr(cfg, "provider", "anthropic") == "ollama":
+        from app.config import settings
+
+        return float(settings.ollama_loop_timeout_s)
+    return WHOLE_LOOP_TIMEOUT_S
+
+
 class AIEngine:
     def __init__(self, ctx: TurnContext, sender: AISender, session: AsyncSession,
                  ledger: TurnLedger, *, cfg, llm: LLMClient | None = None,
@@ -226,13 +235,14 @@ class AIEngine:
         self.adapter_factory = adapter_factory
         self._offline = False
         self.run_state = AIRun(replies=None, model=getattr(llm, "model", cfg.model))
+        self.loop_timeout_s = loop_timeout_s(cfg)
 
     async def evaluate(self, text: str) -> AIRun:
         """Offline evaluation only: the tool loop and the composer, without
         the daily caps, model budgets, breaker or history (none of which
         decide what the composer lets through)."""
         self._offline = True
-        await asyncio.wait_for(self._loop([], text), WHOLE_LOOP_TIMEOUT_S * 4)
+        await asyncio.wait_for(self._loop([], text), max(WHOLE_LOOP_TIMEOUT_S * 4, self.loop_timeout_s))
         return self.run_state
 
     async def run(self, text: str) -> AIRun:
@@ -256,11 +266,11 @@ class AIEngine:
         while True:
             try:
                 history = await self._history(store, cleared=cleared)
-                await asyncio.wait_for(self._loop(list(history), text), WHOLE_LOOP_TIMEOUT_S)
+                await asyncio.wait_for(self._loop(list(history), text), self.loop_timeout_s)
                 break
             except TimeoutError:
                 logger.warning("AI loop timed out (>%ss) for user %s — MENU",
-                               WHOLE_LOOP_TIMEOUT_S, self.ctx.user_id)
+                               self.loop_timeout_s, self.ctx.user_id)
                 await self.breaker.record_failure()
                 state.replies, state.reason = None, "AI_TIMEOUT"
                 return state

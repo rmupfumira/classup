@@ -332,6 +332,10 @@ class Settings(BaseSettings):
     ollama_model: str = "qwen3:4b"
     ollama_num_ctx: int = Field(8192, ge=2048, le=131072)
     ollama_timeout_s: float = Field(60.0, gt=0, le=600)
+    # Development only: the AI loop's time limit when the provider is ollama
+    # (Anthropic always gets 30 s). Small local GPUs need longer to show what
+    # a model would answer; capped below the 90 s turn deadline.
+    ollama_loop_timeout_s: float = Field(30.0, gt=0, le=80)
     # auto = think when the model reports the "thinking" capability.
     ollama_think: Literal["auto", "on", "off"] = "auto"
     # Development only: append one JSON line per model call (tool calls,

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import asyncio
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
@@ -194,6 +195,33 @@ def strip_thinking(text: str) -> str:
 _STOP = {"stop": "end_turn", "length": "max_tokens"}
 
 
+def merge_stream(chunks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Fold streamed ``/api/chat`` chunks into one non-streamed reply.
+
+    Content and thinking arrive in pieces, tool calls may arrive in any chunk,
+    and the final ``done`` chunk carries the counts and timings.
+    """
+    if not chunks:
+        raise ValueError("empty stream")
+    for chunk in chunks:
+        if "error" in chunk:
+            raise LLMError(LLMErrorKind.RETRYABLE, str(chunk["error"])[:120])
+    content: list[str] = []
+    thinking: list[str] = []
+    tool_calls: list[Any] = []
+    for chunk in chunks:
+        msg = chunk.get("message") or {}
+        content.append(msg.get("content") or "")
+        thinking.append(msg.get("thinking") or "")
+        tool_calls.extend(msg.get("tool_calls") or ())
+    final = dict(chunks[-1])
+    if not final.get("done"):
+        raise ValueError("stream ended before done")
+    final["message"] = {"role": "assistant", "content": "".join(content),
+                        "thinking": "".join(thinking), "tool_calls": tool_calls}
+    return final
+
+
 def result_from_ollama(data: Mapping[str, Any], call_no: int) -> LLMResult:
     msg = data["message"]
     calls = tuple(
@@ -280,6 +308,18 @@ class OllamaLLM:
             return False
         return "thinking" in await self.capabilities()
 
+    async def _stream(self, body: Mapping[str, Any]) -> list[dict[str, Any]]:
+        chunks: list[dict[str, Any]] = []
+        async with _client(self.base_url, self.timeout_s).stream(
+                "POST", "/api/chat", json=body) as r:
+            if r.status_code >= 400:
+                await r.aread()
+                r.raise_for_status()
+            async for line in r.aiter_lines():
+                if line.strip():
+                    chunks.append(json.loads(line))
+        return chunks
+
     async def run(
         self,
         *,
@@ -296,7 +336,10 @@ class OllamaLLM:
         thinking = await self._thinking()
         body = {
             "model": self.model,
-            "stream": False,
+            # Streamed so the connection never sits idle behind a proxy
+            # (the dev server's nginx answers 504 after ~60 s of silence,
+            # which thinking models easily exceed).
+            "stream": True,
             "keep_alive": KEEP_ALIVE,
             "think": thinking,
             "messages": messages_to_ollama(system_blocks, messages),
@@ -305,11 +348,8 @@ class OllamaLLM:
                         "num_predict": max_tokens + (THINKING_EXTRA_TOKENS if thinking else 0)},
         }
         try:
-            r = await _client(self.base_url, self.timeout_s).post("/api/chat", json=body)
-            r.raise_for_status()
-            data = r.json()
-            if "error" in data:
-                raise LLMError(LLMErrorKind.RETRYABLE, str(data["error"])[:120])
+            async with asyncio.timeout(self.timeout_s):
+                data = merge_stream(await self._stream(body))
             result = result_from_ollama(data, self._calls)
         except Exception as exc:  # noqa: BLE001 — every failure becomes an LLMError
             err = map_error(exc)
