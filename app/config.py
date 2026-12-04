@@ -76,6 +76,26 @@ def check_wa_flags(app_env: str, wa_dispatch_in_web: bool) -> list[str]:
     return problems
 
 
+def check_llm_provider(app_env: str, provider: str, railway_environment: str | None,
+                       wa_pipeline_v2: bool) -> list[str]:
+    """Problems with ``WA_LLM_PROVIDER`` (design §21, empty list = fine).
+
+    ``ollama`` (a local model server) is a development tool only: refused
+    unless APP_ENV=development on a machine that is not a Railway service,
+    and only with the v2 pipeline (the legacy bot talks to Anthropic
+    directly)."""
+    problems: list[str] = []
+    if provider == "ollama":
+        if app_env != "development" or railway_environment:
+            problems.append(
+                "WA_LLM_PROVIDER=ollama is only allowed in local development "
+                "(APP_ENV=development, not on Railway)"
+            )
+        if not wa_pipeline_v2:
+            problems.append("WA_LLM_PROVIDER=ollama needs WA_PIPELINE_V2=true")
+    return problems
+
+
 _FERNET_HINT = (
     "Generate one with: python -c \"from cryptography.fernet import Fernet; "
     "print(Fernet.generate_key().decode())\""
@@ -304,6 +324,19 @@ class Settings(BaseSettings):
     # DATABASE_POOL_SIZE=20 / DATABASE_MAX_OVERFLOW=10 to match.
     wa_turn_concurrency: int = Field(8, ge=1, le=20)
     wa_send_concurrency: int = Field(10, ge=1, le=20)
+    # LLM provider for the AI engine (design §21). "ollama" = a local model
+    # server, for development and model evaluation only (refused anywhere
+    # else, see check_llm_provider); production always uses "anthropic".
+    wa_llm_provider: Literal["anthropic", "ollama"] = "anthropic"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen3:4b"
+    ollama_num_ctx: int = Field(8192, ge=2048, le=131072)
+    ollama_timeout_s: float = Field(60.0, gt=0, le=600)
+    # auto = think when the model reports the "thinking" capability.
+    ollama_think: Literal["auto", "on", "off"] = "auto"
+    # Development only: append one JSON line per model call (tool calls,
+    # tokens, timings) here, for the webhook simulator's reports.
+    ollama_trace_file: str | None = None
 
     # Paystack
     paystack_secret_key: str = ""
@@ -349,6 +382,8 @@ class Settings(BaseSettings):
             # A malformed key is a typo everywhere, development included.
             raise UnsafeConfigError("; ".join(key_problems) + ". " + _FERNET_HINT)
         wa_problems = check_wa_flags(self.app_env, self.wa_dispatch_in_web)
+        wa_problems += check_llm_provider(self.app_env, self.wa_llm_provider,
+                                          self.railway_environment, self.wa_pipeline_v2)
         if wa_problems:
             raise UnsafeConfigError("; ".join(wa_problems))
         if not self.is_deployed:

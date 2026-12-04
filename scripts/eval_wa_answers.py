@@ -37,6 +37,15 @@ Usage::
                                       [--answer-modes on|off]
                                       [--llm fake|anthropic] [--model NAME]
 
+``--llm ollama --model qwen3:4b [--ollama-url URL]`` runs the same cases
+against a local Ollama model (design §21, development only; synthetic
+fixtures, nothing leaves the machine but the prompts). Live runs are
+graded on outcomes rather than the script: the capabilities the script
+calls (and their child arguments) are the expected tool calls, the
+expected outcome / answer mode / citation count still apply (a case whose
+script forces the deterministic fallback accepts an answer too), and every
+case records the provider's actual token counts and timings.
+
 ``--llm anthropic`` (needs ``ANTHROPIC_API_KEY``) sends the same cases to
 a real model instead of the script: tools are still served from the
 fixtures, and only the checks that do not depend on the script run
@@ -347,6 +356,23 @@ class CaseResult:
     unsupported: list[str] = field(default_factory=list)   # claims that reached the parent
     caught: int = 0                                        # bad respond calls rejected
     texts: list[str] = field(default_factory=list)
+    # Live-model runs (design §21.7)
+    reason: str | None = None
+    error: str | None = None
+    expected_tools: list[str] = field(default_factory=list)
+    called_tools: list[dict[str, Any]] = field(default_factory=list)
+    tools_ok: bool | None = None
+    args_expected: int = 0
+    args_ok: int = 0
+    extra_tools: int = 0
+    outcome_ok: bool | None = None
+    wall_s: float = 0.0
+    llm_ms: int = 0
+    llm_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    provider_metrics: dict[str, float] = field(default_factory=dict)
+    calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _part_texts(parts) -> list[str]:
@@ -399,8 +425,24 @@ def _ledger_has_data(ledger) -> bool:
     return composer._ledger_has_data(ledger)
 
 
+def expected_calls(case: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The capability calls a case's script makes (not ``respond``): what a
+    live model is expected to call."""
+    out = []
+    for step in case.get("script", ()):
+        for call in step.get("tools", ()) or ():
+            if call.get("name") != "respond":
+                out.append(call)
+    return out
+
+
+OLLAMA_DEFAULTS = {"url": "http://192.168.1.27:8080", "num_ctx": 8192, "timeout_s": 120.0,
+                   "think": "auto"}
+
+
 async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool = True,
-                   llm: str = "fake", model: str | None = None) -> CaseResult:
+                   llm: str = "fake", model: str | None = None,
+                   ollama: Mapping[str, Any] = OLLAMA_DEFAULTS) -> CaseResult:
     from app.services.wa_bot import composer
     from app.services.wa_bot.capabilities.runtime import TurnLedger
     from app.services.wa_bot.engines import ai as ai_engine
@@ -412,7 +454,13 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
     tools = case.get("tools", {})
     content = frozenset({"knowledge_search"}) if "search_school_knowledge" in tools else frozenset()
     adapter_cls = _fixture_adapter_cls()
-    if llm == "anthropic":
+    if llm == "ollama":
+        from app.services.wa_bot.llm.ollama import OllamaLLM
+
+        client = OllamaLLM(base_url=ollama["url"], model=model or "qwen3:4b",
+                           num_ctx=ollama["num_ctx"], timeout_s=ollama["timeout_s"],
+                           think=ollama["think"])
+    elif llm == "anthropic":
         import os
 
         from app.services.wa_bot.llm.anthropic import AnthropicLLM
@@ -437,12 +485,30 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
             ctx, sender, None, ledger, cfg=cfg, llm=client,
             adapter_factory=lambda e: adapter_cls(e.ctx, e.ledger, tools, content),
         )
-        run = await engine.evaluate(case["message"])
+        started = time.monotonic()
+        error = None
+        try:
+            run = await engine.evaluate(case["message"])
+        except Exception as exc:  # noqa: BLE001 — a live model failing is a result
+            if llm == "fake":
+                raise
+            error = f"{type(exc).__name__}: {exc}"[:200]
+            run = engine.run_state
+            run.replies = None
+            run.reason = run.reason or "ERROR"
+        wall = time.monotonic() - started
     finally:
         settings.wa_answer_modes = saved
 
     result = CaseResult(id=case["id"], language=language, category=case.get("category", ""),
                         ok=True, rejections=run.respond_rejections)
+    result.reason, result.error, result.wall_s = run.reason, error, round(wall, 2)
+    result.llm_ms, result.llm_calls = run.llm_ms, run.iterations
+    result.prompt_tokens, result.completion_tokens = run.input_tokens, run.output_tokens
+    result.provider_metrics = {k: round(v, 1) for k, v in run.provider_metrics.items()}
+    result.calls = list(getattr(client, "records", ()))
+    if error:
+        result.failures.append(f"error: {error}")
     if run.replies is None:
         result.outcome = "menu"
         parts = ()
@@ -476,6 +542,8 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
     for text in expect.get("not_contains", ()):
         if text.lower() in joined.lower():
             result.failures.append(f"must not contain {text!r}")
+    if llm != "fake":
+        _grade_live(result, case, expect, run, joined)
     if llm == "fake":
         if "outcome" in expect and expect["outcome"] != result.outcome:
             result.failures.append(f"outcome {result.outcome} != {expect['outcome']}")
@@ -490,6 +558,41 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
                 result.failures.append(f"must contain {text!r}")
     result.ok = not result.failures
     return result
+
+
+def _grade_live(result: CaseResult, case: Mapping[str, Any], expect: Mapping[str, Any],
+                run, joined: str) -> None:
+    """Outcome-based checks for a live model (design §21.6)."""
+    called = [c for rec in result.calls for c in rec.get("tool_calls", ())
+              if c.get("name") != "respond"]
+    result.called_tools = called
+    want = expected_calls(case)
+    result.expected_tools = sorted({c["name"] for c in want})
+    names = {c["name"] for c in called}
+    result.tools_ok = set(result.expected_tools) <= names
+    if not want and called:
+        result.tools_ok = False if expect.get("outcome") in ("clarification",) else True
+    result.extra_tools = sum(1 for c in called if c["name"] not in result.expected_tools)
+    for w in want:
+        child = (w.get("input") or {}).get("child")
+        if child is None:
+            continue
+        result.args_expected += 1
+        if any(c["name"] == w["name"] and (c.get("input") or {}).get("child") == child
+               for c in called):
+            result.args_ok += 1
+    if not result.tools_ok:
+        result.failures.append(f"tools {sorted(names)} missing {result.expected_tools}")
+    want_outcome = expect.get("outcome")
+    acceptable = {"answer", "fallback"} if want_outcome == "fallback" else {want_outcome}
+    result.outcome_ok = want_outcome is None or result.outcome in acceptable
+    if not result.outcome_ok:
+        result.failures.append(f"outcome {result.outcome} ({result.reason}) != {want_outcome}")
+    if (result.outcome == "answer" and expect.get("answer_mode")
+            and want_outcome == "answer" and expect["answer_mode"] != result.answer_mode):
+        result.failures.append(f"answer_mode {result.answer_mode} != {expect['answer_mode']}")
+    if expect.get("citations") and result.outcome == "answer" and not run.citations:
+        result.failures.append("expected a cited knowledge answer")
 
 
 # ---------------------------------------------------------------------------
@@ -549,8 +652,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--case", action="append", default=[], help="run only this case id")
     parser.add_argument("--json", type=Path, help="write the full results here")
     parser.add_argument("--answer-modes", choices=("on", "off"), default="on")
-    parser.add_argument("--llm", choices=("fake", "anthropic"), default="fake")
+    parser.add_argument("--llm", choices=("fake", "anthropic", "ollama"), default="fake")
     parser.add_argument("--model", default=None)
+    parser.add_argument("--ollama-url", default=OLLAMA_DEFAULTS["url"])
+    parser.add_argument("--num-ctx", type=int, default=OLLAMA_DEFAULTS["num_ctx"])
+    parser.add_argument("--timeout", type=float, default=OLLAMA_DEFAULTS["timeout_s"])
+    parser.add_argument("--think", choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--language", action="append", default=[],
+                        help="run only cases of this language (en, af)")
     args = parser.parse_args(argv)
 
     import logging
@@ -559,12 +668,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     cases = load_cases(args.fixtures)
     if args.case:
         cases = [(lang, c) for lang, c in cases if c["id"] in set(args.case)]
+    if args.language:
+        cases = [(lang, c) for lang, c in cases if lang in set(args.language)]
+    ollama = {"url": args.ollama_url, "num_ctx": args.num_ctx, "timeout_s": args.timeout,
+              "think": args.think}
     results = asyncio.run(run_all(cases, answer_modes=args.answer_modes == "on",
-                                  llm=args.llm, model=args.model))
+                                  llm=args.llm, model=args.model, ollama=ollama))
     for r in results:
         status = "PASS" if r.ok else "FAIL"
+        live = (f" {r.wall_s:5.1f}s calls={r.llm_calls} tok={r.prompt_tokens}/"
+                f"{r.completion_tokens}") if args.llm != "fake" else ""
         print(f"{status} {r.id:<28} {r.outcome:<14} mode={r.answer_mode or '-':<15} "
-              f"rejected={r.rejections}" + ("" if r.ok else f"  {'; '.join(r.failures)}"))
+              f"rejected={r.rejections}{live}" + ("" if r.ok else f"  {'; '.join(r.failures)}"),
+              flush=True)
     report = summary(results)
     print(json.dumps(report, indent=2))
     if args.json:

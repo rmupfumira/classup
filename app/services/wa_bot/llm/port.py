@@ -52,6 +52,9 @@ class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    # Provider-specific counters (Ollama: load_ms, prompt_eval_ms,
+    # eval_ms, total_ms). Empty for Anthropic. Design §21.3.
+    provider_metrics: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

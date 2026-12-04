@@ -78,6 +78,9 @@ class AIRun:
     prose_check_failed: bool = False
     llm_ms: int = 0
     model: str | None = None
+    # Provider timings summed over the turn's model calls (Ollama: load /
+    # prompt-eval / eval ms; empty for Anthropic). Design §21.7.
+    provider_metrics: dict[str, float] = field(default_factory=dict)
     history_text: str | None = field(default=None, repr=False)
     # The text history after this turn (``Plan.history``): saved to the
     # Redis cache by the plan commit, only once the plan has committed.
@@ -213,9 +216,9 @@ class AIEngine:
         self.breaker = breaker or get_breaker()
         self.deadline = deadline
         if llm is None:
-            from app.services.wa_bot.llm.anthropic import AnthropicLLM
+            from app.services.wa_bot.llm import build_client
 
-            llm = AnthropicLLM(api_key=cfg.api_key, model=cfg.model)
+            llm = build_client(cfg)
         self.llm = llm
         # Offline evaluation (scripts/eval_wa_answers.py) serves tool calls
         # from fixtures: ``adapter_factory(engine) -> adapter`` with the
@@ -378,6 +381,9 @@ class AIEngine:
             state.input_tokens += result.usage.input_tokens
             state.output_tokens += result.usage.output_tokens
             state.cache_read_tokens += result.usage.cache_read_tokens
+            for key, value in result.usage.provider_metrics.items():
+                if isinstance(value, (int, float)):
+                    state.provider_metrics[key] = state.provider_metrics.get(key, 0) + value
             if not self._offline:
                 await ai_telemetry.record_model_tokens(result.usage.input_tokens,
                                                        result.usage.output_tokens)

@@ -79,9 +79,15 @@ class AIConfig:
     global_daily_message_cap: int = DEFAULT_GLOBAL_DAILY_MESSAGE_CAP
     global_daily_model_call_cap: int = DEFAULT_GLOBAL_DAILY_MODEL_CALL_CAP
     global_daily_token_cap: int = DEFAULT_GLOBAL_DAILY_TOKEN_CAP
+    # "anthropic" always, except a local development run with
+    # WA_LLM_PROVIDER=ollama (design §21): see wa_bot.llm.effective_config.
+    # Never saved.
+    provider: str = "anthropic"
 
     @property
     def configured(self) -> bool:
+        if self.provider == "ollama":
+            return bool(self.model)
         return bool(self.api_key and self.model)
 
     def with_masked_secrets(self) -> dict[str, Any]:

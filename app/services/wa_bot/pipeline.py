@@ -746,7 +746,9 @@ async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, led
     from app.services.wa_bot.engines.menu import MenuEngine, MenuSender
     from app.services.whatsapp_bot import BotMode
 
-    ai_cfg = await get_ai_config(session) if ctx.mode is BotMode.AI else None
+    from app.services.wa_bot.llm import effective_config
+
+    ai_cfg = effective_config(await get_ai_config(session)) if ctx.mode is BotMode.AI else None
     ai_ready = bool(ai_cfg and ai_cfg.configured)
     r = router.route(ctx, text=text, interactive_id=_clarify_answer(state, ctx, interactive_id),
                      media=media, ai_ready=ai_ready, now=now)
