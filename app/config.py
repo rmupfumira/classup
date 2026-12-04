@@ -334,7 +334,9 @@ class Settings(BaseSettings):
     ollama_timeout_s: float = Field(60.0, gt=0, le=600)
     # Development only: the AI loop's time limit when the provider is ollama
     # (Anthropic always gets 30 s). Small local GPUs need longer to show what
-    # a model would answer; capped below the 90 s turn deadline.
+    # a model would answer; capped below the 90 s turn deadline. Above 55 s
+    # also raise database_idle_in_transaction_timeout_ms (the turn's
+    # transaction stays open while the model runs; the simulator does).
     ollama_loop_timeout_s: float = Field(30.0, gt=0, le=80)
     # auto = think when the model reports the "thinking" capability.
     ollama_think: Literal["auto", "on", "off"] = "auto"

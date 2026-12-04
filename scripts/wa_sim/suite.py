@@ -58,6 +58,10 @@ def _app_env(model: str, think: str, base_url: str, trace: Path) -> dict[str, st
         "OLLAMA_THINK": think, "OLLAMA_TRACE_FILE": str(trace), "OLLAMA_TIMEOUT_S": "120",
         "ANTHROPIC_API_KEY": "", "APP_DEBUG": "false", "REDIS_URL": REDIS_URL,
         "PYTHONUNBUFFERED": "1", "LOG_LEVEL": "INFO",
+        # A turn holds its transaction open while the model thinks; the app's
+        # 60 s idle-in-transaction limit would cut a slow local model off
+        # (production's 30 s AI limit stays well under it).
+        "DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS": "150000",
     })
     env.pop("RAILWAY_ENVIRONMENT", None)
     check_environment(env)
