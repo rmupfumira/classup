@@ -63,12 +63,20 @@
 
             {% if failure %}
             <section class="cu-card p-4 sm:p-6 space-y-3 border border-rose-200" aria-labelledby="kb-failed-heading">
-                <h2 id="kb-failed-heading" class="text-lg font-medium text-rose-800">{{ t('knowledge.stuck_title', L) if stuck else t('knowledge.failed_title', L) }}</h2>
+                <h2 id="kb-failed-heading" class="text-lg font-medium text-rose-800">{{ t('knowledge.stuck_title', L) if stuck else (t('knowledge.failed_title_docx', L) if fmt == 'docx' else t('knowledge.failed_title', L)) }}</h2>
                 <p class="text-sm text-navy-800" role="alert">{{ failure }}</p>
                 <div class="flex flex-col gap-2 sm:flex-row">
                     {% if 'retry' in has %}<button type="button" class="cu-btn-primary shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="retry">{{ t('knowledge.retry', L) }}</button>{% endif %}
                     {% if 'replace_file' in has %}<button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-action="replace_file">{{ t('knowledge.upload_different', L) }}</button>{% endif %}
                 </div>
+            </section>
+            {% endif %}
+
+            {% if scanned_notice %}
+            <section class="cu-card p-4 sm:p-6 space-y-2 border border-amber-200 bg-amber-50" id="kb-scanned" aria-labelledby="kb-scanned-heading">
+                <h2 id="kb-scanned-heading" class="text-lg font-medium text-amber-900">{{ t('knowledge.scanned_title', L) }}</h2>
+                <p class="text-sm text-navy-800">{{ scanned_notice }}</p>
+                <p class="text-sm text-navy-700">{{ t('knowledge.scanned_hint', L) }}</p>
             </section>
             {% endif %}
 
@@ -157,6 +165,8 @@
                         {% for w in item.warnings %}<li class="cu-chip-gold">{{ w }}</li>{% endfor %}
                     </ul>
                     <div class="text-base leading-relaxed text-navy-800 whitespace-pre-line break-words max-w-prose" data-body>{{ s.body }}</div>
+                    <p class="text-xs text-navy-500 break-words" data-citation>{{ t('knowledge.cited_as', L, citation=item.citation) }}</p>
+                    {% if fmt == 'docx' and not s.heading %}<p class="text-xs text-amber-800" data-citation-hint>{{ t('knowledge.cited_add_heading', L) }}</p>{% endif %}
                     {% if s.edited_at %}<p class="text-xs text-navy-500" data-edited>{{ t('knowledge.edited_by', L, name=names.get(s.edited_by) or t('knowledge.someone', L), date=fmt_date(s.edited_at)) }}</p>{% endif %}
                     {% if 'edit_sections' in has %}
                     <button type="button" class="cu-btn-soft shrink-0 whitespace-nowrap min-h-[44px]" data-kb-edit aria-expanded="false" aria-controls="kb-sec-form-{{ s.id }}">{{ t('knowledge.edit_section', L) }}</button>
@@ -235,6 +245,16 @@
             {% if report %}
             <section class="cu-card p-4 sm:p-6 space-y-2" aria-labelledby="kb-report-heading">
                 <h2 id="kb-report-heading" class="text-lg font-medium text-navy-900">{{ t('knowledge.report_title', L) }}</h2>
+                {% if report.format == 'docx' %}
+                <ul class="text-sm text-navy-700 space-y-1" data-report="docx">
+                    <li>{{ t('knowledge.report_docx', L) }}</li>
+                    <li>{{ t('knowledge.report_paragraphs', L, n=report.paragraphs) }}</li>
+                    <li>{{ t('knowledge.report_chars', L, n='{:,}'.format(report.chars)) }}</li>
+                    <li>{{ t('knowledge.report_sections', L, n=report.sections) }}</li>
+                    {% if report.tables %}<li>{{ t('knowledge.report_docx_tables', L, n=report.tables) }}</li>{% endif %}
+                    <li>{{ t('knowledge.report_no_pages', L) }}</li>
+                </ul>
+                {% else %}
                 <ul class="text-sm text-navy-700 space-y-1">
                     <li>{{ t('knowledge.report_pages', L, n=report.pages) }}</li>
                     <li>{{ t('knowledge.report_chars', L, n='{:,}'.format(report.chars)) }}</li>
@@ -243,6 +263,7 @@
                     {% else %}<li>{{ t('knowledge.report_all_text', L) }}</li>{% endif %}
                     {% if report.table_pages %}<li>{{ t('knowledge.report_tables', L, pages=report.table_pages | join(', ')) }}</li>{% endif %}
                 </ul>
+                {% endif %}
             </section>
             {% endif %}
 

@@ -41,6 +41,8 @@ from app.services.knowledge_service import (
     get_knowledge_service,
     is_served,
 )
+from app.services.knowledge_text import DOCX_MIME
+from app.services.wa_bot.capabilities.knowledge import citation_text
 from app.templates_config import templates
 from app.utils.tenant_context import (
     get_current_language,
@@ -185,8 +187,17 @@ async def knowledge_upload(request: Request, document: uuid.UUID | None = None,
         "busy": [v for v in views if v.open_version is not None],
         "selected_document": document if any(v.document.id == document for v in replaceable)
         else None,
+        # Word uploads can be switched off (KNOWLEDGE_DOCX_ENABLED, rollback).
+        "upload_formats": upload_formats(),
     })
     return templates.TemplateResponse("knowledge/upload.html", ctx)
+
+
+def upload_formats() -> dict[str, str]:
+    """What the file picker accepts and the extensions the page checks."""
+    if app_settings.knowledge_docx_enabled:
+        return {"accept": f"application/pdf,.pdf,{DOCX_MIME},.docx", "extensions": "pdf,docx"}
+    return {"accept": "application/pdf,.pdf", "extensions": "pdf"}
 
 
 @router.get("/new", response_class=HTMLResponse)
@@ -253,8 +264,25 @@ def available_actions(view: DocumentView, version: KnowledgeDocumentVersion, tod
     return acts
 
 
+def version_format(version: KnowledgeDocumentVersion) -> str | None:
+    """``"docx"``, ``"pdf"`` (an upload) or None (a typed document)."""
+    if version.mime_type == DOCX_MIME:
+        return "docx"
+    return "pdf" if version.mime_type else None
+
+
 def report_summary(version: KnowledgeDocumentVersion) -> dict | None:
     report = version.extraction_report if isinstance(version.extraction_report, dict) else None
+    if report and report.get("format") == "docx":
+        if report.get("failure") or not report.get("sections"):
+            return None
+        return {
+            "format": "docx",
+            "paragraphs": int(report.get("paragraphs") or 0),
+            "tables": int(report.get("tables") or 0),
+            "chars": int(report.get("chars") or 0),
+            "sections": report.get("sections") or 0,
+        }
     if not report or not report.get("pages"):
         return None
     pages = report.get("pages") or []
@@ -289,7 +317,10 @@ async def knowledge_version(version_id: uuid.UUID, request: Request,
                                              v.countersigned_by, v.withdrawn_by)),
     })
     version_nos = {v.id: v.version_no for v in view.versions}
+    fmt = version_format(version)
+    report = report_summary(version)
     ctx.update({
+        "fmt": fmt,
         "view": view,
         "doc": doc,
         "v": version,
@@ -299,16 +330,24 @@ async def knowledge_version(version_id: uuid.UUID, request: Request,
         "processing": version.status in (VersionStatus.UPLOADED.value,
                                          VersionStatus.EXTRACTING.value) and not stuck,
         "stuck": stuck,
-        "failure": kl.failure_label((version.extraction_report or {}).get("failure"), lang)
+        "failure": kl.failure_label((version.extraction_report or {}).get("failure"), lang,
+                                    fmt=fmt)
         if version.status == VersionStatus.EXTRACTION_FAILED.value or stuck else None,
         "sections": [{
             "s": s,
             "pages": kl.page_range(s.page_start, s.page_end, lang),
             "warnings": [kl.warning_label(w, lang, document_language=doc.language)
                          for w in (s.warnings or [])],
+            # Exactly what a parent's answer would cite (in the document's language).
+            "citation": citation_text(doc.title, version.effective_from, doc.language,
+                                      version_no=version.version_no, section_heading=s.heading,
+                                      page_start=s.page_start, page_end=s.page_end),
         } for s in sections],
         "warning_count": sum(len(s.warnings or []) for s in sections),
-        "report": report_summary(version),
+        "report": report,
+        # Mixed PDF: the pages that look scanned and were not read.
+        "scanned_notice": kl.scanned_pages_notice(report.get("low_text_pages") or [], lang)
+        if report and version.status != VersionStatus.EXTRACTION_FAILED.value else None,
         "approval": approval,
         "approval_rule": await svc.approval_rule(db),
         "actions": available_actions(view, version, today, approval, stuck=stuck),

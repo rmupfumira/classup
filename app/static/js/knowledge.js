@@ -160,6 +160,11 @@
         const errorBox = document.getElementById('kb-upload-error');
         const maxBytes = Number(form.dataset.maxBytes);
         const maxTitle = Number(form.dataset.maxTitle);
+        // "pdf,docx" (or "pdf" while Word uploads are switched off).
+        const extensions = (form.dataset.extensions || 'pdf').split(',').filter(Boolean);
+        const mimes = { pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
+        const extRe = new RegExp('\\.(' + extensions.join('|') + ')$', 'i');
+        const allowed = (file) => extRe.test(file.name) || extensions.some((ext) => file.type === mimes[ext]);
 
         const syncReplaces = () => {
             const isNewVersion = Boolean(replaces.value);
@@ -175,7 +180,7 @@
             const file = fileInput.files && fileInput.files[0];
             let message = '';
             if (!file) message = T.error_no_file;
-            else if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') message = T.error_not_pdf;
+            else if (!allowed(file)) message = T.error_bad_type;
             else if (file.size === 0) message = T.error_empty_file;
             else if (file.size > maxBytes) message = T.error_too_large;
             return setError(fileInput, 'kb-file-error', message);
@@ -183,7 +188,7 @@
         fileInput.addEventListener('change', () => {
             showFormError(errorBox, '');
             if (checkFile() && !titleInput.value.trim()) {
-                const name = fileInput.files[0].name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim();
+                const name = fileInput.files[0].name.replace(/\.(pdf|docx)$/i, '').replace(/[_-]+/g, ' ').trim();
                 titleInput.value = name.slice(0, maxTitle);
             }
         });

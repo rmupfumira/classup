@@ -17,12 +17,13 @@
     {{ kb_nav(kb_active, L) }}
 
     <form id="kb-upload-form" class="cu-card p-4 sm:p-6 space-y-5 max-w-3xl" novalidate
-          data-max-bytes="{{ limits.upload_bytes }}" data-max-title="{{ limits.title }}">
+          data-max-bytes="{{ limits.upload_bytes }}" data-max-title="{{ limits.title }}"
+          data-extensions="{{ upload_formats.extensions }}">
         <div id="kb-upload-error" class="hidden rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800" role="alert" tabindex="-1"></div>
 
         <div>
             <label for="kb-file" class="block text-sm font-medium text-navy-700 mb-1">{{ t('knowledge.field_file', L) }}</label>
-            <input id="kb-file" name="file" type="file" accept="application/pdf,.pdf" required
+            <input id="kb-file" name="file" type="file" accept="{{ upload_formats.accept }}" required
                    class="block w-full text-sm text-navy-700 min-h-[44px] file:mr-3 file:min-h-[44px] file:rounded-full file:border-0 file:bg-navy-50 file:px-4 file:font-semibold file:text-navy-800"
                    aria-describedby="kb-file-hint kb-file-error">
             <p id="kb-file-hint" class="mt-1 text-sm text-navy-500">{{ t('knowledge.file_hint', L, mb=limits.upload_mb) }}</p>
@@ -95,7 +96,7 @@
         <p class="text-sm text-navy-500">{{ t('knowledge.upload_after', L) }}</p>
     </form>
 </div>
-{{ i18n_json(['error_no_file', 'error_not_pdf', 'error_too_large', 'error_empty_file', 'error_title_long', 'error_to_before_from', 'error_review_before_from', 'uploading', 'upload_submit', 'error_duplicate_hint'], current_language) }}
+{{ i18n_json(['error_no_file', 'error_bad_type', 'error_too_large', 'error_empty_file', 'error_title_long', 'error_to_before_from', 'error_review_before_from', 'uploading', 'upload_submit', 'error_duplicate_hint'], current_language) }}
 {% endblock %}
 
 {% block scripts %}

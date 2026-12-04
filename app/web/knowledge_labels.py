@@ -50,8 +50,11 @@ _TONE: dict[str, str] = {
 
 FAILURE_CODES: tuple[str, ...] = (
     "NOT_PDF", "ENCRYPTED", "TOO_MANY_PAGES", "UNREADABLE", "NO_TEXT", "TIMEOUT",
-    "TOO_LARGE", "STUCK", "SOURCE_MISSING",
+    "TOO_LARGE", "STUCK", "SOURCE_MISSING", "NOT_DOCX",
 )
+# Failures worded for a Word document (``failure_<code>_docx``); the rest
+# (stuck, file gone, not a Word file) read the same for both formats.
+DOCX_FAILURE_CODES: tuple[str, ...] = ("UNREADABLE", "NO_TEXT", "TIMEOUT", "TOO_LARGE")
 
 _LANGUAGE_KEYS = {"en": "knowledge.lang_en", "af": "knowledge.lang_af"}
 
@@ -238,13 +241,25 @@ def warning_label(warning: dict, lang: str, *, document_language: str | None = N
     return _t("knowledge.warning_other", lang)
 
 
-def failure_label(failure: dict | None, lang: str) -> str:
-    """Why a PDF could not be read, and what to do about it."""
+def failure_label(failure: dict | None, lang: str, *, fmt: str | None = None) -> str:
+    """Why a PDF or Word document (``fmt="docx"``) could not be read, and
+    what to do about it."""
     code = str((failure or {}).get("code") or "")
+    docx = fmt == "docx"
     if code not in FAILURE_CODES:
-        return _t("knowledge.failure_other", lang)
-    return _t(f"knowledge.failure_{code}", lang, max_pages=PDF_MAX_PAGES,
-              max_sections=MAX_SECTIONS)
+        return _t("knowledge.failure_other_docx" if docx else "knowledge.failure_other", lang)
+    key = f"knowledge.failure_{code}_docx" if docx and code in DOCX_FAILURE_CODES \
+        else f"knowledge.failure_{code}"
+    return _t(key, lang, max_pages=PDF_MAX_PAGES, max_sections=MAX_SECTIONS)
+
+
+def scanned_pages_notice(pages: Iterable, lang: str) -> str | None:
+    """"Pages 4, 7 look like scans — their text wasn't read" (or None)."""
+    numbers = [int(p) for p in pages if str(p).isdigit()]
+    if not numbers:
+        return None
+    key = "knowledge.scanned_pages_one" if len(numbers) == 1 else "knowledge.scanned_pages_many"
+    return _t(key, lang, pages=", ".join(str(p) for p in numbers))
 
 
 EVENT_TYPES: tuple[str, ...] = tuple(e.value for e in KnowledgeEventType)
@@ -275,8 +290,11 @@ def label_keys() -> Iterable[str]:
                 "knowledge.warning_LOW_TEXT_PAGE_one", "knowledge.warning_LOW_TEXT_PAGE_many",
                 "knowledge.warning_LANGUAGE_MISMATCH_named", "knowledge.warning_other",
                 "knowledge.lang_other", "knowledge.failure_other",
+                "knowledge.failure_other_docx", "knowledge.scanned_pages_one",
+                "knowledge.scanned_pages_many",
                 "knowledge.event_APPROVED_self", "knowledge.event_SECTION_EDITED_n",
                 "knowledge.event_WITHDRAWN_reason", "knowledge.event_RETURNED_reason")
     yield from (f"knowledge.warning_{c.value}" for c in WarningCode)
     yield from (f"knowledge.failure_{c}" for c in FAILURE_CODES)
+    yield from (f"knowledge.failure_{c}_docx" for c in DOCX_FAILURE_CODES)
     yield from (f"knowledge.event_{e}" for e in EVENT_TYPES)
