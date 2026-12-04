@@ -1124,7 +1124,7 @@ Revision 2's scope (phases 0–6) is built and on staging with the flag on. What
 
 | | |
 |---|---|
-| **Scope** | (1) Separate staging R2 bucket and key. (2) Verify A1 on staging with tester traffic (text, interactive, document, image). (3) Graceful drain (12.4). (4) Capacity decision and load re-run (12.5). (5) Single balance function + `family_balance` + financial matrix F1–F13. (6) `wa_turn` log line and correlation tags. (7) WhatsApp health page + `wa_health_check` alerts. (8) **Create the production `classup-worker` service** (`railway.worker.toml`, same variables as web incl. `R2_*`, `SETTINGS_ENCRYPTION_KEY`, `ANTHROPIC_API_KEY` if not stored). (9) Migrate Railway config-as-code if required (16.5) |
+| **Scope** | (1) Separate staging R2 bucket and key. (2) Verify A1 on staging with tester traffic (text, interactive, document, image). (3) Graceful drain (12.4). (4) Capacity decision and load re-run (12.5). (5) Single balance function + `family_balance` + financial matrix F1–F13. (6) `wa_turn` log line and correlation tags. (7) WhatsApp health page + `wa_health_check` alerts. (8) **Create the production `classup-worker` service** (declared in `.railway/railway.ts`; same variables as web incl. `R2_*`, `SETTINGS_ENCRYPTION_KEY`, `ANTHROPIC_API_KEY` if not stored). (9) Railway IaC: already done (16.5); bump the SDK pin before the next `plan` |
 | **Dependencies** | Cloudflare access for the bucket (owner); tester traffic on staging; production approval (owner) |
 | **Deliverables** | Code for 3, 5, 6, 7; infrastructure for 1, 8; staging evidence for 2, 4 |
 | **Acceptance** | A1: ≥ 95 % of v2 receipts on staging carry a matching attempt id over a 3-day soak; load test p95 inbound → accepted ≤ 30 s with 0 duplicates / 0 ordering violations; SIGTERM test passes; F1–F13 pass with WhatsApp = portal = PDF; health page shows all section 13.3 signals; staging soak 7 days with no DEAD, no unexplained `UNCERTAIN`, `duplicate_confirmed` = 0 or explained |
@@ -1264,7 +1264,7 @@ Expand → migrate → contract, each in its own release. Destructive steps (dro
 
 ### 16.5 Platform configuration
 
-Railway reports that config-as-code (`railway.toml`, `railway.json`, `railway.worker.toml`) is deprecated in favour of infrastructure-as-code (`.railway/railway.ts`), with a date that has already passed; deploys on 2026-12-04 still honoured the files. **P0 task:** run `railway config migrate` on a branch, review, and deploy to staging before creating the production worker, so the new service is defined the supported way.
+**Done (correction 2026-12-04).** The move to infrastructure-as-code was made earlier (`f147e01`): both app services are declared in `.railway/railway.ts` (`partial = "app"`; Postgres, Redis and volumes stay in the dashboard), applied to staging on 2026-12-03, and the repo has no `railway.toml` / `railway.json` / `railway.worker.toml`. The CLI's "config as code is deprecated" line is a generic banner. Known tooling issue: with CLI 5.64.2, `railway config plan` fails in the pinned SDK (`railway@3.20.3`) with a false "requires CLI 5.42.1 or newer" check; upgrade the SDK pin before the next `plan`/`apply`. The production worker is created from the same file (`railway config apply` against the production environment) or by hand, plus `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=40` and the worker pool variables.
 
 ---
 
