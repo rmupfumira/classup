@@ -446,8 +446,10 @@ async def test_knowledge_answer_round_trip(db, ai_school, v2, ai_runtime):
     assert turn["outcome"] == TurnOutcome.REPLIED_AI.value
     assert turn["intents"] == ["knowledge_search"]
     assert turn["knowledge_hits"] >= 1 and turn["knowledge_no_answer"] is False
-    # The turn records which version and section the answer quoted.
-    assert len(turn["citations"]) == turn["knowledge_hits"]
+    # The turn records which version and section the answer quoted (P1:
+    # only the hits the reply showed).
+    assert turn["answer_mode"] == "KNOWLEDGE"
+    assert len(turn["citations"]) == 1
     assert turn["citations"][0]["version_no"] == 1
     assert turn["citations"][0]["retrieval"] == "keyword"
     [part] = await parts_for(inbound_id)
@@ -517,6 +519,7 @@ async def test_knowledge_upload_to_cited_whatsapp_answer(db, ai_school, v2, ai_r
     assert "search_school_knowledge" in _tool_names(llm.requests[0])
     [turn] = await turns_for(inbound_id)
     assert turn["outcome"] == TurnOutcome.REPLIED_AI.value
+    assert turn["answer_mode"] == "KNOWLEDGE"
     [cited] = turn["citations"]
     assert cited["version_id"] == str(version.id) and cited["version_no"] == 1
     assert cited["document_id"] == str(version.document_id)

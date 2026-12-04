@@ -23,6 +23,7 @@
 | — | 2026-12-05 | As-built amendment (K1) | Knowledge document model, asynchronous ingestion, retrieval port, citations on turns built on branch `worktree-agent-af152cdc6c7e67a1c` (migration `20261205_000101`); simplified migration (no dual-write) per section 8.4 |
 | — | 2026-12-06 | As-built amendment (K2) | Knowledge formats: DOCX upload (python-docx 1.2.0), per-page scan detection with mixed-PDF ingestion, PDF table columns via layout mode, table rows kept whole in chunks (section 9.3) |
 | **4** | 2026-12-04 | **Refinement (this document)** | Knowledge split into documents / versions / sections / chunks with asynchronous ingestion and atomic re-indexing; retrieval port ready for semantic search; answer modes and citation traceability; billing single source and financial test matrix; bounded multi-capability turns; graceful worker drain; correlation and observability; production-first roadmap |
+| — | 2026-12-04 | As-built amendment (P1 answer modes) | Answer modes, citation rule, `answer_mode` + used-only citations on turns, `WA_ANSWER_MODES`, prompt `wa-v2.3`, offline answer evaluation (`scripts/eval_wa_answers.py`, 74 golden cases) BUILT; sections 10.4–10.7, 13.1 |
 | — | 2026-12-04 | As-built amendments (P0 operations) | Capacity settings (D-2), graceful drain, outbound LISTEN on a dedicated connection and non-blocking outbound loops, correlation fields + `wa_turn` line, `/admin/whatsapp-health` and `wa_health_check` alerts BUILT; load re-run recorded in 12.5 (target not met) |
 
 ### How to read this document
@@ -362,7 +363,7 @@ Part states: `PENDING → SENDING → ACCEPTED | RETRY_WAIT | UNKNOWN | FAILED |
 | `whatsapp_outbound_messages` (parts + legacy log) | `inbound_message_id`, `part_seq`, `kind`, `dedupe_key` UNIQUE, `payload` (incl. `_gate` snapshot, recipe), `state`, `delivery_status`, `status_conflict`, `deliver_before`, `claim_id`, `lease_until`, `attempts`, `reconcile_until`, `failure_reason`, `correction_of_part_id` | Platform table |
 | `whatsapp_outbound_attempts` | `part_id`, `attempt_no`, `attempt_id` UNIQUE, `outcome` (`PENDING, ACCEPTED, NOT_SENT, REJECTED, AMBIGUOUS`), `http_status`, `error_code`, `meta_message_id`, `media_id`, `duplicate_confirmed` | Platform table |
 | `whatsapp_delivery_events` | `meta_message_id`, `attempt_id`, `status`, `meta_timestamp`, error fields, `part_id`, `matched_at`; UNIQUE `(meta_message_id, status, meta_timestamp)` NULLS NOT DISTINCT | Platform table |
-| `whatsapp_bot_turns` | `claim_id` UNIQUE, `inbound_message_id`, `tenant_id`, `user_id`, `mode`, `route`, `outcome`, `reason`, `delivery_summary`, `intents`, model/tokens/latency counters, `knowledge_hits`, `knowledge_no_answer`, `prompt_version`, `citations jsonb` (BUILT K1), `answer_mode` (column BUILT K1; filled by P1) | Tenant RLS |
+| `whatsapp_bot_turns` | `claim_id` UNIQUE, `inbound_message_id`, `tenant_id`, `user_id`, `mode`, `route`, `outcome`, `reason`, `delivery_summary`, `intents`, model/tokens/latency counters, `knowledge_hits`, `knowledge_no_answer`, `prompt_version`, `citations jsonb` (BUILT K1), `answer_mode` (column BUILT K1; written since P1 for AI replies) | Tenant RLS |
 | `whatsapp_conversations` | UNIQUE `(tenant_id, user_id)`; composite FKs to `users` and `students`; `version`, `active_child_id`, `pending`, `flow`, expiries | Tenant RLS |
 | `ai_tool_calls` | `whatsapp_message_id`, `claim_id`, `source` (`AI`/`MENU`), `duration_ms`, `error_class`, args hash | Tenant; kept for audit (no purge, ruling) |
 | `job_dead_letters` | `job_name = whatsapp_inbound_requeue` for DEAD inbound | Platform |
@@ -460,7 +461,7 @@ erDiagram
 | Chunk index | `ix_kchunk_eligible (tenant_id, version_id, generation, language)`, GIN on `search`, `ix_kdoc_published (tenant_id, published_version_id)` | The eligibility join (9.6) |
 | Embeddings | Not added | DEFERRED (K4) |
 
-**Citations on turns** — `whatsapp_bot_turns.citations jsonb` (BUILT; K1 records every hit `knowledge_search` returned in the turn, deduplicated by version + section, because the composer does not yet report which hits the reply used — P1 narrows it): `[{document_id, version_id, version_no, section_id, page_start, page_end, retrieval: "keyword", score}]`. Section ids and versions are immutable once published, so a citation stays resolvable after chunks are rebuilt. A version referenced by a citation is never hard-deleted while the turn row is retained.
+**Citations on turns** — `whatsapp_bot_turns.citations jsonb` (BUILT; K1 recorded every hit `knowledge_search` returned in the turn, deduplicated by version + section; since P1 only the hits the reply showed — referenced, appended by the composer, or shown by the close-score rule — with `WA_ANSWER_MODES` off it falls back to every hit): `[{document_id, version_id, version_no, section_id, page_start, page_end, retrieval: "keyword", score}]`. Section ids and versions are immutable once published, so a citation stays resolvable after chunks are rebuilt. A version referenced by a citation is never hard-deleted while the turn row is retained.
 
 ### 8.4 Evolve or replace `knowledge_articles`?
 
@@ -598,7 +599,7 @@ Enforced three times, none by the model: (1) every retrieval query has `tenant_i
 
 #### Language-aware retrieval (BUILT, refined)
 
-Search in the parent's language first, then the school's other allowed language; a cross-language hit is translated by the model **and** the original-language excerpt is shown with the citation (PROPOSED: today only the translation is guaranteed). Schools outside South Africa search English only (BUILT).
+Search in the parent's language first, then the school's other allowed language; a cross-language hit is translated by the model **and** the original-language excerpt is shown with the citation (BUILT P1: the composer appends the original-language excerpt, labelled "From the school's Afrikaans document:" / "Uit die skool se Engelse dokument:", whenever the model's reply does not show it). Schools outside South Africa search English only (BUILT).
 
 #### Thresholds and no-answer (BUILT values)
 
@@ -734,16 +735,16 @@ sequenceDiagram
 | Typed facts | Capabilities return values with an id and an app-rendered `display` (`MONEY, DATE, DATETIME, INVOICE_REF, STATUS, COUNT, PERCENT, NAME, NO_DATA, UNTRUSTED_TEXT`, `CITATION` BUILT K1) | BUILT | Values exist only in the app |
 | Placeholders | `respond.message` may contain values only as `{fN}` of this turn's facts for a child in context | BUILT | **Deterministic**: an unknown or foreign fact id is rejected |
 | Cards | Balance, attendance, report, teacher, payments, events, announcements rendered by `cards.py`, identical for MENU and AI | BUILT | **Deterministic** rendering |
-| Answer modes | Per turn, from the capabilities used (section 10.5) | PROPOSED | Deterministic limits on prose |
-| Citation rule | Any turn that used a knowledge fact must reference its citation fact; the composer appends the excerpt + citation if the model omitted it | PROPOSED | Deterministic |
+| Answer modes | Per turn, from the capabilities used (section 10.5) | BUILT (P1, `WA_ANSWER_MODES`) | Deterministic limits on prose |
+| Citation rule | Any turn that used a knowledge fact must reference its citation fact; the composer appends the excerpt + citation if the model omitted it | BUILT (P1) | Deterministic |
 | Prose check | Rejects, outside placeholders: currency symbols and amounts, amounts and dates in words, date patterns, invoice numbers, multi-digit numbers, a status lexicon (en/af) | BUILT | **Heuristic** defence in depth |
 | Prompt rules | "Never type a value", "never repeat one from earlier messages", untrusted-text rules | BUILT | **None** on its own |
 | Regeneration / fallback | One regeneration; then a neutral intro plus the cards of every READ result; else MENU | BUILT | Deterministic safe output |
-| Offline verification | Golden conversations + sampled production turns judged against their facts (LLM-as-judge **offline**, human review of disagreements) | PROPOSED | Measurement, not prevention |
+| Offline verification | Golden conversations + sampled production turns judged against their facts (LLM-as-judge **offline**, human review of disagreements) | Golden set BUILT (P1: `scripts/eval_wa_answers.py`, 41 en + 33 af cases, scripted fake LLM by default, `--llm anthropic` for a real model); sampled production turns and the LLM judge PROPOSED | Measurement, not prevention |
 
 **Not guaranteed:** prose can still imply something untrue without a number or a lexicon word ("you're all sorted" next to an overdue card). Answer modes shrink that space; the offline evaluation measures it. An inline second-model "entailment" check was considered and **rejected for now**: it doubles cost and latency per turn and a model judging a model is not a guarantee either (DEFERRED; revisit if sampled audits show > 1 % unsupported claims).
 
-### 10.5 Answer modes and multi-capability requests (PROPOSED refinement)
+### 10.5 Answer modes and multi-capability requests (BUILT, P1)
 
 The composer derives the answer mode from what the turn used; it is recorded on the turn (`answer_mode`):
 
@@ -755,16 +756,28 @@ The composer derives the answer mode from what the turn used; it is recorded on 
 | `CONVERSATIONAL` | No facts used | ≤ 600 characters; prose check | Nothing |
 | `NO_ANSWER` | `no_answer` set | Fixed text only | Contact-the-school button where relevant |
 
+*As built (P1, `app/services/wa_bot/composer.py`, `answer_use` / `_mode_problems`; switch `WA_ANSWER_MODES`, default on — off restores the previous composer rules exactly, the turn still records the mode):*
+
+- **What "used" means.** Data: a READ or DELIVERABLE capability returned data this turn (a card, a deliverable, or a fact other than `NO_DATA`), or the reply references data (a placeholder, card or deliverable). Knowledge: the reply references a hit's excerpt or citation fact; when the reply references nothing at all after a search (and is not a clarification), the latest search's top hit is taken as used, so a free-prose summary is always shown with its source. The mode is `DATA` when data is referenced, or returned and no knowledge was used; `KNOWLEDGE` when only knowledge was used; `MIXED` for both; `CONVERSATIONAL` otherwise (clarification questions included); `NO_ANSWER` for `no_answer`. MENU, flow and no-reply turns record no mode.
+- **Limits** count the prose **outside** `{fN}` placeholders (whitespace collapsed): `DATA` 240, `KNOWLEDGE` 600, `CONVERSATIONAL` 600, `MIXED` 840 (240 + 600: one `message` cannot be split reliably into its data and knowledge parts, so the two budgets add up and the strict check covers all of it).
+- **Strict prose check** (whenever the turn read data): the lexical check plus a status-*implication* lexicon in English and Afrikaans (`all sorted`, `up to date`, `nothing to pay`, `good news`, `behind`, `missed`, `well done`, `don't worry`, `every day`; `alles in orde`, `op datum`, `niks verskuldig`, `goeie nuus`, `agter`, `moenie bekommer`, `elke dag`, …) → `STATUS_IMPLIED`.
+- **Must include.** Data: the card of every result whose fact the message references is appended when the model did not list it (`CARD_APPENDED`); a `DATA` reply that shows no data at all (no placeholder, card, deliverable, draft or clarification) is rejected (`DATA_NOT_SHOWN`). Knowledge: see the citation rule below.
+- **Empty search.** When the turn's only knowledge searches found nothing and the reply is free prose (no data, draft or clarification), it is rejected (`KNOWLEDGE_NOT_FOUND`): such prose could only be invented policy. After the second rejection the deterministic fallback is the fixed `KNOWLEDGE_NOT_FOUND` text with the Contact button.
+- **Order (`MIXED`).** The message first; then the appended knowledge blocks and the cards, knowledge first only when the message mentions a knowledge placeholder before any data placeholder (the model writes the message in the order the parent asked).
+- **Violations** (`PROSE_VALUES`, `STATUS_IMPLIED`, `PROSE_TOO_LONG`, `DATA_NOT_SHOWN`, `KNOWLEDGE_NOT_FOUND`) take the existing path: one regeneration with fixed codes in the logs (never model text), then the deterministic fallback, which with answer modes on also shows the latest search's top excerpt (and a close second) with citations.
+- **Citation rule.** Every hit used is shown with its app-rendered excerpt (original language; a cross-language hit is labelled) and its citation; the composer appends whatever the model left out (`EXCERPT_APPENDED`, `CITATION_APPENDED`; logged as codes). **Close scores (10.7):** if the top two hits of one search come from different documents and the second's score is at least **90 %** of the top score (`CLOSE_SCORE_RATIO = 0.90`, i.e. within 10 %; a second hit scoring higher than the first — ranking is by coverage first — also counts), both are shown with their citations (`CLOSE_HIT_SHOWN`), whichever of the two the model used.
+- **Recording.** `whatsapp_bot_turns.answer_mode` is written; `citations` holds only the hits the reply showed (referenced, appended or close-score), not every hit returned (flag off: every hit, as before); the `wa_turn` line carries `answer_mode`. Prompt `wa-v2.3` describes the modes ("cards are the answer for data; for knowledge summarise briefly, cite, add nothing not in the excerpt"); the jurisdiction language rule is unchanged.
+
 **Multi-capability requests** ("What do I owe, and when is the next event?") are supported within the existing loop: the model may call several tools in one or more iterations (bounded by the limits in 10.1); the `respond` call may reference several cards; the composer renders them in the order the model lists them. **Partial failure:** if one capability fails, its part becomes that capability's fixed error text or `no_answer`, and the other parts are still answered; the turn outcome stays `REPLIED_AI` with `capability_errors > 0`. **Cross-child aggregation** ("how much for both kids?") is never computed by the model: the `family_balance` capability (BUILT, AI tool `get_family_balance`) returns per-child balances and the family figures (`total_to_pay`, `net_balance`, `total_in_credit`) from `billing_service.get_family_balance`, which sums the single balance function's per-child results **in the service** for the parent's children in this school. MENU remains one capability per tap; with two or more children the balance picker has one extra row, "All children" (`menu:family_balance`).
 
 **Bounded multi-step execution** means: a fixed iteration, call and time budget; tools that only read or draft; no tool that writes domain state without a deterministic confirmation step (the Contact-the-school *Send* is a button, not a model action); no self-scheduling, no background continuation, no tool discovery at run time.
 
-### 10.6 Validation pipeline in the composer
+### 10.6 Validation pipeline in the composer (BUILT; step 3 since P1)
 
 1. Parse `respond` (schema, `extra=forbid`); `respond` together with other tool calls → protocol violation (one forced retry).
 2. Placeholders → this turn's facts for a child in context; cards and deliverables → this turn's results for children in context.
-3. Answer-mode limits (10.5) and citation rule.
-4. Prose check (10.4).
+3. Answer-mode limits (10.5) and citation rule (missing cards, excerpts and citations are appended, not rejected).
+4. Prose check (10.4), strict when the turn read data.
 5. Substitute `display` values, render cards and excerpts.
 6. Any failure → one regeneration with a fixed problem code (never model text in logs) → deterministic fallback.
 
@@ -773,7 +786,7 @@ The composer derives the answer mode from what the turn used; it is recorded on 
 | Conflict | Resolution |
 |---|---|
 | Application data vs knowledge (a handbook says "fees R2,500", billing says R2,750) | Billing wins; knowledge is not consulted for fees; ingestion warns `CURRENCY_VALUES`; the reviewer is told to remove or generalise the amount |
-| Two published documents disagree (old uniform letter vs new handbook) | Prevented by governance: a new version of the same document supersedes the old one atomically. Across different documents, review shows **"similar published content"** (FTS similarity of each new section against live chunks of the same school) so the reviewer can withdraw or supersede (*BUILT, knowledge UI:* `GET /api/v1/knowledge/versions/{id}/similar` queries each section's heading + first 25 words through `KeywordRetriever` — same eligibility and thresholds as the assistant, fuzzy correction off, school's language only — and drops hits from the same document; `GET /api/v1/knowledge/documents/{id}/events` serves the activity log). At answer time the model may not reconcile: it shows the top hit's excerpt and citation; if the top two hits come from different documents with close scores, both excerpts and citations are shown |
+| Two published documents disagree (old uniform letter vs new handbook) | Prevented by governance: a new version of the same document supersedes the old one atomically. Across different documents, review shows **"similar published content"** (FTS similarity of each new section against live chunks of the same school) so the reviewer can withdraw or supersede (*BUILT, knowledge UI:* `GET /api/v1/knowledge/versions/{id}/similar` queries each section's heading + first 25 words through `KeywordRetriever` — same eligibility and thresholds as the assistant, fuzzy correction off, school's language only — and drops hits from the same document; `GET /api/v1/knowledge/documents/{id}/events` serves the activity log). At answer time the model may not reconcile: it shows the top hit's excerpt and citation; if the top two hits come from different documents with close scores (second ≥ 90 % of the top score, BUILT P1), both excerpts and citations are shown |
 | Future-dated policy vs current | Only the version in effect today (school's local date) is eligible |
 | Stale or overdue content | Not eligible; the parent gets `KNOWLEDGE_NOT_FOUND` with Contact-the-school; admins are notified by the daily job (BUILT) |
 
@@ -986,14 +999,14 @@ Redis down: no WhatsApp message is lost or blocked (section 7.3); AI degrades to
 meta_message_id (wamid in) ─┐
 inbound_id  ── log request_id (claims.correlation_scope) ── ai_tool_calls.whatsapp_message_id
    └─ claim_id ── whatsapp_bot_turns.claim_id ── ai_tool_calls.claim_id
-         └─ turn id ── citations (document/version/section)                (PROPOSED)
+         └─ turn id ── citations (document/version/section, hits shown)    (BUILT P1)
          └─ parts: whatsapp_outbound_messages.inbound_message_id (dedupe_key in:<inbound_id>:…)
                └─ attempt_id ── biz_opaque_callback_data ── whatsapp_delivery_events.attempt_id
                      └─ wamid (out) ── whatsapp_delivery_events.meta_message_id
 knowledge: document_id ── version_id ── ingest job id ── knowledge_events
 ```
 
-**BUILT 2026-12-04:** every log line inside a turn carries `inbound_id`, `claim_id`, `tenant_id` and `route` (`claims.correlation_scope` opens an `observability.log_context`; the pipeline's `_Turn` sets `tenant_id` / `route` as it learns them, visible to the heartbeat and the plan commit); every outbound line carries `part_id`, `inbound_id` and, once the attempt row exists, `attempt_id`; text lines append them as `key=value`, JSON lines as keys, and Sentry `before_send` adds them as tags. One structured `wa_turn` INFO line per committed turn (`claims.log_turn`, logger `app.services.wa_bot.turns`, also for DEAD): ids, masked phone, attempt, mode, route, outcome, reason, delivery summary, part count, capability count/errors, knowledge hits/no-answer, respond rejections, prose check, model, iterations, tokens, `queue_lag_ms`, `llm_ms`, `capabilities_ms`, `total_ms`. No text, amounts or names. Answer mode joins it with P1 (section 10.5).
+**BUILT 2026-12-04:** every log line inside a turn carries `inbound_id`, `claim_id`, `tenant_id` and `route` (`claims.correlation_scope` opens an `observability.log_context`; the pipeline's `_Turn` sets `tenant_id` / `route` as it learns them, visible to the heartbeat and the plan commit); every outbound line carries `part_id`, `inbound_id` and, once the attempt row exists, `attempt_id`; text lines append them as `key=value`, JSON lines as keys, and Sentry `before_send` adds them as tags. One structured `wa_turn` INFO line per committed turn (`claims.log_turn`, logger `app.services.wa_bot.turns`, also for DEAD): ids, masked phone, attempt, mode, route, outcome, reason, delivery summary, part count, capability count/errors, knowledge hits/no-answer, respond rejections, prose check, model, iterations, tokens, `queue_lag_ms`, `llm_ms`, `capabilities_ms`, `total_ms`. No text, amounts or names. `answer_mode` follows `reason` (BUILT P1, section 10.5).
 
 ### 13.2 Metrics (derived from tables; no new metrics infrastructure)
 
@@ -1129,6 +1142,7 @@ Revision 2's scope (phases 0–6) is built and on staging with the flag on. What
 | **Acceptance** | Composer rejects data-mode prose over limits; every knowledge answer carries excerpt + citation; turn citations resolvable to version/section/pages; golden set ≥ 50 conversations per language with ≤ 1 % unsupported claims |
 | **Deployment / rollback** | Normal deploy; answer modes behind `WA_ANSWER_MODES` (default on in staging); flag off restores BUILT composer rules |
 | **Readiness** | Health page shows answer-mode mix and rejection rates |
+| **Status** | Answer modes, citation rule, turn recording (`answer_mode`, used-only `citations`, `wa_turn`), prompt `wa-v2.3`, `WA_ANSWER_MODES` (default on), offline harness `scripts/eval_wa_answers.py` with 41 en + 33 af golden cases (target 50 per language; all pass, 0 unsupported claims with the fake LLM) and QA-R-01/02 BUILT 2026-12-04. Not in this slice: sampled production turns in the harness, LLM-as-judge, the health-page answer-mode mix, outbound LISTEN (built in P0), QA-R-06 |
 
 #### K1 — Knowledge document model and asynchronous ingestion · ~2–3 weeks
 
@@ -1338,7 +1352,7 @@ ADRs 1–12 are retained from revisions 2/3 (status as built); 13–22 are new.
 | 16 | `Retriever` port; keyword now, hybrid (never semantic-only) later, behind triggers T1/T2 | BUILT (port + keyword, K1) | Semantic search can be added without touching the capability; keeps exact-term precision |
 | 17 | Replacement keeps the old version live until the new one is published; explicit withdraw | BUILT (K1; D-5) | Avoids answer gaps (K-P2) while allowing urgent removal |
 | 18 | Answer modes and mandatory citations, enforced by the composer | PROPOSED | Narrows what prose can claim; every knowledge answer is quoted and cited |
-| 19 | Citations recorded on turns (version + section + pages) | BUILT (K1: all hits of the turn; P1 narrows to the hits used) | End-to-end traceability |
+| 19 | Citations recorded on turns (version + section + pages) | BUILT (K1; since P1 only the hits the reply showed) | End-to-end traceability |
 | 20 | One balance function in `billing_service` for every surface | PROPOSED | Portal, WhatsApp and PDFs cannot diverge |
 | 21 | Graceful drain on SIGTERM | BUILT | Fewer `UNKNOWN` parts and re-runs on deploys |
 | 22 | Observability from our own tables (health page, `wa_turn` line, scheduled alerts); no new metrics stack | BUILT | Operable by a small team; revisit if a metrics platform is adopted |

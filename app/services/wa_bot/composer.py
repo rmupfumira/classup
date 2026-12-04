@@ -19,13 +19,47 @@ capability results.
 Defence in depth (§10.5, not relied on): a lexical check of the prose
 outside placeholders for amounts, currency, dates, invoice numbers,
 multi-digit numbers and a status lexicon in English and Afrikaans.
+
+Answer modes and the citation rule (design §10.5, P1; ``WA_ANSWER_MODES``,
+default on — off restores the rules above exactly). The mode is derived
+from what the turn used (``answer_use``):
+
+- ``DATA``: a READ / DELIVERABLE capability returned data (and no
+  knowledge hit was used), or the reply references data. Framing prose
+  ≤ ``DATA_PROSE_MAX`` characters outside placeholders, the strict prose
+  check (status *implications* such as "all sorted", "up to date" on top
+  of the lexicon), and the card of every data result the message
+  references (appended by the app when the model left it out). A data
+  turn that shows no data at all is rejected.
+- ``KNOWLEDGE``: a knowledge hit was used (a referenced excerpt or
+  citation fact; or, when the reply references nothing else, the last
+  search's top hit). Summary ≤ ``KNOWLEDGE_PROSE_MAX``; every hit used is
+  shown with its app-rendered excerpt (original language, labelled for a
+  cross-language hit) and citation: whatever the model left out, the app
+  appends. If the top two hits of a search come from different documents
+  and the second scores at least ``CLOSE_SCORE_RATIO`` of the first
+  (design §10.7), both are shown.
+- ``MIXED``: both; prose ≤ ``DATA_PROSE_MAX + KNOWLEDGE_PROSE_MAX`` with
+  the strict check; cards and excerpts follow the message in the order
+  the message mentions them (data first unless a knowledge placeholder
+  comes first).
+- ``CONVERSATIONAL``: no facts used; ≤ ``CONVERSATIONAL_PROSE_MAX`` with
+  the prose check.
+- ``NO_ANSWER``: the fixed text only.
+
+Violations go through the same path as every other rejection: one
+regeneration with fixed problem codes, then the deterministic fallback
+(which shows the cards and, with modes on, the top knowledge excerpt and
+citation).
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -33,7 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.services.wa_bot import cards
 from app.services.wa_bot.capabilities.runtime import TurnLedger
 from app.services.wa_bot.context import TurnContext
-from app.services.wa_bot.facts import PLACEHOLDER_RE, FactKind
+from app.services.wa_bot.facts import PLACEHOLDER_RE, Fact, FactKind
 from app.services.whatsapp_menu_bot import (
     ButtonReply,
     DocumentReply,
@@ -160,6 +194,43 @@ def prose_violations(text: str) -> list[str]:
     return found
 
 
+# Strict check (answer mode DATA / MIXED): phrases that imply a status
+# without a lexicon word ("you're all sorted" next to an overdue card,
+# design §10.4 "not guaranteed"). Only applied when the turn read data.
+STATUS_IMPLICATIONS: Final[dict[str, tuple[str, ...]]] = {
+    "en": (
+        r"all (?:sorted|settled|clear|good|done|fine|ok(?:ay)?)", r"sorted", r"up[- ]to[- ]date",
+        r"nothing (?:to pay|owing|due|outstanding|left)", r"no (?:balance|fees?|money|amount|"
+        r"payments?) (?:is |are )?(?:due|owing|outstanding|left)",
+        r"(?:good|great|bad) news", r"in good standing", r"behind", r"on track",
+        r"perfect attendance", r"never (?:missed|absent|late)", r"missed", r"cleared",
+        r"well done", r"congratulations", r"(?:don't|do not|no need to) worry", r"no worries",
+        r"every (?:single )?day", r"in arrears", r"(?:fully|completely) covered",
+    ),
+    "af": (
+        r"alles (?:is )?(?:in orde|reg|betaal|klaar)", r"op datum", r"niks (?:verskuldig|uitstaande|"
+        r"te betaal|oor)", r"(?:goeie|slegte) nuus", r"agter", r"op koers",
+        r"moenie bekommer", r"geen (?:skuld|saldo)", r"goed gedoen", r"geluk",
+        r"elke dag", r"gemis",
+    ),
+}
+_IMPLICATION_RE: Final = re.compile(
+    r"\b(?:" + "|".join(p for ps in STATUS_IMPLICATIONS.values() for p in ps) + r")\b", re.I,
+)
+
+
+def status_implications(text: str) -> bool:
+    """True when the prose outside placeholders implies a status (strict
+    check; both languages)."""
+    return bool(_IMPLICATION_RE.search(PLACEHOLDER_RE.sub(" ", text or "")))
+
+
+def prose_length(text: str) -> int:
+    """Characters of prose outside ``{fN}`` placeholders, whitespace
+    collapsed: the framing / summary the model wrote itself."""
+    return len(" ".join(PLACEHOLDER_RE.sub(" ", text or "").split()))
+
+
 # ---------------------------------------------------------------------------
 # Fixed texts
 # ---------------------------------------------------------------------------
@@ -190,6 +261,11 @@ _FIXED: Final[dict[str, dict[str, str]]] = {
         "af": "Hier is wat ek gekry het:",
     },
     "contact_button": {"en": "Contact the school", "af": "Kontak die skool"},
+    # Label over the original-language excerpt of a cross-language hit.
+    "original_excerpt_en": {"en": "From the school's English document:",
+                            "af": "Uit die skool se Engelse dokument:"},
+    "original_excerpt_af": {"en": "From the school's Afrikaans document:",
+                            "af": "Uit die skool se Afrikaanse dokument:"},
 }
 _CONTACT_RELEVANT: Final = frozenset({"NOT_SUPPORTED", "NO_DATA", "KNOWLEDGE_NOT_FOUND"})
 
@@ -218,6 +294,48 @@ P_BAD_INVOICE_OPTION: Final = "BAD_INVOICE_OPTION"
 P_TOO_FEW_INVOICES: Final = "TOO_FEW_INVOICES"
 P_PROSE_VALUES: Final = "PROSE_VALUES"
 P_EMPTY: Final = "EMPTY"
+# Answer modes (WA_ANSWER_MODES).
+P_PROSE_TOO_LONG: Final = "PROSE_TOO_LONG"
+P_STATUS_IMPLIED: Final = "STATUS_IMPLIED"
+P_DATA_NOT_SHOWN: Final = "DATA_NOT_SHOWN"
+P_KNOWLEDGE_NOT_FOUND: Final = "KNOWLEDGE_NOT_FOUND"
+
+
+class AnswerMode(StrEnum):
+    DATA = "DATA"
+    KNOWLEDGE = "KNOWLEDGE"
+    MIXED = "MIXED"
+    CONVERSATIONAL = "CONVERSATIONAL"
+    NO_ANSWER = "NO_ANSWER"
+
+
+DATA_PROSE_MAX: Final = 240
+KNOWLEDGE_PROSE_MAX: Final = 600
+CONVERSATIONAL_PROSE_MAX: Final = 600
+PROSE_LIMITS: Final[dict[AnswerMode, int]] = {
+    AnswerMode.DATA: DATA_PROSE_MAX,
+    AnswerMode.KNOWLEDGE: KNOWLEDGE_PROSE_MAX,
+    AnswerMode.MIXED: DATA_PROSE_MAX + KNOWLEDGE_PROSE_MAX,
+    AnswerMode.CONVERSATIONAL: CONVERSATIONAL_PROSE_MAX,
+}
+# Design §10.7: the top two hits of one search are "close" when they come
+# from different documents and the second's score is at least this share
+# of the first's (within 10 %); both are then shown with their citations.
+CLOSE_SCORE_RATIO: Final = 0.90
+
+# Deterministic completions (loggable codes, not problems).
+C_CARD_APPENDED: Final = "CARD_APPENDED"
+C_EXCERPT_APPENDED: Final = "EXCERPT_APPENDED"
+C_CITATION_APPENDED: Final = "CITATION_APPENDED"
+C_CLOSE_HIT_SHOWN: Final = "CLOSE_HIT_SHOWN"
+
+
+def answer_modes_enabled(override: bool | None = None) -> bool:
+    if override is not None:
+        return override
+    from app.config import settings
+
+    return bool(getattr(settings, "wa_answer_modes", True))
 
 
 @dataclass
@@ -255,6 +373,14 @@ class Composition:
     # The question as the parent sees it (placeholders substituted), for
     # the AI text history of a clarification turn.
     clarification_text: str | None = None
+    # Answer mode (design §10.5) of an accepted composition, for
+    # ``whatsapp_bot_turns.answer_mode``; None on a rejection.
+    answer_mode: str | None = None
+    # ``citation_record``s of the knowledge hits this reply shows (a
+    # referenced excerpt / citation, or appended by the app).
+    citations: tuple[dict[str, Any], ...] = ()
+    # Deterministic completions the app made (``C_*`` codes, loggable).
+    completions: tuple[str, ...] = ()
 
     def log_summary(self) -> str:
         """Loggable summary: problem codes with counts, no model text."""
@@ -407,9 +533,292 @@ def _clarification_reply(clar: Clarification, ctx: TurnContext, ledger: TurnLedg
     ), problems
 
 
+
+
+# ---------------------------------------------------------------------------
+# Answer modes: what the turn used (design §10.5)
+# ---------------------------------------------------------------------------
+
+KNOWLEDGE_SOURCE: Final = "knowledge_search"
+_DATA_KINDS: Final = frozenset({"READ", "DELIVERABLE"})
+
+
+def _source_kind(source: str) -> str:
+    """The capability kind of a fact's source (READ / DELIVERABLE / DRAFT
+    / KNOWLEDGE). An unknown source counts as data (the strict side)."""
+    from app.services.wa_bot.capabilities import catalogue, registry
+
+    catalogue.load()
+    try:
+        return registry.get(source).kind.value
+    except registry.UnknownCapabilityError:
+        return "READ"
+
+
+def _is_data_fact(fact: Fact) -> bool:
+    return fact.source != KNOWLEDGE_SOURCE and _source_kind(fact.source) in _DATA_KINDS
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeHit:
+    """One knowledge hit as the ledger holds it: its excerpt fact
+    (``UNTRUSTED_TEXT``) and citation fact (``CITATION``), paired by the
+    provenance JSON the capability put in each fact's value."""
+
+    search: int                    # which knowledge_search call this turn (0, 1, …)
+    ref: str                       # "k1", "k2" in order of relevance
+    excerpt: Fact
+    citation: Fact | None
+    provenance: dict[str, Any]
+
+    @property
+    def document_id(self) -> str | None:
+        return self.provenance.get("document_id")
+
+    @property
+    def score(self) -> float:
+        try:
+            return float(self.provenance.get("score") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @property
+    def cross_language(self) -> bool:
+        return bool(self.provenance.get("cross_language"))
+
+    @property
+    def language(self) -> str:
+        return str(self.provenance.get("language") or "en")
+
+    @property
+    def fact_ids(self) -> frozenset[str]:
+        return frozenset({self.excerpt.id} | ({self.citation.id} if self.citation else set()))
+
+    def record(self) -> dict[str, Any]:
+        """The ``whatsapp_bot_turns.citations`` entry (ids and score, no text)."""
+        p = self.provenance
+        return {"document_id": p.get("document_id"), "version_id": p.get("version_id"),
+                "version_no": p.get("version_no"), "section_id": p.get("section_id"),
+                "page_start": p.get("page_start"), "page_end": p.get("page_end"),
+                "retrieval": p.get("retrieval"), "score": p.get("score")}
+
+
+def _provenance(fact: Fact) -> dict[str, Any]:
+    try:
+        data = json.loads(fact.value) if isinstance(fact.value, str) else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def knowledge_hits(ledger: TurnLedger) -> list[list[KnowledgeHit]]:
+    """This turn's knowledge hits, grouped per search call, in ledger order.
+    A search's facts are consecutive (excerpt, citation per hit, refs from
+    k1); a new ``k1`` excerpt starts the next search."""
+    groups: list[list[KnowledgeHit]] = []
+    pending: KnowledgeHit | None = None
+    for fact in ledger.facts:
+        if fact.source != KNOWLEDGE_SOURCE:
+            continue
+        info = _provenance(fact)
+        if fact.kind is FactKind.UNTRUSTED_TEXT:
+            ref = str(info.get("ref") or "")
+            if ref == "k1" or not groups:
+                groups.append([])
+            pending = KnowledgeHit(search=len(groups) - 1, ref=ref, excerpt=fact,
+                                   citation=None, provenance=info)
+            groups[-1].append(pending)
+        elif fact.kind is FactKind.CITATION and pending is not None \
+                and info.get("ref") == pending.ref:
+            hit = KnowledgeHit(search=pending.search, ref=pending.ref, excerpt=pending.excerpt,
+                               citation=fact, provenance=pending.provenance)
+            groups[-1][-1] = hit
+            pending = None
+    return [g for g in groups if g]
+
+
+def close_second(group: Sequence[KnowledgeHit]) -> KnowledgeHit | None:
+    """The second hit of a search when it must be shown with the first
+    (design §10.7): another document, score ≥ ``CLOSE_SCORE_RATIO`` × top."""
+    if len(group) < 2:
+        return None
+    top, second = group[0], group[1]
+    if not top.document_id or top.document_id == second.document_id:
+        return None
+    if top.score <= 0:
+        return second if second.score >= top.score else None
+    return second if second.score >= CLOSE_SCORE_RATIO * top.score else None
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerUse:
+    """What a ``respond`` call (with this turn's ledger) used."""
+
+    mode: AnswerMode
+    data_returned: bool            # a READ / DELIVERABLE capability returned data
+    data_referenced: bool          # the reply references data (facts, cards, deliverables)
+    hits: tuple[KnowledgeHit, ...]           # knowledge hits used, in display order
+    close_added: tuple[KnowledgeHit, ...]    # of which: added by the close-score rule
+    missing_cards: tuple[str, ...]           # cards of referenced data the model left out
+    knowledge_first: bool          # the message mentions knowledge before data
+    # A knowledge search ran this turn and every search found nothing.
+    knowledge_not_found: bool = False
+
+    def citations(self) -> tuple[dict[str, Any], ...]:
+        seen: set[tuple[Any, Any]] = set()
+        out = []
+        for hit in self.hits:
+            record = hit.record()
+            key = (record["version_id"], record["section_id"])
+            if key not in seen:
+                seen.add(key)
+                out.append(record)
+        return tuple(out)
+
+
+def _ledger_has_data(ledger: TurnLedger) -> bool:
+    if ledger.cards or ledger.deliverables:
+        return True
+    return any(f.kind is not FactKind.NO_DATA and _is_data_fact(f) for f in ledger.facts)
+
+
+def answer_use(respond: RespondInput, ledger: TurnLedger) -> AnswerUse:
+    """Derive the answer mode (design §10.5) and what must be shown."""
+    if respond.no_answer is not None:
+        return AnswerUse(AnswerMode.NO_ANSWER, _ledger_has_data(ledger), False, (), (), (),
+                         False)
+    texts = [respond.message]
+    if respond.needs_clarification is not None:
+        texts.append(respond.needs_clarification.question)
+    refs = [fid for t in texts for fid in PLACEHOLDER_RE.findall(t or "")]
+    ref_set = set(refs)
+    facts = [f for f in (ledger.facts.get(fid) for fid in refs) if f is not None]
+    data_refs = [f.id for f in facts if _is_data_fact(f)]
+    knowledge_refs = [f.id for f in facts if f.source == KNOWLEDGE_SOURCE]
+    data_referenced = bool(data_refs or respond.cards or respond.deliverables)
+    data_returned = data_referenced or _ledger_has_data(ledger)
+
+    groups = knowledge_hits(ledger)
+    used: list[KnowledgeHit] = [h for g in groups for h in g if h.fact_ids & ref_set]
+    if (not used and groups and respond.needs_clarification is None
+            and not data_referenced):
+        # Prose with no reference at all after a search: the summary came
+        # from the latest search's top hit, which is then shown and cited.
+        used = [groups[-1][0]]
+    close_added: list[KnowledgeHit] = []
+    for group in groups:
+        second = close_second(group)
+        if second is None:
+            continue
+        top_used = any(h is group[0] for h in used)
+        second_used = any(h is second for h in used)
+        if top_used and not second_used:
+            used.insert(used.index(group[0]) + 1, second)
+            close_added.append(second)
+        elif second_used and not top_used:
+            used.insert(used.index(second), group[0])
+            close_added.append(group[0])
+
+    knowledge_used = bool(used)
+    is_data = data_referenced or (data_returned and not knowledge_used)
+    if is_data and knowledge_used:
+        mode = AnswerMode.MIXED
+    elif is_data:
+        mode = AnswerMode.DATA
+    elif knowledge_used:
+        mode = AnswerMode.KNOWLEDGE
+    else:
+        mode = AnswerMode.CONVERSATIONAL
+
+    missing: list[str] = []
+    if data_refs:
+        listed = set(respond.cards)
+        for outcome in ledger.outcomes:
+            ref = outcome.card_ref
+            if (ref and ref in ledger.cards and ref not in listed and ref not in missing
+                    and any(f.id in ref_set for f in outcome.facts)):
+                missing.append(ref)
+    first_k = min((refs.index(r) for r in knowledge_refs), default=None)
+    first_d = min((refs.index(r) for r in data_refs), default=None)
+    knowledge_first = first_k is not None and (first_d is None or first_k < first_d)
+    return AnswerUse(mode, data_returned, data_referenced, tuple(used), tuple(close_added),
+                     tuple(missing), knowledge_first,
+                     knowledge_not_found=not groups and _knowledge_searched(ledger))
+
+
+def _knowledge_searched(ledger: TurnLedger) -> bool:
+    """A knowledge search ran and found nothing (its NO_DATA fact)."""
+    return any(f.source == KNOWLEDGE_SOURCE and f.kind is FactKind.NO_DATA for f in ledger.facts)
+
+
+def _knowledge_block(hit: KnowledgeHit, shown: set[str], locale: str) -> str | None:
+    """The app-rendered excerpt (original language; labelled when it is in
+    the other language) and citation, minus what the message already shows."""
+    lines: list[str] = []
+    if hit.excerpt.id not in shown:
+        if hit.cross_language and hit.language in ("en", "af"):
+            lines.append(fixed_text(f"original_excerpt_{hit.language}", locale))
+        lines.append(hit.excerpt.display)
+    if hit.citation is not None and hit.citation.id not in shown:
+        lines.append(hit.citation.display)
+    return "\n".join(lines) if lines else None
+
+
+def _completions(use: AnswerUse, shown: set[str]) -> tuple[str, ...]:
+    out: list[str] = [C_CARD_APPENDED] * len(use.missing_cards)
+    for hit in use.hits:
+        if hit.excerpt.id not in shown:
+            out.append(C_EXCERPT_APPENDED)
+        if hit.citation is not None and hit.citation.id not in shown:
+            out.append(C_CITATION_APPENDED)
+    out += [C_CLOSE_HIT_SHOWN] * len(use.close_added)
+    return tuple(out)
+
+
+def _mode_problems(respond: RespondInput, use: AnswerUse, *,
+                   has_draft: bool = False) -> tuple[_Problems, bool]:
+    """Answer-mode limits (design §10.6 step 3) and the prose check (step
+    4). Returns the problems and whether a prose check failed."""
+    problems = _Problems()
+    prose_failed = False
+    texts = [respond.message]
+    if respond.needs_clarification is not None:
+        texts.append(respond.needs_clarification.question)
+    found = sorted({v for t in texts for v in prose_violations(t)})
+    if found:
+        problems.add(P_PROSE_VALUES, f"the prose states values directly ({', '.join(found)})")
+        prose_failed = True
+    if use.data_returned and any(status_implications(t) for t in texts):
+        problems.add(P_STATUS_IMPLIED,
+                     "the prose implies a status (e.g. 'all sorted', 'up to date'); describe "
+                     "nothing about the data yourself, let the cards show it")
+        prose_failed = True
+    limit = PROSE_LIMITS[use.mode]
+    if prose_length(respond.message) > limit:
+        problems.add(P_PROSE_TOO_LONG,
+                     f"the message is too long for this answer (at most {limit} characters "
+                     "outside placeholders); keep it short and let the cards and excerpts "
+                     "carry the content")
+    if (use.mode is AnswerMode.DATA and not use.data_referenced
+            and respond.needs_clarification is None and not has_draft):
+        problems.add(P_DATA_NOT_SHOWN,
+                     "you looked up data but the answer shows none of it; attach the card(s) "
+                     "or use the fact placeholders")
+    if (use.knowledge_not_found and use.mode is AnswerMode.CONVERSATIONAL
+            and respond.needs_clarification is None and not has_draft):
+        # Design §9.5: no qualifying hit → the fixed KNOWLEDGE_NOT_FOUND
+        # text; free prose here could only be invented policy.
+        problems.add(P_KNOWLEDGE_NOT_FOUND,
+                     "the school's information has nothing on this; answer with no_answer "
+                     "KNOWLEDGE_NOT_FOUND")
+    return problems, prose_failed
+
+
 def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
-            contact: bool) -> Composition:
-    """Validate a ``respond`` call and build the replies (see module doc)."""
+            contact: bool, answer_modes: bool | None = None) -> Composition:
+    """Validate a ``respond`` call and build the replies (see module doc).
+    ``answer_modes`` overrides the ``WA_ANSWER_MODES`` setting (tests)."""
+    modes = answer_modes_enabled(answer_modes)
     try:
         respond = RespondInput.model_validate(raw if isinstance(raw, dict) else {})
     except ValidationError:
@@ -418,7 +827,7 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
     if respond.no_answer is not None:
         return Composition(ok=True, kind="no_answer", replies=[
             no_answer_reply(respond.no_answer.reason, ctx.locale, contact=contact),
-        ])
+        ], answer_mode=AnswerMode.NO_ANSWER.value)
 
     problems = _check_placeholders(respond.message, ctx, ledger)
     prose_texts = [respond.message]
@@ -436,13 +845,32 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
     if problems:
         return _reject(problems)
 
-    prose = sorted({v for t in prose_texts for v in prose_violations(t)})
-    if prose:
-        return _reject(_one(P_PROSE_VALUES, f"the prose states values directly ({', '.join(prose)})"),
-                       prose=True)
+    use = answer_use(respond, ledger)
+    if modes:
+        mode_problems, prose_failed = _mode_problems(respond, use,
+                                                     has_draft=bool(ledger.drafts))
+        if mode_problems:
+            return _reject(mode_problems, prose=prose_failed)
+    else:
+        prose = sorted({v for t in prose_texts for v in prose_violations(t)})
+        if prose:
+            return _reject(_one(P_PROSE_VALUES,
+                                f"the prose states values directly ({', '.join(prose)})"),
+                           prose=True)
 
     message = _substitute(respond.message, ledger).strip()
-    texts = _split_text([message, *(ledger.cards[r] for r in dict.fromkeys(respond.cards))])
+    card_refs = list(dict.fromkeys(respond.cards))
+    completions: tuple[str, ...] = ()
+    citations: tuple[dict[str, Any], ...] = use.citations()
+    if modes:
+        shown = set(PLACEHOLDER_RE.findall(respond.message or ""))
+        card_texts = [ledger.cards[r] for r in [*card_refs, *use.missing_cards]]
+        blocks = [b for b in (_knowledge_block(h, shown, ctx.locale) for h in use.hits) if b]
+        body = [*blocks, *card_texts] if use.knowledge_first else [*card_texts, *blocks]
+        completions = _completions(use, shown)
+    else:
+        body = [ledger.cards[r] for r in card_refs]
+    texts = _split_text([message, *body])
     replies: list[MenuResponse] = [TextReply(body=t) for t in texts]
     if clar_reply is not None:
         replies.append(clar_reply)
@@ -454,19 +882,56 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
                        kind="clarification" if clar_reply is not None else "answer",
                        clarification=respond.needs_clarification if clar_reply is not None
                        else None,
-                       clarification_text=clar_reply.body if clar_reply is not None else None)
+                       clarification_text=clar_reply.body if clar_reply is not None else None,
+                       answer_mode=use.mode.value, citations=citations,
+                       completions=completions)
 
 
-def fallback(ctx: TurnContext, ledger: TurnLedger) -> Composition | None:
+def _fallback_hits(ledger: TurnLedger) -> list[KnowledgeHit]:
+    """The latest search's top hit, plus a close second (design §10.7)."""
+    groups = knowledge_hits(ledger)
+    if not groups:
+        return []
+    group = groups[-1]
+    second = close_second(group)
+    return [group[0], *([second] if second is not None else [])]
+
+
+def fallback(ctx: TurnContext, ledger: TurnLedger, *, contact: bool = False,
+             answer_modes: bool | None = None) -> Composition | None:
     """Deterministic answer after a second rejection: a neutral intro and
     every card from this turn's READ results (plus drafts and prepared
-    deliverables). None when the turn produced nothing to show."""
+    deliverables); with answer modes on, also the latest knowledge
+    search's top excerpt(s) with their citations, or — when the only
+    thing the turn did was a knowledge search that found nothing — the
+    fixed KNOWLEDGE_NOT_FOUND text. None when the turn produced nothing
+    to show."""
+    modes = answer_modes_enabled(answer_modes)
     card_texts = list(ledger.cards.values())
     deliverables = _deliverable_replies(list(ledger.deliverables), ledger)
-    if not card_texts and not deliverables and not ledger.drafts:
+    hits = _fallback_hits(ledger) if modes else []
+    blocks = [b for b in (_knowledge_block(h, set(), ctx.locale) for h in hits) if b]
+    if not card_texts and not deliverables and not ledger.drafts and not blocks:
+        if modes and _knowledge_searched(ledger) and not knowledge_hits(ledger):
+            return Composition(ok=True, kind="fallback",
+                               replies=[no_answer_reply("KNOWLEDGE_NOT_FOUND", ctx.locale,
+                                                        contact=contact)],
+                               answer_mode=AnswerMode.NO_ANSWER.value)
         return None
-    texts = _split_text([fixed_text("fallback_intro", ctx.locale), *card_texts])
+    texts = _split_text([fixed_text("fallback_intro", ctx.locale), *card_texts, *blocks])
     replies: list[MenuResponse] = [TextReply(body=t) for t in texts]
     replies.extend(ledger.drafts)
     replies.extend(deliverables)
-    return Composition(ok=True, replies=replies, kind="fallback")
+    data = bool(card_texts or deliverables)
+    if data and blocks:
+        mode = AnswerMode.MIXED
+    elif data:
+        mode = AnswerMode.DATA
+    elif blocks:
+        mode = AnswerMode.KNOWLEDGE
+    else:
+        mode = AnswerMode.CONVERSATIONAL
+    use = AnswerUse(mode, data, data, tuple(hits), (), (), False)
+    return Composition(ok=True, replies=replies, kind="fallback", answer_mode=mode.value,
+                       citations=use.citations(),
+                       completions=(C_EXCERPT_APPENDED,) * len(blocks))

@@ -288,6 +288,11 @@ class Settings(BaseSettings):
     # runs both dispatchers as web lifespan tasks (refused in production).
     wa_pipeline_v2: bool = False
     wa_dispatch_in_web: bool = False
+    # WA_ANSWER_MODES (design §10.5, P1): the composer derives an answer
+    # mode per AI turn (DATA / KNOWLEDGE / MIXED / CONVERSATIONAL /
+    # NO_ANSWER), enforces its prose limits and the citation rule. False
+    # restores the previous composer rules exactly.
+    wa_answer_modes: bool = True
     # School knowledge (design §9.3, K2): Word (.docx) uploads. Off refuses
     # DOCX at upload (rollback switch); PDFs and versions already uploaded
     # are unaffected.

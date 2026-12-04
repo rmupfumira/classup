@@ -280,7 +280,14 @@ class _Turn:
                 parts = (PlannedPart(PartKind.TEXT.value, SLOW_REPLY_TEXT, freeze({}), "late"),
                          *parts)
         knowledge_hits, knowledge_no_answer = _knowledge_stats(ledger)
-        citations = _knowledge_citations(ledger)
+        answered = ai is not None and getattr(ai, "replies", None) is not None
+        if _answer_modes():
+            # Only the hits the reply showed (referenced, or appended by
+            # the composer); a turn MENU answered showed none.
+            citations = tuple(freeze(c) for c in getattr(ai, "citations", ())) \
+                if answered else ()
+        else:
+            citations = _knowledge_citations(ledger)
         record = TurnRecord(
             outcome=outcome, reason=reason, mode=self.mode, route=self.route,
             intents=ledger.intents() if ledger else (),
@@ -301,6 +308,7 @@ class _Turn:
             total_ms=int((time.monotonic() - self.started) * 1000),
             prompt_version=_prompt_version() if ai else None,
             citations=citations,
+            answer_mode=getattr(ai, "answer_mode", None) if answered else None,
         )
         return Plan(parts=parts, turn=record, conversation=conversation,
                     tenant_id=self.tenant_id, user_id=self.user_id, to_phone=self.to_phone,
@@ -338,9 +346,16 @@ def _knowledge_stats(ledger: TurnLedger | None) -> tuple[int, bool]:
     return hits, no_answer
 
 
+def _answer_modes() -> bool:
+    from app.services.wa_bot.composer import answer_modes_enabled
+
+    return answer_modes_enabled()
+
+
 def _knowledge_citations(ledger: TurnLedger | None) -> tuple:
-    """Every hit ``knowledge_search`` returned this turn, deduplicated
-    (the composer does not yet report which ones the reply used; P1)."""
+    """Every hit ``knowledge_search`` returned this turn, deduplicated:
+    the turn's citations with ``WA_ANSWER_MODES`` off (with it on, the
+    composer reports the hits the reply used)."""
     if ledger is None:
         return ()
     from app.services.wa_bot._frozen import freeze
