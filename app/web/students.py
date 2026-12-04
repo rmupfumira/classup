@@ -229,7 +229,9 @@ async def student_create_form(
         raise ForbiddenException("You don't have permission to create students")
 
     class_service = get_class_service()
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    classes, _ = await class_service.get_classes(
+        db, is_active=True, page_size=100, light=True, with_grade_level=True,
+    )
 
     # Expose the tenant so the create form can conditionally render
     # the residence picker on MIXED schools. Pure DAY/BOARDING tenants

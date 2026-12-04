@@ -214,7 +214,7 @@ async def fee_items_page(
     class_service = get_class_service()
 
     fee_items, total = await billing_service.get_fee_items(db, page_size=100)
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
     tenant = await _get_tenant(db)
     currency = await billing_currency_code(db, tenant)
@@ -433,7 +433,7 @@ async def generate_invoices_page(
     class_service = get_class_service()
 
     fee_items, _ = await billing_service.get_fee_items(db, is_active=True, page_size=100)
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
     tenant = await _get_tenant(db)
     currency = await billing_currency_code(db, tenant)

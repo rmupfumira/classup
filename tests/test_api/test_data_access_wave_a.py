@@ -253,3 +253,60 @@ class TestThreadReadWrites:
         assert any(w.upper().startswith("UPDATE MESSAGE_RECIPIENTS") for w in rec.writes())
         resp, _ = await fetch(school["parent"], "/api/v1/messages/unread-count", warm=False)
         assert resp.json()["data"]["count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# A2 class drop-downs
+# ---------------------------------------------------------------------------
+
+
+def _reads_student_rows(rec: _Recorder) -> list[str]:
+    """Statements that read student rows (the grouped per-class count is fine)."""
+    return [s for s, _ in rec.statements
+            if re.search(r"\bFROM students\b", s) and "count(students.id)" not in s]
+
+
+DROPDOWN_PAGES = [
+    ("admin", "/photos"), ("teacher", "/photos"), ("admin", "/photos/upload"),
+    ("admin", "/announcements"), ("teacher", "/announcements"),
+    ("admin", "/announcements/create"),
+    ("admin", "/documents"), ("admin", "/documents/upload"),
+    ("admin", "/billing/fee-items"), ("admin", "/billing/invoices/generate"),
+    ("admin", "/students/new"), ("admin", "/timetable/new"),
+    ("admin", "/classes"), ("admin", "/api/v1/classes"),
+]
+
+
+class TestClassDropdowns:
+    async def test_pages_list_classes_without_students_or_parents(self, db, school):
+        tenant = school["tenant"]
+        tenant.settings = {
+            **tenant.settings,
+            "features": {**tenant.settings.get("features", {}),
+                         "photo_sharing": True, "document_sharing": True},
+        }
+        await db.commit()
+        failures = []
+        for role, path in DROPDOWN_PAGES:
+            resp, rec = await fetch(school[role], path)
+            print(f"\n{role} {path}: {resp.status_code} {rec.summary()}")
+            if resp.status_code != 200:
+                failures.append((role, path, resp.status_code))
+                continue
+            if "Lions WP6" not in resp.text:
+                failures.append((role, path, "no class in dropdown"))
+            tables = rec.tables()
+            if "parent_students" in tables:
+                failures.append((role, path, "parent_students"))
+            if _reads_student_rows(rec):
+                failures.append((role, path, _reads_student_rows(rec)[:1]))
+        assert not failures, failures
+
+    async def test_classes_list_keeps_counts_and_teachers(self, school):
+        resp, _ = await fetch(school["admin"], "/api/v1/classes", warm=False)
+        rows = {r["name"]: r for r in resp.json()["data"]}
+        assert rows["Lions WP6"]["student_count"] == 2
+        assert rows["Lions WP6"]["teacher_count"] == 1
+        assert rows["Lions WP6"]["primary_teacher_name"] == "Tess Lions"
+        html = (await fetch(school["admin"], "/classes", warm=False))[0].text
+        assert "Lions WP6" in html and "1 teacher" in html

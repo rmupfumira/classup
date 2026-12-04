@@ -77,9 +77,9 @@ async def announcements_list(
     class_service = get_class_service()
     try:
         if role == "TEACHER":
-            classes = await class_service.get_my_classes(db)
+            classes = await class_service.get_my_classes(db, light=True)
         elif role in ("SCHOOL_ADMIN", "SUPER_ADMIN"):
-            classes_result, _ = await class_service.get_classes(db, page=1, page_size=100)
+            classes_result, _ = await class_service.get_classes(db, page=1, page_size=100, light=True)
             classes = list(classes_result)
     except Exception:
         pass
@@ -163,9 +163,9 @@ async def announcements_create(
     class_service = get_class_service()
     try:
         if role == "TEACHER":
-            classes = await class_service.get_my_classes(db)
+            classes = await class_service.get_my_classes(db, light=True)
         elif role in ("SCHOOL_ADMIN", "SUPER_ADMIN"):
-            classes_result, _ = await class_service.get_classes(db, page=1, page_size=100)
+            classes_result, _ = await class_service.get_classes(db, page=1, page_size=100, light=True)
             classes = list(classes_result)
     except Exception:
         pass
