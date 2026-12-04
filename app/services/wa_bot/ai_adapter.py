@@ -43,7 +43,7 @@ MAX_TOOL_CALLS: Final = 12
 
 # Capabilities the model is offered only when the school has content for
 # them this turn (``available_content``): a knowledge tool with no
-# published article would only ever answer "not found".
+# published document would only ever answer "not found".
 KNOWLEDGE_CAPABILITY: Final = "knowledge_search"
 CONTENT_GATED: Final[frozenset[str]] = frozenset({KNOWLEDGE_CAPABILITY})
 
@@ -59,7 +59,7 @@ async def available_content(context: TurnContext, session: AsyncSession) -> froz
         return frozenset()
     from app.services.knowledge_service import get_knowledge_service
 
-    if await get_knowledge_service().has_servable_articles(session, context.tenant_id):
+    if await get_knowledge_service().has_servable_documents(session, context.tenant_id):
         return frozenset({KNOWLEDGE_CAPABILITY})
     return frozenset()
 

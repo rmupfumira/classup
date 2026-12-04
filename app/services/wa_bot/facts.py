@@ -37,6 +37,10 @@ class FactKind(StrEnum):
     NAME = "NAME"
     NO_DATA = "NO_DATA"
     UNTRUSTED_TEXT = "UNTRUSTED_TEXT"  # teacher note, announcement body, knowledge excerpt
+    # App-rendered provenance of a knowledge excerpt ("— Handbook, v2, p. 4
+    # (effective …)"); value = the provenance JSON. Holds a staff-written
+    # title, so it is shown to the model as untrusted too.
+    CITATION = "CITATION"
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +71,8 @@ def _check_value(kind: FactKind, value: object) -> None:
         ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
     elif kind is FactKind.PERCENT:
         ok = isinstance(value, (Decimal, int)) and not isinstance(value, bool)
-    elif kind in (FactKind.INVOICE_REF, FactKind.NAME, FactKind.UNTRUSTED_TEXT):
+    elif kind in (FactKind.INVOICE_REF, FactKind.NAME, FactKind.UNTRUSTED_TEXT,
+                  FactKind.CITATION):
         ok = isinstance(value, str)
     else:  # NO_DATA
         ok = value is None
@@ -100,7 +105,7 @@ class Fact:
 
     @property
     def untrusted(self) -> bool:
-        return self.kind is FactKind.UNTRUSTED_TEXT
+        return self.kind in (FactKind.UNTRUSTED_TEXT, FactKind.CITATION)
 
     def model_view(self) -> dict[str, str | None]:
         """What the model receives for this fact (never ``value``)."""

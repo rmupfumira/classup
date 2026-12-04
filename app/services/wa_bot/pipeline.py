@@ -271,6 +271,7 @@ class _Turn:
                 parts = (PlannedPart(PartKind.TEXT.value, SLOW_REPLY_TEXT, freeze({}), "late"),
                          *parts)
         knowledge_hits, knowledge_no_answer = _knowledge_stats(ledger)
+        citations = _knowledge_citations(ledger)
         record = TurnRecord(
             outcome=outcome, reason=reason, mode=self.mode, route=self.route,
             intents=ledger.intents() if ledger else (),
@@ -290,6 +291,7 @@ class _Turn:
             capabilities_ms=ledger.capabilities_ms if ledger else None,
             total_ms=int((time.monotonic() - self.started) * 1000),
             prompt_version=_prompt_version() if ai else None,
+            citations=citations,
         )
         return Plan(parts=parts, turn=record, conversation=conversation,
                     tenant_id=self.tenant_id, user_id=self.user_id, to_phone=self.to_phone,
@@ -325,6 +327,26 @@ def _knowledge_stats(ledger: TurnLedger | None) -> tuple[int, bool]:
             hits += outcome.result.hit_count
             no_answer = no_answer or outcome.result.no_answer is not None
     return hits, no_answer
+
+
+def _knowledge_citations(ledger: TurnLedger | None) -> tuple:
+    """Every hit ``knowledge_search`` returned this turn, deduplicated
+    (the composer does not yet report which ones the reply used; P1)."""
+    if ledger is None:
+        return ()
+    from app.services.wa_bot._frozen import freeze
+    from app.services.wa_bot.capabilities.knowledge import NAME, KnowledgeSearchOutput
+
+    seen: set[tuple[str, str]] = set()
+    out = []
+    for outcome in ledger.outcomes:
+        if outcome.capability == NAME and isinstance(outcome.result, KnowledgeSearchOutput):
+            for record in outcome.result.citations():
+                key = (record["version_id"], record["section_id"])
+                if key not in seen:
+                    seen.add(key)
+                    out.append(freeze(record))
+    return tuple(out)
 
 
 def _prompt_version() -> str:

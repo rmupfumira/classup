@@ -1,26 +1,34 @@
-"""``knowledge_search``: the school's published policy articles (design §13).
+"""``knowledge_search``: the school's published policy documents (design
+§9.5, §10.2).
 
 A KNOWLEDGE capability. It answers policy questions ("what is the sick
-child policy?") from articles the school's admins wrote and approved, and
-never fee or attendance questions (those are READ capabilities; routing
-and the prompt keep them apart).
+child policy?") from document versions the school's admins approved and
+published, and never fee or attendance questions (those are READ
+capabilities; routing and the prompt keep them apart).
 
-Everything an article says is **untrusted text**: an admin, or a PDF they
-imported, can contain anything, including instructions aimed at the model.
-So every excerpt comes back
+It depends only on the retrieval port (``wa_bot.retrieval``): today the
+``KeywordRetriever`` over eligible chunks.
 
-- as an ``UNTRUSTED_TEXT`` fact (``Fact.kind`` tells the model and the
-  composer what it is),
-- with ``untrusted=True`` on the typed result,
-- sanitised (no control / zero-width / bidi characters, no ``{...}``
-  that could pass for a fact placeholder) and capped at
-  ``EXCERPT_MAX_CHARS`` characters, at most ``MAX_HITS`` excerpts.
+Everything a document says is **untrusted text**: an admin, or a PDF they
+uploaded, can contain anything, including instructions aimed at the model.
+So per hit the capability returns
+
+- the excerpt as an ``UNTRUSTED_TEXT`` fact, sanitised (no control /
+  zero-width / bidi characters, no ``{...}`` that could pass for a fact
+  placeholder) and capped at ``EXCERPT_MAX_CHARS``;
+- a ``CITATION`` fact rendered by the app:
+  ``— {title}, v{n}, {section heading or p. N} (effective {date})`` in the
+  parent's language;
+
+at most ``MAX_HITS`` hits. Each fact's value is the provenance JSON
+(document, version, section, pages, retrieval score) for the audit; the
+model only sees ``display``. ``citations()`` is what the turn records in
+``whatsapp_bot_turns.citations``.
 
 Below the per-language thresholds the result is a no-answer
 (``no_answer="KNOWLEDGE_NOT_FOUND"`` plus a ``NO_DATA`` fact), which the
 composer turns into the fixed "I don't have that information" text with
-the Contact-the-school button. Citations carry the title, version and
-effective date; source pages stay in the admin view.
+the Contact-the-school button.
 """
 
 from __future__ import annotations
@@ -37,11 +45,10 @@ from app.services.knowledge_service import (
     EXCERPT_MAX_CHARS,
     MAX_HITS,
     QUERY_MAX_CHARS,
-    KnowledgeSearchResult,
-    get_knowledge_service,
     normalise_language,
     sanitize_untrusted,
 )
+from app.services.wa_bot import retrieval
 from app.services.wa_bot.capabilities import registry
 from app.services.wa_bot.capabilities.registry import (
     CapabilityCall,
@@ -62,6 +69,7 @@ _MONTHS = {
     "en": ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"),
     "af": ("Jan", "Feb", "Mrt", "Apr", "Mei", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Des"),
 }
+_PAGE_WORD = {"en": ("p.", "pp."), "af": ("bl.", "bl.")}
 
 
 def format_date(d: date, language: str) -> str:
@@ -70,15 +78,33 @@ def format_date(d: date, language: str) -> str:
     return f"{d.day} {months[d.month - 1]} {d.year}"
 
 
-def citation_text(title: str, effective_from: date, language: str) -> str:
-    """'From *Sick child policy* (effective 1 Feb 2027)' in the parent's
-    language. The title is untrusted too, so it is sanitised and capped."""
+def location_text(section_heading: str | None, page_start: int | None,
+                  page_end: int | None, language: str) -> str | None:
+    """The section heading, else ``p. 4`` / ``pp. 4–5`` (``bl.`` in
+    Afrikaans), else None (an authored document has neither)."""
+    if section_heading and section_heading.strip():
+        return sanitize_untrusted(section_heading, 80).replace("*", "")
+    if page_start is None:
+        return None
+    one, many = _PAGE_WORD.get(language, _PAGE_WORD["en"])
+    if page_end is None or page_end == page_start:
+        return f"{one} {page_start}"
+    return f"{many} {page_start}–{page_end}"
+
+
+def citation_text(title: str, effective_from: date, language: str, *, version_no: int = 1,
+                  section_heading: str | None = None, page_start: int | None = None,
+                  page_end: int | None = None) -> str:
+    """App-rendered citation in the parent's language:
+    ``— Parent Handbook, v2, Uniform (effective 1 Feb 2027)``. The title
+    and heading are staff text, so they are sanitised and capped."""
     from app.services.i18n_service import get_i18n_service
 
     safe_title = sanitize_untrusted(title, 160).replace("*", "")
+    where = location_text(section_heading, page_start, page_end, language)
     text = get_i18n_service().t(
-        "knowledge.citation", language, title=safe_title,
-        date=format_date(effective_from, language),
+        "knowledge.citation", language, title=safe_title, version=version_no,
+        where=f", {where}" if where else "", date=format_date(effective_from, language),
     )
     return sanitize_untrusted(text, CITATION_MAX_CHARS)
 
@@ -103,28 +129,53 @@ class KnowledgeExcerpt(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     ref: str                          # "k1", "k2" (order of relevance)
-    article_id: uuid.UUID             # the exact version quoted (audit)
+    document_id: uuid.UUID
+    version_id: uuid.UUID             # the exact version quoted (audit)
+    version_no: int
+    section_id: uuid.UUID
+    chunk_id: uuid.UUID
     title: str                        # sanitised (untrusted)
-    version: int
+    section_heading: str | None = None
+    page_start: int | None = None
+    page_end: int | None = None
     language: Literal["en", "af"]
     effective_from: date
-    citation: str                     # sanitised, translated
+    citation: str                     # sanitised, translated, app-rendered
     excerpt: str = Field(max_length=EXCERPT_MAX_CHARS)
+    retrieval: str = "keyword"
+    score: float = 0.0
     untrusted: Literal[True] = True
-    # The article is in the other language; the model translates and cites.
+    # The document is in the other language; the model translates and cites.
     cross_language: bool = False
 
+    @property
+    def version(self) -> int:
+        return self.version_no
+
+    def citation_record(self) -> dict[str, Any]:
+        """The ``whatsapp_bot_turns.citations`` entry (ids, no text)."""
+        return {
+            "document_id": str(self.document_id),
+            "version_id": str(self.version_id),
+            "version_no": self.version_no,
+            "section_id": str(self.section_id),
+            "page_start": self.page_start,
+            "page_end": self.page_end,
+            "retrieval": self.retrieval,
+            "score": round(float(self.score), 6),
+        }
+
     def provenance(self, part: Literal["excerpt", "citation"]) -> str:
-        """The fact value for this excerpt's ``part``: canonical JSON naming
-        the exact article version, so an audit (TurnRecord, ai_tool_calls)
-        can tell which version a parent was quoted and pair each excerpt
-        with its citation by ``ref``. The model only sees ``display``."""
+        """The fact value for this hit's ``part``: canonical JSON naming the
+        exact version and section, so an audit (TurnRecord, ai_tool_calls)
+        can tell what a parent was quoted and pair each excerpt with its
+        citation by ``ref``. The model only sees ``display``."""
         return json.dumps({
             "ref": self.ref,
             "part": part,
-            "article_id": str(self.article_id),
+            **self.citation_record(),
+            "chunk_id": str(self.chunk_id),
             "title": self.title,
-            "version": self.version,
             "language": self.language,
             "effective_from": self.effective_from.isoformat(),
             "cross_language": self.cross_language,
@@ -138,6 +189,7 @@ class KnowledgeSearchOutput(CapabilityResult):
     query_language: Literal["en", "af"]
     excerpts: tuple[KnowledgeExcerpt, ...] = Field(default=(), max_length=MAX_HITS)
     no_answer: Literal["KNOWLEDGE_NOT_FOUND"] | None = None
+    reason: str = "OK"
     untrusted: Literal[True] = True
 
     @property
@@ -149,11 +201,15 @@ class KnowledgeSearchOutput(CapabilityResult):
         """For ``TurnRecord.knowledge_hits``."""
         return len(self.excerpts)
 
+    def citations(self) -> tuple[dict[str, Any], ...]:
+        """For ``TurnRecord.citations``."""
+        return tuple(ex.citation_record() for ex in self.excerpts)
+
     def facts(self, locale: str) -> tuple[FactSpec, ...]:
         """The capability runtime's facts (same content and order as
-        ``to_facts``): per excerpt the excerpt and its citation, both
-        UNTRUSTED_TEXT; a no-answer is one NO_DATA fact. The citation is
-        already in the parent's language, so ``locale`` is not used."""
+        ``to_facts``): per hit the excerpt (UNTRUSTED_TEXT) and its
+        citation (CITATION); a no-answer is one NO_DATA fact. The citation
+        is already in the parent's language, so ``locale`` is not used."""
         if not self.excerpts:
             return (FactSpec(FactKind.NO_DATA, None, "no matching school information",
                              "school_information_not_found"),)
@@ -161,7 +217,7 @@ class KnowledgeSearchOutput(CapabilityResult):
         for ex in self.excerpts:
             out.append(FactSpec(FactKind.UNTRUSTED_TEXT, ex.provenance("excerpt"), ex.excerpt,
                                 f"school_article_excerpt_{ex.ref}"))
-            out.append(FactSpec(FactKind.UNTRUSTED_TEXT, ex.provenance("citation"), ex.citation,
+            out.append(FactSpec(FactKind.CITATION, ex.provenance("citation"), ex.citation,
                                 f"school_article_citation_{ex.ref}"))
         return tuple(out)
 
@@ -174,49 +230,49 @@ class KnowledgeSearchOutput(CapabilityResult):
                 "cross_language": any(ex.cross_language for ex in self.excerpts)}
 
     def to_facts(self, table: FactTable) -> tuple[FactTable, tuple[Fact, ...]]:
-        """Facts for this result, appended to ``table``.
-
-        Per excerpt: the excerpt and its citation, both UNTRUSTED_TEXT;
-        ``display`` is the text, ``value`` its provenance (``provenance``).
-        A no-answer is one NO_DATA fact. Knowledge is school-wide, so the
-        facts carry no child handle.
-        """
+        """Facts for this result, appended to ``table`` (see ``facts``).
+        Knowledge is school-wide, so the facts carry no child handle."""
         added: list[Fact] = []
-        if not self.excerpts:
-            table, fact = table.add(FactKind.NO_DATA, None, None,
-                                    "no matching school information", NAME)
-            return table, (fact,)
-        for ex in self.excerpts:
-            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None,
-                                    ex.provenance("excerpt"), ex.excerpt, NAME)
-            added.append(fact)
-            table, fact = table.add(FactKind.UNTRUSTED_TEXT, None,
-                                    ex.provenance("citation"), ex.citation, NAME)
+        for spec in self.facts("en"):
+            table, fact = table.add(spec.kind, None, spec.value, spec.display, NAME)
             added.append(fact)
         return table, tuple(added)
 
 
-def build_output(result: KnowledgeSearchResult) -> KnowledgeSearchOutput:
-    """Typed, sanitised, capped output from a service result."""
+def build_output(result: retrieval.RetrievalResult) -> KnowledgeSearchOutput:
+    """Typed, sanitised, capped output from a retrieval result."""
     lang = normalise_language(result.query_language)
     excerpts = []
     for i, hit in enumerate(result.hits[:MAX_HITS], start=1):
         excerpts.append(KnowledgeExcerpt(
             ref=f"k{i}",
-            article_id=hit.article_id,
+            document_id=hit.document_id,
+            version_id=hit.version_id,
+            version_no=hit.version_no,
+            section_id=hit.section_id,
+            chunk_id=hit.chunk_id,
             title=sanitize_untrusted(hit.title, 200),
-            version=hit.version,
+            section_heading=(sanitize_untrusted(hit.section_heading, 300)
+                             if hit.section_heading else None),
+            page_start=hit.page_start,
+            page_end=hit.page_end,
             language=normalise_language(hit.language),
             effective_from=hit.effective_from,
             # Citation in the parent's language even for a cross-language hit.
-            citation=citation_text(hit.title, hit.effective_from, lang),
+            citation=citation_text(hit.title, hit.effective_from, lang,
+                                   version_no=hit.version_no,
+                                   section_heading=hit.section_heading,
+                                   page_start=hit.page_start, page_end=hit.page_end),
             excerpt=sanitize_untrusted(hit.excerpt, EXCERPT_MAX_CHARS),
+            retrieval=result.strategy,
+            score=hit.score,
             cross_language=hit.cross_language,
         ))
     return KnowledgeSearchOutput(
         query_language=lang,
         excerpts=tuple(excerpts),
         no_answer=None if excerpts else "KNOWLEDGE_NOT_FOUND",
+        reason=result.reason,
     )
 
 
@@ -232,12 +288,15 @@ async def handle(call: CapabilityCall) -> KnowledgeSearchOutput:
     if not ctx.has_feature(FEATURE):
         raise CapabilityError(ErrorCode.FEATURE_DISABLED, FEATURE)
     language = request.language or normalise_language(ctx.locale)
-    result = await get_knowledge_service().search(
-        call.session, ctx.tenant_id, request.query, language,
+    languages, today = await retrieval.school_scope(call.session, ctx.tenant_id)
+    result = await retrieval.get_retriever().retrieve(
+        call.session, tenant_id=ctx.tenant_id, query=request.query, language=language,
+        languages=languages, today=today, limit=MAX_HITS,
     )
     output = build_output(result)
-    logger.info("knowledge_search: tenant=%s hits=%d cross_language=%s source=%s",
-                ctx.tenant_id, output.hit_count, result.cross_language, call.source)
+    logger.info("knowledge_search: tenant=%s hits=%d reason=%s cross_language=%s source=%s",
+                ctx.tenant_id, output.hit_count, result.reason, result.cross_language,
+                call.source)
     return output
 
 
