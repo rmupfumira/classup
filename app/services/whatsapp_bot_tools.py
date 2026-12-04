@@ -432,9 +432,13 @@ async def get_child_balance(
         }
         for inv in invoices
     ]
-    total_outstanding = sum(
-        (inv["balance"] for inv in unpaid), Decimal("0")
+    # The total comes from billing_service's one balance function (parent
+    # visibility rule), the same figure the portal and the v2 bot show.
+    from app.services.billing_service import get_billing_service
+    balances = await get_billing_service()._balances_for(
+        db, [child_id], hide_drafts=True, tenant_id=tenant_id,
     )
+    total_outstanding = balances[child_id].balance
 
     # Currency lives on tenant.settings — the invoice row itself has no
     # currency column (single-currency per tenant is the current design).

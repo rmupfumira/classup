@@ -262,3 +262,18 @@ class ChildBalance(BaseModel):
     total_paid: Decimal
     balance: Decimal
     overdue_count: int
+    invoice_count: int = 0      # charges on the ledger (0 and 0: no account activity)
+    payment_count: int = 0
+
+
+class FamilyBalance(BaseModel):
+    """A parent's children at one school together (``get_family_balance``)."""
+
+    parent_id: uuid.UUID
+    children: list[ChildBalance]
+    net_balance: Decimal        # sum of the children's balances (< 0: in credit overall)
+    total_to_pay: Decimal       # sum of the balances of children who owe
+    total_in_credit: Decimal    # sum of the credits of children in credit (positive)
+    owing_children: int
+    overdue_count: int
+    has_activity: bool
