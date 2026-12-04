@@ -103,7 +103,9 @@ async def settings_general_save(
 
         settings = tenant.settings or {}
         settings["timezone"] = timezone
-        settings["language"] = language
+        # Afrikaans only for South African schools; others get English.
+        from app.services.jurisdiction_service import restrict_language, tenant_languages
+        settings["language"] = restrict_language(language, await tenant_languages(db, tenant))
         # Normalise school_type to the valid enum values; anything
         # else falls back to DAY (the safe default).
         if school_type.upper() in ("DAY", "BOARDING", "WEEKLY_BOARDING", "MIXED"):

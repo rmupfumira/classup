@@ -67,7 +67,7 @@
                 <select name="language"
                         class="w-full h-10 px-3 border border-neutral-300 rounded-lg focus:ring-primary-500 focus:border-primary-500">
                     <option value="en" {% if parent.language == 'en' %}selected{% endif %}>English</option>
-                    <option value="af" {% if parent.language == 'af' %}selected{% endif %}>Afrikaans</option>
+                    {% if 'af' in school_languages(request.state.tenant) %}<option value="af" {% if parent.language == 'af' %}selected{% endif %}>Afrikaans</option>{% endif %}
                 </select>
             </div>
         </div>

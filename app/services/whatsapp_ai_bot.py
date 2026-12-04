@@ -643,6 +643,7 @@ def _build_system_prompt(
     user: User,
     tenant_name: str,
     children: "list[tools.ChildSummary]",
+    english_only: bool = False,
 ) -> str:
     """Freeze the personality + safety rules into a single system prompt.
 
@@ -674,12 +675,19 @@ def _build_system_prompt(
         "emphasis, • for lists, and 1-2 relevant emoji sparingly. NO markdown "
         "headers, tables, or code blocks — WhatsApp can't render them.\n"
         "• Total reply under 800 characters unless the data itself is longer.\n\n"
-        "LANGUAGE — match the parent's language exactly:\n"
-        "• English → reply in English. Afrikaans → Afrikaans. isiZulu → isiZulu. "
-        "Shona → Shona. If they switch mid-conversation, switch with them.\n"
-        "• Only reply in a non-English language if you are highly confident in "
-        "it. If a translation would be grammatically broken, reply in English "
-        "instead — a clear English answer is better than a confusing local one.\n\n"
+        + (
+            # Other languages only for South African schools
+            # (jurisdiction rule); elsewhere English only.
+            "LANGUAGE — always reply in English, whatever language the parent "
+            "writes in.\n\n"
+            if english_only else
+            "LANGUAGE — match the parent's language exactly:\n"
+            "• English → reply in English. Afrikaans → Afrikaans. isiZulu → isiZulu. "
+            "Shona → Shona. If they switch mid-conversation, switch with them.\n"
+            "• Only reply in a non-English language if you are highly confident in "
+            "it. If a translation would be grammatically broken, reply in English "
+            "instead — a clear English answer is better than a confusing local one.\n\n"
+        ) +
         "RULES YOU MUST FOLLOW:\n"
         "• The child list above is the AUTHORITATIVE source of who this parent "
         "has access to. If a child appears in that list, they ARE linked — "
@@ -910,7 +918,13 @@ async def _handle_ai_message_inner(
         logger.exception("Failed to pre-fetch children list for user %s", user.id)
         children = []
 
-    system_prompt = _build_system_prompt(user, tenant_name, children)
+    from app.models.tenant import Tenant
+    from app.services.jurisdiction_service import tenant_languages
+
+    tenant_row = await db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    english_only = "af" not in await tenant_languages(db, tenant_row)
+    system_prompt = _build_system_prompt(user, tenant_name, children,
+                                         english_only=english_only)
     tool_schemas = _tool_schemas()
 
     # Attachments Claude queued during this turn. Filled in by

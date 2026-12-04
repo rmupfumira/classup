@@ -354,6 +354,13 @@ async def update_profile(
         # (Profile → WhatsApp, F-02); the same number keeps the proof.
         from app.services.whatsapp_verification import self_set_whatsapp_phone
         self_set_whatsapp_phone(user, update_data.pop("whatsapp_phone"))
+    if update_data.get("language") and user.tenant_id:
+        # Afrikaans only for South African schools; others get English.
+        from app.models.tenant import Tenant
+        from app.services.jurisdiction_service import restrict_language, tenant_languages
+        tenant = await db.get(Tenant, user.tenant_id)
+        update_data["language"] = restrict_language(
+            update_data["language"], await tenant_languages(db, tenant))
     for field, value in update_data.items():
         setattr(user, field, value)
 

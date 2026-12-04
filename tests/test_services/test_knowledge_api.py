@@ -169,9 +169,11 @@ async def test_import_pdf_endpoint(db, ai_school, test_admin, monkeypatch):
                          data={"language": "en", "category": "Policy"})
         assert r.status_code == 200, r.text
         data = r.json()["data"]
-        assert data["pages"] == 2 and len(data["drafts"]) == 1
-        draft = data["drafts"][0]
-        assert draft["source_pages"] == {"first": 1, "last": 2}
+        assert data["pages"] == 2 and len(data["drafts"]) == 2  # one draft per page
+        drafts = sorted(data["drafts"], key=lambda d: d["source_pages"]["first"])
+        assert [d["source_pages"] for d in drafts] == [{"first": 1, "last": 1},
+                                                       {"first": 2, "last": 2}]
+        draft = drafts[0]
         assert draft["source_file_name"] == "policy.pdf" and draft["status"] == "DRAFT"
         sources = (await c.get(f"{BASE}/sources")).json()["data"]
         assert [s["file_id"] for s in sources] == [data["file_id"]]

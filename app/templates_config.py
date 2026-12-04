@@ -46,3 +46,14 @@ templates.env.globals["wa_verified"] = wa_verified
 from app.models.absence_report import ABSENCE_REASON_LABELS, reason_label as _absence_reason_label  # noqa: E402
 templates.env.globals["absence_reason_label"] = _absence_reason_label
 templates.env.globals["ABSENCE_REASONS"] = list(ABSENCE_REASON_LABELS.items())
+
+
+def school_languages(tenant) -> tuple[str, ...]:
+    """Languages a school may pick (Afrikaans only for South African
+    schools). Uses the school's saved country; ``None`` (super admin)
+    falls back to South Africa, so both languages show."""
+    from app.services.jurisdiction_service import resolve_jurisdiction
+    return resolve_jurisdiction(tenant).languages
+
+
+templates.env.globals["school_languages"] = school_languages

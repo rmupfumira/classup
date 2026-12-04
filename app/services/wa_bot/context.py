@@ -126,6 +126,9 @@ class TurnContext:
     # Capabilities the parent's previous answered turn used (conversation
     # snapshot, from ``whatsapp_bot_turns``), oldest first.
     last_intents: tuple[str, ...] = field(default=())
+    # Languages the school may use (jurisdiction rule: Afrikaans only in
+    # South Africa). ``locale`` is always one of these.
+    languages: tuple[str, ...] = field(default=("en",))
 
     def __post_init__(self) -> None:
         if isinstance(self.features, (set, list, tuple)):

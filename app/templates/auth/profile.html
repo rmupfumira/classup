@@ -50,7 +50,7 @@
                     <select id="language"
                             class="cu-input">
                         <option value="en" {% if user.language == 'en' %}selected{% endif %}>English</option>
-                        <option value="af" {% if user.language == 'af' %}selected{% endif %}>Afrikaans</option>
+                        {% if 'af' in school_languages(request.state.tenant) %}<option value="af" {% if user.language == 'af' %}selected{% endif %}>Afrikaans</option>{% endif %}
                     </select>
                 </div>
             </div>

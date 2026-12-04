@@ -225,6 +225,10 @@ async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
         pending = conversation.pending_state(children)
         last_intents = conversation.last_intents
         locale = conversation.locale
+    # Afrikaans only for South African schools; everyone else gets English.
+    from app.services.jurisdiction_service import restrict_language, tenant_languages
+    languages = await tenant_languages(session, tenant)
+    locale = restrict_language(locale, languages)
     return TurnContext(
         inbound_id=claim.inbound_id, claim_id=claim.claim_id,
         claim_version=claim.claim_version, tenant_id=user.tenant_id, user_id=user.id,
@@ -232,6 +236,7 @@ async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
         features=resolve_features(tenant, plan_features), children=children,
         active_child=active, pending=pending, window=window,
         terminology=_terminology(tenant), last_intents=last_intents,
+        languages=languages,
     )
 
 

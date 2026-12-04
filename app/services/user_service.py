@@ -527,7 +527,11 @@ class UserService:
                 admin_set_whatsapp_phone(parent, parent.phone)
             parent.whatsapp_opted_in = whatsapp_opted_in
         if language is not None:
-            parent.language = language.strip()
+            # Afrikaans only for South African schools; others get English.
+            from app.models.tenant import Tenant
+            from app.services.jurisdiction_service import restrict_language, tenant_languages
+            tenant = await db.get(Tenant, parent.tenant_id)
+            parent.language = restrict_language(language, await tenant_languages(db, tenant))
 
         await db.commit()
         await db.refresh(parent)

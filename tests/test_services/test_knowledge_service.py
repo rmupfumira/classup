@@ -36,6 +36,21 @@ from tests.test_rls import enforce, probe_factory  # noqa: F401  (fixtures)
 svc = get_knowledge_service()
 
 
+@pytest_asyncio.fixture
+async def za(db, test_tenant):
+    """The test school in South Africa: Afrikaans is only offered there
+    (the platform default country is Zimbabwe, which is English only)."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from app.models import Tenant
+
+    tenant = await db.get(Tenant, test_tenant.id)
+    tenant.settings = {**(tenant.settings or {}), "country": "ZA"}
+    flag_modified(tenant, "settings")
+    await db.commit()
+    return test_tenant
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -262,7 +277,7 @@ async def test_only_eligible_articles_are_served(db, test_tenant, test_admin):
     assert never.isdisjoint({c.hit.article_id for c in candidates})
 
 
-async def test_no_answer_below_threshold_and_empty_query(db, test_tenant, test_admin):
+async def test_no_answer_below_threshold_and_empty_query(db, test_tenant, test_admin, za):
     await _publish(db, title="Head lice", body="Children with head lice are treated before returning.")
     result = await svc.search(db, test_tenant.id, "When is the swimming gala at the aquarium?", "en")
     assert result.no_answer and result.hits == ()
@@ -277,7 +292,7 @@ async def test_no_answer_below_threshold_and_empty_query(db, test_tenant, test_a
     assert weak.no_answer
 
 
-async def test_afrikaans_search_folds_accents_and_corrects_typos(db, test_tenant, test_admin):
+async def test_afrikaans_search_folds_accents_and_corrects_typos(db, test_tenant, test_admin, za):
     await _publish(db, title="Skooldrag", language="af",
                    body="Leerders dra 'n vlootblou baadjie en swart skoolskoene. Reëls vir hare: netjies.")
     for q in ("Watter skooldrag moet leerders dra?", "skooldrag reels", "skoldrag"):
@@ -286,7 +301,7 @@ async def test_afrikaans_search_folds_accents_and_corrects_typos(db, test_tenant
         assert result.hits[0].language == "af"
 
 
-async def test_cross_language_fallback(db, test_tenant, test_admin):
+async def test_cross_language_fallback(db, test_tenant, test_admin, za):
     await _publish(db, title="Eisteddfod", language="af",
                    body="Alle leerders neem deel aan die eisteddfod in die tweede kwartaal.")
     result = await svc.search(db, test_tenant.id, "When is the eisteddfod?", "en")
@@ -428,10 +443,11 @@ def test_split_pdf_sections_page_ranges():
     pages = ["a" * 3000, "b" * 3000, "c" * 3000, "", "e" * 100, "f" * 9000]
     sections = ks.split_pdf_sections(pages, "Handbook")
     ranges = [(s.first_page, s.last_page) for s in sections]
-    assert ranges == [(1, 2), (3, 5), (6, 6), (6, 6)]
+    # One section per page; the empty page is skipped; the long page is split.
+    assert ranges == [(1, 1), (2, 2), (3, 3), (5, 5), (6, 6), (6, 6)]
     assert all(len(s.body) <= 8000 for s in sections)
-    assert sections[0].title == "Handbook (pp. 1–2)"
-    assert sections[3].title == "Handbook (p. 6) 2"
+    assert [s.title for s in sections[:2]] == ["Handbook (p. 1)", "Handbook (p. 2)"]
+    assert sections[5].title == "Handbook (p. 6) 2"
 
 
 async def test_import_pdf_creates_drafts_with_page_ranges(db, test_tenant, test_admin, monkeypatch):
@@ -444,7 +460,7 @@ async def test_import_pdf_creates_drafts_with_page_ranges(db, test_tenant, test_
 
     # R2 is external; everything else (pypdf, DB, drafts) runs for real.
     monkeypatch.setattr(FileService, "put_object", fake_put)
-    # ~3500 characters a page: two pages fit in one draft (8000 max), three don't.
+    # One draft per page (owner ruling 2026-12-04).
     pages = [_page_text(m, 3500)
              for m in ("alphapage", "betapage", "gammapage", "deltapage", "epsilonpage")]
     content = _pdf(pages)
@@ -453,24 +469,24 @@ async def test_import_pdf_creates_drafts_with_page_ranges(db, test_tenant, test_
                                   category="Handbook")
     assert result.pages == 5 and len(stored) == 1
     drafts = sorted(result.articles, key=lambda a: ks.pages_tuple(a.source_pages))
-    assert [ks.pages_tuple(a.source_pages) for a in drafts] == [(1, 2), (3, 4), (5, 5)]
+    assert [ks.pages_tuple(a.source_pages) for a in drafts] == [(n, n) for n in range(1, 6)]
     assert all(a.status == "DRAFT" and a.source_file_id == result.file.id for a in drafts)
-    assert "alphapage" in drafts[0].body and "betapage" in drafts[0].body
-    assert "gammapage" in drafts[1].body and "epsilonpage" in drafts[2].body
+    assert "alphapage" in drafts[0].body and "betapage" not in drafts[0].body
+    assert "betapage" in drafts[1].body and "epsilonpage" in drafts[4].body
     assert drafts[0].title.startswith("Parent Handbook")
     # Drafts are never served until reviewed and approved.
     assert (await svc.search(db, test_tenant.id, "epsilonpage", "en")).no_answer
 
     # Replacing the document marks every article from the old one stale.
-    await svc.submit_for_review(db, drafts[2].id)
-    await svc.approve(db, drafts[2].id)
+    await svc.submit_for_review(db, drafts[4].id)
+    await svc.approve(db, drafts[4].id)
     hits = (await svc.search(db, test_tenant.id, "epsilonpage", "en")).hits
     assert [h.source_pages for h in hits] == [(5, 5)]
     again = await svc.import_pdf(db, content=_pdf(["Replacement zetapage text."]),
                                  filename="handbook-2027.pdf", language="en",
                                  replaces_file_id=result.file.id)
-    assert again.replaced_articles == 3
-    assert (await _fresh(drafts[2].id)).stale_reason == "SOURCE_REPLACED"
+    assert again.replaced_articles == 5
+    assert (await _fresh(drafts[4].id)).stale_reason == "SOURCE_REPLACED"
     assert (await svc.search(db, test_tenant.id, "epsilonpage", "en")).no_answer
     with pytest.raises(ConflictException):
         await svc.submit_for_review(db, drafts[0].id)

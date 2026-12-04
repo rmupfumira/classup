@@ -17,7 +17,7 @@ from app.models.knowledge_article import KnowledgeStatus
 from app.models.tenant import Tenant
 from app.models.user import Role
 from app.services.auth_service import get_auth_service
-from app.services.knowledge_service import LANGUAGES, get_knowledge_service, pages_tuple
+from app.services.knowledge_service import get_knowledge_service, pages_tuple
 from app.templates_config import templates
 from app.utils.tenant_context import (
     get_current_language,
@@ -46,12 +46,14 @@ def _require_auth(request: Request):
 
 async def _context(request: Request, db: AsyncSession) -> dict:
     user = await get_auth_service().get_current_user(db, get_current_user_id_or_none())
+    tenant = await db.get(Tenant, get_tenant_id())
     return {
         "request": request,
         "user": user,
-        "tenant": await db.get(Tenant, get_tenant_id()),
+        "tenant": tenant,
         "current_language": get_current_language(),
-        "languages": LANGUAGES,
+        # Afrikaans only for South African schools (jurisdiction rule).
+        "languages": await get_knowledge_service().languages_for(db, tenant),
         "active_tab": "knowledge",
     }
 

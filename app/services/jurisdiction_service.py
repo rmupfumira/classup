@@ -63,6 +63,10 @@ class CountryProfile:
     by preference. Free-form strings so we don't couple this file to a
     concrete provider list — the payment_gateways module owns the
     provider registry proper."""
+    languages: tuple[str, ...] = ("en",)
+    """Languages ClassUp offers schools in this country, English first.
+    Owner ruling (2026-12-04): Afrikaans only in South Africa; every
+    other country is English only for now."""
 
 
 COUNTRY_REGISTRY: dict[str, CountryProfile] = {
@@ -72,6 +76,7 @@ COUNTRY_REGISTRY: dict[str, CountryProfile] = {
         currency="ZAR", currency_symbol="R", phone_prefix="+27",
         timezone="Africa/Johannesburg", locale="en-ZA", vat_rate=0.15,
         payment_providers=("yoco", "payfast", "paygate", "ozow", "eft_manual"),
+        languages=("en", "af"),
     ),
     "BW": CountryProfile(
         code="BW", name="Botswana",
@@ -207,6 +212,11 @@ class Jurisdiction:
         return self.country.code
 
     @property
+    def languages(self) -> tuple[str, ...]:
+        """Languages this school may use (English always first)."""
+        return self.country.languages
+
+    @property
     def country_name(self) -> str:
         return self.country.name
 
@@ -322,10 +332,11 @@ def resolve_jurisdiction(
         or str(pd.get("default_timezone") or "").strip()
         or country.timezone
     )
-    language = (
+    language = restrict_language(
         str(tenant_settings.get("language") or "").lower().strip()
         or str(pd.get("default_language") or "").lower().strip()
-        or "en"
+        or "en",
+        country.languages,
     )
 
     return Jurisdiction(
@@ -354,6 +365,18 @@ async def get_jurisdiction_for_tenant(
         logger.exception("Failed to load platform defaults; using hardcoded fallbacks")
         pd_dict = {}
     return resolve_jurisdiction(tenant, platform_defaults=pd_dict)
+
+
+async def tenant_languages(db: AsyncSession, tenant: Tenant | None) -> tuple[str, ...]:
+    """Languages this school may use, from its effective country."""
+    return (await get_jurisdiction_for_tenant(db, tenant)).languages
+
+
+def restrict_language(language: str | None, allowed: tuple[str, ...]) -> str:
+    """``language`` (short code) when the school may use it, else
+    English. ``None``/blank also gives English."""
+    lang = (language or "").strip().lower().replace("_", "-").split("-")[0]
+    return lang if lang in allowed else "en"
 
 
 def format_amount(amount: Any, jurisdiction: Jurisdiction, *, decimals: int = 2) -> str:

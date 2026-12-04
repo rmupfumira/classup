@@ -76,6 +76,7 @@ from app.models.knowledge_article import (
 )
 from app.models.tenant import Tenant
 from app.models.user import Role, User
+from app.services.jurisdiction_service import restrict_language, tenant_languages
 from app.utils.tenant_context import (
     get_current_user_id,
     get_tenant_id,
@@ -97,7 +98,7 @@ _CANDIDATE_LIMIT = 20
 # PDF import limits.
 PDF_MAX_PAGES = 200
 PDF_MAX_BYTES = 10 * 1024 * 1024
-PDF_MAX_DRAFTS = 60
+PDF_MAX_DRAFTS = 200  # one draft per page (plus pieces of very long pages)
 # pypdf parsing is CPU-bound pure Python: it runs in a worker thread with a
 # deadline, and at most PDF_PARSE_CONCURRENCY parses run per process (a
 # parse that overruns keeps its slot until its thread really ends).
@@ -500,42 +501,22 @@ async def extract_pdf_pages_async(
 def split_pdf_sections(
     pages: Sequence[str], doc_title: str, max_chars: int = KNOWLEDGE_BODY_MAX,
 ) -> list[PdfSection]:
-    """Group consecutive pages into draft-sized sections with page ranges.
-
-    Pages are added to a section until the next one would push the body
-    over ``max_chars``. A single page that is longer is split on paragraph
-    (then sentence, then hard) boundaries; every piece keeps that page's
-    range. Empty pages are skipped but stay inside a section's range when
-    they fall between pages with text.
+    """One draft section per page, so each topic is cited, approved and
+    expired on its own (owner ruling 2026-12-04; pages used to be grouped
+    up to ``max_chars``). A page that is longer than ``max_chars`` is split
+    on paragraph (then sentence, then hard) boundaries; every piece keeps
+    that page's number. Pages without text are skipped.
     """
     sections: list[PdfSection] = []
-    buf: list[str] = []
-    first = last = 0
-
-    def flush() -> None:
-        nonlocal buf, first, last
-        if buf:
-            body = "\n\n".join(buf).strip()
-            if body:
-                sections.append(PdfSection("", body, first, last))
-        buf, first, last = [], 0, 0
-
     for number, text in enumerate(pages, start=1):
+        text = (text or "").strip()
         if not text:
             continue
         if len(text) > max_chars:
-            flush()
             for piece in _split_long(text, max_chars):
                 sections.append(PdfSection("", piece, number, number))
-            continue
-        current = len("\n\n".join(buf))
-        if buf and current + 2 + len(text) > max_chars:
-            flush()
-        if not buf:
-            first = number
-        buf.append(text)
-        last = number
-    flush()
+        else:
+            sections.append(PdfSection("", text, number, number))
 
     base = (doc_title or "Document").strip()[: TITLE_MAX - 24] or "Document"
     titled = []
@@ -691,6 +672,7 @@ class KnowledgeService:
         user_id = get_current_user_id()
         tenant = await self._tenant(db, tenant_id)
         today = tenant_today(tenant)
+        await self._check_language(db, tenant, language)
         fields = self._validated(
             title=title, body=body, language=language, category=category,
             effective_from=effective_from or today, effective_to=effective_to,
@@ -720,6 +702,9 @@ class KnowledgeService:
         if article.status != KnowledgeStatus.DRAFT.value:
             raise ConflictException("Only a draft can be edited. Create a new version instead.")
         merged = {k: data.get(k, getattr(article, k)) for k in _EDITABLE_FIELDS}
+        if data.get("language") is not None:
+            await self._check_language(db, await self._tenant(db, article.tenant_id),
+                                        data["language"])
         if "review_due_at" not in data and "effective_from" in data:
             merged["review_due_at"] = None  # recompute from the new start date
         fields = self._validated(**merged)
@@ -765,6 +750,7 @@ class KnowledgeService:
         article = await self._locked(db, article_id, key_lock=True)
         if article.status != KnowledgeStatus.IN_REVIEW.value:
             raise ConflictException("Only an article in review can be approved.")
+        await self._check_language(db, await self._tenant(db, tenant_id), article.language)
         if article.stale_reason in (KnowledgeStaleReason.SOURCE_DELETED.value,
                                     KnowledgeStaleReason.SOURCE_REPLACED.value):
             raise ConflictException(
@@ -940,7 +926,7 @@ class KnowledgeService:
         effective_from: date | None = None,
         replaces_file_id: uuid.UUID | None = None,
     ) -> PdfImport:
-        """Store a policy PDF and propose one DRAFT per page group.
+        """Store a policy PDF and propose one DRAFT per page.
 
         Drafts carry ``source_file_id`` and ``source_pages``. With
         ``replaces_file_id`` every article from the old document is marked
@@ -953,6 +939,7 @@ class KnowledgeService:
         user_id = get_current_user_id()
         if len(content) > min(PDF_MAX_BYTES, app_settings.max_upload_size_bytes):
             raise ValidationException([{"field": "file", "message": "The PDF is too large."}])
+        await self._check_language(db, await self._tenant(db, tenant_id), language)
         replaced_file = None
         if replaces_file_id is not None:
             replaced_file = (await db.execute(
@@ -1155,11 +1142,13 @@ class KnowledgeService:
         the other language. Only this tenant's eligible articles."""
         self._check_tenant(tenant_id)
         configs = configs or SEARCH_CONFIGS
-        lang = normalise_language(language)
+        tenant = await self._tenant(db, tenant_id)
+        allowed = await self.languages_for(db, tenant)
+        lang = restrict_language(normalise_language(language), allowed)
         query = (query or "").strip()[:QUERY_MAX_CHARS]
         if today is None:
-            today = tenant_today(await self._tenant(db, tenant_id))
-        order = [lang] + ([lx for lx in LANGUAGES if lx != lang] if cross_language else [])
+            today = tenant_today(tenant)
+        order = [lang] + ([lx for lx in allowed if lx != lang] if cross_language else [])
         searched: list[str] = []
         any_words = False
         for article_lang in order:
@@ -1189,11 +1178,13 @@ class KnowledgeService:
         (published, in effect, reviewed, not stale). The WhatsApp AI is
         offered the knowledge tool only then."""
         self._check_tenant(tenant_id)
+        tenant = await self._tenant(db, tenant_id)
         if today is None:
-            today = tenant_today(await self._tenant(db, tenant_id))
+            today = tenant_today(tenant)
+        allowed = await self.languages_for(db, tenant)
         found = (await db.execute(
             select(KnowledgeArticle.id)
-            .where(or_(*(self._eligible(tenant_id, lang, today) for lang in LANGUAGES)))
+            .where(or_(*(self._eligible(tenant_id, lang, today) for lang in allowed)))
             .limit(1)
         )).first()
         return found is not None
@@ -1405,6 +1396,20 @@ class KnowledgeService:
         current = get_tenant_id_or_none()
         if current is not None and current != tenant_id:
             raise ForbiddenException("Knowledge search is scoped to the current school.")
+
+    async def languages_for(self, db: AsyncSession, tenant: Tenant) -> tuple[str, ...]:
+        """Article languages this school may use: Afrikaans only for
+        South African schools (jurisdiction rule), English always."""
+        allowed = await tenant_languages(db, tenant)
+        return tuple(lang for lang in LANGUAGES if lang in allowed) or ("en",)
+
+    async def _check_language(self, db: AsyncSession, tenant: Tenant, language: str | None) -> None:
+        lang = (language or "").strip().lower()
+        if lang in LANGUAGES and lang not in await self.languages_for(db, tenant):
+            raise ValidationException([{
+                "field": "language",
+                "message": "Afrikaans articles are only available for schools in South Africa.",
+            }])
 
     async def _tenant(self, db: AsyncSession, tenant_id: uuid.UUID) -> Tenant:
         tenant = (await db.execute(
