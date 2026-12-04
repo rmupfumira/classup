@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.school_class import SchoolClass, TeacherClass
 from app.services.class_service import get_class_service
+from app.utils.current_tenant import current_tenant
 from app.utils.tenant_context import get_current_user_id, get_current_user_role
 
 
@@ -36,6 +37,10 @@ async def get_teacher_class_context(
     role = get_current_user_role()
     if role != "TEACHER":
         return {}
+
+    # The class lookup reads the tenant (subject-teacher setting): attach
+    # the middleware's copy so that read needs no query.
+    await current_tenant(request, db)
 
     class_service = get_class_service()
     try:

@@ -14,13 +14,13 @@ from app.services.class_service import get_class_service
 from app.templates_config import templates
 from app.utils.permissions import PermissionChecker
 from app.utils.tenant_context import (
-    get_tenant_id,
     get_current_language,
     get_current_user_id_or_none,
     get_current_user_role,
 )
 from app.web.helpers import get_teacher_class_context
 from app.web._parent_context import login_redirect, require_login
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/announcements")
 
@@ -111,7 +111,6 @@ async def announcements_list(
         # P-COMM-03: label class notices by child and pin recent urgent
         # ones first (re-ordering the already-scoped page only).
         from datetime import datetime, timedelta, timezone
-        from app.models import Tenant
         from app.web._parent_context import get_parent_child_context
         child_ctx = await get_parent_child_context(request, db)
         class_children: dict[str, list[str]] = {}
@@ -131,7 +130,7 @@ async def announcements_list(
         )
         context["pinned_ids"] = {str(a.id) for a in announcements if _pinned(a)}
         context["class_children"] = class_children
-        tenant = await db.get(Tenant, get_tenant_id())
+        tenant = await current_tenant(request, db)
         context["school_name"] = tenant.name if tenant else ""
         context.update(child_ctx)
 

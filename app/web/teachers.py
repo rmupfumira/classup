@@ -19,6 +19,7 @@ from app.utils.tenant_context import (
     get_current_language,
     get_current_user_id_or_none,
 )
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/teachers")
 
@@ -88,8 +89,7 @@ async def teachers_list(
 
     # Resolve the tenant so the template can toggle the subject-select
     # UI (it only makes sense when subject-specialist mode is on).
-    from app.models import Tenant
-    tenant = await db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    tenant = await current_tenant(request, db) if user.tenant_id else None
     subject_teacher_enabled = bool(
         tenant and tenant.subject_teacher_enabled
     )

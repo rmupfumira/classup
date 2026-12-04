@@ -25,6 +25,7 @@ from app.utils.tenant_context import (
     get_current_user_role,
     get_tenant_id,
 )
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/exams", tags=["Exams"])
 
@@ -56,9 +57,8 @@ async def _guard(request: Request, db: AsyncSession):
     if role not in ("SUPER_ADMIN", "SCHOOL_ADMIN", "TEACHER"):
         return RedirectResponse(url="/dashboard", status_code=302), None
     user = await get_auth_service().get_current_user(db, get_current_user_id_or_none())
-    from app.models import Tenant
     tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id) if tenant_id else None
+    tenant = await current_tenant(request, db) if tenant_id else None
     features = (tenant.settings or {}).get("features", {}) if tenant else {}
     if not features.get("exam_management"):
         return RedirectResponse(

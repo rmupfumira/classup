@@ -20,6 +20,7 @@ from app.utils.tenant_context import (
 )
 from app.web.helpers import get_teacher_class_context
 from app.web._parent_context import login_redirect, require_login
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/messages")
 
@@ -65,11 +66,9 @@ async def messages_inbox(
     contact_scope = None
     is_staff = role in ("SCHOOL_ADMIN", "SUPER_ADMIN", "TEACHER")
     if tab == "school" and is_staff:
-        from app.models import Tenant
         from app.services import contact_service
-        from app.utils.tenant_context import get_tenant_id
 
-        tenant = await db.get(Tenant, get_tenant_id())
+        tenant = await current_tenant(request, db)
         contact_scope = "all" if await contact_service.can_see_all_threads(db, tenant, user) else "mine"
         contact_rows, total = await contact_service.list_threads(
             db, tenant=tenant, viewer=user, scope=contact_scope, page=page, page_size=20,
@@ -319,9 +318,7 @@ async def messages_compose(
         }
         # N-02: with no teacher to message, the page offers the office
         # (tenant phone / email) and Send stays disabled.
-        from app.models import Tenant
-        from app.utils.tenant_context import get_tenant_id
-        tenant = await db.get(Tenant, get_tenant_id())
+        tenant = await current_tenant(request, db)
         if tenant is not None:
             school_contact = {"name": tenant.name, "phone": tenant.phone, "email": tenant.email}
         from app.services import contact_service

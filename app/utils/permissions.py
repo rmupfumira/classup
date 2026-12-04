@@ -7,7 +7,7 @@ import typing
 from functools import wraps
 from typing import Callable
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -158,7 +158,9 @@ def require_feature(feature: str) -> Callable:
       and a redirect to /subscription?locked=<feature> for web.
     """
 
-    async def dependency(db: AsyncSession = Depends(get_db)) -> None:
+    async def dependency(
+        db: AsyncSession = Depends(get_db), request: Request = None,
+    ) -> None:
         # Super admin bypasses all feature checks (support access)
         role = get_current_user_role()
         if role == Role.SUPER_ADMIN.value:
@@ -169,10 +171,12 @@ def require_feature(feature: str) -> Callable:
             # No tenant context — other middleware/auth will reject elsewhere
             return
 
-        # Lazy import to avoid circular: Tenant model pulls in other models
-        from app.models import Tenant
+        # Reuse the tenant the middleware loaded for this request (web
+        # pages); the route shares this session, so its own reads of the
+        # tenant cost nothing either. Lazy import: avoids an import cycle.
+        from app.utils.current_tenant import current_tenant
 
-        tenant = await db.get(Tenant, tenant_id)
+        tenant = await current_tenant(request, db)
         if not tenant:
             return
 

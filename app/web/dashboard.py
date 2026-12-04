@@ -27,6 +27,7 @@ from app.utils.tenant_context import (
     get_current_user_role,
     get_tenant_id,
 )
+from app.utils.current_tenant import current_tenant
 from app.web.helpers import get_teacher_class_context
 from app.web._parent_context import (
     get_parent_child_context,
@@ -379,6 +380,11 @@ async def dashboard(
     if role == "SUPER_ADMIN":
         return RedirectResponse(url="/admin", status_code=302)
 
+    # Attach the school record the middleware already loaded: the reads of
+    # it below (year end, class picker, term dates, contact card) are then
+    # answered from the session instead of the database.
+    await current_tenant(request, db)
+
     # Select template based on role
     template_map = {
         "SCHOOL_ADMIN": "dashboard/school_admin.html",
@@ -438,10 +444,19 @@ async def dashboard(
 
         # Add subscription status for trial/billing banner
         try:
-            from app.services.subscription_service import get_subscription_service
-            sub_service = get_subscription_service()
-            tenant_id = get_tenant_id()
-            subscription = await sub_service.get_tenant_subscription(db, tenant_id)
+            from sqlalchemy import select
+            from sqlalchemy.orm import lazyload, selectinload
+
+            from app.models.subscription import TenantSubscription
+            # The current (most recent) subscription and its plan only: its
+            # default eager "tenant" would re-read the school record.
+            subscription = (await db.execute(
+                select(TenantSubscription)
+                .options(lazyload("*"), selectinload(TenantSubscription.plan).lazyload("*"))
+                .where(TenantSubscription.tenant_id == get_tenant_id())
+                .order_by(TenantSubscription.created_at.desc())
+                .limit(1)
+            )).scalar_one_or_none()
             if subscription:
                 sub_info = {
                     "status": subscription.status,
@@ -450,7 +465,7 @@ async def dashboard(
                     "plan_name": None,
                 }
                 if subscription.plan_id:
-                    plan = await sub_service.get_plan(db, subscription.plan_id)
+                    plan = subscription.plan
                     if plan:
                         sub_info["plan_name"] = plan.name
                         sub_info["price_monthly"] = float(plan.price_monthly)
@@ -475,11 +490,8 @@ async def dashboard(
         parent_data = await _get_parent_dashboard_data(db, user_id, request)
         context.update(parent_data)
 
-        # Get tenant info for the school contact card
-        from app.models import Tenant
-        tenant_id = get_tenant_id()
-        tenant = await db.get(Tenant, tenant_id)
-        context["tenant"] = tenant
+        # Tenant info for the school contact card
+        context["tenant"] = await current_tenant(request, db)
         # Gentle "connect WhatsApp" card when the school has WhatsApp and
         # this parent hasn't proved their number (F-02).
         try:

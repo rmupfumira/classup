@@ -26,6 +26,7 @@ from app.web._parent_context import (
     remember_child,
     require_login,
 )
+from app.utils.current_tenant import current_tenant
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/reports")
@@ -348,10 +349,7 @@ async def reports_view(
         return RedirectResponse(url="/reports", status_code=302)
 
     # Get tenant for branding on report cards
-    from app.models import Tenant
-    from app.utils.tenant_context import get_tenant_id
-    tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id)
+    tenant = await current_tenant(request, db)
 
     # Use report card template for REPORT_CARD type reports
     template_name = "reports/view.html"

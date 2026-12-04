@@ -16,6 +16,7 @@ from app.utils.tenant_context import (
     get_current_user_role,
     get_tenant_id,
 )
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -54,8 +55,7 @@ async def settings_general(
     auth_service = get_auth_service()
     current_user = await auth_service.get_current_user(db, user_id)
 
-    tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id)
+    tenant = await current_tenant(request, db)
 
     return templates.TemplateResponse(
         "settings/general.html",
@@ -138,7 +138,7 @@ async def settings_features(
     current_user = await auth_service.get_current_user(db, user_id)
 
     tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id)
+    tenant = await current_tenant(request, db)
 
     features = (tenant.settings or {}).get("features", {})
 
@@ -271,8 +271,7 @@ async def settings_terminology(
     auth_service = get_auth_service()
     current_user = await auth_service.get_current_user(db, user_id)
 
-    tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id)
+    tenant = await current_tenant(request, db)
 
     terminology = (tenant.settings or {}).get("terminology", {})
 
@@ -353,7 +352,7 @@ async def settings_audit(
     auth_service = get_auth_service()
     user = await auth_service.get_current_user(db, user_id)
     tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id) if tenant_id else None
+    tenant = await current_tenant(request, db) if tenant_id else None
 
     from app.utils.tenant_context import get_current_language
     return templates.TemplateResponse(
@@ -420,8 +419,7 @@ async def settings_billing(
     auth_service = get_auth_service()
     current_user = await auth_service.get_current_user(db, user_id)
 
-    tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id)
+    tenant = await current_tenant(request, db)
 
     # Pull the full currency list from jurisdiction_service — same source
     # as super admin's tenant edit page — so a tenant on a KE/NG/GH
@@ -692,7 +690,7 @@ async def settings_messaging(
     from app.api.v1.messages import _settings_payload
     from app.models import User
 
-    tenant = await db.get(Tenant, get_tenant_id())
+    tenant = await current_tenant(request, db)
     staff = (await db.execute(
         select(User).where(
             User.tenant_id == tenant.id,

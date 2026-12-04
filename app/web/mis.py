@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.exceptions import FeatureLockedException
-from app.models.tenant import Tenant
 from app.services.auth_service import get_auth_service
 from app.templates_config import templates
 from app.utils.tenant_context import (
@@ -19,6 +18,7 @@ from app.utils.tenant_context import (
     get_current_user_role,
     get_tenant_id,
 )
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/mis", tags=["MIS"])
 
@@ -51,7 +51,7 @@ async def _mis_guard(request: Request, db: AsyncSession):
 
     user = await get_auth_service().get_current_user(db, get_current_user_id_or_none())
     tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id) if tenant_id else None
+    tenant = await current_tenant(request, db) if tenant_id else None
     features = (tenant.settings or {}).get("features", {}) if tenant else {}
     if not features.get("mis"):
         return RedirectResponse(url="/subscription?locked=mis", status_code=302), None

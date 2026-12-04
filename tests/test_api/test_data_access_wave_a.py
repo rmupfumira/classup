@@ -310,3 +310,32 @@ class TestClassDropdowns:
         assert rows["Lions WP6"]["primary_teacher_name"] == "Tess Lions"
         html = (await fetch(school["admin"], "/classes", warm=False))[0].text
         assert "Lions WP6" in html and "1 teacher" in html
+
+
+# ---------------------------------------------------------------------------
+# A3 the school record is read once per page
+# ---------------------------------------------------------------------------
+
+
+def _tenant_reads(rec: _Recorder) -> list[str]:
+    return [s for s, _ in rec.statements if re.search(r"\bFROM tenants\b", s)]
+
+
+class TestTenantReadOnce:
+    async def test_dashboard_and_students_read_tenant_at_most_once(self, school):
+        failures = []
+        for role in ("admin", "teacher", "parent"):
+            for path in ("/dashboard", "/students"):
+                resp, rec = await fetch(school[role], path)
+                assert resp.status_code == 200, (role, path, resp.status_code)
+                reads = _tenant_reads(rec)
+                print(f"\n{role} {path}: {len(reads)} tenant reads; {rec.summary()}")
+                if len(reads) > 1:
+                    failures.append((role, path, len(reads)))
+        assert not failures, failures
+
+    async def test_feature_gate_reuses_tenant(self, school):
+        # /billing/fee-items is behind require_feature("billing").
+        resp, rec = await fetch(school["admin"], "/billing/fee-items")
+        assert resp.status_code == 200
+        assert len(_tenant_reads(rec)) <= 1, rec.summary()

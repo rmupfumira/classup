@@ -84,11 +84,13 @@ def _require_auth(request: Request):
     return None
 
 
-async def _get_tenant(db: AsyncSession):
-    """Get tenant for feature flag checks."""
-    from app.models import Tenant
-    tenant_id = get_tenant_id()
-    return await db.get(Tenant, tenant_id)
+async def _get_tenant(db: AsyncSession, request: Request | None = None):
+    """The tenant, read-only (feature flags, currency, banking details).
+
+    With ``request``, reuses the copy the middleware already loaded.
+    """
+    from app.utils.current_tenant import current_tenant
+    return await current_tenant(request, db)
 
 
 def _how_to_pay(tenant) -> dict:
@@ -177,7 +179,7 @@ async def billing_dashboard(
     )
 
     # Get tenant for currency
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     context = {
@@ -216,7 +218,7 @@ async def fee_items_page(
     fee_items, total = await billing_service.get_fee_items(db, page_size=100)
     classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
     # Hide DAY_SCHOLARS / BOARDERS fee-item options on tenants that
     # aren't MIXED — they'd never match any student otherwise and the
@@ -262,7 +264,7 @@ async def arrears_report(
     arrears_data = await billing_service.get_arrears_report(db, class_id=class_id)
     classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     # Totals
@@ -312,7 +314,7 @@ async def arrears_export_csv(
     billing_service = get_billing_service()
     arrears_data = await billing_service.get_arrears_report(db, class_id=class_id)
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     output = io.StringIO()
@@ -392,7 +394,7 @@ async def invoices_list(
     classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
     total_pages = (total + 19) // 20
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     context = {
@@ -435,7 +437,7 @@ async def generate_invoices_page(
     fee_items, _ = await billing_service.get_fee_items(db, is_active=True, page_size=100)
     classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     context = {
@@ -478,7 +480,7 @@ async def invoice_detail(
 
     invoice = await billing_service.get_invoice(db, invoice_id, view=True)
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     context = {
@@ -538,7 +540,7 @@ async def invoice_pdf(
             raise ForbiddenException("Access denied")
     invoice = await billing_service.get_invoice(db, invoice_id)
 
-    filename, pdf_bytes = await invoice_document(db, invoice, await _get_tenant(db))
+    filename, pdf_bytes = await invoice_document(db, invoice, await _get_tenant(db, request))
     await audit_pdf(
         db, request, document_type="invoice", document_id=invoice.id,
         filename=filename, student_id=invoice.student_id,
@@ -663,7 +665,7 @@ async def payment_receipt_pdf(
     if invoice.student_id != payment.student_id:
         raise NotFoundException("Payment not found")
 
-    filename, pdf_bytes = await receipt_document(db, payment, invoice, await _get_tenant(db))
+    filename, pdf_bytes = await receipt_document(db, payment, invoice, await _get_tenant(db, request))
     await audit_pdf(
         db, request, document_type="payment_receipt", document_id=payment.id,
         filename=filename, student_id=payment.student_id,
@@ -694,7 +696,7 @@ async def payments_list(
     payments, total = await billing_service.get_payments(db, page=page, page_size=20)
     total_pages = (total + 19) // 20
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     context = {
@@ -733,7 +735,7 @@ async def payments_import_page(
     if get_current_user_role() not in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
         raise ForbiddenException("Access denied")
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     context = {
@@ -773,7 +775,7 @@ async def statement_page(
     from app.utils.tenant_context import get_current_user_id
     user_id = get_current_user_id()
 
-    tenant = await _get_tenant(db)
+    tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
     context = {

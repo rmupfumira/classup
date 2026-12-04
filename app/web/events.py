@@ -33,6 +33,7 @@ from app.utils.tenant_context import (
     get_tenant_id,
 )
 from app.web._parent_context import login_redirect, require_login
+from app.utils.current_tenant import current_tenant
 
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,7 @@ async def event_detail(
         return login_redirect(request)
 
     tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id) if tenant_id else None
+    tenant = await current_tenant(request, db) if tenant_id else None
 
     return templates.TemplateResponse(
         "events/detail.html",

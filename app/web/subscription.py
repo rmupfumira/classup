@@ -13,6 +13,7 @@ from app.utils.tenant_context import (
     get_current_user_id_or_none,
     get_current_user_role,
 )
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(tags=["subscription"])
 
@@ -75,11 +76,10 @@ async def eft_payment_page(
 
     # Currency for the "Amount paid (XXX)" label — jurisdiction resolves
     # tenant override → platform default → country default → ZA fallback.
-    from app.models.tenant import Tenant
     from app.services import jurisdiction_service
     currency_code = "USD"
     if user.tenant_id:
-        tenant = await db.get(Tenant, user.tenant_id)
+        tenant = await current_tenant(request, db)
         jurisdiction = await jurisdiction_service.get_jurisdiction_for_tenant(db, tenant)
         currency_code = jurisdiction.currency_code
 
