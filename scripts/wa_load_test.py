@@ -678,12 +678,23 @@ async def collect(sd: Seed, traffic: Traffic, meta, started: float, finished: fl
 
     # Inbound → first part ACCEPTED by Meta.
     first_by_inbound: dict[uuid.UUID, float] = {}
+    first_part: dict[uuid.UUID, uuid.UUID] = {}
     for pid, at in first_accept.items():
         iid = parts[pid]["inbound_message_id"]
-        if iid is not None:
-            first_by_inbound[iid] = min(at, first_by_inbound.get(iid, at))
+        if iid is not None and at <= first_by_inbound.get(iid, at):
+            first_by_inbound[iid] = at
+            first_part[iid] = pid
     latencies = [first_by_inbound[i] - inj.at for i, inj in traffic.items.items()
                  if i in first_by_inbound]
+    # Split by whether the first accepted part needed more than one send
+    # attempt (Meta mock 429 / 5xx: part retry backoff 5-30 s, UNKNOWN
+    # reconciliation 120 s), to separate pipeline latency from the
+    # injected faults.
+    attempts_per_part = Counter(r["part_id"] for r in attempt_rows)
+    clean = [first_by_inbound[i] - inj.at for i, inj in traffic.items.items()
+             if i in first_by_inbound and attempts_per_part[first_part[i]] <= 1]
+    retried = [first_by_inbound[i] - inj.at for i, inj in traffic.items.items()
+               if i in first_by_inbound and attempts_per_part[first_part[i]] > 1]
 
     part_states = Counter(r["state"] for r in part_rows)
     failed_reasons = Counter(f"{r['state']}:{r['failure_reason']}" for r in part_rows
@@ -713,6 +724,15 @@ async def collect(sd: Seed, traffic: Traffic, meta, started: float, finished: fl
             "p50": _r(pct(latencies, 50)), "p95": _r(pct(latencies, 95)),
             "p99": _r(pct(latencies, 99)), "max": _r(max(latencies) if latencies else None),
             "mean": _r(statistics.fmean(latencies) if latencies else None),
+            "p90": _r(pct(latencies, 90)),
+        },
+        "latency_split_by_first_part_attempts_s": {
+            "first_attempt_ok": {"n": len(clean), "p50": _r(pct(clean, 50)),
+                                 "p90": _r(pct(clean, 90)), "p95": _r(pct(clean, 95)),
+                                 "max": _r(max(clean) if clean else None)},
+            "retried": {"n": len(retried), "p50": _r(pct(retried, 50)),
+                        "p95": _r(pct(retried, 95)),
+                        "max": _r(max(retried) if retried else None)},
         },
         "latency_breakdown_s": {
             "queue_lag (stored -> claimed) p50/p95": [
