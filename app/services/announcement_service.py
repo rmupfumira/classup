@@ -62,15 +62,24 @@ class AnnouncementService:
         )
 
         db.add(announcement)
-        await db.commit()
+        await db.flush()
         await db.refresh(announcement)
 
-        # Send notifications in background (don't fail the create)
-        try:
-            await self._send_notifications(db, announcement)
-        except Exception as e:
-            logger.error(f"Failed to send announcement notifications: {e}")
+        # In-app rows and the email / WhatsApp outbox rows are written in
+        # the same transaction as the announcement (sent after commit by the
+        # outbox job). A failure here never fails the create: the savepoint
+        # undoes only the notifications.
+        from app.services import notification_outbox_service as outbox
 
+        try:
+            async with db.begin_nested():
+                await self._send_notifications(db, announcement)
+        except Exception as e:
+            outbox.forget_pending(db)
+            logger.error(f"Failed to queue announcement notifications: {e}")
+
+        await db.commit()
+        await outbox.kick_pending(db)
         return announcement
 
     async def get_announcement(
@@ -385,9 +394,10 @@ class AnnouncementService:
         db: AsyncSession,
         announcement: Announcement,
     ) -> None:
-        """Send in-app notifications (and emails + WhatsApp for URGENT /
-        EMERGENCY, or whenever the tenant opts in to external channels
-        for lower severities)."""
+        """Write in-app notifications in one batch (and queue emails +
+        WhatsApp in the notification outbox for URGENT / EMERGENCY, or
+        whenever the tenant opts in to external channels for lower
+        severities). Writes only; the caller commits."""
         from app.services.notification_service import get_notification_service
 
         recipient_ids = await self._get_recipient_user_ids(db, announcement)
@@ -418,6 +428,7 @@ class AnnouncementService:
             notification_type=notification_type,
             reference_type="announcement",
             reference_id=announcement.id,
+            commit=False,
         )
 
         # Decide external-channel dispatch: URGENT/EMERGENCY always on,
@@ -444,60 +455,62 @@ class AnnouncementService:
             )
             return
 
-        # Email + WhatsApp to all parent recipients
-        try:
-            from app.services.email_service import get_email_service
+        await self._queue_external(db, announcement, recipient_ids, tenant_name)
 
-            email_service = get_email_service()
+    async def _queue_external(
+        self,
+        db: AsyncSession,
+        announcement: Announcement,
+        recipient_ids: list[uuid.UUID],
+        tenant_name: str,
+    ) -> int:
+        """Email + WhatsApp rows in the notification outbox, one per parent
+        and channel; the outbox job sends them after commit (gates are
+        checked again at send time). Returns the number of rows queued."""
+        from app.services import notification_outbox_service as outbox
+        from app.services import parent_notifier
 
-            # Load full parent User rows (we need them for the WhatsApp
-            # mirror too — email alone doesn't tell us who opted in for
-            # WhatsApp notifications).
-            result = await db.execute(
-                select(User).where(
-                    User.id.in_(recipient_ids),
-                    User.role == "PARENT",
-                    User.email.isnot(None),
-                )
+        result = await db.execute(
+            select(User).where(
+                User.id.in_(recipient_ids),
+                User.role == "PARENT",
             )
-            parents = list(result.scalars().all())
+        )
+        parents = list(result.scalars().all())
 
-            class_name = None
-            if announcement.school_class:
-                class_name = announcement.school_class.name
+        class_name = announcement.school_class.name if announcement.school_class else None
+        creator_name = None
+        if announcement.creator:
+            creator_name = f"{announcement.creator.first_name} {announcement.creator.last_name}"
 
-            creator_name = None
-            if announcement.creator:
-                creator_name = f"{announcement.creator.first_name} {announcement.creator.last_name}"
+        subject_text = f"[{announcement.severity}] {announcement.title}"
+        email_payload = {
+            "subject": subject_text,
+            "tenant_name": tenant_name,
+            "context": {
+                "severity": announcement.severity,
+                "title": announcement.title,
+                "body": announcement.body,
+                "creator_name": creator_name,
+                "class_name": class_name,
+                "tenant_name": tenant_name,
+            },
+        }
+        # The WhatsApp mirror uses the announcement title as its subject.
+        wa_payload = {"tenant_name": tenant_name, "subject": announcement.title}
 
-            from app.services import parent_notifier
-            subject_text = f"[{severity_label}] {announcement.title}"
-            for parent in parents:
-                if parent_notifier.can_notify_email(parent, event="announcements"):
-                    try:
-                        await email_service.send(
-                            to=parent.email,
-                            subject=subject_text,
-                            template_name="announcement_alert.html",
-                            context={
-                                "severity": announcement.severity,
-                                "title": announcement.title,
-                                "body": announcement.body,
-                                "creator_name": creator_name,
-                                "class_name": class_name,
-                                "tenant_name": tenant_name,
-                            },
-                            from_name=tenant_name,
-                        )
-                    except Exception as e:
-                        logger.error(f"Failed to send announcement email to {parent.email}: {e}")
-                # WhatsApp mirror — uses the same subject line as the email.
-                await parent_notifier.notify_announcement(
-                    db, parent,
-                    tenant_name=tenant_name, subject=announcement.title,
-                )
-        except Exception as e:
-            logger.error(f"Failed to send announcement emails: {e}")
+        rows = []
+        for parent in parents:
+            common = dict(
+                tenant_id=announcement.tenant_id, kind="announcement",
+                recipient_user_id=parent.id, source_type="announcement",
+                source_id=announcement.id,
+            )
+            if parent_notifier.can_notify_email(parent, event="announcements"):
+                rows.append(outbox.outbox_row(channel="EMAIL", payload=email_payload, **common))
+            if parent.whatsapp_phone and parent.whatsapp_opted_in:
+                rows.append(outbox.outbox_row(channel="WHATSAPP", payload=wa_payload, **common))
+        return await outbox.queue(db, rows)
 
 
 # Singleton instance
