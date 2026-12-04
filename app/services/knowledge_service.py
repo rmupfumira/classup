@@ -1,84 +1,91 @@
-"""School knowledge articles: authoring, approval, staleness and search
-(design §13).
+"""School knowledge: documents, versions and their lifecycle (design §8.3,
+§9.2–9.8, K1), plus the text-search configuration shared by ingestion and
+the keyword retriever.
 
 Policy prose only. Structured facts (hours, contacts, term dates, fees)
 come from READ capabilities; fee and attendance questions never use
-these articles.
+knowledge.
 
-**Lifecycle** (versions are rows, ``article_key`` is the identity):
-``DRAFT → IN_REVIEW → PUBLISHED → ARCHIVED``. Publishing a version
-archives the previously published one in the same transaction (the
-partial unique index allows only one PUBLISHED row per key). Editing a
-published article means creating a new DRAFT version.
+**Model:** a *document* ("Parent Handbook") has *versions*; a version has
+*sections* (what reviewers read and the bot cites) and derived *chunks*
+(what search indexes). ``knowledge_documents.published_version_id`` is the
+only switch for what is searchable, and only chunks of the version's
+``index_generation`` are live.
 
-**Approval:** a SCHOOL_ADMIN approves. When the school has two or more
-active admins the approver must differ from the author (tenant setting
-``settings.knowledge.require_second_approver``, default on). A PDF
-upload only proposes drafts.
+**Version states** (§9.6)::
 
-**Eligibility** for retrieval: PUBLISHED, not deleted, ``effective_from
-<= today``, ``effective_to`` null or ``>= today``, ``review_due_at >=
-today``, ``stale_reason`` null, and the source file (when there is one)
-still exists. "Today" is the school's local date. Stale articles are
-never served, not even with a warning.
+    UPLOADED → EXTRACTING → EXTRACTED | EXTRACTION_FAILED   (knowledge_ingest job)
+    EXTRACTED → IN_REVIEW (submit) → EXTRACTED (return) | APPROVED (approve)
+    APPROVED → PUBLISHED (publish now, or the daily lifecycle job on effective_from)
+    PUBLISHED → SUPERSEDED (newer version published) | WITHDRAWN | ARCHIVED
 
-**Search** (``search``): each article's ``search`` tsvector is built with
-its language's configuration (``SEARCH_CONFIGS``). The query is reduced
-to lexemes with the same configuration; a hit qualifies only when both
-``ts_rank_cd >= min_rank`` and ``matched lexemes / query lexemes >=
-min_coverage``. No qualifying hit in the parent's language → the other
-language is tried (the answer is then translated by the model, with the
-citation). Still nothing → no answer. The Afrikaans configuration and all
-thresholds come from ``scripts/eval_knowledge_search.py`` (numbers in the
-``SEARCH_CONFIGS`` comment).
+An authored (typed) document skips extraction: version 1 is created
+``EXTRACTED`` with one section. Every transition runs in one transaction
+under a per-document advisory lock and writes a ``knowledge_events`` row.
+Publishing swaps the pointer and supersedes the previous version in the
+same transaction, so a replacement keeps the old version served until the
+new one is published (ADR-17).
+
+**Approval** (§9.8, option C): a SCHOOL_ADMIN approves. When the approver
+is an author of the version (uploaded/created, submitted or edited it):
+refused if the school set ``allow_self_approval = false``; refused while
+``require_second_approver`` is on and the school has two or more active
+admins; otherwise allowed and recorded as ``self_approved``. A different
+admin can later countersign a self-approved version.
+
+**Search configuration** (``SEARCH_CONFIGS``): per language text-search
+config, accent folding, stop words, fuzzy correction and thresholds, used
+by ``knowledge_ingest`` (index) and ``wa_bot.retrieval.keyword`` (query).
 """
 
 from __future__ import annotations
 
 import asyncio
 import calendar
-import io
+import hashlib
 import logging
 import re
 import threading
 import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from typing import Any
 
-from sqlalchemy import (
-    Text,
-    and_,
-    cast,
-    exists,
-    func,
-    literal_column,
-    or_,
-    select,
-    update,
-)
-from sqlalchemy.dialects.postgresql import ARRAY, TSQUERY, Range
+from sqlalchemy import and_, delete, exists, func, insert, literal_column, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.exceptions import (
+    ClassUpException,
     ConflictException,
     ForbiddenException,
     NotFoundException,
     ValidationException,
 )
 from app.models.file_entity import FileCategory, FileEntity
-from app.models.knowledge_article import (
-    KNOWLEDGE_BODY_MAX,
-    KnowledgeArticle,
-    KnowledgeStaleReason,
-    KnowledgeStatus,
+from app.models.knowledge import (
+    OPEN_STATUSES,
+    SECTION_BODY_MAX,
+    WITHDRAW_REASON_MAX,
+    DocumentOrigin,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    KnowledgeDocumentVersion,
+    KnowledgeEvent,
+    KnowledgeEventType,
+    KnowledgeSection,
+    StaleReason,
+    VersionStatus,
 )
 from app.models.tenant import Tenant
 from app.models.user import Role, User
-from app.services.jurisdiction_service import restrict_language, tenant_languages
+from app.services import knowledge_text as kt
+from app.services.jurisdiction_service import tenant_languages
 from app.utils.tenant_context import (
     get_current_user_id,
+    get_current_user_id_or_none,
     get_tenant_id,
     get_tenant_id_or_none,
 )
@@ -93,22 +100,27 @@ QUERY_MAX_CHARS = 300
 DEFAULT_REVIEW_MONTHS = 12
 EXCERPT_MAX_CHARS = 700
 MAX_HITS = 3
-_CANDIDATE_LIMIT = 20
+KNOWLEDGE_BODY_MAX = SECTION_BODY_MAX  # an authored document's text (one section)
 
-# PDF import limits.
-PDF_MAX_PAGES = 200
+# Upload limits. Parsing happens in the knowledge_ingest job.
+PDF_MAX_PAGES = kt.PDF_MAX_PAGES
 PDF_MAX_BYTES = 10 * 1024 * 1024
-PDF_MAX_DRAFTS = 200  # one draft per page (plus pieces of very long pages)
 # pypdf parsing is CPU-bound pure Python: it runs in a worker thread with a
 # deadline, and at most PDF_PARSE_CONCURRENCY parses run per process (a
 # parse that overruns keeps its slot until its thread really ends).
-PDF_PARSE_TIMEOUT_S = 60.0
+PDF_PARSE_TIMEOUT_S = 120.0
 PDF_PARSE_CONCURRENCY = 2
 _pdf_parse_slots = threading.BoundedSemaphore(PDF_PARSE_CONCURRENCY)
 
-# Notification type for "articles need review" (string column).
+# Notification type for "knowledge needs review" (string column).
 NOTIFICATION_TYPE = "KNOWLEDGE_REVIEW_DUE"
-NOTIFICATION_REFERENCE = "knowledge_article"
+NOTIFICATION_REFERENCE = "knowledge_document"
+
+# Version states in which the content exists as sections (and is indexed).
+INDEXED_STATUSES: tuple[str, ...] = (
+    VersionStatus.EXTRACTED.value, VersionStatus.IN_REVIEW.value,
+    VersionStatus.APPROVED.value, VersionStatus.PUBLISHED.value,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +165,7 @@ class SearchConfig:
 
     ``fold_accents`` strips diacritics in the app (what ``unaccent`` would
     do, without needing the extension). ``fuzzy`` corrects query words
-    that are not in the school's vocabulary to the closest lexeme by
+    that are not in the school's vocabulary to the closest word by
     trigram similarity (pg_trgm's measure, computed in the app).
     """
 
@@ -174,26 +186,19 @@ class SearchConfig:
             raise ValueError("min_rank must be >= 0")
 
 
-# Chosen by scripts/eval_knowledge_search.py on tests/fixtures/knowledge_eval.json
-# (2026-12-03; 68 in-language questions per language for calibration, then
-# all 71/72 with fallback). Phase 1 hit@3 (2-fold CV) per Afrikaans config:
-# simple 0.72 (0.70), dutch 0.80 (0.78), simple+unaccent 0.72 (0.66),
-# dutch+unaccent 0.80 (0.78), simple+unaccent+trgm 0.84 (0.84),
-# dutch+unaccent+trgm 0.88 (0.86); simple without a stop list 0.38.
-# Production search (with fallback; all 71 en / 72 af questions):
-#   en: english + fuzzy, rank >= 0.75, coverage >= 0.25:
-#       hit@3 0.943, answer precision 0.922, no-answer precision 0.850,
-#       no-answer recall 0.944
-#   af: dutch + accent folding + Afrikaans stop list + fuzzy, rank >= 0.75,
-#       coverage >= 0.34: hit@3 0.889, answer precision 0.920,
-#       no-answer precision 0.773, no-answer recall 0.944
-#   cross-tenant hits 0. Accent folding and trigram similarity run in the
-#   app, so neither the unaccent nor the pg_trgm extension is needed.
-# OPEN (tracker T6): no-answer precision (correct declines / all declines)
-#   is below 0.9 in both languages; the wrong declines are answerable
-#   questions with no hit (Afrikaans compounds, paraphrases), which
-#   thresholds cannot fix. Needs af compound splitting or pgvector, or an
-#   owner waiver.
+# Chosen by scripts/eval_knowledge_search.py on tests/fixtures/knowledge_eval.json.
+# Article model (2026-12-03): en hit@3 0.943, no-answer precision 0.850;
+#   af hit@3 0.889, no-answer precision 0.773; cross-tenant hits 0.
+# Chunk model (K1, 2026-12-05) — re-calibrated on chunks with the same
+#   script and fixture: phase 1 picks the same configs and thresholds, so
+#   nothing changed. Production retriever: en hit@3 0.943, no-answer
+#   precision 0.850, recall 0.944; af 0.889 / 0.773 / 0.944; cross-tenant 0
+#   (also with --handbook). Answer precision 0.920–0.941 depending on how an
+#   exact score tie between two documents falls (design §9.5).
+# OPEN (tracker T6): no-answer precision is below 0.9 in both languages
+#   (answerable questions with no hit: Afrikaans compounds, paraphrases).
+# Accent folding and trigram similarity run in the app, so neither the
+# unaccent nor the pg_trgm extension is needed.
 SEARCH_CONFIGS: dict[str, SearchConfig] = {
     "en": SearchConfig(
         ts_config="english", fold_accents=False, fuzzy=True,
@@ -220,12 +225,8 @@ def normalise_language(language: str | None) -> str:
 # Text helpers
 # ---------------------------------------------------------------------------
 
-_WORD_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
-# C0/C1 controls except tab/newline, zero-width and bidi override characters.
-_UNSAFE_CHARS_RE = re.compile(
-    "[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f"
-    "​-‏‪-‮⁠-⁤⁦-⁩﻿]"
-)
+WORD_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
+_UNSAFE_CHARS_RE = kt.UNSAFE_CHARS_RE
 
 
 def fold_accents(text: str) -> str:
@@ -234,28 +235,28 @@ def fold_accents(text: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
-def _index_text(text: str, cfg: SearchConfig) -> str:
+def index_text(text: str, cfg: SearchConfig) -> str:
     return fold_accents(text) if cfg.fold_accents else text
 
 
-def _query_words(query: str, language: str, cfg: SearchConfig) -> list[str]:
+def query_words(query: str, language: str, cfg: SearchConfig) -> list[str]:
     """Query words with stop words and question noise removed."""
     drop = cfg.stopwords | _QUERY_NOISE.get(language, frozenset())
     drop_folded = {fold_accents(s) for s in drop}
     words = []
-    for w in _WORD_RE.findall(query.lower()):
+    for w in WORD_RE.findall(query.lower()):
         w = w.replace("’", "'")
         if w in drop or fold_accents(w) in drop_folded:
             continue
-        words.append(_index_text(w, cfg))
+        words.append(index_text(w, cfg))
     return words
 
 
 def sanitize_untrusted(text: str, max_chars: int = EXCERPT_MAX_CHARS) -> str:
-    """Article text made safe to hand to the model and the parent.
+    """Document text made safe to hand to the model and the parent.
 
     Control, zero-width and bidi characters go, whitespace collapses, and
-    braces become parentheses so article text can never look like a
+    braces become parentheses so document text can never look like a
     ``{fN}`` fact placeholder. Capped at ``max_chars`` with an ellipsis.
     """
     cleaned = _UNSAFE_CHARS_RE.sub("", text or "")
@@ -286,7 +287,7 @@ def trigram_similarity(a: str, b: str) -> float:
     return len(ta & tb) / len(ta | tb)
 
 
-def _tsquery_literal(lexemes: Iterable[str]) -> str:
+def tsquery_literal(lexemes: Iterable[str]) -> str:
     """An OR tsquery over already-normalised lexemes (cast, not parsed by a
     dictionary, so a stem is never stemmed twice)."""
     parts = []
@@ -296,7 +297,7 @@ def _tsquery_literal(lexemes: Iterable[str]) -> str:
     return " | ".join(parts)
 
 
-def _regconfig(cfg: SearchConfig):
+def regconfig(cfg: SearchConfig):
     # ts_config is validated against a fixed whitelist in SearchConfig.
     return literal_column(f"'{cfg.ts_config}'::regconfig")
 
@@ -309,1240 +310,8 @@ def add_months(d: date, months: int) -> date:
     return date(year, month, day)
 
 
-# ---------------------------------------------------------------------------
-# Results
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True, slots=True)
-class KnowledgeHit:
-    article_id: uuid.UUID
-    article_key: uuid.UUID
-    title: str
-    version: int
-    language: str
-    category: str | None
-    effective_from: date
-    effective_to: date | None
-    excerpt: str                         # sanitised, capped (untrusted)
-    source_file_id: uuid.UUID | None
-    source_pages: tuple[int, int] | None  # first, last page (1-based, inclusive)
-    rank: float
-    coverage: float
-    cross_language: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Candidate:
-    """A matching eligible article before thresholds (used by evaluation)."""
-
-    hit: KnowledgeHit
-    tenant_id: uuid.UUID
-    matched: int
-    query_lexemes: int
-
-
-@dataclass(frozen=True, slots=True)
-class KnowledgeSearchResult:
-    query_language: str
-    hits: tuple[KnowledgeHit, ...] = ()
-    searched_languages: tuple[str, ...] = ()
-    # The query had no searchable words at all (only stop words / noise).
-    empty_query: bool = False
-
-    @property
-    def no_answer(self) -> bool:
-        return not self.hits
-
-    @property
-    def cross_language(self) -> bool:
-        return bool(self.hits) and self.hits[0].cross_language
-
-
-@dataclass
-class PdfImport:
-    file: FileEntity
-    articles: list[KnowledgeArticle] = field(default_factory=list)
-    pages: int = 0
-    replaced_articles: int = 0
-
-
-def pages_tuple(value) -> tuple[int, int] | None:
-    """``source_pages`` (a ``[first, last+1)`` range) as ``(first, last)``."""
-    if value is None:
-        return None
-    lower = getattr(value, "lower", None)
-    upper = getattr(value, "upper", None)
-    if lower is None or upper is None:
-        return None
-    if getattr(value, "upper_inc", False):
-        upper += 1
-    if not getattr(value, "lower_inc", True):
-        lower += 1
-    return int(lower), int(upper) - 1
-
-
-def pages_range(first: int, last: int) -> Range:
-    if first < 1 or last < first:
-        raise ValueError("invalid page range")
-    return Range(first, last + 1, bounds="[)")
-
-
-# ---------------------------------------------------------------------------
-# PDF extraction
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True, slots=True)
-class PdfSection:
-    title: str
-    body: str
-    first_page: int
-    last_page: int
-
-
-def _clean_page_text(text: str) -> str:
-    text = _UNSAFE_CHARS_RE.sub("", text or "")
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    # Re-join words hyphenated across line breaks.
-    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r" *\n *", "\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
-
-
-def extract_pdf_pages(content: bytes) -> tuple[str | None, list[str]]:
-    """(document title from the metadata, text per page) via pypdf.
-
-    Raises ``ValidationException`` for something that is not a readable
-    PDF, an encrypted one, or one over ``PDF_MAX_PAGES``.
-    """
-    from pypdf import PdfReader
-    from pypdf.errors import PyPdfError
-
-    if not content.startswith(b"%PDF-"):
-        raise ValidationException([{"field": "file", "message": "The file is not a PDF."}])
-    try:
-        reader = PdfReader(io.BytesIO(content))
-        if reader.is_encrypted:
-            try:
-                ok = reader.decrypt("")
-            except Exception as exc:  # pypdf raises several types for odd crypto
-                raise ValidationException([{
-                    "field": "file", "message": "The PDF is password-protected.",
-                }]) from exc
-            if not ok:
-                raise ValidationException([{
-                    "field": "file", "message": "The PDF is password-protected.",
-                }])
-        count = len(reader.pages)
-        if count > PDF_MAX_PAGES:
-            raise ValidationException([{
-                "field": "file",
-                "message": f"The PDF has {count} pages; the limit is {PDF_MAX_PAGES}.",
-            }])
-        title = None
-        try:
-            meta = reader.metadata
-            if meta is not None and meta.title:
-                title = str(meta.title).strip() or None
-        except (PyPdfError, ValueError, KeyError, TypeError):
-            title = None
-        pages = [_clean_page_text(page.extract_text() or "") for page in reader.pages]
-    except ValidationException:
-        raise
-    except (PyPdfError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
-        logger.info("knowledge: unreadable PDF (%s)", type(exc).__name__)
-        raise ValidationException([{
-            "field": "file", "message": "The PDF could not be read.",
-        }]) from exc
-    return title, pages
-
-
-def _extract_in_slot(content: bytes) -> tuple[str | None, list[str]]:
-    """Worker-thread body: parse, then give the parse slot back (also when
-    the caller has already given up on a parse that overran)."""
-    try:
-        return extract_pdf_pages(content)
-    finally:
-        _pdf_parse_slots.release()
-
-
-async def extract_pdf_pages_async(
-    content: bytes, *, timeout: float = PDF_PARSE_TIMEOUT_S,
-) -> tuple[str | None, list[str]]:
-    """``extract_pdf_pages`` off the event loop, with a deadline.
-
-    The parse runs in the default thread pool so the loop keeps serving
-    other requests (and the WhatsApp webhook) meanwhile. Too many parses
-    at once → ``ConflictException``; one that overruns ``timeout`` →
-    ``ValidationException`` ("too complex"). An overrun thread cannot be
-    killed, but it keeps its slot until it ends, so runaway parses can't
-    pile up beyond ``PDF_PARSE_CONCURRENCY``.
-    """
-    if not _pdf_parse_slots.acquire(blocking=False):
-        raise ConflictException(
-            "Another PDF is still being read. Try again in a minute.")
-    loop = asyncio.get_running_loop()
-    try:
-        future = loop.run_in_executor(None, _extract_in_slot, content)
-    except BaseException:
-        _pdf_parse_slots.release()  # never started, so the thread won't release
-        raise
-    try:
-        return await asyncio.wait_for(future, timeout=timeout)
-    except TimeoutError as exc:
-        logger.warning("knowledge: PDF parse overran %.0fs (%d bytes)", timeout, len(content))
-        raise ValidationException([{
-            "field": "file",
-            "message": "This PDF is too complex to read. Save it again as a simpler "
-                       "PDF or split it into smaller documents.",
-        }]) from exc
-
-
-def split_pdf_sections(
-    pages: Sequence[str], doc_title: str, max_chars: int = KNOWLEDGE_BODY_MAX,
-) -> list[PdfSection]:
-    """One draft section per page, so each topic is cited, approved and
-    expired on its own (owner ruling 2026-12-04; pages used to be grouped
-    up to ``max_chars``). A page that is longer than ``max_chars`` is split
-    on paragraph (then sentence, then hard) boundaries; every piece keeps
-    that page's number. Pages without text are skipped.
-    """
-    sections: list[PdfSection] = []
-    for number, text in enumerate(pages, start=1):
-        text = (text or "").strip()
-        if not text:
-            continue
-        if len(text) > max_chars:
-            for piece in _split_long(text, max_chars):
-                sections.append(PdfSection("", piece, number, number))
-        else:
-            sections.append(PdfSection("", text, number, number))
-
-    base = (doc_title or "Document").strip()[: TITLE_MAX - 24] or "Document"
-    titled = []
-    for s in sections:
-        pages_label = f"p. {s.first_page}" if s.first_page == s.last_page else (
-            f"pp. {s.first_page}–{s.last_page}")
-        titled.append(replace(s, title=f"{base} ({pages_label})"[:TITLE_MAX]))
-    # Two pieces of the same page get a part number.
-    seen: dict[str, int] = {}
-    out = []
-    for s in titled:
-        n = seen.get(s.title, 0) + 1
-        seen[s.title] = n
-        out.append(s if n == 1 else replace(s, title=f"{s.title} {n}"[:TITLE_MAX]))
-    return out
-
-
-def _split_long(text: str, max_chars: int) -> list[str]:
-    pieces: list[str] = []
-    current = ""
-    units = re.split(r"(?<=\n\n)|(?<=[.!?])\s+", text)
-    for unit in units:
-        unit = unit.strip()
-        if not unit:
-            continue
-        while len(unit) > max_chars:
-            if current:
-                pieces.append(current)
-                current = ""
-            pieces.append(unit[:max_chars])
-            unit = unit[max_chars:]
-        candidate = f"{current} {unit}".strip() if current else unit
-        if len(candidate) > max_chars:
-            pieces.append(current)
-            current = unit
-        else:
-            current = candidate
-    if current:
-        pieces.append(current)
-    return pieces
-
-
-# ---------------------------------------------------------------------------
-# Service
-# ---------------------------------------------------------------------------
-
-_EDITABLE_FIELDS = ("title", "body", "category", "language", "effective_from",
-                    "effective_to", "review_due_at")
-
-
-class KnowledgeService:
-    """Authoring, approval and search for knowledge articles."""
-
-    # ----------------------------------------------------------------- reads
-
-    async def get_article(self, db: AsyncSession, article_id: uuid.UUID) -> KnowledgeArticle:
-        tenant_id = get_tenant_id()
-        article = (await db.execute(
-            select(KnowledgeArticle).where(
-                KnowledgeArticle.id == article_id,
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.deleted_at.is_(None),
-            )
-        )).scalar_one_or_none()
-        if article is None:
-            raise NotFoundException("Article")
-        return article
-
-    async def list_articles(
-        self,
-        db: AsyncSession,
-        *,
-        status: str | None = None,
-        language: str | None = None,
-        stale_only: bool = False,
-    ) -> list[KnowledgeArticle]:
-        """The latest non-archived version per article (or every version
-        with ``status``), newest first."""
-        tenant_id = get_tenant_id()
-        conds = [KnowledgeArticle.tenant_id == tenant_id, KnowledgeArticle.deleted_at.is_(None)]
-        if status:
-            if status not in KnowledgeStatus.__members__:
-                raise ValidationException([{"field": "status", "message": "Unknown status."}])
-            conds.append(KnowledgeArticle.status == status)
-        if language:
-            conds.append(KnowledgeArticle.language == normalise_language(language))
-        if stale_only:
-            conds.append(KnowledgeArticle.stale_reason.is_not(None))
-        rows = list((await db.execute(
-            select(KnowledgeArticle).where(*conds)
-            .order_by(KnowledgeArticle.updated_at.desc(), KnowledgeArticle.version.desc())
-        )).scalars().all())
-        if status:
-            return rows
-        # One row per key: the newest version that isn't archived (or the
-        # newest archived one when everything is archived).
-        best: dict[uuid.UUID, KnowledgeArticle] = {}
-        for row in rows:
-            cur = best.get(row.article_key)
-            if cur is None or _list_rank(row) > _list_rank(cur):
-                best[row.article_key] = row
-        return sorted(best.values(), key=lambda a: a.updated_at or a.created_at, reverse=True)
-
-    async def versions(self, db: AsyncSession, article_key: uuid.UUID) -> list[KnowledgeArticle]:
-        tenant_id = get_tenant_id()
-        return list((await db.execute(
-            select(KnowledgeArticle).where(
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.article_key == article_key,
-                KnowledgeArticle.deleted_at.is_(None),
-            ).order_by(KnowledgeArticle.version.desc())
-        )).scalars().all())
-
-    async def counts(self, db: AsyncSession) -> dict[str, int]:
-        tenant_id = get_tenant_id()
-        rows = (await db.execute(
-            select(KnowledgeArticle.status, func.count()).where(
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.deleted_at.is_(None),
-            ).group_by(KnowledgeArticle.status)
-        )).all()
-        out = {s.value: 0 for s in KnowledgeStatus}
-        out.update({status: n for status, n in rows})
-        out["STALE"] = (await db.execute(
-            select(func.count()).select_from(KnowledgeArticle).where(
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.deleted_at.is_(None),
-                KnowledgeArticle.status == KnowledgeStatus.PUBLISHED.value,
-                KnowledgeArticle.stale_reason.is_not(None),
-            )
-        )).scalar_one()
-        return out
-
-    # --------------------------------------------------------------- authoring
-
-    async def create_draft(
-        self,
-        db: AsyncSession,
-        *,
-        title: str,
-        body: str,
-        language: str,
-        effective_from: date | None = None,
-        effective_to: date | None = None,
-        review_due_at: date | None = None,
-        category: str | None = None,
-        source_file_id: uuid.UUID | None = None,
-        source_pages: tuple[int, int] | None = None,
-        commit: bool = True,
-    ) -> KnowledgeArticle:
-        """A new article (version 1) in DRAFT."""
-        tenant_id = get_tenant_id()
-        user_id = get_current_user_id()
-        tenant = await self._tenant(db, tenant_id)
-        today = tenant_today(tenant)
-        await self._check_language(db, tenant, language)
-        fields = self._validated(
-            title=title, body=body, language=language, category=category,
-            effective_from=effective_from or today, effective_to=effective_to,
-            review_due_at=review_due_at,
-        )
-        article = KnowledgeArticle(
-            id=uuid.uuid4(),
-            tenant_id=tenant_id,
-            article_key=uuid.uuid4(),
-            version=1,
-            status=KnowledgeStatus.DRAFT.value,
-            authored_by=user_id,
-            source_file_id=source_file_id,
-            source_pages=pages_range(*source_pages) if source_pages else None,
-            **fields,
-        )
-        db.add(article)
-        await db.flush()
-        await self._refresh_search(db, article)
-        if commit:
-            await db.commit()
-        return article
-
-    async def update_draft(self, db: AsyncSession, article_id: uuid.UUID, data: dict) -> KnowledgeArticle:
-        """Edit a DRAFT. The editor becomes the version's author."""
-        article = await self._locked(db, article_id)
-        if article.status != KnowledgeStatus.DRAFT.value:
-            raise ConflictException("Only a draft can be edited. Create a new version instead.")
-        merged = {k: data.get(k, getattr(article, k)) for k in _EDITABLE_FIELDS}
-        if data.get("language") is not None:
-            await self._check_language(db, await self._tenant(db, article.tenant_id),
-                                        data["language"])
-        if "review_due_at" not in data and "effective_from" in data:
-            merged["review_due_at"] = None  # recompute from the new start date
-        fields = self._validated(**merged)
-        for key, value in fields.items():
-            setattr(article, key, value)
-        article.authored_by = get_current_user_id()
-        article.updated_at = datetime.now(UTC)
-        await db.flush()
-        await self._refresh_search(db, article)
-        await db.commit()
-        return article
-
-    async def submit_for_review(self, db: AsyncSession, article_id: uuid.UUID) -> KnowledgeArticle:
-        article = await self._locked(db, article_id)
-        if article.status != KnowledgeStatus.DRAFT.value:
-            raise ConflictException("Only a draft can be submitted for review.")
-        if article.stale_reason in (KnowledgeStaleReason.SOURCE_DELETED.value,
-                                    KnowledgeStaleReason.SOURCE_REPLACED.value):
-            raise ConflictException(
-                "The source document of this draft was deleted or replaced. "
-                "Import the new document instead.")
-        article.status = KnowledgeStatus.IN_REVIEW.value
-        article.submitted_at = datetime.now(UTC)
-        article.updated_at = article.submitted_at
-        await db.commit()
-        return article
-
-    async def return_to_draft(self, db: AsyncSession, article_id: uuid.UUID) -> KnowledgeArticle:
-        article = await self._locked(db, article_id)
-        if article.status != KnowledgeStatus.IN_REVIEW.value:
-            raise ConflictException("Only an article in review can go back to draft.")
-        article.status = KnowledgeStatus.DRAFT.value
-        article.submitted_at = None
-        article.updated_at = datetime.now(UTC)
-        await db.commit()
-        return article
-
-    async def approve(self, db: AsyncSession, article_id: uuid.UUID) -> KnowledgeArticle:
-        """Publish an IN_REVIEW version; the previous PUBLISHED version of
-        the same article is archived in the same transaction."""
-        tenant_id = get_tenant_id()
-        approver_id = get_current_user_id()
-        article = await self._locked(db, article_id, key_lock=True)
-        if article.status != KnowledgeStatus.IN_REVIEW.value:
-            raise ConflictException("Only an article in review can be approved.")
-        await self._check_language(db, await self._tenant(db, tenant_id), article.language)
-        if article.stale_reason in (KnowledgeStaleReason.SOURCE_DELETED.value,
-                                    KnowledgeStaleReason.SOURCE_REPLACED.value):
-            raise ConflictException(
-                "The source document of this article was deleted or replaced.")
-        await self._check_approver(db, tenant_id, article, approver_id)
-
-        # Lock every version of this article so two approvals can't race.
-        siblings = list((await db.execute(
-            select(KnowledgeArticle).where(
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.article_key == article.article_key,
-                KnowledgeArticle.id != article.id,
-                KnowledgeArticle.deleted_at.is_(None),
-            ).with_for_update().execution_options(populate_existing=True)
-        )).scalars().all())
-        # Publishing archives the current version at once, but a version
-        # dated in the future is not served until its start date: approving
-        # it now would leave the article unanswered in between. (Keeping
-        # both PUBLISHED until the switch-over needs a schema change: the
-        # partial unique index allows one PUBLISHED row per key.)
-        published = next((s for s in siblings
-                          if s.status == KnowledgeStatus.PUBLISHED.value), None)
-        if published is not None:
-            today = tenant_today(await self._tenant(db, tenant_id))
-            if article.effective_from > today:
-                raise ConflictException(
-                    f"This version starts on {article.effective_from.isoformat()}. "
-                    f"Version {published.version} is still published and keeps answering "
-                    "until then: approve this version on or after its start date, or "
-                    "move its start date to today.")
-        now = datetime.now(UTC)
-        for sibling in siblings:
-            if sibling.status == KnowledgeStatus.PUBLISHED.value:
-                sibling.status = KnowledgeStatus.ARCHIVED.value
-                sibling.updated_at = now
-        await db.flush()  # archive first: one PUBLISHED row per key
-        article.status = KnowledgeStatus.PUBLISHED.value
-        article.approved_by = approver_id
-        article.approved_at = now
-        article.updated_at = now
-        if article.stale_reason == KnowledgeStaleReason.REVIEW_OVERDUE.value:
-            article.stale_reason = None
-        await db.flush()
-        await self._refresh_search(db, article)
-        await db.commit()
-        logger.info("knowledge: published article %s v%s (tenant %s)",
-                    article.article_key, article.version, tenant_id)
-        return article
-
-    async def archive(self, db: AsyncSession, article_id: uuid.UUID) -> KnowledgeArticle:
-        """Take a PUBLISHED version off the assistant."""
-        article = await self._locked(db, article_id)
-        if article.status != KnowledgeStatus.PUBLISHED.value:
-            raise ConflictException("Only a published article can be archived.")
-        article.status = KnowledgeStatus.ARCHIVED.value
-        article.updated_at = datetime.now(UTC)
-        await db.commit()
-        return article
-
-    async def new_version(self, db: AsyncSession, article_id: uuid.UUID) -> KnowledgeArticle:
-        """A DRAFT copy of ``article_id`` as the next version. The source
-        link is only kept while the source document is still current."""
-        tenant_id = get_tenant_id()
-        source = await self._locked(db, article_id, key_lock=True)
-        if source.status not in (KnowledgeStatus.PUBLISHED.value, KnowledgeStatus.ARCHIVED.value):
-            raise ConflictException("New versions are made from a published or archived article.")
-        versions = list((await db.execute(
-            select(KnowledgeArticle).where(
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.article_key == source.article_key,
-            ).with_for_update().execution_options(populate_existing=True)
-        )).scalars().all())
-        open_version = next((v for v in versions if v.deleted_at is None and v.status in (
-            KnowledgeStatus.DRAFT.value, KnowledgeStatus.IN_REVIEW.value)), None)
-        if open_version is not None:
-            raise ConflictException(
-                f"Version {open_version.version} of this article is already being edited.")
-        keep_source = source.source_file_id is not None and source.stale_reason is None
-        tenant = await self._tenant(db, tenant_id)
-        today = tenant_today(tenant)
-        review = source.review_due_at if source.review_due_at > today else add_months(
-            today, DEFAULT_REVIEW_MONTHS)
-        draft = KnowledgeArticle(
-            id=uuid.uuid4(),
-            tenant_id=tenant_id,
-            article_key=source.article_key,
-            version=max(v.version for v in versions) + 1,
-            status=KnowledgeStatus.DRAFT.value,
-            title=source.title,
-            body=source.body,
-            category=source.category,
-            language=source.language,
-            effective_from=max(source.effective_from, today),
-            effective_to=source.effective_to,
-            review_due_at=review,
-            source_file_id=source.source_file_id if keep_source else None,
-            source_pages=source.source_pages if keep_source else None,
-            authored_by=get_current_user_id(),
-        )
-        if draft.effective_to is not None and draft.effective_to < draft.effective_from:
-            draft.effective_to = None
-        db.add(draft)
-        await db.flush()
-        await self._refresh_search(db, draft)
-        await db.commit()
-        return draft
-
-    async def renew_review(
-        self, db: AsyncSession, article_id: uuid.UUID, review_due_at: date | None = None,
-    ) -> KnowledgeArticle:
-        """An admin confirms a published article is still accurate: the
-        review date moves on and a REVIEW_OVERDUE mark is cleared."""
-        tenant_id = get_tenant_id()
-        article = await self._locked(db, article_id)
-        if article.status != KnowledgeStatus.PUBLISHED.value:
-            raise ConflictException("Only a published article can be re-reviewed.")
-        if article.stale_reason not in (None, KnowledgeStaleReason.REVIEW_OVERDUE.value):
-            raise ConflictException(
-                "The source document of this article was deleted or replaced; "
-                "create a new version instead.")
-        today = tenant_today(await self._tenant(db, tenant_id))
-        new_due = review_due_at or add_months(today, DEFAULT_REVIEW_MONTHS)
-        if new_due <= today:
-            raise ValidationException([{"field": "review_due_at",
-                                        "message": "The next review must be in the future."}])
-        article.review_due_at = new_due
-        article.stale_reason = None
-        article.updated_at = datetime.now(UTC)
-        await db.commit()
-        return article
-
-    async def delete_draft(self, db: AsyncSession, article_id: uuid.UUID) -> None:
-        article = await self._locked(db, article_id)
-        if article.status not in (KnowledgeStatus.DRAFT.value, KnowledgeStatus.IN_REVIEW.value):
-            raise ConflictException(
-                "Only drafts can be deleted. Archive a published article instead.")
-        article.deleted_at = datetime.now(UTC)
-        await db.commit()
-
-    async def get_settings(self, db: AsyncSession) -> dict:
-        tenant = await self._tenant(db, get_tenant_id())
-        return _knowledge_settings(tenant)
-
-    async def update_settings(self, db: AsyncSession, *, require_second_approver: bool) -> dict:
-        tenant = await self._tenant(db, get_tenant_id())
-        settings = dict(tenant.settings or {})
-        knowledge = dict(settings.get("knowledge") or {})
-        knowledge["require_second_approver"] = bool(require_second_approver)
-        settings["knowledge"] = knowledge
-        tenant.settings = settings
-        await db.commit()
-        return _knowledge_settings(tenant)
-
-    async def approval_rule(self, db: AsyncSession) -> dict:
-        """Whether this school's approver must differ from the author now."""
-        tenant_id = get_tenant_id()
-        tenant = await self._tenant(db, tenant_id)
-        admins = await self._active_admin_count(db, tenant_id)
-        setting = _knowledge_settings(tenant)["require_second_approver"]
-        return {"require_second_approver": setting, "active_admins": admins,
-                "second_approver_required": setting and admins >= 2}
-
-    # ------------------------------------------------------------- PDF import
-
-    async def import_pdf(
-        self,
-        db: AsyncSession,
-        *,
-        content: bytes,
-        filename: str,
-        language: str,
-        category: str | None = None,
-        effective_from: date | None = None,
-        replaces_file_id: uuid.UUID | None = None,
-    ) -> PdfImport:
-        """Store a policy PDF and propose one DRAFT per page.
-
-        Drafts carry ``source_file_id`` and ``source_pages``. With
-        ``replaces_file_id`` every article from the old document is marked
-        SOURCE_REPLACED (published ones stop being served at once).
-        """
-        from app.config import settings as app_settings
-        from app.services.file_service import get_file_service
-
-        tenant_id = get_tenant_id()
-        user_id = get_current_user_id()
-        if len(content) > min(PDF_MAX_BYTES, app_settings.max_upload_size_bytes):
-            raise ValidationException([{"field": "file", "message": "The PDF is too large."}])
-        await self._check_language(db, await self._tenant(db, tenant_id), language)
-        replaced_file = None
-        if replaces_file_id is not None:
-            replaced_file = (await db.execute(
-                select(FileEntity).where(
-                    FileEntity.id == replaces_file_id,
-                    FileEntity.tenant_id == tenant_id,
-                )
-            )).scalar_one_or_none()
-            if replaced_file is None:
-                raise NotFoundException("Source document")
-
-        doc_title, pages = await extract_pdf_pages_async(content)
-        stem = re.sub(r"\.pdf$", "", (filename or "document").rsplit("/", 1)[-1],
-                      flags=re.IGNORECASE).replace("_", " ").strip()
-        sections = split_pdf_sections(pages, doc_title or stem or "Document")
-        if not sections:
-            raise ValidationException([{
-                "field": "file",
-                "message": "No text was found in this PDF (a scanned document needs OCR first).",
-            }])
-        if len(sections) > PDF_MAX_DRAFTS:
-            raise ValidationException([{
-                "field": "file",
-                "message": f"This PDF would make {len(sections)} drafts; the limit is "
-                           f"{PDF_MAX_DRAFTS}. Split it into smaller documents.",
-            }])
-
-        file_service = get_file_service()
-        file_id = uuid.uuid4()
-        safe_name = re.sub(r"[^\w.\- ]+", "_", filename or "document.pdf")[:200] or "document.pdf"
-        storage_path = f"{tenant_id}/{FileCategory.DOCUMENT.value}/knowledge/{file_id}.pdf"
-        await file_service.put_object(storage_path, content, "application/pdf")
-        file_entity = FileEntity(
-            id=file_id,
-            tenant_id=tenant_id,
-            storage_path=storage_path,
-            original_name=safe_name,
-            content_type="application/pdf",
-            file_size=len(content),
-            file_category=FileCategory.DOCUMENT.value,
-            uploaded_by=user_id,
-        )
-        db.add(file_entity)
-        await db.flush()
-
-        result = PdfImport(file=file_entity, pages=len(pages))
-        if replaced_file is not None:
-            result.replaced_articles = await self.mark_source_stale(
-                db, replaced_file.id, KnowledgeStaleReason.SOURCE_REPLACED, commit=False)
-
-        for section in sections:
-            article = await self.create_draft(
-                db,
-                title=section.title,
-                body=section.body,
-                language=language,
-                category=category,
-                effective_from=effective_from,
-                source_file_id=file_entity.id,
-                source_pages=(section.first_page, section.last_page),
-                commit=False,
-            )
-            result.articles.append(article)
-        await db.commit()
-        logger.info("knowledge: PDF import made %d drafts from %d pages (tenant %s)",
-                    len(result.articles), result.pages, tenant_id)
-        return result
-
-    # -------------------------------------------------------------- staleness
-
-    async def mark_source_stale(
-        self,
-        db: AsyncSession,
-        file_id: uuid.UUID,
-        reason: KnowledgeStaleReason,
-        *,
-        commit: bool = False,
-    ) -> int:
-        """Mark every live version made from ``file_id`` stale. Returns the
-        count. Called when the source file is deleted or replaced."""
-        tenant_id = get_tenant_id()
-        result = await db.execute(
-            update(KnowledgeArticle)
-            .where(
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.source_file_id == file_id,
-                KnowledgeArticle.deleted_at.is_(None),
-                KnowledgeArticle.status != KnowledgeStatus.ARCHIVED.value,
-                or_(KnowledgeArticle.stale_reason.is_(None),
-                    KnowledgeArticle.stale_reason == KnowledgeStaleReason.REVIEW_OVERDUE.value),
-            )
-            .values(stale_reason=reason.value, updated_at=datetime.now(UTC))
-            .execution_options(synchronize_session=False)
-        )
-        count = result.rowcount or 0
-        if count:
-            logger.info("knowledge: %d article(s) marked %s (tenant %s)",
-                        count, reason.value, tenant_id)
-        if commit:
-            await db.commit()
-        return count
-
-    async def run_staleness(
-        self, db: AsyncSession, tenant_id: uuid.UUID, *, today: date | None = None,
-        notify: bool = True,
-    ) -> dict[str, int] | None:
-        """Daily: mark published articles past their review date
-        REVIEW_OVERDUE, and those whose source document is gone
-        SOURCE_DELETED; notify the school's admins about new ones.
-        Idempotent: already-marked articles are left alone."""
-        tenant = await self._tenant(db, tenant_id)
-        today = today or tenant_today(tenant)
-        now = datetime.now(UTC)
-        base = and_(
-            KnowledgeArticle.tenant_id == tenant_id,
-            KnowledgeArticle.deleted_at.is_(None),
-            KnowledgeArticle.status == KnowledgeStatus.PUBLISHED.value,
-            KnowledgeArticle.stale_reason.is_(None),
-        )
-        source_gone = or_(
-            and_(KnowledgeArticle.source_pages.is_not(None),
-                 KnowledgeArticle.source_file_id.is_(None)),
-            exists().where(
-                FileEntity.id == KnowledgeArticle.source_file_id,
-                FileEntity.deleted_at.is_not(None),
-            ),
-        )
-        # Each UPDATE re-checks its whole condition and reports what it
-        # changed (RETURNING), so an admin's renew/archive committed between
-        # the job's start and its write is never overwritten.
-        deleted_ids = list((await db.execute(
-            update(KnowledgeArticle)
-            .where(base, source_gone)
-            .values(stale_reason=KnowledgeStaleReason.SOURCE_DELETED.value, updated_at=now)
-            .returning(KnowledgeArticle.id)
-            .execution_options(synchronize_session=False)
-        )).scalars().all())
-        overdue_ids = list((await db.execute(
-            update(KnowledgeArticle)
-            .where(base, KnowledgeArticle.review_due_at < today)
-            .values(stale_reason=KnowledgeStaleReason.REVIEW_OVERDUE.value, updated_at=now)
-            .returning(KnowledgeArticle.id)
-            .execution_options(synchronize_session=False)
-        )).scalars().all())
-        total = len(deleted_ids) + len(overdue_ids)
-        if not total:
-            return None
-        if notify:
-            await self._notify_admins(db, tenant, total,
-                                      first_id=(overdue_ids or deleted_ids)[0])
-        return {"review_overdue": len(overdue_ids), "source_deleted": len(deleted_ids)}
-
-    async def _notify_admins(self, db: AsyncSession, tenant: Tenant, count: int,
-                             first_id: uuid.UUID) -> None:
-        from app.services.i18n_service import get_i18n_service
-        from app.services.notification_service import get_notification_service
-
-        admins = list((await db.execute(
-            select(User.id, User.language).where(
-                User.tenant_id == tenant.id,
-                User.role == Role.SCHOOL_ADMIN.value,
-                User.is_active.is_(True),
-                User.deleted_at.is_(None),
-            )
-        )).all())
-        if not admins:
-            return
-        i18n = get_i18n_service()
-        svc = get_notification_service()
-        by_lang: dict[str, list[uuid.UUID]] = {}
-        for admin_id, lang in admins:
-            by_lang.setdefault(normalise_language(lang), []).append(admin_id)
-        for lang, ids in by_lang.items():
-            await svc.create_bulk_notifications(
-                db, ids,
-                title=i18n.t("knowledge.notify_stale_title", lang),
-                body=i18n.t("knowledge.notify_stale_body", lang, count=count),
-                notification_type=NOTIFICATION_TYPE,
-                reference_type=NOTIFICATION_REFERENCE,
-                reference_id=first_id,
-                tenant_id=tenant.id,
-                commit=False,
-            )
-
-    # ----------------------------------------------------------------- search
-
-    async def search(
-        self,
-        db: AsyncSession,
-        tenant_id: uuid.UUID,
-        query: str,
-        language: str | None,
-        *,
-        limit: int = MAX_HITS,
-        today: date | None = None,
-        configs: dict[str, SearchConfig] | None = None,
-        cross_language: bool = True,
-    ) -> KnowledgeSearchResult:
-        """Qualifying hits for ``query`` in ``language``, falling back to
-        the other language. Only this tenant's eligible articles."""
-        self._check_tenant(tenant_id)
-        configs = configs or SEARCH_CONFIGS
-        tenant = await self._tenant(db, tenant_id)
-        allowed = await self.languages_for(db, tenant)
-        lang = restrict_language(normalise_language(language), allowed)
-        query = (query or "").strip()[:QUERY_MAX_CHARS]
-        if today is None:
-            today = tenant_today(tenant)
-        order = [lang] + ([lx for lx in allowed if lx != lang] if cross_language else [])
-        searched: list[str] = []
-        any_words = False
-        for article_lang in order:
-            # The query is in the parent's language: its stop words go by
-            # that language's rules, then the remaining words are matched
-            # with the article language's configuration.
-            cfg = configs[article_lang]
-            candidates, had_words = await self._candidates(
-                db, tenant_id, query, lang, article_lang, cfg, today, query_cfg=configs[lang])
-            any_words = any_words or had_words
-            searched.append(article_lang)
-            qualifying = [c.hit for c in candidates
-                          if c.hit.rank >= cfg.min_rank and c.hit.coverage >= cfg.min_coverage]
-            if qualifying:
-                is_cross = article_lang != lang
-                hits = tuple(replace(h, cross_language=is_cross) for h in qualifying[:limit])
-                return KnowledgeSearchResult(query_language=lang, hits=hits,
-                                             searched_languages=tuple(searched))
-        return KnowledgeSearchResult(query_language=lang, searched_languages=tuple(searched),
-                                     empty_query=not any_words)
-
-    async def has_servable_articles(
-        self, db: AsyncSession, tenant_id: uuid.UUID, *, today: date | None = None,
-    ) -> bool:
-        """True when search could return anything for this school today:
-        at least one article, in any language, that ``search`` serves
-        (published, in effect, reviewed, not stale). The WhatsApp AI is
-        offered the knowledge tool only then."""
-        self._check_tenant(tenant_id)
-        tenant = await self._tenant(db, tenant_id)
-        if today is None:
-            today = tenant_today(tenant)
-        allowed = await self.languages_for(db, tenant)
-        found = (await db.execute(
-            select(KnowledgeArticle.id)
-            .where(or_(*(self._eligible(tenant_id, lang, today) for lang in allowed)))
-            .limit(1)
-        )).first()
-        return found is not None
-
-    async def search_candidates(
-        self,
-        db: AsyncSession,
-        tenant_id: uuid.UUID,
-        query: str,
-        language: str,
-        cfg: SearchConfig,
-        *,
-        today: date,
-        query_language: str | None = None,
-    ) -> list[Candidate]:
-        """Every matching eligible article with its scores, before the
-        thresholds (for evaluation and calibration)."""
-        self._check_tenant(tenant_id)
-        candidates, _ = await self._candidates(
-            db, tenant_id, (query or "")[:QUERY_MAX_CHARS], query_language or language,
-            normalise_language(language), cfg, today)
-        return candidates
-
-    async def _candidates(
-        self,
-        db: AsyncSession,
-        tenant_id: uuid.UUID,
-        query: str,
-        query_language: str,
-        article_language: str,
-        cfg: SearchConfig,
-        today: date,
-        *,
-        query_cfg: SearchConfig | None = None,
-    ) -> tuple[list[Candidate], bool]:
-        qcfg = query_cfg or cfg
-        words = _query_words(query, query_language, qcfg)
-        if words and qcfg is not cfg:
-            # Cross-language: drop the query language's dictionary stop
-            # words too, then index the rest like the articles.
-            own = await self._word_lexemes(db, words, qcfg)
-            words = [_index_text(w, cfg) for w in words if own.get(w)]
-        if not words:
-            return [], False
-        per_word = await self._word_lexemes(db, words, cfg)
-        if not any(per_word.values()):
-            return [], False
-        eligible = self._eligible(tenant_id, article_language, today)
-        if cfg.fuzzy:
-            per_word = await self._correct(db, eligible, per_word, cfg)
-        qset = {lx for lexes in per_word.values() for lx in lexes}
-        if not qset:
-            return [], False
-        tsq = cast(_tsquery_literal(sorted(qset)), TSQUERY)
-        rank = func.ts_rank_cd(KnowledgeArticle.search, tsq).label("rank")
-        rows = (await db.execute(
-            select(KnowledgeArticle, rank,
-                   func.tsvector_to_array(KnowledgeArticle.search).label("lexemes"))
-            .where(eligible, KnowledgeArticle.search.op("@@")(tsq))
-            .order_by(rank.desc(), KnowledgeArticle.effective_from.desc())
-            .limit(_CANDIDATE_LIMIT)
-        )).all()
-        out: list[Candidate] = []
-        for article, score, doc_lexemes in rows:
-            matched = len(qset & set(doc_lexemes or ()))
-            coverage = matched / len(qset)
-            hit = KnowledgeHit(
-                article_id=article.id,
-                article_key=article.article_key,
-                title=article.title,
-                version=article.version,
-                language=article.language,
-                category=article.category,
-                effective_from=article.effective_from,
-                effective_to=article.effective_to,
-                excerpt=build_excerpt(article.body, qset, cfg),
-                source_file_id=article.source_file_id,
-                source_pages=pages_tuple(article.source_pages),
-                rank=float(score or 0.0),
-                coverage=coverage,
-            )
-            out.append(Candidate(hit=hit, tenant_id=article.tenant_id, matched=matched,
-                                 query_lexemes=len(qset)))
-        out.sort(key=lambda c: (c.hit.coverage, c.hit.rank), reverse=True)
-        return out, True
-
-    def _eligible(self, tenant_id: uuid.UUID, language: str, today: date):
-        return and_(
-            KnowledgeArticle.tenant_id == tenant_id,
-            KnowledgeArticle.language == language,
-            KnowledgeArticle.status == KnowledgeStatus.PUBLISHED.value,
-            KnowledgeArticle.deleted_at.is_(None),
-            KnowledgeArticle.stale_reason.is_(None),
-            KnowledgeArticle.effective_from <= today,
-            or_(KnowledgeArticle.effective_to.is_(None), KnowledgeArticle.effective_to >= today),
-            KnowledgeArticle.review_due_at >= today,
-            KnowledgeArticle.search.is_not(None),
-            # A PDF-derived article whose file was hard-deleted (FK set null).
-            or_(KnowledgeArticle.source_pages.is_(None),
-                KnowledgeArticle.source_file_id.is_not(None)),
-            or_(
-                KnowledgeArticle.source_file_id.is_(None),
-                exists().where(
-                    FileEntity.id == KnowledgeArticle.source_file_id,
-                    FileEntity.tenant_id == tenant_id,
-                    FileEntity.deleted_at.is_(None),
-                ),
-            ),
-        )
-
-    async def _word_lexemes(self, db: AsyncSession, words: Sequence[str],
-                            cfg: SearchConfig) -> dict[str, tuple[str, ...]]:
-        """Each distinct query word → its lexemes under ``cfg`` (empty for a
-        dictionary stop word). Words never contain hyphens (``_WORD_RE``),
-        so a compound counts once."""
-        distinct = list(dict.fromkeys(words))
-        word = func.unnest(cast(distinct, ARRAY(Text))).column_valued("w")
-        rows = (await db.execute(
-            select(word, func.tsvector_to_array(func.to_tsvector(_regconfig(cfg), word)))
-        )).all()
-        found = {w: tuple(lexes or ()) for w, lexes in rows}
-        return {w: found.get(w, ()) for w in distinct}
-
-    async def _correct(self, db: AsyncSession, eligible, per_word: dict[str, tuple[str, ...]],
-                       cfg: SearchConfig) -> dict[str, tuple[str, ...]]:
-        """Correct typos: a query word whose lexemes no eligible article
-        uses is replaced by the closest word the articles do use (pg_trgm
-        similarity on the surface words, so stemming can't hide a match),
-        then re-lexed."""
-        stem_vocab = set((await db.execute(
-            select(func.unnest(func.tsvector_to_array(KnowledgeArticle.search)))
-            .where(eligible).distinct()
-        )).scalars().all())
-        unknown = [w for w, lexes in per_word.items()
-                   if lexes and len(w) >= 5 and not w.isdigit()
-                   and not set(lexes) <= stem_vocab]
-        if not unknown or not stem_vocab:
-            return per_word
-        # Surface words of the eligible articles ('simple' = lower-cased tokens).
-        raw_text = func.concat_ws(" ", KnowledgeArticle.title, KnowledgeArticle.category,
-                                  KnowledgeArticle.body)
-        surface_rows = (await db.execute(
-            select(func.unnest(func.tsvector_to_array(
-                func.to_tsvector(literal_column("'simple'::regconfig"), raw_text))))
-            .where(eligible).distinct()
-        )).scalars().all()
-        surface = {_index_text(w, cfg) for w in surface_rows}
-        surface = {w for w in surface if len(w) >= 4 and w not in cfg.stopwords
-                   and not w.isdigit() and "-" not in w}
-        replacements: dict[str, str] = {}
-        for word in unknown:
-            best, best_sim = None, 0.0
-            for cand in surface:
-                if abs(len(cand) - len(word)) > 3:
-                    continue
-                sim = trigram_similarity(word, cand)
-                if sim > best_sim or (sim == best_sim and best is not None and cand < best):
-                    best, best_sim = cand, sim
-            if best is not None and best_sim >= cfg.fuzzy_min_similarity:
-                replacements[word] = best
-        if not replacements:
-            return per_word
-        relexed = await self._word_lexemes(db, list(replacements.values()), cfg)
-        out = dict(per_word)
-        for word, fixed in replacements.items():
-            if relexed.get(fixed):
-                out[word] = relexed[fixed]
-        return out
-
-    async def _refresh_search(self, db: AsyncSession, article: KnowledgeArticle,
-                              cfg: SearchConfig | None = None) -> None:
-        """(Re)build ``search`` with the article language's configuration:
-        title weight A, category C, body B."""
-        cfg = cfg or search_config(article.language)
-        rc = _regconfig(cfg)
-        title = _index_text(article.title or "", cfg)
-        body = _index_text(article.body or "", cfg)
-        category = _index_text(article.category or "", cfg)
-        vector = (
-            func.setweight(func.to_tsvector(rc, title), literal_column("'A'"))
-            .op("||")(func.setweight(func.to_tsvector(rc, category), literal_column("'C'")))
-            .op("||")(func.setweight(func.to_tsvector(rc, body), literal_column("'B'")))
-        )
-        await db.execute(
-            update(KnowledgeArticle)
-            .where(KnowledgeArticle.id == article.id,
-                   KnowledgeArticle.tenant_id == article.tenant_id)
-            # Re-indexing is not an edit: keep updated_at as it is.
-            .values(search=vector, updated_at=KnowledgeArticle.updated_at)
-            .execution_options(synchronize_session=False)
-        )
-
-    async def reindex(self, db: AsyncSession, tenant_id: uuid.UUID,
-                      configs: dict[str, SearchConfig] | None = None) -> int:
-        """Rebuild ``search`` for every article of a tenant (after a
-        configuration change). Returns the count."""
-        self._check_tenant(tenant_id)
-        configs = configs or SEARCH_CONFIGS
-        articles = list((await db.execute(
-            select(KnowledgeArticle).where(KnowledgeArticle.tenant_id == tenant_id)
-        )).scalars().all())
-        for article in articles:
-            await self._refresh_search(db, article, configs[normalise_language(article.language)])
-        return len(articles)
-
-    # -------------------------------------------------------------- internals
-
-    def _check_tenant(self, tenant_id: uuid.UUID) -> None:
-        current = get_tenant_id_or_none()
-        if current is not None and current != tenant_id:
-            raise ForbiddenException("Knowledge search is scoped to the current school.")
-
-    async def languages_for(self, db: AsyncSession, tenant: Tenant) -> tuple[str, ...]:
-        """Article languages this school may use: Afrikaans only for
-        South African schools (jurisdiction rule), English always."""
-        allowed = await tenant_languages(db, tenant)
-        return tuple(lang for lang in LANGUAGES if lang in allowed) or ("en",)
-
-    async def _check_language(self, db: AsyncSession, tenant: Tenant, language: str | None) -> None:
-        lang = (language or "").strip().lower()
-        if lang in LANGUAGES and lang not in await self.languages_for(db, tenant):
-            raise ValidationException([{
-                "field": "language",
-                "message": "Afrikaans articles are only available for schools in South Africa.",
-            }])
-
-    async def _tenant(self, db: AsyncSession, tenant_id: uuid.UUID) -> Tenant:
-        tenant = (await db.execute(
-            select(Tenant).where(Tenant.id == tenant_id)
-            .execution_options(populate_existing=True)
-        )).scalar_one_or_none()
-        if tenant is None:
-            raise NotFoundException("School")
-        return tenant
-
-    async def _locked(self, db: AsyncSession, article_id: uuid.UUID, *,
-                      key_lock: bool = False) -> KnowledgeArticle:
-        """The article row, locked FOR UPDATE.
-
-        ``key_lock`` first takes the per-article advisory lock (every
-        version of the article), before any row lock, so callers that
-        touch several versions (approve, new_version) queue on the key in
-        one order and can't deadlock on each other's row locks.
-        """
-        tenant_id = get_tenant_id()
-        if key_lock:
-            article_key = (await db.execute(
-                select(KnowledgeArticle.article_key).where(
-                    KnowledgeArticle.id == article_id,
-                    KnowledgeArticle.tenant_id == tenant_id,
-                    KnowledgeArticle.deleted_at.is_(None),
-                )
-            )).scalar_one_or_none()
-            if article_key is None:
-                raise NotFoundException("Article")
-            await self._lock_key(db, tenant_id, article_key)
-        article = (await db.execute(
-            select(KnowledgeArticle).where(
-                KnowledgeArticle.id == article_id,
-                KnowledgeArticle.tenant_id == tenant_id,
-                KnowledgeArticle.deleted_at.is_(None),
-            ).with_for_update().execution_options(populate_existing=True)
-        )).scalar_one_or_none()
-        if article is None:
-            raise NotFoundException("Article")
-        return article
-
-    async def _lock_key(self, db: AsyncSession, tenant_id: uuid.UUID,
-                        article_key: uuid.UUID) -> None:
-        """Transaction-scoped advisory lock on one article (all versions)."""
-        await db.execute(
-            select(func.pg_advisory_xact_lock(
-                func.hashtextextended(f"knowledge:{tenant_id}:{article_key}", 0)))
-        )
-
-    async def _active_admin_count(self, db: AsyncSession, tenant_id: uuid.UUID) -> int:
-        return (await db.execute(
-            select(func.count()).select_from(User).where(
-                User.tenant_id == tenant_id,
-                User.role == Role.SCHOOL_ADMIN.value,
-                User.is_active.is_(True),
-                User.deleted_at.is_(None),
-            )
-        )).scalar_one()
-
-    async def _check_approver(self, db: AsyncSession, tenant_id: uuid.UUID,
-                              article: KnowledgeArticle, approver_id: uuid.UUID) -> None:
-        if approver_id != article.authored_by:
-            return
-        tenant = await self._tenant(db, tenant_id)
-        if not _knowledge_settings(tenant)["require_second_approver"]:
-            return
-        if await self._active_admin_count(db, tenant_id) >= 2:
-            raise ForbiddenException(
-                "Another school admin must approve this article (you wrote this version).")
-
-    def _validated(
-        self,
-        *,
-        title: str | None,
-        body: str | None,
-        language: str | None,
-        category: str | None,
-        effective_from: date | None,
-        effective_to: date | None,
-        review_due_at: date | None,
-    ) -> dict:
-        errors = []
-        title = (title or "").strip()
-        body = (body or "").strip()
-        if not title:
-            errors.append({"field": "title", "message": "A title is required."})
-        elif len(title) > TITLE_MAX:
-            errors.append({"field": "title", "message": f"At most {TITLE_MAX} characters."})
-        if not body:
-            errors.append({"field": "body", "message": "The article text is required."})
-        elif len(body) > KNOWLEDGE_BODY_MAX:
-            errors.append({"field": "body",
-                           "message": f"At most {KNOWLEDGE_BODY_MAX} characters."})
-        lang = (language or "").strip().lower()
-        if lang not in LANGUAGES:
-            errors.append({"field": "language", "message": "Language must be en or af."})
-        category = (category or "").strip() or None
-        if category and len(category) > CATEGORY_MAX:
-            errors.append({"field": "category", "message": f"At most {CATEGORY_MAX} characters."})
-        if effective_from is None:
-            errors.append({"field": "effective_from", "message": "A start date is required."})
-        if effective_from and effective_to and effective_to < effective_from:
-            errors.append({"field": "effective_to",
-                           "message": "The end date is before the start date."})
-        if effective_from and review_due_at and review_due_at < effective_from:
-            errors.append({"field": "review_due_at",
-                           "message": "The review date is before the start date."})
-        if errors:
-            raise ValidationException(errors)
-        return {
-            "title": title,
-            "body": body,
-            "language": lang,
-            "category": category,
-            "effective_from": effective_from,
-            "effective_to": effective_to,
-            "review_due_at": review_due_at or add_months(effective_from, DEFAULT_REVIEW_MONTHS),
-        }
-
-
-def _list_rank(article: KnowledgeArticle) -> tuple[int, int]:
-    live = article.status != KnowledgeStatus.ARCHIVED.value
-    return (1 if live else 0, article.version)
-
-
-def _knowledge_settings(tenant: Tenant) -> dict:
-    knowledge = (tenant.settings or {}).get("knowledge") or {}
-    return {"require_second_approver": bool(knowledge.get("require_second_approver", True))}
-
-
 def _lexeme_hits(sentence: str, lexemes: set[str]) -> int:
-    words = _WORD_RE.findall(sentence)
+    words = WORD_RE.findall(sentence)
     score = 0
     for lex in lexemes:
         stem = lex[: max(4, len(lex) - 1)] if len(lex) > 4 else lex
@@ -1578,6 +347,1340 @@ def build_excerpt(body: str, lexemes: set[str], cfg: SearchConfig,
         if not grew:
             break
     return sanitize_untrusted(" ".join(sentences[lo:hi + 1]), max_chars)
+
+
+# ---------------------------------------------------------------------------
+# Index building (used by the service, the ingest job and re-index)
+# ---------------------------------------------------------------------------
+
+_INSERT_BATCH = 200
+
+
+def _vector(cfg: SearchConfig, heading_text: str, text: str, category: str):
+    """tsvector: document title + section heading A, category C, text B."""
+    rc = regconfig(cfg)
+    return (
+        func.setweight(func.to_tsvector(rc, index_text(heading_text, cfg)), literal_column("'A'"))
+        .op("||")(func.setweight(func.to_tsvector(rc, index_text(category, cfg)),
+                                 literal_column("'C'")))
+        .op("||")(func.setweight(func.to_tsvector(rc, index_text(text, cfg)),
+                                 literal_column("'B'")))
+    )
+
+
+async def next_generation(db: AsyncSession, version: KnowledgeDocumentVersion) -> int:
+    highest = (await db.execute(
+        select(func.max(KnowledgeChunk.generation)).where(
+            KnowledgeChunk.tenant_id == version.tenant_id,
+            KnowledgeChunk.version_id == version.id,
+        )
+    )).scalar_one_or_none() or 0
+    return max(highest, version.index_generation or 0) + 1
+
+
+async def index_chunks(
+    db: AsyncSession,
+    *,
+    document: KnowledgeDocument,
+    version: KnowledgeDocumentVersion,
+    sections: Sequence[KnowledgeSection],
+    generation: int,
+    configs: dict[str, SearchConfig] | None = None,
+) -> int:
+    """Insert the chunks of every section for ``generation`` (in the
+    caller's transaction; the caller switches ``index_generation``).
+    Returns the number of chunks."""
+    cfg = (configs or SEARCH_CONFIGS)[normalise_language(document.language)]
+    rows: list[dict[str, Any]] = []
+    ordinal = 0
+    for section in sorted(sections, key=lambda s: s.ordinal):
+        heading_text = " ".join(x for x in (document.title, section.heading) if x)
+        for chunk in kt.chunk_section(section.body, page_start=section.page_start,
+                                      page_end=section.page_end,
+                                      page_offsets=section.page_offsets):
+            ordinal += 1
+            rows.append({
+                "id": uuid.uuid4(),
+                "tenant_id": version.tenant_id,
+                "version_id": version.id,
+                "section_id": section.id,
+                "generation": generation,
+                "ordinal": ordinal,
+                "text": chunk.text,
+                "page_start": chunk.page_start,
+                "page_end": chunk.page_end,
+                "language": normalise_language(document.language),
+                "search": _vector(cfg, heading_text, chunk.text, document.category or ""),
+            })
+    for start in range(0, len(rows), _INSERT_BATCH):
+        await db.execute(insert(KnowledgeChunk).values(rows[start:start + _INSERT_BATCH]))
+    return len(rows)
+
+
+# ---------------------------------------------------------------------------
+# PDF parsing off the event loop
+# ---------------------------------------------------------------------------
+
+def _extract_in_slot(content: bytes) -> kt.PdfExtraction:
+    """Worker-thread body: parse, then give the parse slot back (also when
+    the caller has already given up on a parse that overran)."""
+    try:
+        return kt.extract_pdf(content)
+    finally:
+        _pdf_parse_slots.release()
+
+
+async def extract_pdf_async(content: bytes, *, timeout: float = PDF_PARSE_TIMEOUT_S,
+                            slot_wait: float | None = None) -> kt.PdfExtraction:
+    """``knowledge_text.extract_pdf`` in a worker thread with a deadline.
+
+    Waits up to ``slot_wait`` seconds (default: ``timeout``) for one of the
+    ``PDF_PARSE_CONCURRENCY`` parse slots; an overrun raises
+    ``ExtractionError("TIMEOUT")``. An overrun thread cannot be killed,
+    but it keeps its slot until it ends, so runaway parses can't pile up.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + (timeout if slot_wait is None else slot_wait)
+    while not _pdf_parse_slots.acquire(blocking=False):
+        if loop.time() >= deadline:
+            raise kt.ExtractionError("TIMEOUT")
+        await asyncio.sleep(0.25)
+    try:
+        future = loop.run_in_executor(None, _extract_in_slot, content)
+    except BaseException:
+        _pdf_parse_slots.release()  # never started, so the thread won't release
+        raise
+    try:
+        return await asyncio.wait_for(future, timeout=timeout)
+    except TimeoutError as exc:
+        logger.warning("knowledge: PDF parse overran %.0fs (%d bytes)", timeout, len(content))
+        raise kt.ExtractionError("TIMEOUT") from exc
+
+
+# ---------------------------------------------------------------------------
+# Views
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DocumentView:
+    """A document with its (non-deleted) versions, newest first."""
+
+    document: KnowledgeDocument
+    versions: list[KnowledgeDocumentVersion] = field(default_factory=list)
+
+    @property
+    def published(self) -> KnowledgeDocumentVersion | None:
+        pid = self.document.published_version_id
+        return next((v for v in self.versions if v.id == pid), None)
+
+    @property
+    def latest(self) -> KnowledgeDocumentVersion | None:
+        return self.versions[0] if self.versions else None
+
+    @property
+    def open_version(self) -> KnowledgeDocumentVersion | None:
+        return next((v for v in self.versions if v.status in OPEN_STATUSES), None)
+
+
+def is_served(document: KnowledgeDocument, version: KnowledgeDocumentVersion,
+              today: date, *, file_ok: bool = True) -> bool:
+    """Would retrieval serve this version today (§9.6 eligibility, minus
+    the language rule and chunk generation, which the retriever adds)."""
+    return (
+        document.deleted_at is None and document.archived_at is None
+        and document.published_version_id == version.id
+        and version.status == VersionStatus.PUBLISHED.value
+        and version.deleted_at is None
+        and version.stale_reason is None
+        and version.effective_from <= today
+        and (version.effective_to is None or version.effective_to >= today)
+        and version.review_due_at >= today
+        and file_ok
+    )
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
+
+class KnowledgeService:
+    """Authoring, ingestion hand-off, governance and lifecycle."""
+
+    # ----------------------------------------------------------------- reads
+
+    async def get_document(self, db: AsyncSession, document_id: uuid.UUID) -> KnowledgeDocument:
+        tenant_id = get_tenant_id()
+        doc = (await db.execute(
+            select(KnowledgeDocument).where(
+                KnowledgeDocument.id == document_id,
+                KnowledgeDocument.tenant_id == tenant_id,
+                KnowledgeDocument.deleted_at.is_(None),
+            ).execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if doc is None:
+            raise NotFoundException("Document")
+        return doc
+
+    async def get_version(self, db: AsyncSession,
+                          version_id: uuid.UUID) -> KnowledgeDocumentVersion:
+        tenant_id = get_tenant_id()
+        version = (await db.execute(
+            select(KnowledgeDocumentVersion).where(
+                KnowledgeDocumentVersion.id == version_id,
+                KnowledgeDocumentVersion.tenant_id == tenant_id,
+                KnowledgeDocumentVersion.deleted_at.is_(None),
+            ).execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if version is None:
+            raise NotFoundException("Version")
+        return version
+
+    async def document_view(self, db: AsyncSession, document_id: uuid.UUID) -> DocumentView:
+        doc = await self.get_document(db, document_id)
+        return DocumentView(doc, await self._versions(db, doc.tenant_id, [doc.id]))
+
+    async def _versions(self, db: AsyncSession, tenant_id: uuid.UUID,
+                        document_ids: Sequence[uuid.UUID]) -> list[KnowledgeDocumentVersion]:
+        if not document_ids:
+            return []
+        return list((await db.execute(
+            select(KnowledgeDocumentVersion).where(
+                KnowledgeDocumentVersion.tenant_id == tenant_id,
+                KnowledgeDocumentVersion.document_id.in_(list(document_ids)),
+                KnowledgeDocumentVersion.deleted_at.is_(None),
+            ).order_by(KnowledgeDocumentVersion.version_no.desc())
+            .execution_options(populate_existing=True)
+        )).scalars().all())
+
+    async def list_documents(
+        self,
+        db: AsyncSession,
+        *,
+        status: str | None = None,
+        language: str | None = None,
+        stale_only: bool = False,
+        needs_countersign: bool = False,
+        include_archived: bool = True,
+    ) -> list[DocumentView]:
+        """Documents with their versions, most recently changed first.
+        ``status`` keeps documents that have a version in that state."""
+        tenant_id = get_tenant_id()
+        if status and status not in VersionStatus.__members__:
+            raise ValidationException([{"field": "status", "message": "Unknown status."}])
+        conds = [KnowledgeDocument.tenant_id == tenant_id, KnowledgeDocument.deleted_at.is_(None)]
+        if language:
+            conds.append(KnowledgeDocument.language == normalise_language(language))
+        if not include_archived:
+            conds.append(KnowledgeDocument.archived_at.is_(None))
+        docs = list((await db.execute(
+            select(KnowledgeDocument).where(*conds)
+            .order_by(KnowledgeDocument.updated_at.desc(), KnowledgeDocument.id)
+        )).scalars().all())
+        versions = await self._versions(db, tenant_id, [d.id for d in docs])
+        by_doc: dict[uuid.UUID, list[KnowledgeDocumentVersion]] = {}
+        for v in versions:
+            by_doc.setdefault(v.document_id, []).append(v)
+        views = [DocumentView(d, by_doc.get(d.id, [])) for d in docs]
+        if status:
+            views = [v for v in views if any(x.status == status for x in v.versions)]
+        if stale_only:
+            views = [v for v in views if v.published and v.published.stale_reason]
+        if needs_countersign:
+            views = [v for v in views if any(
+                x.self_approved and x.countersigned_at is None
+                and x.status in (VersionStatus.APPROVED.value, VersionStatus.PUBLISHED.value)
+                for x in v.versions)]
+        return views
+
+    async def sections(self, db: AsyncSession,
+                       version_id: uuid.UUID) -> list[KnowledgeSection]:
+        tenant_id = get_tenant_id()
+        return list((await db.execute(
+            select(KnowledgeSection).where(
+                KnowledgeSection.tenant_id == tenant_id,
+                KnowledgeSection.version_id == version_id,
+            ).order_by(KnowledgeSection.ordinal)
+            .execution_options(populate_existing=True)
+        )).scalars().all())
+
+    async def events(self, db: AsyncSession, document_id: uuid.UUID, *,
+                     version_id: uuid.UUID | None = None) -> list[KnowledgeEvent]:
+        tenant_id = get_tenant_id()
+        conds = [KnowledgeEvent.tenant_id == tenant_id, KnowledgeEvent.document_id == document_id]
+        if version_id is not None:
+            conds.append(KnowledgeEvent.version_id == version_id)
+        return list((await db.execute(
+            select(KnowledgeEvent).where(*conds)
+            .order_by(KnowledgeEvent.created_at, KnowledgeEvent.id)
+        )).scalars().all())
+
+    async def chunk_count(self, db: AsyncSession, version: KnowledgeDocumentVersion) -> int:
+        return (await db.execute(
+            select(func.count()).select_from(KnowledgeChunk).where(
+                KnowledgeChunk.tenant_id == version.tenant_id,
+                KnowledgeChunk.version_id == version.id,
+                KnowledgeChunk.generation == version.index_generation,
+            )
+        )).scalar_one()
+
+    async def counts(self, db: AsyncSession) -> dict[str, int]:
+        """Versions per status, plus published-but-stale and documents."""
+        tenant_id = get_tenant_id()
+        rows = (await db.execute(
+            select(KnowledgeDocumentVersion.status, func.count()).where(
+                KnowledgeDocumentVersion.tenant_id == tenant_id,
+                KnowledgeDocumentVersion.deleted_at.is_(None),
+            ).group_by(KnowledgeDocumentVersion.status)
+        )).all()
+        out = {s.value: 0 for s in VersionStatus}
+        out.update({status: n for status, n in rows})
+        out["STALE"] = (await db.execute(
+            select(func.count()).select_from(KnowledgeDocumentVersion).where(
+                KnowledgeDocumentVersion.tenant_id == tenant_id,
+                KnowledgeDocumentVersion.deleted_at.is_(None),
+                KnowledgeDocumentVersion.status == VersionStatus.PUBLISHED.value,
+                KnowledgeDocumentVersion.stale_reason.is_not(None),
+            )
+        )).scalar_one()
+        return out
+
+    async def file_available(self, db: AsyncSession,
+                             version: KnowledgeDocumentVersion) -> bool:
+        if version.source_file_id is None:
+            return version.mime_type is None   # authored; an upload whose file row is gone fails
+        return (await db.execute(
+            select(exists().where(
+                FileEntity.tenant_id == version.tenant_id,
+                FileEntity.id == version.source_file_id,
+                FileEntity.deleted_at.is_(None),
+            ))
+        )).scalar_one()
+
+    # --------------------------------------------------------------- authoring
+
+    async def create_authored(
+        self,
+        db: AsyncSession,
+        *,
+        title: str,
+        body: str,
+        language: str,
+        category: str | None = None,
+        effective_from: date | None = None,
+        effective_to: date | None = None,
+        review_due_at: date | None = None,
+    ) -> KnowledgeDocumentVersion:
+        """A typed document: version 1 ``EXTRACTED`` with one section,
+        indexed (generation 1), ready to submit."""
+        tenant_id = get_tenant_id()
+        user_id = get_current_user_id()
+        tenant = await self._tenant(db, tenant_id)
+        await self._check_language(db, tenant, language)
+        meta = self._validated_meta(title=title, category=category, language=language)
+        body = self._validated_body(body)
+        dates = self._validated_dates(effective_from or tenant_today(tenant), effective_to,
+                                      review_due_at)
+        doc = KnowledgeDocument(id=uuid.uuid4(), tenant_id=tenant_id, origin=DocumentOrigin.AUTHORED.value,
+                                created_by=user_id, **meta)
+        db.add(doc)
+        await db.flush()
+        version = KnowledgeDocumentVersion(
+            id=uuid.uuid4(), tenant_id=tenant_id, document_id=doc.id, version_no=1,
+            status=VersionStatus.EXTRACTED.value, created_by=user_id, extractor="authored",
+            **dates,
+        )
+        db.add(version)
+        await db.flush()
+        draft = kt.authored_section(body, doc.language)
+        await self._replace_sections(db, doc, version, [draft])
+        await self._event(db, doc, version, KnowledgeEventType.CREATED, user_id,
+                          {"origin": DocumentOrigin.AUTHORED.value})
+        await db.commit()
+        return version
+
+    async def new_authored_version(
+        self,
+        db: AsyncSession,
+        document_id: uuid.UUID,
+        *,
+        body: str | None = None,
+        effective_from: date | None = None,
+        effective_to: date | None = None,
+        review_due_at: date | None = None,
+    ) -> KnowledgeDocumentVersion:
+        """The next version of a document, ``EXTRACTED``: a copy of the
+        published (else latest) version's sections, or one section with
+        ``body``. The published version keeps serving until this one is
+        published."""
+        tenant_id = get_tenant_id()
+        user_id = get_current_user_id()
+        await self._lock_document(db, tenant_id, document_id)
+        doc = await self._doc_for_update(db, document_id)
+        tenant = await self._tenant(db, tenant_id)
+        today = tenant_today(tenant)
+        versions = await self._versions(db, tenant_id, [doc.id])
+        await self._refuse_open(versions)
+        base = next((v for v in versions if v.id == doc.published_version_id), None) or (
+            versions[0] if versions else None)
+        if body is None and base is None:
+            raise ValidationException([{"field": "body", "message": "The text is required."}])
+        start = effective_from or max(base.effective_from if base else today, today)
+        due = review_due_at
+        if due is None and base is not None and base.review_due_at > today:
+            due = base.review_due_at
+        dates = self._validated_dates(start, effective_to if effective_to is not None
+                                      else (base.effective_to if base else None), due)
+        if dates["effective_to"] is not None and dates["effective_to"] < dates["effective_from"]:
+            dates["effective_to"] = None
+        version = KnowledgeDocumentVersion(
+            id=uuid.uuid4(), tenant_id=tenant_id, document_id=doc.id,
+            version_no=max((v.version_no for v in await self._all_versions(db, doc)), default=0) + 1,
+            status=VersionStatus.EXTRACTED.value, created_by=user_id, extractor="authored",
+            **dates,
+        )
+        db.add(version)
+        await db.flush()
+        if body is not None:
+            drafts = [kt.authored_section(self._validated_body(body), doc.language)]
+        else:
+            drafts = [kt.SectionDraft(ordinal=s.ordinal, heading=s.heading, body=s.body,
+                                      page_start=s.page_start, page_end=s.page_end,
+                                      page_offsets=tuple(tuple(x) for x in s.page_offsets)
+                                      if s.page_offsets else None,
+                                      has_table=s.has_table, warnings=tuple(s.warnings or ()))
+                      for s in await self.sections(db, base.id)]
+        await self._replace_sections(db, doc, version, drafts)
+        doc.updated_at = datetime.now(UTC)
+        await self._event(db, doc, version, KnowledgeEventType.CREATED, user_id,
+                          {"from_version": base.version_no if base and body is None else None})
+        await self._commit_unique(db)
+        return version
+
+    async def upload(
+        self,
+        db: AsyncSession,
+        *,
+        content: bytes,
+        filename: str,
+        language: str | None = None,
+        title: str | None = None,
+        category: str | None = None,
+        effective_from: date | None = None,
+        effective_to: date | None = None,
+        review_due_at: date | None = None,
+        document_id: uuid.UUID | None = None,
+    ) -> KnowledgeDocumentVersion:
+        """Store a policy PDF and create its version ``UPLOADED``; the
+        ``knowledge_ingest`` job extracts it. With ``document_id`` it is a
+        new version of that document (the published one keeps serving
+        until this one is published). Refuses non-PDF files, files over
+        the size limit and a file already in this school's library."""
+        from app.config import settings as app_settings
+        from app.services.file_service import get_file_service
+
+        tenant_id = get_tenant_id()
+        user_id = get_current_user_id()
+        tenant = await self._tenant(db, tenant_id)
+        if len(content) > min(PDF_MAX_BYTES, app_settings.max_upload_size_bytes):
+            raise ValidationException([{"field": "file", "message": "The PDF is too large."}])
+        if not content.startswith(b"%PDF-"):
+            raise ValidationException([{
+                "field": "file",
+                "message": "Only PDF files can be added (save Word documents as PDF first).",
+            }])
+        doc: KnowledgeDocument | None = None
+        if document_id is not None:
+            await self._lock_document(db, tenant_id, document_id)
+            doc = await self._doc_for_update(db, document_id)
+            if doc.archived_at is not None:
+                raise ConflictException("This document is archived.")
+            language = doc.language
+            await self._refuse_open(await self._versions(db, tenant_id, [doc.id]))
+        if not language:
+            raise ValidationException([{"field": "language", "message": "Language is required."}])
+        await self._check_language(db, tenant, language)
+        stem = re.sub(r"\.pdf$", "", (filename or "document").rsplit("/", 1)[-1],
+                      flags=re.IGNORECASE).replace("_", " ").strip()
+        meta = self._validated_meta(title=title or stem or "Document", category=category,
+                                    language=language)
+        dates = self._validated_dates(effective_from or tenant_today(tenant), effective_to,
+                                      review_due_at)
+        sha = hashlib.sha256(content).hexdigest()
+        await self._refuse_duplicate(db, tenant_id, sha)
+
+        file_id = uuid.uuid4()
+        safe_name = re.sub(r"[^\w.\- ]+", "_", filename or "document.pdf")[:200] or "document.pdf"
+        storage_path = f"{tenant_id}/{FileCategory.DOCUMENT.value}/knowledge/{file_id}.pdf"
+        try:
+            await get_file_service().put_object(storage_path, content, "application/pdf")
+        except Exception as exc:
+            logger.warning("knowledge: storing an upload failed (%s)", type(exc).__name__)
+            raise ClassUpException("The file could not be stored. Please try again.",
+                                   status_code=503) from exc
+        db.add(FileEntity(
+            id=file_id, tenant_id=tenant_id, storage_path=storage_path, original_name=safe_name,
+            content_type="application/pdf", file_size=len(content),
+            file_category=FileCategory.DOCUMENT.value, uploaded_by=user_id,
+        ))
+        if doc is None:
+            doc = KnowledgeDocument(id=uuid.uuid4(), tenant_id=tenant_id,
+                                    origin=DocumentOrigin.UPLOAD.value, created_by=user_id, **meta)
+            db.add(doc)
+            version_no = 1
+        else:
+            version_no = max((v.version_no for v in await self._all_versions(db, doc)),
+                             default=0) + 1
+            doc.updated_at = datetime.now(UTC)
+        await db.flush()
+        version = KnowledgeDocumentVersion(
+            id=uuid.uuid4(), tenant_id=tenant_id, document_id=doc.id, version_no=version_no,
+            status=VersionStatus.UPLOADED.value, source_file_id=file_id, content_sha256=sha,
+            mime_type="application/pdf", created_by=user_id, **dates,
+        )
+        db.add(version)
+        await db.flush()
+        await self._event(db, doc, version, KnowledgeEventType.UPLOADED, user_id,
+                          {"file_id": str(file_id), "bytes": len(content), "sha256": sha})
+        await self._commit_unique(db, sha=sha)
+        await self.enqueue_ingest(version)
+        return version
+
+    async def enqueue_ingest(self, version: KnowledgeDocumentVersion) -> str:
+        from app.jobs import enqueue
+
+        return await enqueue("knowledge_ingest", version_id=str(version.id),
+                             tenant_id=str(version.tenant_id))
+
+    async def retry_ingestion(self, db: AsyncSession,
+                              version_id: uuid.UUID) -> KnowledgeDocumentVersion:
+        """Run extraction again for a failed (or stuck) upload."""
+        from app.services.knowledge_ingest import STUCK_AFTER
+
+        version, doc = await self._locked_version(db, version_id)
+        stuck = (version.status in (VersionStatus.UPLOADED.value, VersionStatus.EXTRACTING.value)
+                 and version.updated_at < datetime.now(UTC) - STUCK_AFTER)
+        if version.status != VersionStatus.EXTRACTION_FAILED.value and not stuck:
+            raise ConflictException("Only a failed or stuck upload can be retried.")
+        version.status = VersionStatus.UPLOADED.value
+        version.ingest_attempts = 0
+        version.updated_at = datetime.now(UTC)
+        await db.commit()
+        await self.enqueue_ingest(version)
+        return version
+
+    async def update_document(self, db: AsyncSession, document_id: uuid.UUID, *,
+                              title: str | None = None,
+                              category: str | None = None) -> KnowledgeDocument:
+        """Rename / re-categorise a document. Its chunks carry the title
+        and category, so the live versions are re-indexed in the same
+        transaction."""
+        tenant_id = get_tenant_id()
+        await self._lock_document(db, tenant_id, document_id)
+        doc = await self._doc_for_update(db, document_id)
+        meta = self._validated_meta(title=title if title is not None else doc.title,
+                                    category=category if category is not None else doc.category,
+                                    language=doc.language)
+        doc.title, doc.category = meta["title"], meta["category"]
+        doc.updated_at = datetime.now(UTC)
+        await db.flush()
+        for v in await self._versions(db, tenant_id, [doc.id]):
+            if v.status in INDEXED_STATUSES and v.index_generation > 0:
+                await self._reindex_locked(db, doc, v, actor=get_current_user_id_or_none(),
+                                           reason="document_renamed")
+        await db.commit()
+        return doc
+
+    async def update_version(self, db: AsyncSession, version_id: uuid.UUID,
+                             data: dict) -> KnowledgeDocumentVersion:
+        """Change a version's dates before it is submitted."""
+        version, doc = await self._locked_version(db, version_id)
+        if version.status not in (VersionStatus.UPLOADED.value, VersionStatus.EXTRACTING.value,
+                                  VersionStatus.EXTRACTION_FAILED.value,
+                                  VersionStatus.EXTRACTED.value):
+            raise ConflictException("Dates can only be changed before the version is submitted.")
+        start = data.get("effective_from", version.effective_from)
+        due = data.get("review_due_at")
+        if due is None and "effective_from" not in data:
+            due = version.review_due_at
+        dates = self._validated_dates(start, data.get("effective_to", version.effective_to), due)
+        for key, value in dates.items():
+            setattr(version, key, value)
+        version.updated_at = datetime.now(UTC)
+        await db.commit()
+        return version
+
+    async def edit_section(
+        self,
+        db: AsyncSession,
+        version_id: uuid.UUID,
+        section_id: uuid.UUID,
+        *,
+        body: str,
+        heading: str | None = None,
+    ) -> KnowledgeSection:
+        """A reviewer's correction of one section (``EXTRACTED`` only). The
+        version is re-chunked into a new generation in the same transaction."""
+        user_id = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if version.status != VersionStatus.EXTRACTED.value:
+            raise ConflictException("Sections can only be edited before the version is "
+                                    "submitted (return it from review first).")
+        section = (await db.execute(
+            select(KnowledgeSection).where(
+                KnowledgeSection.tenant_id == version.tenant_id,
+                KnowledgeSection.version_id == version.id,
+                KnowledgeSection.id == section_id,
+            ).with_for_update().execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if section is None:
+            raise NotFoundException("Section")
+        body = self._validated_body(body)
+        if heading is not None:
+            heading = heading.strip()[:kt.HEADING_MAX] or None
+            section.heading = heading
+        changed = body != section.body
+        section.body = body
+        if changed:
+            section.page_offsets = None
+        section.warnings = kt.text_warnings(f"{section.heading or ''}\n{body}", doc.language,
+                                            has_table=section.has_table)
+        now = datetime.now(UTC)
+        section.edited_by, section.edited_at, section.updated_at = user_id, now, now
+        version.updated_at = now
+        await db.flush()
+        await self._event(db, doc, version, KnowledgeEventType.SECTION_EDITED, user_id,
+                          {"section_id": str(section.id), "ordinal": section.ordinal,
+                           "chars": len(body)})
+        await self._reindex_locked(db, doc, version, actor=user_id, reason="section_edited",
+                                   event=False)
+        await db.commit()
+        return section
+
+    async def delete_version(self, db: AsyncSession, version_id: uuid.UUID) -> None:
+        """Remove a version that was never approved. A document left with
+        no versions is removed too."""
+        user_id = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if version.status not in (VersionStatus.UPLOADED.value, VersionStatus.EXTRACTION_FAILED.value,
+                                  VersionStatus.EXTRACTED.value, VersionStatus.EXTRACTING.value):
+            raise ConflictException("Only a version that is not in review or approved can be "
+                                    "deleted. Withdraw or archive a published one instead.")
+        now = datetime.now(UTC)
+        version.deleted_at = now
+        version.status = VersionStatus.ARCHIVED.value
+        version.archived_at = now
+        await db.flush()
+        await self._event(db, doc, version, KnowledgeEventType.DELETED, user_id, {})
+        others = [v for v in await self._versions(db, doc.tenant_id, [doc.id]) if v.id != version.id]
+        if not others:
+            doc.deleted_at = now
+        await db.commit()
+
+    # ------------------------------------------------------------- lifecycle
+
+    async def submit(self, db: AsyncSession, version_id: uuid.UUID) -> KnowledgeDocumentVersion:
+        user_id = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if version.status != VersionStatus.EXTRACTED.value:
+            raise ConflictException("Only an extracted version can be submitted for review.")
+        if version.stale_reason == StaleReason.SOURCE_DELETED.value:
+            raise ConflictException("The source file of this version was deleted. "
+                                    "Upload the document again.")
+        if version.index_generation <= 0 or not await self.sections(db, version.id):
+            raise ConflictException("This version has no text to review yet.")
+        await self._check_language(db, await self._tenant(db, doc.tenant_id), doc.language)
+        now = datetime.now(UTC)
+        version.status = VersionStatus.IN_REVIEW.value
+        version.submitted_by, version.submitted_at, version.updated_at = user_id, now, now
+        await self._event(db, doc, version, KnowledgeEventType.SUBMITTED, user_id, {})
+        await db.commit()
+        return version
+
+    async def return_to_author(self, db: AsyncSession, version_id: uuid.UUID, *,
+                               reason: str | None = None) -> KnowledgeDocumentVersion:
+        """IN_REVIEW → EXTRACTED (sections can be edited again)."""
+        user_id = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if version.status != VersionStatus.IN_REVIEW.value:
+            raise ConflictException("Only a version in review can be returned.")
+        version.status = VersionStatus.EXTRACTED.value
+        version.submitted_at = None
+        version.updated_at = datetime.now(UTC)
+        await self._event(db, doc, version, KnowledgeEventType.RETURNED, user_id,
+                          {"reason": (reason or "").strip()[:WITHDRAW_REASON_MAX] or None})
+        await db.commit()
+        return version
+
+    async def approve(self, db: AsyncSession, version_id: uuid.UUID) -> KnowledgeDocumentVersion:
+        """IN_REVIEW → APPROVED under the approval rule (module docstring).
+        Not searchable until published."""
+        approver = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if version.status != VersionStatus.IN_REVIEW.value:
+            raise ConflictException("Only a version in review can be approved.")
+        tenant = await self._tenant(db, doc.tenant_id)
+        await self._check_language(db, tenant, doc.language)
+        if version.stale_reason == StaleReason.SOURCE_DELETED.value:
+            raise ConflictException("The source file of this version was deleted.")
+        self_approved = await self._check_approver(db, tenant, version, approver)
+        now = datetime.now(UTC)
+        version.status = VersionStatus.APPROVED.value
+        version.approved_by, version.approved_at = approver, now
+        version.self_approved = self_approved
+        version.updated_at = now
+        await self._event(db, doc, version, KnowledgeEventType.APPROVED, approver,
+                          {"self_approved": self_approved})
+        await db.commit()
+        return version
+
+    async def publish(self, db: AsyncSession, version_id: uuid.UUID) -> KnowledgeDocumentVersion:
+        """APPROVED → PUBLISHED now: pointer swap + the previous version
+        SUPERSEDED in one transaction. A version that starts later is
+        published by the daily lifecycle job on its start date."""
+        actor = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if version.status != VersionStatus.APPROVED.value:
+            raise ConflictException("Only an approved version can be published.")
+        if doc.archived_at is not None:
+            raise ConflictException("This document is archived.")
+        tenant = await self._tenant(db, doc.tenant_id)
+        await self._check_language(db, tenant, doc.language)
+        today = tenant_today(tenant)
+        if version.effective_from > today:
+            raise ConflictException(
+                f"This version starts on {version.effective_from.isoformat()} and is published "
+                "automatically on that day; the current version keeps answering until then.")
+        if version.effective_to is not None and version.effective_to < today:
+            raise ConflictException("This version's end date has passed.")
+        if version.stale_reason == StaleReason.SOURCE_DELETED.value:
+            raise ConflictException("The source file of this version was deleted.")
+        await self._do_publish(db, doc, version, actor, scheduled=False)
+        await db.commit()
+        logger.info("knowledge: published document %s v%s (tenant %s)",
+                    doc.id, version.version_no, doc.tenant_id)
+        return version
+
+    async def _do_publish(self, db: AsyncSession, doc: KnowledgeDocument,
+                          version: KnowledgeDocumentVersion, actor: uuid.UUID | None, *,
+                          scheduled: bool) -> None:
+        now = datetime.now(UTC)
+        previous = None
+        if doc.published_version_id and doc.published_version_id != version.id:
+            previous = (await db.execute(
+                select(KnowledgeDocumentVersion).where(
+                    KnowledgeDocumentVersion.tenant_id == doc.tenant_id,
+                    KnowledgeDocumentVersion.id == doc.published_version_id,
+                ).with_for_update().execution_options(populate_existing=True)
+            )).scalar_one_or_none()
+        if previous is not None and previous.status == VersionStatus.PUBLISHED.value:
+            previous.status = VersionStatus.SUPERSEDED.value
+            previous.superseded_at = now
+            previous.updated_at = now
+            await self._event(db, doc, previous, KnowledgeEventType.SUPERSEDED, actor,
+                              {"by_version": version.version_no})
+        version.status = VersionStatus.PUBLISHED.value
+        version.published_at = now
+        version.updated_at = now
+        doc.published_version_id = version.id
+        doc.updated_at = now
+        await db.flush()
+        await self._event(db, doc, version, KnowledgeEventType.PUBLISHED, actor,
+                          {"scheduled": scheduled,
+                           "superseded_version": previous.version_no if previous else None})
+
+    async def withdraw(self, db: AsyncSession, version_id: uuid.UUID, *,
+                       reason: str) -> KnowledgeDocumentVersion:
+        """Stop serving a published version **now** (e.g. a legally wrong
+        policy). The document then has no published version."""
+        actor = get_current_user_id()
+        reason = (reason or "").strip()
+        if not reason:
+            raise ValidationException([{"field": "reason", "message": "Give a reason."}])
+        version, doc = await self._locked_version(db, version_id)
+        if version.status != VersionStatus.PUBLISHED.value:
+            raise ConflictException("Only a published version can be withdrawn.")
+        now = datetime.now(UTC)
+        version.status = VersionStatus.WITHDRAWN.value
+        version.withdrawn_by, version.withdrawn_at = actor, now
+        version.withdraw_reason = reason[:WITHDRAW_REASON_MAX]
+        version.updated_at = now
+        if doc.published_version_id == version.id:
+            doc.published_version_id = None
+        doc.updated_at = now
+        await self._event(db, doc, version, KnowledgeEventType.WITHDRAWN, actor,
+                          {"reason": version.withdraw_reason})
+        await db.commit()
+        return version
+
+    async def archive_document(self, db: AsyncSession,
+                               document_id: uuid.UUID) -> KnowledgeDocument:
+        """Take a document out of use: its published and open versions
+        become ARCHIVED (history is kept)."""
+        actor = get_current_user_id()
+        tenant_id = get_tenant_id()
+        await self._lock_document(db, tenant_id, document_id)
+        doc = await self._doc_for_update(db, document_id)
+        if doc.archived_at is not None:
+            raise ConflictException("This document is already archived.")
+        now = datetime.now(UTC)
+        versions = list((await db.execute(
+            select(KnowledgeDocumentVersion).where(
+                KnowledgeDocumentVersion.tenant_id == tenant_id,
+                KnowledgeDocumentVersion.document_id == doc.id,
+                KnowledgeDocumentVersion.deleted_at.is_(None),
+            ).with_for_update().execution_options(populate_existing=True)
+        )).scalars().all())
+        archived = []
+        for v in versions:
+            if v.status == VersionStatus.PUBLISHED.value or v.status in OPEN_STATUSES:
+                v.status = VersionStatus.ARCHIVED.value
+                v.archived_at = now
+                v.updated_at = now
+                archived.append(v.version_no)
+        doc.published_version_id = None
+        doc.archived_at = now
+        doc.updated_at = now
+        await db.flush()
+        await self._event(db, doc, None, KnowledgeEventType.ARCHIVED, actor,
+                          {"versions": sorted(archived)})
+        await db.commit()
+        return doc
+
+    async def countersign(self, db: AsyncSession,
+                          version_id: uuid.UUID) -> KnowledgeDocumentVersion:
+        """A second admin confirms a self-approved version."""
+        actor = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if not version.self_approved:
+            raise ConflictException("Only a self-approved version needs a countersignature.")
+        if version.countersigned_at is not None:
+            raise ConflictException("This version is already countersigned.")
+        if version.status not in (VersionStatus.APPROVED.value, VersionStatus.PUBLISHED.value):
+            raise ConflictException("Only an approved or published version can be countersigned.")
+        if actor == version.approved_by or actor in await self._authors(db, version):
+            raise ForbiddenException("A different school admin must countersign.")
+        now = datetime.now(UTC)
+        version.countersigned_by, version.countersigned_at = actor, now
+        version.updated_at = now
+        await self._event(db, doc, version, KnowledgeEventType.COUNTERSIGNED, actor, {})
+        await db.commit()
+        return version
+
+    async def renew_review(self, db: AsyncSession, version_id: uuid.UUID,
+                           review_due_at: date | None = None) -> KnowledgeDocumentVersion:
+        """An admin confirms a published (or approved) version is still
+        accurate: the review date moves on, REVIEW_OVERDUE is cleared."""
+        actor = get_current_user_id()
+        version, doc = await self._locked_version(db, version_id)
+        if version.status not in (VersionStatus.PUBLISHED.value, VersionStatus.APPROVED.value):
+            raise ConflictException("Only a published or approved version can be re-reviewed.")
+        if version.stale_reason not in (None, StaleReason.REVIEW_OVERDUE.value):
+            raise ConflictException("The source file of this version was deleted; "
+                                    "upload the document again instead.")
+        today = tenant_today(await self._tenant(db, doc.tenant_id))
+        new_due = review_due_at or add_months(today, DEFAULT_REVIEW_MONTHS)
+        if new_due <= today:
+            raise ValidationException([{"field": "review_due_at",
+                                        "message": "The next review must be in the future."}])
+        version.review_due_at = new_due
+        version.stale_reason = None
+        version.updated_at = datetime.now(UTC)
+        await self._event(db, doc, version, KnowledgeEventType.REVIEW_RENEWED, actor,
+                          {"review_due_at": new_due.isoformat()})
+        await db.commit()
+        return version
+
+    # ----------------------------------------------------------- settings
+
+    async def get_settings(self, db: AsyncSession) -> dict:
+        return knowledge_settings(await self._tenant(db, get_tenant_id()))
+
+    async def update_settings(self, db: AsyncSession, *,
+                              require_second_approver: bool | None = None,
+                              allow_self_approval: bool | None = None) -> dict:
+        tenant = await self._tenant(db, get_tenant_id())
+        settings = dict(tenant.settings or {})
+        knowledge = dict(settings.get("knowledge") or {})
+        if require_second_approver is not None:
+            knowledge["require_second_approver"] = bool(require_second_approver)
+        if allow_self_approval is not None:
+            knowledge["allow_self_approval"] = bool(allow_self_approval)
+        settings["knowledge"] = knowledge
+        tenant.settings = settings
+        await db.commit()
+        return knowledge_settings(tenant)
+
+    async def approval_rule(self, db: AsyncSession) -> dict:
+        """The school's approval settings and what they mean right now."""
+        tenant_id = get_tenant_id()
+        tenant = await self._tenant(db, tenant_id)
+        admins = await self._active_admin_count(db, tenant_id)
+        s = knowledge_settings(tenant)
+        return {**s, "active_admins": admins,
+                "second_approver_required": (not s["allow_self_approval"])
+                or (s["require_second_approver"] and admins >= 2)}
+
+    # ----------------------------------------------------------- lifecycle job
+
+    async def run_lifecycle(
+        self, db: AsyncSession, tenant_id: uuid.UUID, *, today: date | None = None,
+        notify: bool = True,
+    ) -> dict[str, int] | None:
+        """Daily (``knowledge_lifecycle``), idempotent:
+
+        1. publish APPROVED versions whose start date has come (pointer
+           swap + supersede, one transaction per document);
+        2. mark published versions past their review date REVIEW_OVERDUE
+           and those whose source file is gone SOURCE_DELETED (they stop
+           being served) and notify the school's admins about new ones.
+        """
+        tenant = await self._tenant(db, tenant_id)
+        today = today or tenant_today(tenant)
+        published = await self._publish_due(db, tenant_id, today)
+        now = datetime.now(UTC)
+        kdv = KnowledgeDocumentVersion
+        base = and_(
+            kdv.tenant_id == tenant_id, kdv.deleted_at.is_(None),
+            kdv.status == VersionStatus.PUBLISHED.value, kdv.stale_reason.is_(None),
+        )
+        source_gone = and_(
+            kdv.mime_type.is_not(None),
+            or_(kdv.source_file_id.is_(None),
+                exists().where(FileEntity.tenant_id == tenant_id,
+                               FileEntity.id == kdv.source_file_id,
+                               FileEntity.deleted_at.is_not(None))),
+        )
+        # Each UPDATE re-checks its whole condition (RETURNING), so an
+        # admin's renewal committed meanwhile is never overwritten.
+        deleted = list((await db.execute(
+            update(kdv).where(base, source_gone)
+            .values(stale_reason=StaleReason.SOURCE_DELETED.value, updated_at=now)
+            .returning(kdv.id, kdv.document_id)
+            .execution_options(synchronize_session=False)
+        )).all())
+        overdue = list((await db.execute(
+            update(kdv).where(base, kdv.review_due_at < today)
+            .values(stale_reason=StaleReason.REVIEW_OVERDUE.value, updated_at=now)
+            .returning(kdv.id, kdv.document_id)
+            .execution_options(synchronize_session=False)
+        )).all())
+        for rows, reason in ((deleted, StaleReason.SOURCE_DELETED),
+                             (overdue, StaleReason.REVIEW_OVERDUE)):
+            for vid, did in rows:
+                db.add(KnowledgeEvent(id=uuid.uuid4(), tenant_id=tenant_id, document_id=did,
+                                      version_id=vid, event=KnowledgeEventType.MARKED_STALE.value,
+                                      detail={"reason": reason.value, "job": True}))
+        await db.flush()
+        stale = len(deleted) + len(overdue)
+        if stale and notify:
+            await self._notify_admins(db, tenant, stale,
+                                      first_id=(overdue or deleted)[0][1])
+        await db.commit()
+        if not (stale or published):
+            return None
+        return {"published": published, "review_overdue": len(overdue),
+                "source_deleted": len(deleted)}
+
+    async def _publish_due(self, db: AsyncSession, tenant_id: uuid.UUID, today: date) -> int:
+        kdv, kdoc = KnowledgeDocumentVersion, KnowledgeDocument
+        due = list((await db.execute(
+            select(kdv.id, kdv.document_id).join(
+                kdoc, and_(kdoc.tenant_id == kdv.tenant_id, kdoc.id == kdv.document_id))
+            .where(kdv.tenant_id == tenant_id, kdoc.tenant_id == tenant_id,
+                   kdv.deleted_at.is_(None), kdoc.deleted_at.is_(None), kdoc.archived_at.is_(None),
+                   kdv.status == VersionStatus.APPROVED.value,
+                   kdv.stale_reason.is_(None),
+                   kdv.effective_from <= today,
+                   or_(kdv.effective_to.is_(None), kdv.effective_to >= today))
+            .order_by(kdv.effective_from, kdv.id)
+        )).all())
+        count = 0
+        for version_id, document_id in due:
+            await self._lock_document(db, tenant_id, document_id)
+            doc = (await db.execute(
+                select(kdoc).where(kdoc.tenant_id == tenant_id, kdoc.id == document_id)
+                .with_for_update().execution_options(populate_existing=True)
+            )).scalar_one()
+            version = (await db.execute(
+                select(kdv).where(kdv.tenant_id == tenant_id, kdv.id == version_id)
+                .with_for_update().execution_options(populate_existing=True)
+            )).scalar_one()
+            if version.status != VersionStatus.APPROVED.value or doc.archived_at is not None:
+                continue
+            await self._do_publish(db, doc, version, None, scheduled=True)
+            await db.commit()
+            count += 1
+            logger.info("knowledge: scheduled publish of document %s v%s (tenant %s)",
+                        doc.id, version.version_no, tenant_id)
+        return count
+
+    async def mark_source_deleted(self, db: AsyncSession, file_id: uuid.UUID) -> int:
+        """The source file was deleted: its versions stop being served
+        (SOURCE_DELETED; in the caller's transaction). Returns the count."""
+        tenant_id = get_tenant_id()
+        kdv = KnowledgeDocumentVersion
+        rows = list((await db.execute(
+            update(kdv).where(
+                kdv.tenant_id == tenant_id, kdv.source_file_id == file_id, kdv.deleted_at.is_(None),
+                kdv.status.not_in((VersionStatus.SUPERSEDED.value, VersionStatus.WITHDRAWN.value,
+                                 VersionStatus.ARCHIVED.value)),
+                or_(kdv.stale_reason.is_(None), kdv.stale_reason == StaleReason.REVIEW_OVERDUE.value),
+            )
+            .values(stale_reason=StaleReason.SOURCE_DELETED.value, updated_at=datetime.now(UTC))
+            .returning(kdv.id, kdv.document_id)
+            .execution_options(synchronize_session=False)
+        )).all())
+        actor = get_current_user_id_or_none()
+        for vid, did in rows:
+            db.add(KnowledgeEvent(id=uuid.uuid4(), tenant_id=tenant_id, document_id=did,
+                                  version_id=vid, actor_user_id=actor,
+                                  event=KnowledgeEventType.MARKED_STALE.value,
+                                  detail={"reason": StaleReason.SOURCE_DELETED.value}))
+        if rows:
+            logger.info("knowledge: %d version(s) marked SOURCE_DELETED (tenant %s)",
+                        len(rows), tenant_id)
+        return len(rows)
+
+    async def _notify_admins(self, db: AsyncSession, tenant: Tenant, count: int,
+                             first_id: uuid.UUID) -> None:
+        from app.services.i18n_service import get_i18n_service
+        from app.services.notification_service import get_notification_service
+
+        admins = list((await db.execute(
+            select(User.id, User.language).where(
+                User.tenant_id == tenant.id,
+                User.role == Role.SCHOOL_ADMIN.value,
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+            )
+        )).all())
+        if not admins:
+            return
+        i18n = get_i18n_service()
+        svc = get_notification_service()
+        by_lang: dict[str, list[uuid.UUID]] = {}
+        for admin_id, lang in admins:
+            by_lang.setdefault(normalise_language(lang), []).append(admin_id)
+        for lang, ids in by_lang.items():
+            await svc.create_bulk_notifications(
+                db, ids,
+                title=i18n.t("knowledge.notify_stale_title", lang),
+                body=i18n.t("knowledge.notify_stale_body", lang, count=count),
+                notification_type=NOTIFICATION_TYPE,
+                reference_type=NOTIFICATION_REFERENCE,
+                reference_id=first_id,
+                tenant_id=tenant.id,
+                commit=False,
+            )
+
+    # ----------------------------------------------------------- servability
+
+    async def has_servable_documents(
+        self, db: AsyncSession, tenant_id: uuid.UUID, *, today: date | None = None,
+    ) -> bool:
+        """True when retrieval could return anything for this school today
+        (a published, eligible, indexed version in an allowed language).
+        The WhatsApp AI is offered the knowledge tool only then."""
+        from app.services.wa_bot.retrieval import eligibility
+
+        self._check_tenant(tenant_id)
+        tenant = await self._tenant(db, tenant_id)
+        today = today or tenant_today(tenant)
+        languages = await self.languages_for(db, tenant)
+        return await eligibility.any_eligible(db, tenant_id, languages, today)
+
+    # Kept for callers written against the article model.
+    has_servable_articles = has_servable_documents
+
+    # -------------------------------------------------------------- internals
+
+    def _check_tenant(self, tenant_id: uuid.UUID) -> None:
+        current = get_tenant_id_or_none()
+        if current is not None and current != tenant_id:
+            raise ForbiddenException("Knowledge search is scoped to the current school.")
+
+    async def languages_for(self, db: AsyncSession, tenant: Tenant) -> tuple[str, ...]:
+        """Document languages this school may use: Afrikaans only for
+        South African schools (jurisdiction rule), English always."""
+        allowed = await tenant_languages(db, tenant)
+        return tuple(lang for lang in LANGUAGES if lang in allowed) or ("en",)
+
+    async def _check_language(self, db: AsyncSession, tenant: Tenant, language: str | None) -> None:
+        lang = (language or "").strip().lower()
+        if lang in LANGUAGES and lang not in await self.languages_for(db, tenant):
+            raise ValidationException([{
+                "field": "language",
+                "message": "Afrikaans documents are only available for schools in South Africa.",
+            }])
+
+    async def _tenant(self, db: AsyncSession, tenant_id: uuid.UUID) -> Tenant:
+        tenant = (await db.execute(
+            select(Tenant).where(Tenant.id == tenant_id)
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if tenant is None:
+            raise NotFoundException("School")
+        return tenant
+
+    async def _lock_document(self, db: AsyncSession, tenant_id: uuid.UUID,
+                             document_id: uuid.UUID) -> None:
+        """Transaction-scoped advisory lock on one document (all versions),
+        taken before any row lock so every transition queues in one order."""
+        await db.execute(
+            select(func.pg_advisory_xact_lock(
+                func.hashtextextended(f"knowledge:{tenant_id}:{document_id}", 0)))
+        )
+
+    async def _doc_for_update(self, db: AsyncSession,
+                              document_id: uuid.UUID) -> KnowledgeDocument:
+        tenant_id = get_tenant_id()
+        doc = (await db.execute(
+            select(KnowledgeDocument).where(
+                KnowledgeDocument.id == document_id,
+                KnowledgeDocument.tenant_id == tenant_id,
+                KnowledgeDocument.deleted_at.is_(None),
+            ).with_for_update().execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if doc is None:
+            raise NotFoundException("Document")
+        return doc
+
+    async def _locked_version(
+        self, db: AsyncSession, version_id: uuid.UUID,
+    ) -> tuple[KnowledgeDocumentVersion, KnowledgeDocument]:
+        """The version and its document, locked (advisory lock on the
+        document first, then the rows)."""
+        tenant_id = get_tenant_id()
+        document_id = (await db.execute(
+            select(KnowledgeDocumentVersion.document_id).where(
+                KnowledgeDocumentVersion.id == version_id,
+                KnowledgeDocumentVersion.tenant_id == tenant_id,
+                KnowledgeDocumentVersion.deleted_at.is_(None),
+            )
+        )).scalar_one_or_none()
+        if document_id is None:
+            raise NotFoundException("Version")
+        await self._lock_document(db, tenant_id, document_id)
+        doc = await self._doc_for_update(db, document_id)
+        version = (await db.execute(
+            select(KnowledgeDocumentVersion).where(
+                KnowledgeDocumentVersion.id == version_id,
+                KnowledgeDocumentVersion.tenant_id == tenant_id,
+                KnowledgeDocumentVersion.deleted_at.is_(None),
+            ).with_for_update().execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if version is None:
+            raise NotFoundException("Version")
+        return version, doc
+
+    async def _all_versions(self, db: AsyncSession,
+                            doc: KnowledgeDocument) -> list[KnowledgeDocumentVersion]:
+        """Every version incl. deleted ones (version numbers are never reused)."""
+        return list((await db.execute(
+            select(KnowledgeDocumentVersion).where(
+                KnowledgeDocumentVersion.tenant_id == doc.tenant_id,
+                KnowledgeDocumentVersion.document_id == doc.id,
+            )
+        )).scalars().all())
+
+    async def _refuse_open(self, versions: Sequence[KnowledgeDocumentVersion]) -> None:
+        open_version = next((v for v in versions if v.status in OPEN_STATUSES), None)
+        if open_version is not None:
+            raise ConflictException(
+                f"Version {open_version.version_no} of this document is still being prepared "
+                f"({open_version.status}). Finish, publish or delete it first.")
+
+    async def _refuse_duplicate(self, db: AsyncSession, tenant_id: uuid.UUID, sha: str) -> None:
+        """Same file as a live version of this school? (Never compared
+        across schools.)"""
+        row = (await db.execute(
+            select(KnowledgeDocument.title, KnowledgeDocumentVersion.version_no,
+                   KnowledgeDocumentVersion.status)
+            .join(KnowledgeDocument, and_(
+                KnowledgeDocument.tenant_id == KnowledgeDocumentVersion.tenant_id,
+                KnowledgeDocument.id == KnowledgeDocumentVersion.document_id))
+            .where(KnowledgeDocumentVersion.tenant_id == tenant_id,
+                   KnowledgeDocument.tenant_id == tenant_id,
+                   KnowledgeDocumentVersion.content_sha256 == sha,
+                   KnowledgeDocumentVersion.status != VersionStatus.ARCHIVED.value,
+                   KnowledgeDocumentVersion.deleted_at.is_(None))
+            .limit(1)
+        )).first()
+        if row is not None:
+            raise ConflictException(
+                f"This file is already in the library as {row.title} v{row.version_no}.")
+
+    async def _commit_unique(self, db: AsyncSession, *, sha: str | None = None) -> None:
+        """Commit; a lost race on a unique index becomes a Conflict."""
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            text = str(exc.orig) if exc.orig is not None else str(exc)
+            if "uq_kdv_sha256" in text:
+                raise ConflictException("This file is already in the library.") from None
+            if "uq_kdv_one_open" in text or "uq_kdv_document_version" in text:
+                raise ConflictException(
+                    "Another version of this document is being prepared.") from None
+            raise
+
+    async def _replace_sections(self, db: AsyncSession, doc: KnowledgeDocument,
+                                version: KnowledgeDocumentVersion,
+                                drafts: Sequence[kt.SectionDraft], *,
+                                configs: dict[str, SearchConfig] | None = None) -> int:
+        """Replace the version's sections with ``drafts`` and index them as
+        the next generation (caller commits). Returns the chunk count."""
+        await db.execute(delete(KnowledgeSection).where(
+            KnowledgeSection.tenant_id == version.tenant_id,
+            KnowledgeSection.version_id == version.id,
+        ))
+        sections = []
+        for ordinal, d in enumerate(drafts, start=1):
+            section = KnowledgeSection(
+                id=uuid.uuid4(), tenant_id=version.tenant_id, version_id=version.id,
+                ordinal=ordinal, heading=d.heading, body=d.body, page_start=d.page_start,
+                page_end=d.page_end,
+                page_offsets=[list(x) for x in d.page_offsets] if d.page_offsets else None,
+                has_table=d.has_table, warnings=list(d.warnings),
+            )
+            db.add(section)
+            sections.append(section)
+        await db.flush()
+        generation = await next_generation(db, version)
+        count = await index_chunks(db, document=doc, version=version, sections=sections,
+                                   generation=generation, configs=configs)
+        version.index_generation = generation
+        await db.flush()
+        return count
+
+    async def _reindex_locked(self, db: AsyncSession, doc: KnowledgeDocument,
+                              version: KnowledgeDocumentVersion, *, actor: uuid.UUID | None,
+                              reason: str, event: bool = True,
+                              configs: dict[str, SearchConfig] | None = None) -> int:
+        """Build generation g+1 of ``version`` from its sections and switch
+        ``index_generation`` (caller holds the document lock and commits).
+        Old generations stay until ``knowledge_ingest_sweep`` deletes them;
+        readers see all of g or all of g+1."""
+        sections = await self.sections_for(db, version)
+        generation = await next_generation(db, version)
+        count = await index_chunks(db, document=doc, version=version, sections=sections,
+                                   generation=generation, configs=configs)
+        version.index_generation = generation
+        await db.flush()
+        if event:
+            await self._event(db, doc, version, KnowledgeEventType.REINDEXED, actor,
+                              {"generation": generation, "chunks": count, "reason": reason})
+        return count
+
+    async def sections_for(self, db: AsyncSession,
+                           version: KnowledgeDocumentVersion) -> list[KnowledgeSection]:
+        return list((await db.execute(
+            select(KnowledgeSection).where(
+                KnowledgeSection.tenant_id == version.tenant_id,
+                KnowledgeSection.version_id == version.id,
+            ).order_by(KnowledgeSection.ordinal)
+            .execution_options(populate_existing=True)
+        )).scalars().all())
+
+    async def _event(self, db: AsyncSession, doc: KnowledgeDocument,
+                     version: KnowledgeDocumentVersion | None, event: KnowledgeEventType,
+                     actor: uuid.UUID | None, detail: dict[str, Any]) -> None:
+        db.add(KnowledgeEvent(
+            id=uuid.uuid4(), tenant_id=doc.tenant_id, document_id=doc.id,
+            version_id=version.id if version is not None else None,
+            actor_user_id=actor, event=event.value,
+            detail={k: v for k, v in detail.items() if v is not None},
+        ))
+        await db.flush()
+
+    async def _active_admin_count(self, db: AsyncSession, tenant_id: uuid.UUID) -> int:
+        return (await db.execute(
+            select(func.count()).select_from(User).where(
+                User.tenant_id == tenant_id,
+                User.role == Role.SCHOOL_ADMIN.value,
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+            )
+        )).scalar_one()
+
+    async def _authors(self, db: AsyncSession,
+                       version: KnowledgeDocumentVersion) -> set[uuid.UUID]:
+        """Who wrote this version: its creator, submitter and section editors."""
+        editors = (await db.execute(
+            select(KnowledgeSection.edited_by).where(
+                KnowledgeSection.tenant_id == version.tenant_id,
+                KnowledgeSection.version_id == version.id,
+                KnowledgeSection.edited_by.is_not(None),
+            ).distinct()
+        )).scalars().all()
+        return {u for u in (version.created_by, version.submitted_by, *editors) if u is not None}
+
+    async def _check_approver(self, db: AsyncSession, tenant: Tenant,
+                              version: KnowledgeDocumentVersion, approver: uuid.UUID) -> bool:
+        """Raise when this approver may not approve; return whether it is a
+        self-approval."""
+        if approver not in await self._authors(db, version):
+            return False
+        s = knowledge_settings(tenant)
+        if not s["allow_self_approval"]:
+            raise ForbiddenException(
+                "Another school admin must approve this version (self-approval is off).")
+        if s["require_second_approver"] and await self._active_admin_count(db, tenant.id) >= 2:
+            raise ForbiddenException(
+                "Another school admin must approve this version (you worked on it).")
+        return True
+
+    def _validated_meta(self, *, title: str | None, category: str | None,
+                        language: str | None) -> dict:
+        errors = []
+        title = (title or "").strip()
+        if not title:
+            errors.append({"field": "title", "message": "A title is required."})
+        elif len(title) > TITLE_MAX:
+            errors.append({"field": "title", "message": f"At most {TITLE_MAX} characters."})
+        lang = (language or "").strip().lower()
+        if lang not in LANGUAGES:
+            errors.append({"field": "language", "message": "Language must be en or af."})
+        category = (category or "").strip() or None
+        if category and len(category) > CATEGORY_MAX:
+            errors.append({"field": "category", "message": f"At most {CATEGORY_MAX} characters."})
+        if errors:
+            raise ValidationException(errors)
+        return {"title": title, "category": category, "language": lang}
+
+    def _validated_body(self, body: str | None) -> str:
+        body = (body or "").strip()
+        if not body:
+            raise ValidationException([{"field": "body", "message": "The text is required."}])
+        if len(body) > SECTION_BODY_MAX:
+            raise ValidationException([{"field": "body",
+                                        "message": f"At most {SECTION_BODY_MAX} characters."}])
+        return body
+
+    def _validated_dates(self, effective_from: date | None, effective_to: date | None,
+                         review_due_at: date | None) -> dict:
+        errors = []
+        if effective_from is None:
+            errors.append({"field": "effective_from", "message": "A start date is required."})
+        if effective_from and effective_to and effective_to < effective_from:
+            errors.append({"field": "effective_to",
+                           "message": "The end date is before the start date."})
+        if effective_from and review_due_at and review_due_at < effective_from:
+            errors.append({"field": "review_due_at",
+                           "message": "The review date is before the start date."})
+        if errors:
+            raise ValidationException(errors)
+        return {
+            "effective_from": effective_from,
+            "effective_to": effective_to,
+            "review_due_at": review_due_at or add_months(effective_from, DEFAULT_REVIEW_MONTHS),
+        }
+
+
+def knowledge_settings(tenant: Tenant) -> dict:
+    knowledge = (tenant.settings or {}).get("knowledge") or {}
+    return {"require_second_approver": bool(knowledge.get("require_second_approver", True)),
+            "allow_self_approval": bool(knowledge.get("allow_self_approval", True))}
 
 
 _service: KnowledgeService | None = None
