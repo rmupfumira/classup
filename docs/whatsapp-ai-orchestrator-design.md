@@ -21,6 +21,7 @@
 | 3 | 2026-12-03 | As-built record | Revision 2 as implemented on `wa-orchestrator`; deviations D1–D51; limitations L1–L15 |
 | — | 2026-12-04 | As-built amendments | Afrikaans only for South African schools (jurisdiction rule); PDF import proposes one draft per page (`6fe5d05`) |
 | **4** | 2026-12-04 | **Refinement (this document)** | Knowledge split into documents / versions / sections / chunks with asynchronous ingestion and atomic re-indexing; retrieval port ready for semantic search; answer modes and citation traceability; billing single source and financial test matrix; bounded multi-capability turns; graceful worker drain; correlation and observability; production-first roadmap |
+| — | 2026-12-04 | As-built amendments (P0 operations) | Capacity settings (D-2), graceful drain, outbound LISTEN on a dedicated connection and non-blocking outbound loops, correlation fields + `wa_turn` line, `/admin/whatsapp-health` and `wa_health_check` alerts BUILT; load re-run recorded in 12.5 (target not met) |
 
 ### How to read this document
 
@@ -94,7 +95,7 @@ All of this runs on staging today. Production has no worker service, so the flag
 | Production has no `classup-worker` service | With the flag on in production nothing would answer | P0 (section 15) |
 | Staging and production use the **same R2 account and bucket** (`classup-production`) | Staging uploads (including knowledge PDFs) land beside production files; a staging clean-up could touch production objects | P0 prerequisite; section 11.9 |
 | Platform default country is Zimbabwe (`default_country = "ZW"`) | A school with no saved country is English only under the jurisdiction rule | Section 9.4 and 18.2 |
-| SIGTERM cancels in-flight turns and sends (no drain) | Safe (leases and reconciliation recover) but adds up to ~150 s delay and can create an `UNKNOWN` part | P0 graceful drain (section 12.4) |
+| SIGTERM cancelled in-flight turns and sends (no drain) | Safe (leases and reconciliation recover) but added up to ~150 s delay and could create an `UNKNOWN` part | **BUILT 2026-12-04:** graceful drain (section 12.4) |
 | WhatsApp `fee_balance` uses `billing_service.get_student_balance`; the portal uses `get_children_balances` — the same rules written twice | A future change to one can silently diverge from the other | P0 single balance function (section 10.8) |
 | Railway warns that config-as-code (`railway.toml` / `railway.json`) is deprecated | Deploy configuration may stop being honoured | Section 16.5 |
 
@@ -213,9 +214,10 @@ MENU and AI share layers 3–6 and 8–12; they differ only in layer 7 (the AI e
 
 ```
 app/api/v1/whatsapp.py            gateway; legacy job path
-app/worker_runtime.py             supervisor; schema-head check; (PROPOSED) graceful drain
+app/worker_runtime.py             supervisor; schema-head check; graceful drain; stop handlers
 app/services/wa_bot/
-  timing.py                       every timing constant, checked at import
+  timing.py                       every timing constant (concurrency from settings), checked at import
+  health.py                       health snapshot SQL, §13.3 alerts, wa_health_check e-mail
   claims.py                       claim_next, heartbeat, commit_plan, mark_retry/dead, requeue_dead
   inbound_dispatcher.py           InboundDispatcher, backlog verdict, error classes
   inbound_steps.py, guards.py     identity, LINK, onboarding, gate chain (shared with legacy)
@@ -244,7 +246,7 @@ The webhook stores the message, enqueues an arq `whatsapp_inbound` job, and the 
 | Component | Status | Responsibility | Inputs → outputs |
 |---|---|---|---|
 | Gateway | BUILT | Section 5.3 layer 1. Returns 503 when the store fails so Meta redelivers | Meta webhook → inbound row / delivery events |
-| Worker supervisor | BUILT; drain PROPOSED | Runs both dispatchers and arq; restarts arq with backoff; exits 1 if a dispatcher dies; refuses to start on a schema-head mismatch; (PROPOSED) drains on SIGTERM | Process signals → task lifecycle |
+| Worker supervisor | BUILT | Runs both dispatchers and arq; restarts arq with backoff; exits 1 if a dispatcher dies; refuses to start on a schema-head mismatch; drains on SIGTERM (12.4) | Process signals → task lifecycle |
 | InboundDispatcher | BUILT | Section 5.3 layer 2 | Inbound rows → claims → turns |
 | Turn pipeline | BUILT | Inbound steps, gates, `TurnContext`, router, engine, composer → `Plan` | Claim → Plan |
 | MENU engine | BUILT | Menu ids, pickers, capabilities, shared cards | Route → reply |
@@ -336,7 +338,7 @@ Part states: `PENDING → SENDING → ACCEPTED | RETRY_WAIT | UNKNOWN | FAILED |
 | Stale worker | Fenced writes affect 0 rows after re-claim; turn workers never call Meta | BUILT (S03, S04) |
 | Worker crash mid-turn | Lease expires (≤ 150 s worst case), re-claimed; reads are idempotent; nothing was sent | BUILT |
 | Worker crash after Meta accepted, before recording | Attempt row `PENDING` → `AMBIGUOUS`, part `UNKNOWN` → receipt settles without resend; else one bounded retry | BUILT (S07) |
-| SIGTERM during deploy | Today: in-flight tasks cancelled, recovered by leases. PROPOSED: stop claiming, let in-flight turns and sends finish within a grace period, then exit | Section 12.4 |
+| SIGTERM during deploy | Stop claiming and LISTEN, let in-flight turns and sends finish within `DRAIN_GRACE_S` (25 s), cancel the rest (recovered by leases), stop arq, exit 0 | BUILT (S21, section 12.4) |
 | Text sent, PDF fails | Inbound stays `DONE`; summary `PARTIAL`; one correction text with a retry keyword | BUILT (S09) |
 | STOP while parts are pending | STOP applies at commit; send-time gate cancels later text parts whose gate held at planning (`OPTED_OUT`); the STOP confirmation itself still goes | BUILT |
 | Redis down | Webhook, queue and dispatch unaffected; rate limit falls back to Postgres; AI caps fail closed → MENU; history rebuilt from logs | BUILT (S06, S19) |
@@ -884,12 +886,12 @@ Each listed concern is covered by a BUILT mechanism (section 7.3) and a QA scena
 
 | Concern | Gap | Action |
 |---|---|---|
-| Worker restarts / graceful shutdown | SIGTERM cancels in-flight turns and sends immediately; recovery relies on lease expiry (up to ~150 s delay) and can turn an in-flight send into `UNKNOWN` | **PROPOSED (P0): graceful drain** (12.4) |
-| Capacity | Burst latency p95 83 s in the local load test; pool saturated 15/15 (L1) | **P0 capacity decision** (12.5) |
+| Worker restarts / graceful shutdown | SIGTERM cancelled in-flight turns and sends immediately; recovery relied on lease expiry (up to ~150 s delay) and could turn an in-flight send into `UNKNOWN` | **BUILT (P0): graceful drain** (12.4) |
+| Capacity | Burst latency p95 83 s in the local load test; pool saturated 15/15 (L1) | D-2 setting BUILT; pool no longer saturated (16/30); p95 target still missed — see 12.5 options |
 | Receipt correlation | `biz_opaque_callback_data` echo not yet verified on live Meta (A1) | **P0 staging verification** (query in `docs/deploy-checklist.md`) |
 | Meta redelivery horizon during a Postgres outage | Assumed, not measured (A9) | Document Meta's retry behaviour; alert on 503 rate |
 | Per-process state (unmatched-receipt backoff, breaker fallback) | Reset on restart; not shared across workers | Accepted (low); revisit with > 1 worker process |
-| Outbound LISTEN on a pooled connection (L7) | One pool slot held | PROPOSED: move to a dedicated asyncpg connection like inbound (P1) |
+| Outbound LISTEN on a pooled connection (L7) | One pool slot held | **BUILT 2026-12-04:** dedicated asyncpg connection (`notify.PgListener`), as inbound |
 | Knowledge ingestion | Runs in the request today, no retry record | K1 (section 9.4) |
 
 ### 12.3 Retry policies (BUILT; single source `app/services/wa_bot/timing.py`)
@@ -906,13 +908,38 @@ Each listed concern is covered by a BUILT mechanism (section 7.3) and a QA scena
 | arq restart | 5 s → 60 s ±20 % | Unbounded restarts, logged | `arq_restarts` |
 | Knowledge ingest (PROPOSED) | Job retry ×3 via sweep | Then `EXTRACTION_FAILED` (`STUCK`) | version status, events |
 
-### 12.4 Graceful drain (PROPOSED, P0)
+### 12.4 Graceful drain (BUILT 2026-12-04, P0)
 
-On SIGTERM the supervisor: (1) stops both dispatchers from claiming (inbound and outbound) and stops LISTEN; (2) waits up to `DRAIN_GRACE_S` (25 s, inside Railway's stop timeout — ASSUMPTION A10) for in-flight turns to commit and in-flight sends to record their outcome; (3) cancels whatever remains (recovered by leases exactly as today); (4) stops arq; (5) exits 0. Heartbeats keep running during the drain so a draining turn is never re-claimed. Turns that cannot finish within the grace period lose nothing: their claim lapses and they are re-run. Test: a scripted SIGTERM during a slow fake LLM call and during a slow fake Meta call (both must end `DONE`/`ACCEPTED` without duplicates).
+On SIGTERM the supervisor: (1) stops both dispatchers from claiming (inbound and outbound) and stops LISTEN (`begin_drain`); (2) waits up to `DRAIN_GRACE_S` (25 s, inside Railway's stop timeout — ASSUMPTION A10; `timing` checks it is below `PLATFORM_STOP_TIMEOUT_S` = 30 s and covers one whole send call) for in-flight turns to commit and in-flight sends to record their outcome; (3) cancels whatever remains (recovered by leases exactly as before); (4) stops arq; (5) exits 0. The supervisor gives each dispatcher `DRAIN_GRACE_S` + 3 s and then cancels it. Heartbeats keep running during the drain so a draining turn is never re-claimed. Turns that cannot finish within the grace period lose nothing: their claim lapses and they are re-run. Outbound has no heartbeat: a text lease (45 s) outlives the grace, and `_ensure_lease` renews before the call. A send claimed but not yet started when the drain begins is handed back unsent (`PENDING`, no attempt used). Stop handlers (`install_stop_handlers`): SIGTERM / SIGINT through the event loop on POSIX; on Windows `signal.signal` handlers (plus SIGBREAK / `CTRL_BREAK_EVENT`) hand the stop to the loop.
 
-### 12.5 Capacity (DECISION D-2)
+Tests (`tests/test_wa_scenarios/test_s21_graceful_drain.py`): stop during a slow fake LLM call (turn `DONE`, `REPLIED_AI`, lease renewed during the drain, a new message stays `RECEIVED`, one reply sent afterwards); stop during a slow fake Meta call (`ACCEPTED`, one copy); grace exceeded for a turn (cancelled, re-run once) and for a send (`UNKNOWN` → one ambiguous retry, one copy); an unstarted claim handed back; a **real worker process** (`tests/wa_worker_child.py`) stopped by the OS signal (Windows: `CTRL_BREAK_EVENT`; POSIX: SIGTERM) drains and exits 0, and a hard-killed one (`TerminateProcess` / SIGKILL) is recovered by the lease; and a turn whose database backend is killed with `pg_terminate_backend` goes `RETRY_WAIT` / `DB_ERROR` and is answered once (closes QA-R-06).
 
-The load test (200 senders × 5 messages; Meta mocked with 429s and 5xx; 3 + 3 dispatchers in one process; pool 15) was **correct** (0 lost, 0 duplicates, 0 ordering violations, 0 DEAD) but **slow** (inbound → accepted p50 73 s, p95 83 s, p99 138 s); a turn itself takes ~0.7 s, so queueing and the saturated pool dominate. Options, cheapest first: raise `DATABASE_POOL_SIZE` for the worker only (Postgres connection budget permitting); raise `TURN_CONCURRENCY` / `SEND_CONCURRENCY`; batch `process_unmatched`; run a second worker process (safe by construction, not yet benchmarked). **P0 acceptance:** a re-run of `scripts/wa_load_test.py` against the chosen setting with p95 inbound → accepted ≤ 30 s at 200 × 5, still with 0 duplicates and 0 ordering violations.
+### 12.5 Capacity (DECISION D-2; P0 re-run 2026-12-04 — target NOT met)
+
+**Setting (BUILT):** one worker process; `WA_TURN_CONCURRENCY=8`, `WA_SEND_CONCURRENCY=10` (settings, 1–20, read by `timing.TURN_CONCURRENCY` / `SEND_CONCURRENCY`; import-time checks keep them within `CLAIM_BATCH`); worker-only `DATABASE_POOL_SIZE=20` + `DATABASE_MAX_OVERFLOW=10` (env, no code). `timing.pool_budget_problem` warns at worker start when the pool is below 2 × turns + sends + 4 (= 30 for 8 / 10). The P0 acceptance stays: p95 inbound → accepted ≤ 30 s at 200 × 5 with 0 duplicates and 0 ordering violations.
+
+**Code changes made for capacity (BUILT, `8b40435`):** the outbound dispatcher is a continuous claim loop (up to `SEND_CONCURRENCY` sends in flight, re-claiming as each finishes) with lease recovery, receipt matching (`process_unmatched`) and reconciliation in a separate maintenance loop, so receipt bursts and slow sends no longer block a whole pass; LISTEN moved to a dedicated connection; the inbound loop claims and starts one sender at a time. The load test now runs the production outbound loop, gives the simulated web tier its own pool (production has separate web and worker pools) and reports process CPU.
+
+**Re-runs** (`scripts/wa_load_test.py`, 200 senders × 5 messages, Meta mock 3 % 429 / 2 % 5xx, 20–150 ms latency, local Postgres on a developer laptop shared with two other agents' test suites):
+
+| Run | Code / shape | Pool | inbound → ACCEPTED p50 / p95 / p99 | Queue lag p50 / p95 | Planned → send p50 / p95 | Dup / order / DEAD | Worker pool peak |
+|---|---|---|---|---|---|---|---|
+| rev 3 (2026-12-03) | 3 + 3 dispatchers, 5 / 5 | 10 + 5, shared with web | 73 / 83 / 138 s | ~45 s | ~27 s | 0 / 0 / 0 | 15 / 15 |
+| A (baseline today) | `0cb9a26`, 3 + 3, 5 / 5 | 20 + 10, shared | 106 / 124 / 226 s | 45 / 79 s | 52 / 63 s | 0 / 0 / 0 | 29 / 30 (web 29, worker 23) |
+| B (D-2 setting only) | 1 + 1, 8 / 10, old loops | 20 + 10, shared | 84 / 116 / 167 s | 40 / 51 s | 46 / 65 s | 0 / 0 / 0 | 29 (worker 17) |
+| C (D-2 + new loops) | `8b40435`, 1 + 1, 8 / 10 | 20 + 10, web separate | 86 / 101 / 171 s | 57 / 81 s | **20 / 30 s** | 0 / 0 / 0 | **16 / 30** |
+| D (same as C, rerun) | as C, web pool 30 + 20 | 20 + 10, web separate | 125 / 164 / 228 s | 94 / 120 s | 29 / 42 s | 0 / 0 / 0 | 17 / 30 |
+
+One more run of C crashed in the harness (the 200-webhook burst exhausted the simulated web pool; the gateway's store failed, which in production is a 503 that Meta redelivers) and is not counted. Correctness held in every run: 0 lost, 0 duplicates, 0 ordering violations, 0 DEAD, every turn `COMPLETE`.
+
+**Findings.** (1) The pool is no longer a constraint: the worker peaks at 16–17 of 30. (2) Outbound is roughly 2× faster (planned → send p50 46 → 20 s) once claims stop waiting for whole passes and for receipt matching (`process_unmatched` p95 6–8 s per call, max 39–48 s under load). (3) The remaining latency is **inbound throughput**: about 6–8 messages/s against a burst of ~50 messages/s (1,000 messages in ~20 s). Every message holds a turn slot, including the ~790 superseded ones (supersede check + skip ≈ 130–200 ms each), and a MENU turn plus its commit takes 1.5–2 s under this load (0.7 s idle). (4) The numbers are dominated by the host: run D used 0.47 CPU-seconds per second with event-loop lag p95 107 ms, i.e. the process was starved by the other agents' suites on the same laptop and Postgres; between C and D nothing changed but the machine's load, and p95 moved from 101 s to 164 s. The harness also runs web, worker and receipts on one event loop, which production does not.
+
+**Options to reach p95 ≤ 30 s (not done; each needs an owner decision or isolated hardware):**
+
+1. **Benchmark on an isolated host** (or a Railway staging replica with its own Postgres) before deciding anything else; laptop numbers swing ±50 % with machine load (QA-R-04).
+2. **A second worker process** (Railway replicas = 2). Safe by construction (claims, fences, per-sender advisory locks); doubles CPU for turns. Needs the benchmark above to confirm, and 2 × 30 connections.
+3. **Cheaper supersede path:** skip a superseded backlog message in the claim transaction itself instead of claiming it into a turn slot (saves ~150 ms of slot time for ~80 % of a burst). Touches the claim SQL and the backlog rule; not done in P0 because it changes fenced-state transitions.
+4. Raise `WA_TURN_CONCURRENCY` (pool headroom exists: 16 / 30), only after option 1 shows the process is not CPU-bound.
 
 ### 12.6 Redis and database outages
 
@@ -935,7 +962,7 @@ inbound_id  ── log request_id (claims.correlation_scope) ── ai_tool_call
 knowledge: document_id ── version_id ── ingest job id ── knowledge_events
 ```
 
-**PROPOSED:** every log line inside a turn carries `inbound_id`, `claim_id`, `tenant_id` and `route`; every outbound line carries `part_id`, `attempt_id`, `inbound_id`; Sentry events get the same tags. One structured `wa_turn` INFO line per turn: ids, mode, route, outcome, reason, answer mode, capability count/errors, knowledge hits/no-answer, model, tokens, `queue_lag_ms`, `llm_ms`, `total_ms`. No text, amounts, names or phone numbers.
+**BUILT 2026-12-04:** every log line inside a turn carries `inbound_id`, `claim_id`, `tenant_id` and `route` (`claims.correlation_scope` opens an `observability.log_context`; the pipeline's `_Turn` sets `tenant_id` / `route` as it learns them, visible to the heartbeat and the plan commit); every outbound line carries `part_id`, `inbound_id` and, once the attempt row exists, `attempt_id`; text lines append them as `key=value`, JSON lines as keys, and Sentry `before_send` adds them as tags. One structured `wa_turn` INFO line per committed turn (`claims.log_turn`, logger `app.services.wa_bot.turns`, also for DEAD): ids, masked phone, attempt, mode, route, outcome, reason, delivery summary, part count, capability count/errors, knowledge hits/no-answer, respond rejections, prose check, model, iterations, tokens, `queue_lag_ms`, `llm_ms`, `capabilities_ms`, `total_ms`. No text, amounts or names. Answer mode joins it with P1 (section 10.5).
 
 ### 13.2 Metrics (derived from tables; no new metrics infrastructure)
 
@@ -955,7 +982,7 @@ knowledge: document_id ── version_id ── ingest job id ── knowledge_e
 
 ### 13.3 Dashboard and alerts
 
-**PROPOSED (P0, minimal):** a super-admin **"WhatsApp health"** page (`/admin/whatsapp-health`) built from the SQL in `docs/wa-orchestrator-operations.md`: queue, DEAD, open parts, delivery outcomes last hour, duplicates, turn outcomes and p95 latency, unmatched receipts, per-school failures. No external metrics stack. Alerts (recommended thresholds, sent by a scheduled `wa_health_check` job to the platform admins' email):
+**BUILT 2026-12-04 (P0, minimal):** a super-admin **"WhatsApp health"** page (`/admin/whatsapp-health`, `app/services/wa_bot/health.py`) built from SQL over the existing tables: queue by status with oldest age, DEAD in 15 min and open `whatsapp_inbound_requeue` dead letters, open parts by state and age, delivery outcomes last hour, `duplicate_confirmed`, turn outcomes with p95 queue lag and total, `FALLBACK_MENU` share vs 7 days, unmatched receipts, per-school failures. No external metrics stack. Alerts are sent by the scheduled `wa_health_check` job (every 5 min, flag on only) to every active platform super admin by email, at most once per hour per alert while it persists (state in `system_settings.wa_health_alerts` under a row lock; a cleared alert is forgotten), and logged at ERROR. Thresholds:
 
 | Alert | Threshold |
 |---|---|
@@ -965,10 +992,10 @@ knowledge: document_id ── version_id ── ingest job id ── knowledge_e
 | `UNKNOWN` parts unresolved | > 5 in 1 h |
 | `duplicate_confirmed` | > 0 in 1 h (investigate) |
 | `FAILED` + `EXPIRED` parts | > 10 % in 1 h |
-| `FALLBACK_MENU` share or breaker opens | doubles vs. 7-day baseline |
+| `FALLBACK_MENU` share or breaker opens | doubles vs. 7-day baseline (≥ 5 fallbacks in the hour; 20 % when there is no baseline); breaker opens counted as `BREAKER_OPEN` turns |
 | No claims while inbound arrives | 5 min (worker down) |
-| Gateway 503s | any in 5 min |
-| Knowledge ingestion stuck | any version > 15 min in `EXTRACTING` |
+| Gateway 503s | any in 5 min — **not in the job**: no table records them (the store failed); the web logs them at ERROR, so Sentry alerts |
+| Knowledge ingestion stuck | any version > 15 min in `EXTRACTING` — added with K1 (no ingestion table yet) |
 
 ### 13.4 Redaction rules
 
@@ -1240,7 +1267,7 @@ Built pipeline and tests (sections 7, 12, 14); staging deployment with the flag 
 | # | Decision | Recommendation |
 |---|---|---|
 | D-1 | Ship BUILT knowledge (articles) in the production MVP for pilot AI schools, or hold knowledge until K1 | **Decided 2026-12-04: build the new model (K1) before go-live** — no school uses the system yet |
-| D-2 | Capacity setting (pool, concurrency, worker count) | **Decided 2026-12-04:** one worker process, worker `DATABASE_POOL_SIZE=20` + `DATABASE_MAX_OVERFLOW=10`, `TURN_CONCURRENCY=8`, `SEND_CONCURRENCY=10` (env-overridable); confirmed by the P0 load re-run (staging Postgres `max_connections` = 500) |
+| D-2 | Capacity setting (pool, concurrency, worker count) | **Decided 2026-12-04:** one worker process, worker `DATABASE_POOL_SIZE=20` + `DATABASE_MAX_OVERFLOW=10`, `WA_TURN_CONCURRENCY=8`, `WA_SEND_CONCURRENCY=10` (BUILT, env-overridable; staging Postgres `max_connections` = 500). **P0 load re-run (12.5): correct, but p95 101–164 s on a shared laptop, so the ≤ 30 s target is NOT confirmed.** Next: benchmark on isolated hardware, then decide on a second worker process and/or the cheaper supersede path |
 | D-3 | OCR for scanned PDFs: none / Tesseract / vision LLM | None now; Tesseract if failures justify |
 | D-4 | Add trigger T2 (no-answer precision) for semantic retrieval | Add |
 | D-5 | Replacement semantics: old version served until the new one is published (with explicit "withdraw now") | Adopt |
@@ -1279,8 +1306,8 @@ ADRs 1–12 are retained from revisions 2/3 (status as built); 13–22 are new.
 | 18 | Answer modes and mandatory citations, enforced by the composer | PROPOSED | Narrows what prose can claim; every knowledge answer is quoted and cited |
 | 19 | Citations recorded on turns (version + section + pages) | PROPOSED | End-to-end traceability |
 | 20 | One balance function in `billing_service` for every surface | PROPOSED | Portal, WhatsApp and PDFs cannot diverge |
-| 21 | Graceful drain on SIGTERM | PROPOSED | Fewer `UNKNOWN` parts and re-runs on deploys |
-| 22 | Observability from our own tables (health page, `wa_turn` line, scheduled alerts); no new metrics stack | PROPOSED | Operable by a small team; revisit if a metrics platform is adopted |
+| 21 | Graceful drain on SIGTERM | BUILT | Fewer `UNKNOWN` parts and re-runs on deploys |
+| 22 | Observability from our own tables (health page, `wa_turn` line, scheduled alerts); no new metrics stack | BUILT | Operable by a small team; revisit if a metrics platform is adopted |
 
 ---
 
@@ -1497,8 +1524,9 @@ Derived from the inbound's parts (corrections excluded): `PENDING` while any par
 | `UNMATCHED_EVENT_KEEP_S` | 7 days | then purged |
 | `MAX_CORRECTIONS_PER_INBOUND` | 2 | |
 | `POLL_INTERVAL_S` | 5 s | both dispatchers, fallback to NOTIFY |
-| `TURN_CONCURRENCY` | 5 | turns per inbound dispatcher |
-| `SEND_CONCURRENCY` | 5 | sends per outbound pass |
+| `TURN_CONCURRENCY` | 8 (`WA_TURN_CONCURRENCY`, since 2026-12-04; was 5) | turns per inbound dispatcher |
+| `SEND_CONCURRENCY` | 10 (`WA_SEND_CONCURRENCY`, since 2026-12-04; was 5) | sends in flight per outbound dispatcher |
+| `DRAIN_GRACE_S` | 25 s | graceful drain on SIGTERM (12.4); < `PLATFORM_STOP_TIMEOUT_S` 30 s, ≥ one send call (checked) |
 | `CLAIM_BATCH` | 20 | |
 | `CATCH_UP_WINDOW_S` | 1 h | backlog supersede |
 | `STALE_REPLY_S` | 6 h | no reply / part expiry |
@@ -1665,21 +1693,21 @@ SELECT count(*) FROM whatsapp_delivery_events
 
 | # | Limitation | Impact | Status / owner |
 |---|---|---|---|
-| L1 | **Capacity (QA-R-04).** 200 senders × 5 messages, 3 + 3 workers in one process, pool 15: inbound → `ACCEPTED` p50 73 s, p95 83 s, p99 138 s. A turn takes 0.7 s; queue lag ~45 s and planned → send ~27 s dominate; the pool saturates at 15/15; `process_unmatched` p95 3 s, max 9.9 s | Slow answers at school-wide bursts | Open: lead capacity decision (separate worker benchmark, worker count, pool size, `process_unmatched` cost) before a broad rollout |
+| L1 | **Capacity (QA-R-04).** 200 senders × 5 messages, 3 + 3 workers in one process, pool 15: inbound → `ACCEPTED` p50 73 s, p95 83 s, p99 138 s. A turn takes 0.7 s; queue lag ~45 s and planned → send ~27 s dominate; the pool saturates at 15/15; `process_unmatched` p95 3 s, max 9.9 s | Slow answers at school-wide bursts | Still open after the 2026-12-04 re-run: D-2 setting and non-blocking outbound loops BUILT (pool 16/30, planned → send halved), but p95 101–164 s on a shared laptop; next steps in section 12.5 |
 | L2 | No production `classup-worker` service | With the flag on and no worker, nothing answers | Flag stays off in production until the worker exists |
 | L3 | Exactly-once delivery is impossible | ≤ 1 duplicate per part after an ambiguous outcome with no receipt | By design; measured by `duplicate_confirmed` |
 | L4 | `biz_opaque_callback_data` echo not yet verified against live Meta (A1) | Without it more `UNKNOWN` parts end retried or `UNCERTAIN` | Verify on staging |
 | L5 | No message outside the 24 h window | A missed message gets no reply; parts end `EXPIRED` | Lead ruling: no template |
 | L6 | Knowledge no-answer precision en 0.850, af 0.773 (< 0.9) | Some answerable questions (Afrikaans compounds, paraphrases) are declined | Lead ruling: ship behind the AI flag; compound splitting / pgvector next |
-| L7 | Outbound LISTEN holds a pooled connection | One pool slot per worker process | Open (low) |
+| L7 | Outbound LISTEN holds a pooled connection | One pool slot per worker process | **Closed 2026-12-04:** dedicated asyncpg connection |
 | L8 | Unmatched-receipt backoff and the breaker fallback are per process | Restarts reset them; several workers don't share them | Open (low) |
 | L9 | Slow media render can hit `PRECALL_TIMEOUT` | The attempt is used up; retried, then `FAILED` | Open (low) |
 | L10 | Prose without the lexicon can imply a status | Composer can't judge meaning | Mitigated by prompt rule + lexical check |
 | L11 | `WA_DISPATCH_IN_WEB` is refused only when `APP_ENV=production` (T9-07) | Could be enabled by mistake on staging | Needs a lead ruling |
 | L12 | Rollback: downgrade + re-upgrade backfills never-sent parts as `ACCEPTED` (QA-R-05) | Overstated delivery for those rows | Expire open parts before downgrading (deploy checklist) |
 | L13 | Legacy contact flow keeps its Redis + in-memory store; retry shortcut only for new corrections; no `purge_idle` test | Flag-off behaviour unchanged | WS-D carry-over, owner decision |
-| L14 | Test gaps QA-R-01 (S14 fixed texts not asserted), QA-R-02 (S20 help text), QA-R-06 (no real backend termination test), QA-R-03 (RLS probe password shared across concurrent runs) | Regressions in those spots could pass | Open (test debt) |
-| L15 | No metrics endpoint, Bot health panel, Sentry tags or `wa_turn` log line | Monitoring by logs + SQL | Section 26 |
+| L14 | Test gaps QA-R-01 (S14 fixed texts not asserted), QA-R-02 (S20 help text), QA-R-06 (no real backend termination test), QA-R-03 (RLS probe password shared across concurrent runs) | Regressions in those spots could pass | Open (test debt) except QA-R-06, **closed 2026-12-04** (S21: `pg_terminate_backend` on the turn's backend, and real worker-process termination) |
+| L15 | No metrics endpoint, Bot health panel, Sentry tags or `wa_turn` log line | Monitoring by logs + SQL | **Mostly closed 2026-12-04:** health page, alerts, Sentry tags and `wa_turn` line BUILT (13.1, 13.3); no metrics endpoint (by design) |
 
 ### A.13 Verification status at revision 3 (rev 3 §27)
 

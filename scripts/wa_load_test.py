@@ -114,14 +114,14 @@ class PoolStats:
 ROLE: contextvars.ContextVar[str] = contextvars.ContextVar("wa_load_role", default="worker")
 
 
-def _new_engine():
+def _new_engine(pool_size: int | None = None, max_overflow: int | None = None):
     from app.utils import rls
 
     eng = create_async_engine(
         settings.async_database_url,
         echo=False,
-        pool_size=settings.database_pool_size,
-        max_overflow=settings.database_max_overflow,
+        pool_size=settings.database_pool_size if pool_size is None else pool_size,
+        max_overflow=settings.database_max_overflow if max_overflow is None else max_overflow,
         pool_timeout=settings.database_pool_timeout,
         pool_pre_ping=True,
         connect_args={"server_settings": app_database.server_settings(settings, True)},
@@ -139,7 +139,9 @@ def _install_pooled_engine(stats: PoolStats, *, separate_web_pool: bool = True):
     its own, as the web service has its own pool in production; the
     worker's pool then measures the dispatchers alone."""
     eng = _new_engine()
-    web = _new_engine() if separate_web_pool else None
+    # The simulated web tier: two uvicorn workers' worth of connections, so
+    # a 200-webhook burst is not throttled by the harness itself.
+    web = _new_engine(pool_size=30, max_overflow=20) if separate_web_pool else None
     for pool in [eng.sync_engine.pool] + ([web.sync_engine.pool] if web else []):
         _count(pool, stats)
 
@@ -790,6 +792,7 @@ async def run(args) -> dict:
     try:
         base_ts = int(time.time()) - 60
         started = time.monotonic()
+        cpu_started = time.process_time()
         # Burst: every sender's first message (a backlog), then EXPLAIN.
         await asyncio.gather(*(inject(traffic, p, 0, base_ts, rng) for p in sd.phones))
         plans = await harness(explain_claims(sd.phones))
@@ -827,6 +830,7 @@ async def run(args) -> dict:
                 print("max-seconds reached; reporting what finished", flush=True)
                 break
         finished = time.monotonic()
+        cpu_s = time.process_time() - cpu_started
         await trickler
         # Let the last receipts be matched.
         for d in outbound:
@@ -836,6 +840,11 @@ async def run(args) -> dict:
             listen_conns=args.inbound_workers + args.outbound_workers))
         report["explain"] = plans
         report["stages"] = stages.report()
+
+        # CPU of this one process over the busy period: near 1.0 means the
+        # single event loop (web + worker + harness together) is the limit.
+        report["process_cpu"] = {"cpu_s": _r(cpu_s), "busy_wall_s": _r(finished - started),
+                                 "cpu_per_wall": _r(cpu_s / max(0.001, finished - started))}
         report["event_loop_lag_ms"] = {"p50": _r(_ms_s(pct(lag, 50))), "p95": _r(_ms_s(pct(lag, 95))),
                                        "max": _r(_ms_s(max(lag) if lag else None))}
         report["config"] = {k: v for k, v in vars(args).items() if k != "json"}
