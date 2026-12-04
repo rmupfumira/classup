@@ -54,6 +54,11 @@
             <div class="cu-stat-tile-value !mt-1">{{ snap.duplicates_1h }}</div>
             <div class="cu-stat-tile-hint">{{ snap.unmatched_receipts_1h }} unmatched receipt(s)</div>
         </div>
+        <div class="cu-stat-tile">
+            <div class="cu-stat-tile-label">Knowledge stuck</div>
+            <div class="cu-stat-tile-value !mt-1">{{ snap.knowledge_stuck }}</div>
+            <div class="cu-stat-tile-hint">{{ snap.knowledge_failed_1h }} failed (1 h){% if snap.knowledge_oldest_stuck_s is not none %} · oldest {{ fmt_age(snap.knowledge_oldest_stuck_s) }}{% endif %}</div>
+        </div>
     </div>
 
     <div class="grid gap-6 lg:grid-cols-2">

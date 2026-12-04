@@ -1039,7 +1039,7 @@ knowledge: document_id ── version_id ── ingest job id ── knowledge_e
 | `FALLBACK_MENU` share or breaker opens | doubles vs. 7-day baseline (≥ 5 fallbacks in the hour; 20 % when there is no baseline); breaker opens counted as `BREAKER_OPEN` turns |
 | No claims while inbound arrives | 5 min (worker down) |
 | Gateway 503s | any in 5 min — **not in the job**: no table records them (the store failed); the web logs them at ERROR, so Sentry alerts |
-| Knowledge ingestion stuck | any version > 15 min in `EXTRACTING` — added with K1 (no ingestion table yet) |
+| Knowledge ingestion stuck | any version > 15 min in `UPLOADED`/`EXTRACTING` (**BUILT** 2026-12-04: `health.snapshot` → `knowledge_stuck`; the page also shows failures in the last hour; failed reads alone don't alert, the school admin sees them with Retry) |
 
 ### 13.4 Redaction rules
 

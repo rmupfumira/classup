@@ -435,3 +435,60 @@ async def test_page_needs_login_and_super_admin(db, test_tenant, test_admin):
     async with await _client(token) as c:
         r = await c.get("/admin/whatsapp-health", follow_redirects=False)
     assert r.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Knowledge ingestion stuck (design §13.3)
+# ---------------------------------------------------------------------------
+
+class TestKnowledgeStuckAlert:
+    def test_stuck_versions_alert(self):
+        alerts = evaluate(_snap(knowledge_stuck=2, knowledge_oldest_stuck_s=1500,
+                                knowledge_failed_1h=1))
+        [alert] = [a for a in alerts if a.key == "knowledge_stuck"]
+        assert "2 knowledge version(s)" in alert.detail and "25m" in alert.detail
+        assert "1 failed" in alert.detail
+
+    def test_failures_alone_do_not_alert(self):
+        # A failed read is shown to the school's admin with a Retry button;
+        # only stuck processing (worker not running) pages the platform.
+        assert evaluate(_snap(knowledge_failed_1h=3)) == []
+
+
+async def test_snapshot_counts_stuck_and_failed_knowledge_versions(db, test_tenant, test_admin,
+                                                                   monkeypatch):
+    from sqlalchemy import update
+
+    from app.models.knowledge import KnowledgeDocumentVersion
+    from app.services.knowledge_service import KnowledgeService, get_knowledge_service
+    from tests.knowledge_helpers import FakeR2, make_pdf
+
+    FakeR2().install(monkeypatch)
+
+    async def no_enqueue(self, version):
+        return "skipped"
+
+    monkeypatch.setattr(KnowledgeService, "enqueue_ingest", no_enqueue)
+    svc = get_knowledge_service()
+    before = await _snapshot()
+    fresh = await svc.upload(db, content=make_pdf(["Fresh upload, still waiting."]),
+                             filename="fresh.pdf", language="en", title="Fresh")
+    stuck = await svc.upload(db, content=make_pdf(["Stuck upload, never read."]),
+                             filename="stuck.pdf", language="en", title="Stuck")
+    failed = await svc.upload(db, content=make_pdf(["Failed upload."]),
+                              filename="failed.pdf", language="en", title="Failed")
+    old = datetime.now(UTC) - timedelta(minutes=20)
+    await db.execute(update(KnowledgeDocumentVersion)
+                     .where(KnowledgeDocumentVersion.id == stuck.id)
+                     .values(status="EXTRACTING", updated_at=old))
+    await db.execute(update(KnowledgeDocumentVersion)
+                     .where(KnowledgeDocumentVersion.id == failed.id)
+                     .values(status="EXTRACTION_FAILED"))
+    await db.commit()
+
+    snap = await _snapshot()
+    assert snap.knowledge_stuck == before.knowledge_stuck + 1      # the fresh one is not stuck
+    assert snap.knowledge_oldest_stuck_s >= 19 * 60
+    assert snap.knowledge_failed_1h >= before.knowledge_failed_1h + 1
+    assert "knowledge_stuck" in {a.key for a in evaluate(snap)}
+    assert fresh.status == "UPLOADED"

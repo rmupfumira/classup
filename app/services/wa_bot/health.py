@@ -11,7 +11,9 @@
 - turn outcomes with p95 queue lag and total time in the last hour, and
   the ``FALLBACK_MENU`` share against its 7-day baseline;
 - unmatched delivery receipts in the last hour;
-- failures per school in the last hour.
+- failures per school in the last hour;
+- knowledge versions stuck in ``UPLOADED`` / ``EXTRACTING`` for more than
+  15 minutes, and versions that failed ingestion in the last hour.
 
 ``evaluate(snapshot)`` turns it into ``Alert``s with the thresholds of
 §13.3. ``check_and_notify()`` (the ``wa_health_check`` job, every 5
@@ -57,6 +59,9 @@ FALLBACK_FACTOR: Final[float] = 2.0
 # With no fallbacks in the baseline, this share in the hour alerts.
 FALLBACK_SHARE_NO_BASELINE: Final[float] = 0.20
 NO_CLAIMS_WINDOW_MIN: Final[int] = 5
+# Knowledge ingestion: a version this long in UPLOADED / EXTRACTING is
+# stuck (matches knowledge_ingest.STUCK_AFTER, which re-queues it).
+KNOWLEDGE_STUCK_MIN: Final[int] = 15
 
 # Each alert fires at most once per this while it persists.
 ALERT_REPEAT_S: Final[int] = 3600
@@ -92,6 +97,9 @@ class Snapshot:
     breaker_open_1h: int = 0
     unmatched_receipts_1h: int = 0
     schools: list[dict] = field(default_factory=list)
+    knowledge_stuck: int = 0
+    knowledge_oldest_stuck_s: float | None = None
+    knowledge_failed_1h: int = 0
 
     @property
     def failed_share_1h(self) -> float | None:
@@ -253,6 +261,22 @@ async def snapshot(db: AsyncSession) -> Snapshot:
          ORDER BY coalesce(t.failed_turns, 0) + coalesce(p.failed_parts, 0) DESC
          LIMIT 50
     """)
+
+    # Knowledge ingestion (ix_kdv_tenant_status covers the status filter).
+    row = (await db.execute(text("""
+        SELECT count(*) FILTER (WHERE status IN ('UPLOADED', 'EXTRACTING')
+                                  AND updated_at < now() - make_interval(mins => :m)) AS stuck,
+               now() - min(updated_at) FILTER (WHERE status IN ('UPLOADED', 'EXTRACTING')
+                                  AND updated_at < now() - make_interval(mins => :m)) AS oldest,
+               count(*) FILTER (WHERE status = 'EXTRACTION_FAILED'
+                                  AND updated_at > now() - interval '1 hour') AS failed
+          FROM knowledge_document_versions
+         WHERE deleted_at IS NULL
+           AND status IN ('UPLOADED', 'EXTRACTING', 'EXTRACTION_FAILED')
+    """), {"m": KNOWLEDGE_STUCK_MIN})).mappings().one()
+    snap.knowledge_stuck = int(row["stuck"] or 0)
+    snap.knowledge_oldest_stuck_s = _age(row["oldest"])
+    snap.knowledge_failed_1h = int(row["failed"] or 0)
     return snap
 
 
@@ -328,6 +352,16 @@ def evaluate(snap: Snapshot) -> list[Alert]:
             "no_claims", "No claims while messages arrive (worker down?)",
             f"{snap.inbound_last_5m} inbound message(s) arrived in the last "
             f"{NO_CLAIMS_WINDOW_MIN} minutes and the last claim was {last}.",
+        ))
+    if snap.knowledge_stuck > 0:
+        oldest = (f"; oldest {_fmt_s(snap.knowledge_oldest_stuck_s)}"
+                  if snap.knowledge_oldest_stuck_s is not None else "")
+        alerts.append(Alert(
+            "knowledge_stuck", "Knowledge documents stuck in processing",
+            f"{snap.knowledge_stuck} knowledge version(s) have been waiting to be read for more "
+            f"than {KNOWLEDGE_STUCK_MIN} minutes{oldest}; {snap.knowledge_failed_1h} failed in the "
+            "last hour. Check that the worker is running (knowledge_ingest / "
+            "knowledge_ingest_sweep).",
         ))
     return alerts
 
