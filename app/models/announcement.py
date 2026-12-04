@@ -104,6 +104,8 @@ class AnnouncementDismissal(Base, TimestampMixin):
     __tablename__ = "announcement_dismissals"
     __table_args__ = (
         UniqueConstraint("announcement_id", "user_id", name="uq_announcement_dismissal"),
+        # "Which banners has this user dismissed" (migration 20261205_000201).
+        Index("ix_announcement_dismissals_user", "user_id", "announcement_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

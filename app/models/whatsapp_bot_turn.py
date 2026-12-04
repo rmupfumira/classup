@@ -48,6 +48,9 @@ class WhatsAppBotTurn(Base):
         Index("ix_wa_turn_inbound", "inbound_message_id"),
         Index("ix_wa_turn_tenant_created", "tenant_id", "created_at"),
         Index("ix_wa_turn_created", "created_at"),
+        # One parent's history, newest first (migration 20261205_000201).
+        Index("ix_wa_turns_tenant_user_created", "tenant_id", "user_id",
+              text("created_at DESC")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
