@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import and_, desc, func, or_, select, update
+from sqlalchemy import and_, desc, func, literal, or_, select, union_all, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, lazyload, selectinload
 
@@ -534,57 +534,74 @@ class AccountingService:
         """Calculate the running balance: opening + sum of incomes/transfers in
         − sum of expenses/transfers out, up to the as_of date inclusive."""
         bank = await self.get_bank_account(db, bank_id)
-        balance = Decimal(bank.opening_balance or 0)
+        return (await self.bank_balances(db, [bank], as_of=as_of))[bank.id]
 
-        cutoff_filter = (
-            (AccountingTransaction.date <= as_of,) if as_of else ()
-        )
+    async def bank_balances(
+        self, db: AsyncSession, banks: list[BankAccount], as_of: date | None = None
+    ) -> dict[uuid.UUID, Decimal]:
+        """Running balance of each bank (as ``get_bank_balance``) from ONE
+        grouped query, however many banks there are.
 
-        # Income / received amounts
-        in_q = await db.execute(
-            select(func.coalesce(func.sum(AccountingTransaction.amount), 0)).where(
-                AccountingTransaction.bank_account_id == bank_id,
-                AccountingTransaction.type == TransactionType.INCOME.value,
-                AccountingTransaction.deleted_at.is_(None),
-                *cutoff_filter,
+        Per bank: opening + income − expenses − transfers out + transfers
+        in, counting transactions dated up to ``as_of`` inclusive (all of
+        them when ``as_of`` is None), soft-deleted ones excluded.
+        """
+        if not banks:
+            return {}
+        tenant_id = get_tenant_id()
+        ids = [b.id for b in banks]
+        T = AccountingTransaction
+        def total(*cond):
+            agg = func.sum(T.amount)
+            return func.coalesce(agg.filter(*cond) if cond else agg, 0)
+
+        base = [T.tenant_id == tenant_id, T.deleted_at.is_(None)]
+        if as_of:
+            base.append(T.date <= as_of)
+
+        # Rows booked against the bank (income, expenses, transfers out)...
+        from_bank = (
+            select(
+                T.bank_account_id.label("bank_id"),
+                total(T.type == TransactionType.INCOME.value).label("income"),
+                total(T.type == TransactionType.EXPENSE.value).label("expense"),
+                total(T.type == TransactionType.TRANSFER.value).label("transfer_out"),
+                literal(0).label("transfer_in"),
             )
+            .where(*base, T.bank_account_id.in_(ids))
+            .group_by(T.bank_account_id)
         )
-        balance += Decimal(in_q.scalar() or 0)
-
-        # Expense / paid out amounts
-        out_q = await db.execute(
-            select(func.coalesce(func.sum(AccountingTransaction.amount), 0)).where(
-                AccountingTransaction.bank_account_id == bank_id,
-                AccountingTransaction.type == TransactionType.EXPENSE.value,
-                AccountingTransaction.deleted_at.is_(None),
-                *cutoff_filter,
+        # ...and transfers into it.
+        into_bank = (
+            select(
+                T.transfer_to_bank_account_id.label("bank_id"),
+                literal(0), literal(0), literal(0),
+                total().label("transfer_in"),
             )
+            .where(*base, T.type == TransactionType.TRANSFER.value,
+                   T.transfer_to_bank_account_id.in_(ids))
+            .group_by(T.transfer_to_bank_account_id)
         )
-        balance -= Decimal(out_q.scalar() or 0)
-
-        # Transfers OUT
-        t_out_q = await db.execute(
-            select(func.coalesce(func.sum(AccountingTransaction.amount), 0)).where(
-                AccountingTransaction.bank_account_id == bank_id,
-                AccountingTransaction.type == TransactionType.TRANSFER.value,
-                AccountingTransaction.deleted_at.is_(None),
-                *cutoff_filter,
-            )
+        sums: dict[uuid.UUID, dict[str, Decimal]] = defaultdict(
+            lambda: {"income": Decimal(0), "expense": Decimal(0),
+                     "transfer_out": Decimal(0), "transfer_in": Decimal(0)}
         )
-        balance -= Decimal(t_out_q.scalar() or 0)
+        for r in (await db.execute(union_all(from_bank, into_bank))).all():
+            line = sums[r.bank_id]
+            for k in ("income", "expense", "transfer_out", "transfer_in"):
+                line[k] += Decimal(r._mapping[k] or 0)
 
-        # Transfers IN
-        t_in_q = await db.execute(
-            select(func.coalesce(func.sum(AccountingTransaction.amount), 0)).where(
-                AccountingTransaction.transfer_to_bank_account_id == bank_id,
-                AccountingTransaction.type == TransactionType.TRANSFER.value,
-                AccountingTransaction.deleted_at.is_(None),
-                *cutoff_filter,
-            )
-        )
-        balance += Decimal(t_in_q.scalar() or 0)
-
-        return balance
+        out: dict[uuid.UUID, Decimal] = {}
+        for b in banks:
+            line = sums.get(b.id)
+            balance = Decimal(b.opening_balance or 0)
+            if line:
+                balance += line["income"]
+                balance -= line["expense"]
+                balance -= line["transfer_out"]
+                balance += line["transfer_in"]
+            out[b.id] = balance
+        return out
 
     # ============================================================
     # Vendors CRUD
@@ -1073,6 +1090,7 @@ class AccountingService:
         db: AsyncSession,
         from_date: date,
         to_date: date,
+        home: str | None = None,
     ) -> dict[str, Any]:
         """Aggregate income vs expenses for the date range.
 
@@ -1085,45 +1103,46 @@ class AccountingService:
         """
         tenant_id = get_tenant_id()
 
-        async def _aggregate(tx_type: str) -> list[dict[str, Any]]:
-            stmt = (
-                select(
-                    ChartAccount.id,
-                    ChartAccount.code,
-                    ChartAccount.name,
-                    AccountingTransaction.currency,
-                    func.coalesce(func.sum(AccountingTransaction.amount), 0).label("total"),
-                )
-                .join(
-                    AccountingTransaction,
-                    AccountingTransaction.account_id == ChartAccount.id,
-                )
-                .where(
-                    AccountingTransaction.tenant_id == tenant_id,
-                    AccountingTransaction.deleted_at.is_(None),
-                    AccountingTransaction.type == tx_type,
-                    AccountingTransaction.date >= from_date,
-                    AccountingTransaction.date <= to_date,
-                )
-                .group_by(ChartAccount.id, ChartAccount.code, ChartAccount.name,
-                          AccountingTransaction.currency)
-                .order_by(ChartAccount.code, AccountingTransaction.currency)
+        # Income and expense rows in one grouped query.
+        stmt = (
+            select(
+                AccountingTransaction.type,
+                ChartAccount.id,
+                ChartAccount.code,
+                ChartAccount.name,
+                AccountingTransaction.currency,
+                func.coalesce(func.sum(AccountingTransaction.amount), 0).label("total"),
             )
-            rows = (await db.execute(stmt)).all()
-            return [
-                {
-                    "account_id": str(r.id),
-                    "code": r.code,
-                    "name": r.name,
-                    "currency": r.currency,
-                    "total": Decimal(str(r.total or 0)),
-                }
-                for r in rows
-            ]
-
-        income = await _aggregate(TransactionType.INCOME.value)
-        expense = await _aggregate(TransactionType.EXPENSE.value)
-        home = await home_currency(db, tenant_id)
+            .join(
+                AccountingTransaction,
+                AccountingTransaction.account_id == ChartAccount.id,
+            )
+            .where(
+                AccountingTransaction.tenant_id == tenant_id,
+                AccountingTransaction.deleted_at.is_(None),
+                AccountingTransaction.type.in_(
+                    [TransactionType.INCOME.value, TransactionType.EXPENSE.value]
+                ),
+                AccountingTransaction.date >= from_date,
+                AccountingTransaction.date <= to_date,
+            )
+            .group_by(AccountingTransaction.type, ChartAccount.id, ChartAccount.code,
+                      ChartAccount.name, AccountingTransaction.currency)
+            .order_by(ChartAccount.code, AccountingTransaction.currency)
+        )
+        income: list[dict[str, Any]] = []
+        expense: list[dict[str, Any]] = []
+        for r in (await db.execute(stmt)).all():
+            row = {
+                "account_id": str(r.id),
+                "code": r.code,
+                "name": r.name,
+                "currency": r.currency,
+                "total": Decimal(str(r.total or 0)),
+            }
+            (income if r.type == TransactionType.INCOME.value else expense).append(row)
+        if home is None:
+            home = await home_currency(db, tenant_id)
 
         zero = Decimal("0")
         by: dict[str, dict[str, Decimal]] = {home: {"income_total": zero, "expense_total": zero}}
@@ -1193,16 +1212,20 @@ class AccountingService:
             for r in rows
         ]
 
-    async def cash_position(self, db: AsyncSession, as_of: date | None = None) -> dict:
+    async def cash_position(
+        self, db: AsyncSession, as_of: date | None = None, home: str | None = None,
+    ) -> dict:
         """Cash on hand across all bank accounts, totalled per currency.
         ``total`` / ``currency`` are the home-currency total."""
         as_of = as_of or date.today()
         banks = await self.list_bank_accounts(db, active_only=False)
-        home = await home_currency(db, get_tenant_id())
+        if home is None:
+            home = await home_currency(db, get_tenant_id())
+        balances = await self.bank_balances(db, banks, as_of=as_of)
         items = []
         by: dict[str, Decimal] = {home: Decimal("0")}
         for b in banks:
-            bal = await self.get_bank_balance(db, b.id, as_of=as_of)
+            bal = balances[b.id]
             by[b.currency] = by.get(b.currency, Decimal("0")) + bal
             items.append({
                 "bank_account_id": str(b.id),
@@ -1233,8 +1256,9 @@ class AccountingService:
             next_month_first = today.replace(month=today.month + 1, day=1)
         month_end = next_month_first - timedelta(days=1)
 
-        pl = await self.profit_and_loss(db, first, month_end)
-        cash = await self.cash_position(db, today)
+        home = await home_currency(db, get_tenant_id())
+        pl = await self.profit_and_loss(db, first, month_end, home=home)
+        cash = await self.cash_position(db, today, home=home)
         cash_by = {c["currency"]: c["total"] for c in cash["totals"]}
         pl_by = {t["currency"]: t for t in pl["totals"]}
         currencies = list(pl_by) + [c for c in cash_by if c not in pl_by]
