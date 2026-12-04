@@ -106,6 +106,14 @@ class WhatsAppBotTurn(Base):
     capabilities_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     total_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     prompt_version: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    # Knowledge versions/sections this turn's reply drew on (design §8.3):
+    # [{document_id, version_id, version_no, section_id, page_start,
+    #   page_end, retrieval, score}]. No text.
+    citations: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    # DATA / KNOWLEDGE / MIXED / CONVERSATIONAL / NO_ANSWER (populated by P1).
+    answer_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False,
         default=lambda: datetime.now(UTC), server_default=text("now()"),
