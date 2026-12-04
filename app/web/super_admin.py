@@ -661,6 +661,7 @@ async def whatsapp_health_page(request: Request, db: AsyncSession = Depends(get_
             "alerts": health.evaluate(snap) if settings.wa_pipeline_v2 else [],
             "pipeline_on": settings.wa_pipeline_v2,
             "fmt_age": health.fmt_age,
+            "reply_target_s": health.REPLY_TARGET_S,
         },
     )
 

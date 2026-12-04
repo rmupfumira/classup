@@ -61,6 +61,45 @@
         </div>
     </div>
 
+    {% macro secs(v) %}{% if v is not none %}{{ v | round(1) }}s{% else %}—{% endif %}{% endmacro %}
+    {% macro pct(v) %}{% if v is not none %}{{ (v * 100) | round(0) | int }}%{% else %}—{% endif %}{% endmacro %}
+    <section aria-labelledby="speed-h" class="cu-card" data-testid="wa-reply-speed">
+        <h2 id="speed-h" class="px-4 pt-4 text-base font-semibold text-navy-800">Reply speed</h2>
+        <p class="px-4 text-xs text-navy-400">How long parents wait: from the moment their message reaches us to Meta accepting our first reply. Target: 95% within {{ reply_target_s }} s. "Busiest minute" is the most messages received in one minute — the load that makes replies slow.</p>
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 p-4">
+            {% for w in snap.reply_windows %}
+            <div class="cu-stat-tile">
+                <div class="cu-stat-tile-label">{{ w.label }}</div>
+                <div class="cu-stat-tile-value !mt-1 {% if w.p95_s is not none and w.p95_s > reply_target_s %}text-red-700{% endif %}">{{ secs(w.p95_s) }}</div>
+                <div class="cu-stat-tile-hint">95% within · median {{ secs(w.p50_s) }} · {{ pct(w.within_target) }} within {{ reply_target_s }} s · {{ w.n }} replies</div>
+            </div>
+            {% endfor %}
+            <div class="cu-stat-tile">
+                <div class="cu-stat-tile-label">Busiest minute</div>
+                <div class="cu-stat-tile-value !mt-1">{{ snap.peak_per_minute_24h }}</div>
+                <div class="cu-stat-tile-hint">messages, last 24 h · {{ snap.peak_per_minute_7d }} in 7 days</div>
+            </div>
+        </div>
+        <div class="overflow-x-auto">
+        <table class="cu-table cu-table--stack text-sm">
+            <thead><tr class="border-b border-navy-50 bg-navy-50"><th>Day</th><th>Replies</th><th>95% within</th><th>Within {{ reply_target_s }} s</th><th>Busiest minute</th></tr></thead>
+            <tbody class="divide-y divide-navy-50">
+            {% for d in snap.reply_days %}
+            <tr>
+                <td class="cu-stack-primary px-3 py-2">{{ d.day.strftime('%a %d %b') }}</td>
+                <td data-label="Replies" class="px-3 py-2">{{ d.n }}</td>
+                <td data-label="95% within" class="px-3 py-2 {% if d.p95_s is not none and d.p95_s > reply_target_s %}text-red-700 font-semibold{% endif %}">{{ secs(d.p95_s) }}</td>
+                <td data-label="Within target" class="px-3 py-2">{{ pct(d.within_target) }}</td>
+                <td data-label="Busiest minute" class="px-3 py-2">{{ d.peak_per_minute }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="px-3 py-4 text-center text-navy-400">No replies in the last 7 days.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </section>
+
     <div class="grid gap-6 lg:grid-cols-2">
         <section aria-labelledby="inq-h" class="cu-card">
             <h2 id="inq-h" class="px-4 pt-4 text-base font-semibold text-navy-800">Inbound queue</h2>

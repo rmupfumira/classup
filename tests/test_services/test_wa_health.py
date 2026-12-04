@@ -492,3 +492,69 @@ async def test_snapshot_counts_stuck_and_failed_knowledge_versions(db, test_tena
     assert snap.knowledge_failed_1h >= before.knowledge_failed_1h + 1
     assert "knowledge_stuck" in {a.key for a in evaluate(snap)}
     assert fresh.status == "UPLOADED"
+
+
+# ---------------------------------------------------------------------------
+# Reply speed (D-2: watch real traffic before scaling)
+# ---------------------------------------------------------------------------
+
+class TestReplySpeedAlert:
+    def test_slow_hour_alerts(self):
+        alerts = evaluate(_snap(replies_1h=40, reply_p95_1h_s=48.0))
+        assert [a.key for a in alerts] == ["reply_slow"]
+        assert "48s" in alerts[0].detail and "second worker" in alerts[0].detail
+
+    @pytest.mark.parametrize("n, p95", [(40, 30.0), (19, 120.0), (40, None)])
+    def test_no_alert_at_target_or_on_a_small_sample(self, n, p95):
+        assert evaluate(_snap(replies_1h=n, reply_p95_1h_s=p95)) == []
+
+
+async def test_snapshot_measures_reply_time_from_receipt_to_accepted(phones):
+    p = phones()
+    before = await _snapshot()
+    inbound_id = await insert_inbound(p, status="DONE",
+                                      created_at=datetime.now(UTC) - timedelta(seconds=50))
+    part_id = uuid.uuid4()
+    with rls_bypass("test: insert part"):
+        async with get_db_context() as db:
+            db.add(WhatsAppOutboundMessage(
+                id=part_id, to_phone=p, message_type="text", kind="text", state="ACCEPTED",
+                body_text="x", inbound_message_id=inbound_id))
+            await db.flush()
+            now = datetime.now(UTC)
+            for n, (outcome, finished) in enumerate((("NOT_SENT", now - timedelta(seconds=45)),
+                                                     ("ACCEPTED", now - timedelta(seconds=8)))):
+                db.add(WhatsAppOutboundAttempt(
+                    part_id=part_id, attempt_no=n + 1, attempt_id=uuid.uuid4(),
+                    started_at=finished, finished_at=finished, outcome=outcome))
+    snap = await _snapshot()
+    hour, day, week = snap.reply_windows
+    assert [w["label"] for w in snap.reply_windows] == ["Last hour", "Last 24 hours", "Last 7 days"]
+    assert hour["n"] >= before.reply_windows[0]["n"] + 1
+    assert week["n"] >= hour["n"] and hour["max_s"] >= 41          # 50 s − 8 s, the ACCEPTED one
+    assert snap.peak_per_minute_7d >= snap.peak_per_minute_24h >= 1
+    today = snap.reply_days[0]
+    assert today["n"] >= 1 and "peak_per_minute" in today
+    await execute("DELETE FROM whatsapp_outbound_attempts WHERE part_id = :id", id=part_id)
+    await execute("DELETE FROM whatsapp_outbound_messages WHERE id = :id", id=part_id)
+
+
+async def test_health_page_shows_reply_speed():
+    from app.main import app
+    from app.models import User
+    from app.utils.security import create_access_token
+
+    with rls_bypass("test: find a super admin"):
+        async with get_db_context() as db:
+            from sqlalchemy import select
+
+            admin = (await db.execute(select(User).where(User.role == "SUPER_ADMIN")
+                                      .limit(1))).scalar_one_or_none()
+    if admin is None:
+        pytest.skip("no super admin in the database")
+    token = create_access_token(admin.id, None, admin.role, admin.first_name)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                 cookies={"access_token": token}) as c:
+        r = await c.get("/admin/whatsapp-health")
+    assert r.status_code == 200
+    assert 'data-testid="wa-reply-speed"' in r.text and "Busiest minute" in r.text

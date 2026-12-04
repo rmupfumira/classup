@@ -62,6 +62,13 @@ NO_CLAIMS_WINDOW_MIN: Final[int] = 5
 # Knowledge ingestion: a version this long in UPLOADED / EXTRACTING is
 # stuck (matches knowledge_ingest.STUCK_AFTER, which re-queues it).
 KNOWLEDGE_STUCK_MIN: Final[int] = 15
+# Reply speed as the parent feels it: our receipt of their message → Meta
+# accepting the first reply part (design §12.5, decision D-2: watch real
+# traffic before scaling). Alert when the hour's p95 is over target on at
+# least REPLY_MIN_SAMPLE replies.
+REPLY_TARGET_S: Final[int] = 30
+REPLY_MIN_SAMPLE: Final[int] = 20
+REPLY_TIMEZONE: Final[str] = "Africa/Johannesburg"
 
 # Each alert fires at most once per this while it persists.
 ALERT_REPEAT_S: Final[int] = 3600
@@ -100,6 +107,13 @@ class Snapshot:
     knowledge_stuck: int = 0
     knowledge_oldest_stuck_s: float | None = None
     knowledge_failed_1h: int = 0
+    # Reply speed (seconds): per window (1 h / 24 h / 7 d) and per day.
+    reply_windows: list[dict] = field(default_factory=list)
+    reply_days: list[dict] = field(default_factory=list)
+    replies_1h: int = 0
+    reply_p95_1h_s: float | None = None
+    peak_per_minute_24h: int = 0
+    peak_per_minute_7d: int = 0
 
     @property
     def failed_share_1h(self) -> float | None:
@@ -229,6 +243,8 @@ async def snapshot(db: AsyncSession) -> Snapshot:
     if base["n"]:
         snap.fallback_share_7d = int(base["fallback"] or 0) / int(base["n"])
 
+    await _reply_speed(db, snap)
+
     snap.unmatched_receipts_1h = int(await _scalar(db, """
         SELECT count(*) FROM whatsapp_delivery_events
          WHERE part_id IS NULL AND received_at > now() - interval '1 hour'
@@ -287,6 +303,66 @@ def _fmt_s(seconds: float) -> str:
     if seconds < 7200:
         return f"{seconds // 60}m {seconds % 60}s"
     return f"{seconds // 3600}h {(seconds % 3600) // 60}m"
+
+
+_REPLIES_CTE = """
+    WITH replies AS (
+        SELECT i.created_at AS received,
+               extract(epoch FROM min(a.finished_at) - i.created_at)::float8 AS secs
+          FROM whatsapp_inbound_messages i
+          JOIN whatsapp_outbound_messages o ON o.inbound_message_id = i.id
+          JOIN whatsapp_outbound_attempts a ON a.part_id = o.id AND a.outcome = 'ACCEPTED'
+         WHERE i.created_at > now() - interval '7 days' AND a.finished_at IS NOT NULL
+         GROUP BY i.id, i.created_at
+    )
+"""
+
+
+async def _reply_speed(db: AsyncSession, snap: Snapshot) -> None:
+    """How long parents wait for a reply, from our own tables."""
+    windows = []
+    for label, interval in (("Last hour", "1 hour"), ("Last 24 hours", "24 hours"),
+                            ("Last 7 days", "7 days")):
+        row = (await db.execute(text(_REPLIES_CTE + f"""
+            SELECT count(*) AS n,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY secs) AS p50,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY secs) AS p95,
+                   max(secs) AS max_s,
+                   avg((secs <= :target)::int)::float8 AS within
+              FROM replies WHERE received > now() - interval '{interval}'
+        """), {"target": REPLY_TARGET_S})).mappings().one()
+        windows.append({"label": label, "n": int(row["n"] or 0), "p50_s": row["p50"],
+                        "p95_s": row["p95"], "max_s": row["max_s"],
+                        "within_target": float(row["within"]) if row["within"] is not None
+                        else None})
+    snap.reply_windows = windows
+    snap.replies_1h = windows[0]["n"]
+    snap.reply_p95_1h_s = windows[0]["p95_s"]
+    snap.reply_days = await _rows(db, _REPLIES_CTE + """
+        SELECT (received AT TIME ZONE :tz)::date AS day, count(*) AS n,
+               percentile_cont(0.95) WITHIN GROUP (ORDER BY secs) AS p95_s,
+               avg((secs <= :target)::int)::float8 AS within_target
+          FROM replies GROUP BY 1 ORDER BY 1 DESC
+    """, tz=REPLY_TIMEZONE, target=REPLY_TARGET_S)
+    peaks = (await db.execute(text("""
+        SELECT coalesce(max(n) FILTER (WHERE minute > now() - interval '24 hours'), 0) AS d,
+               coalesce(max(n), 0) AS w
+          FROM (SELECT date_trunc('minute', created_at) AS minute, count(*) AS n
+                  FROM whatsapp_inbound_messages
+                 WHERE created_at > now() - interval '7 days' GROUP BY 1) m
+    """))).mappings().one()
+    snap.peak_per_minute_24h = int(peaks["d"])
+    snap.peak_per_minute_7d = int(peaks["w"])
+    peak_days = {r["day"]: r["n"] for r in await _rows(db, """
+        SELECT day, max(n) AS n FROM (
+            SELECT (created_at AT TIME ZONE :tz)::date AS day,
+                   date_trunc('minute', created_at) AS minute, count(*) AS n
+              FROM whatsapp_inbound_messages
+             WHERE created_at > now() - interval '7 days' GROUP BY 1, 2) m
+         GROUP BY 1
+    """, tz=REPLY_TIMEZONE)}
+    for d in snap.reply_days:
+        d["peak_per_minute"] = peak_days.get(d["day"], 0)
 
 
 def evaluate(snap: Snapshot) -> list[Alert]:
@@ -352,6 +428,14 @@ def evaluate(snap: Snapshot) -> list[Alert]:
             "no_claims", "No claims while messages arrive (worker down?)",
             f"{snap.inbound_last_5m} inbound message(s) arrived in the last "
             f"{NO_CLAIMS_WINDOW_MIN} minutes and the last claim was {last}.",
+        ))
+    if (snap.replies_1h >= REPLY_MIN_SAMPLE and snap.reply_p95_1h_s is not None
+            and snap.reply_p95_1h_s > REPLY_TARGET_S):
+        alerts.append(Alert(
+            "reply_slow", "Parents are waiting too long for replies",
+            f"95% of the {snap.replies_1h} replies in the last hour went out within "
+            f"{_fmt_s(snap.reply_p95_1h_s)} (target {REPLY_TARGET_S} s). If this keeps "
+            "happening at busy times, add a second worker process (design §12.5).",
         ))
     if snap.knowledge_stuck > 0:
         oldest = (f"; oldest {_fmt_s(snap.knowledge_oldest_stuck_s)}"
