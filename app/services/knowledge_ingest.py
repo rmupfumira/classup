@@ -6,14 +6,16 @@
      (idempotent).
   2. Read the file from R2 (an R2 error raises: the job framework
      retries, then the sweep).
-  3. Extract with pypdf in a worker thread (``PDF_PARSE_TIMEOUT_S``
-     deadline, ``PDF_PARSE_CONCURRENCY`` parses per process), structure
-     sections, chunk.
+  3. Extract with pypdf (PDF) or python-docx (DOCX, by the version's
+     ``mime_type``) in a worker thread (``PDF_PARSE_TIMEOUT_S`` deadline,
+     ``PDF_PARSE_CONCURRENCY`` parses of either format per process),
+     structure sections, chunk. PDF pages that look scanned are left out
+     and listed in the report; a PDF with only such pages is ``NO_TEXT``.
   4. **One transaction**: sections + chunks of generation g +
      ``EXTRACTED`` + ``index_generation = g`` + report + event. A crash
      before the commit leaves nothing; a re-run starts again.
-  A deterministic failure (not a PDF, encrypted, no text, timeout, too
-  large, file gone) ends ``EXTRACTION_FAILED`` with the reason in
+  A deterministic failure (not a PDF / DOCX, encrypted, corrupt, no text,
+  timeout, too large, file gone) ends ``EXTRACTION_FAILED`` with the reason in
   ``extraction_report.failure``. Nothing becomes searchable before
   approval and publishing either way.
 * ``sweep`` — the ``knowledge_ingest_sweep`` scheduled job (every 10
@@ -92,61 +94,99 @@ async def _locked(db, tenant_id: uuid.UUID, version_id: uuid.UUID):
     return version, doc
 
 
-def build_report(extraction: kt.PdfExtraction | None, *, sections: int = 0, chunks: int = 0,
+Extraction = kt.PdfExtraction | kt.DocxExtraction
+
+
+def _extractor(fmt: str) -> tuple[str, str]:
+    if fmt == "docx":
+        return "python-docx", kt.docx_version()
+    return "pypdf", kt.pypdf_version()
+
+
+def build_report(extraction: Extraction | None, *, sections: int = 0, chunks: int = 0,
                  failure: kt.ExtractionError | None = None,
-                 section_warnings: Counter | None = None) -> dict[str, Any]:
-    """The version's ``extraction_report`` (counts and codes, no text)."""
-    pages = list(extraction.pages) if extraction else []
-    low = [p.number for p in pages if p.low_text]
-    empty = [p.number for p in pages if not p.text.strip()]
-    tables = [p.number for p in pages if p.has_table]
+                 section_warnings: Counter | None = None,
+                 fmt: str | None = None) -> dict[str, Any]:
+    """The version's ``extraction_report`` (counts and codes, no text).
+
+    PDF: per page chars / images / table lines; ``low_text_pages`` are the
+    probable scans whose text was not read (``LOW_TEXT_PAGE``). DOCX: no
+    pages; paragraph, heading and table counts, and the number of sections
+    with a table (``TABLE``)."""
+    fmt = fmt or (extraction.format if extraction is not None else "pdf")
+    name, version = _extractor(fmt)
+    counts = section_warnings or Counter()
     warnings: list[dict[str, Any]] = []
-    if low:
-        warnings.append({"code": "LOW_TEXT_PAGE", "pages": low})
-    if tables:
-        warnings.append({"code": "TABLE", "pages": tables})
-    for code, n in sorted((section_warnings or Counter()).items()):
+    report: dict[str, Any] = {"format": fmt, "extractor": name, "extractor_version": version}
+    if fmt == "docx":
+        docx = extraction if isinstance(extraction, kt.DocxExtraction) else None
+        if counts.get("TABLE"):
+            warnings.append({"code": "TABLE", "sections": counts["TABLE"]})
+        report.update({
+            "page_count": None,
+            "pages": [],
+            "paragraphs": docx.paragraphs if docx else 0,
+            "headings": docx.headings if docx else 0,
+            "tables": docx.tables if docx else 0,
+            "chars": docx.chars if docx else 0,
+            "text_pages": 0, "empty_pages": [], "low_text_pages": [], "table_pages": [],
+        })
+    else:
+        pages = list(extraction.pages) if isinstance(extraction, kt.PdfExtraction) else []
+        low = [p.number for p in pages if p.low_text]
+        empty = [p.number for p in pages if not p.text.strip()]
+        tables = [p.number for p in pages if p.has_table]
+        if low:
+            warnings.append({"code": "LOW_TEXT_PAGE", "pages": low})
+        if tables:
+            warnings.append({"code": "TABLE", "pages": tables})
+        report.update({
+            "page_count": len(pages),
+            "pages": [{"page": p.number, "chars": p.chars, "images": p.images,
+                       "table_lines": p.table_lines, "low_text": p.low_text} for p in pages],
+            "text_pages": len(pages) - len(empty) - len([n for n in low if n not in empty]),
+            "empty_pages": empty,
+            "low_text_pages": low,
+            "table_pages": tables,
+        })
+    for code, n in sorted(counts.items()):
         if code not in ("LOW_TEXT_PAGE", "TABLE"):
             warnings.append({"code": code, "sections": n})
-    return {
-        "extractor": "pypdf",
-        "extractor_version": kt.pypdf_version(),
-        "page_count": len(pages),
-        "pages": [{"page": p.number, "chars": p.chars, "images": p.images,
-                   "table_lines": p.table_lines, "low_text": p.low_text} for p in pages],
-        "text_pages": len(pages) - len(empty),
-        "empty_pages": empty,
-        "low_text_pages": low,
-        "table_pages": tables,
+    report.update({
         "sections": sections,
         "chunks": chunks,
         "warnings": warnings,
         "failure": ({"code": failure.code, "message": failure.message}
                     if failure is not None else None),
         "finished_at": datetime.now(UTC).isoformat(),
-    }
+    })
+    return report
 
 
 async def _fail(tenant_id: uuid.UUID, version_id: uuid.UUID, error: kt.ExtractionError,
-                extraction: kt.PdfExtraction | None = None) -> bool:
+                extraction: Extraction | None = None, fmt: str = "pdf") -> bool:
     svc = ks.get_knowledge_service()
     async with _session() as db:
         version, doc = await _locked(db, tenant_id, version_id)
         if version is None or version.deleted_at is not None or version.status not in _CLAIMABLE:
             await db.rollback()
             return False
+        if fmt == "pdf" and version.mime_type == kt.DOCX_MIME:
+            fmt = "docx"          # the sweep's STUCK path does not know the format
+        if fmt == "docx" and error.message == kt.ExtractionError.MESSAGES.get(error.code) \
+                and error.code in kt.ExtractionError.DOCX_MESSAGES:
+            error = kt.ExtractionError(error.code, kt.ExtractionError.DOCX_MESSAGES[error.code])
         version.status = VersionStatus.EXTRACTION_FAILED.value
-        version.extraction_report = build_report(extraction, failure=error)
-        version.extractor = "pypdf"
-        version.extractor_version = kt.pypdf_version()
-        if extraction is not None:
+        version.extraction_report = build_report(extraction, failure=error, fmt=fmt)
+        version.extractor, version.extractor_version = _extractor(fmt)
+        if extraction is not None and extraction.page_count is not None:
             version.page_count = extraction.page_count
         version.updated_at = datetime.now(UTC)
         await svc._event(db, doc, version, KnowledgeEventType.EXTRACTION_FAILED, None,
-                         {"code": error.code})
+                         {"code": error.code, "format": fmt})
         await db.commit()
-    logger.info("knowledge: extraction failed for version %s (%s, tenant %s)",
-                version_id, error.code, tenant_id)
+    logger.info("knowledge: extraction failed for version %s (%s, %s, tenant %s)",
+                version_id, fmt, error.code, tenant_id)
     return True
 
 
@@ -179,27 +219,33 @@ async def _ingest(version_id: uuid.UUID, tenant_id: uuid.UUID) -> str:
                                          FileEntity.id == version.source_file_id)
             )).scalar_one_or_none()
         language = doc.language
+        fmt = "docx" if version.mime_type == kt.DOCX_MIME else "pdf"
         await db.commit()
 
     if file is None or file.deleted_at is not None:
-        await _fail(tenant_id, version_id, kt.ExtractionError("SOURCE_MISSING"))
+        await _fail(tenant_id, version_id, kt.ExtractionError("SOURCE_MISSING"), fmt=fmt)
         return "failed"
     # 2. The bytes (R2 errors propagate: the job is retried).
     content = await get_file_service().read_bytes(file)
 
     # 3. Extract and structure (pure, outside any transaction).
-    extraction = None
+    extraction: Extraction | None = None
     try:
-        extraction = await ks.extract_pdf_async(content)
-        if not any(p.text.strip() for p in extraction.pages):
-            raise kt.ExtractionError("NO_TEXT")
-        drafts = kt.structure_sections(extraction.pages, language)
+        if fmt == "docx":
+            extraction = await ks.extract_docx_async(content)
+            drafts = kt.structure_docx(extraction, language)
+        else:
+            extraction = await ks.extract_pdf_async(content)
+            # Only probable scans (or nothing) → NO_TEXT: OCR is not available (D-3).
+            if not extraction.usable_pages:
+                raise kt.ExtractionError("NO_TEXT")
+            drafts = kt.structure_sections(extraction.pages, language)
         if not drafts:
             raise kt.ExtractionError("NO_TEXT")
         if len(drafts) > kt.MAX_SECTIONS:
             raise kt.ExtractionError("TOO_LARGE")
     except kt.ExtractionError as error:
-        await _fail(tenant_id, version_id, error, extraction)
+        await _fail(tenant_id, version_id, error, extraction, fmt=fmt)
         return "failed"
 
     # 4. One transaction: sections + chunks + EXTRACTED + generation.
@@ -213,14 +259,16 @@ async def _ingest(version_id: uuid.UUID, tenant_id: uuid.UUID) -> str:
         warning_counts = Counter(w["code"] for d in drafts for w in d.warnings)
         version.status = VersionStatus.EXTRACTED.value
         version.page_count = extraction.page_count
-        version.extractor = "pypdf"
-        version.extractor_version = kt.pypdf_version()
+        version.extractor, version.extractor_version = _extractor(fmt)
         version.extraction_report = build_report(
-            extraction, sections=len(drafts), chunks=chunks, section_warnings=warning_counts)
+            extraction, sections=len(drafts), chunks=chunks, section_warnings=warning_counts,
+            fmt=fmt)
         version.updated_at = datetime.now(UTC)
         await svc._event(db, doc, version, KnowledgeEventType.EXTRACTED, None, {
             "sections": len(drafts), "chunks": chunks, "pages": extraction.page_count,
-            "generation": version.index_generation, "warnings": dict(warning_counts),
+            "format": fmt, "generation": version.index_generation,
+            "warnings": dict(warning_counts),
+            "low_text_pages": list(extraction.low_text_pages),
         })
         await db.commit()
     logger.info("knowledge: extracted version %s: %d sections, %d chunks (tenant %s)",

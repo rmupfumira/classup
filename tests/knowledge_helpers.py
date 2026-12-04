@@ -90,6 +90,81 @@ def make_pdf(pages: list[str | None], *, title: str | None = "Parent Handbook",
     return buf.getvalue()
 
 
+def make_table_pdf(rows: list[tuple[str, ...]], *, before: str = "", after: str = "",
+                   columns: tuple[int, ...] = (50, 220, 390)) -> bytes:
+    """A one-page PDF with a table drawn cell by cell at fixed columns
+    (as Word / Google Docs exports do), with prose before and after."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    c.setFont("Helvetica", 9)
+    y = A4[1] - 50
+    for line in (before.split("\n") if before else []):
+        c.drawString(50, y, line)
+        y -= 14
+    for row in rows:
+        for x, cell in zip(columns, row, strict=False):
+            c.drawString(x, y, cell)
+        y -= 14
+    for line in (after.split("\n") if after else []):
+        c.drawString(50, y, line)
+        y -= 14
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def make_docx(blocks: list[tuple], *, header: str | None = None, footer: str | None = None,
+              core_title: str | None = None) -> bytes:
+    """A real DOCX (python-docx). ``blocks``: ``(style, text)`` for a
+    paragraph (``"p"``, ``"Title"``, ``"Heading 1"``…, ``"List Bullet"``)
+    or ``("table", [[cell, …], …])``."""
+    from docx import Document
+
+    doc = Document()
+    for kind, value in blocks:
+        if kind == "table":
+            width = max(len(r) for r in value)
+            table = doc.add_table(rows=len(value), cols=width)
+            for r, row in enumerate(value):
+                for col, cell in enumerate(row):
+                    table.cell(r, col).text = cell
+        elif kind == "p":
+            doc.add_paragraph(value)
+        else:
+            doc.add_paragraph(value, style=kind)
+    if header:
+        doc.sections[0].header.paragraphs[0].text = header
+    if footer:
+        doc.sections[0].footer.paragraphs[0].text = footer
+    if core_title:
+        doc.core_properties.title = core_title
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def zip_bytes(parts: dict[str, bytes]) -> bytes:
+    """A zip with the given members (DOCX look-alikes and broken DOCX)."""
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in parts.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+DOCX_CONTENT_TYPES = (
+    b'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/'
+    b'package/2006/content-types"><Override PartName="/word/document.xml" ContentType="'
+    b'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    b'</Types>'
+)
+
+
 class FakeR2:
     """``FileService.put_object`` / ``read_bytes`` stand-ins."""
 

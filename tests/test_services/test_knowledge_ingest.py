@@ -162,7 +162,10 @@ async def test_duplicate_refused_same_school_only(db, test_tenant, test_admin, r
 async def test_non_pdf_too_large_and_storage_failure(db, test_tenant, test_admin, r2, no_enqueue):
     with pytest.raises(ValidationException) as exc:
         await _upload(db, b"PK\x03\x04 a docx file", filename="policy.docx")
-    assert "Only PDF" in str(exc.value.errors)
+    assert "named .docx but is not a Word document" in str(exc.value.errors)
+    with pytest.raises(ValidationException) as exc:
+        await _upload(db, b"plain text policy", filename="policy.txt")
+    assert "Only Word (.docx) and PDF files" in str(exc.value.errors)
     with pytest.raises(ValidationException) as exc:
         await _upload(db, b"%PDF-" + b"x" * (ks.PDF_MAX_BYTES + 1))
     assert "too large" in str(exc.value.errors)

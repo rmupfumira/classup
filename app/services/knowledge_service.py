@@ -102,12 +102,14 @@ EXCERPT_MAX_CHARS = 700
 MAX_HITS = 3
 KNOWLEDGE_BODY_MAX = SECTION_BODY_MAX  # an authored document's text (one section)
 
-# Upload limits. Parsing happens in the knowledge_ingest job.
+# Upload limits (PDF and DOCX alike). Parsing happens in the
+# knowledge_ingest job.
 PDF_MAX_PAGES = kt.PDF_MAX_PAGES
 PDF_MAX_BYTES = 10 * 1024 * 1024
-# pypdf parsing is CPU-bound pure Python: it runs in a worker thread with a
-# deadline, and at most PDF_PARSE_CONCURRENCY parses run per process (a
-# parse that overruns keeps its slot until its thread really ends).
+UPLOAD_MAX_BYTES = PDF_MAX_BYTES
+# Parsing (pypdf, python-docx) is CPU-bound: it runs in a worker thread with
+# a deadline, and at most PDF_PARSE_CONCURRENCY parses of either format run
+# per process (a parse that overruns keeps its slot until its thread ends).
 PDF_PARSE_TIMEOUT_S = 120.0
 PDF_PARSE_CONCURRENCY = 2
 _pdf_parse_slots = threading.BoundedSemaphore(PDF_PARSE_CONCURRENCY)
@@ -418,16 +420,89 @@ async def index_chunks(
 
 
 # ---------------------------------------------------------------------------
+# Upload format (design §9.3)
+# ---------------------------------------------------------------------------
+
+FORMAT_MIME = {"pdf": kt.PDF_MIME, "docx": kt.DOCX_MIME}
+UPLOAD_MESSAGES = {
+    "bad_type": "Only Word (.docx) and PDF files can be added.",
+    "old_word": "This looks like an older Word file (.doc) or a password-protected "
+                "document. Save it as a Word document (.docx) without a password, or as PDF.",
+    "not_docx": "This file is named .docx but is not a Word document. Save it again from "
+                "Word or Google Docs, or save it as PDF.",
+    "not_pdf": "This file is named .pdf but is not a PDF. Save it again as PDF, or upload "
+               "the Word document (.docx).",
+    "docx_too_large": "This Word document is too large once unpacked. Save it as PDF, or "
+                      "split it into smaller documents.",
+    "docx_off": "Word documents can't be added at the moment. Save it as PDF and upload that.",
+}
+
+
+def validate_upload_format(content: bytes, filename: str | None, *,
+                           docx_enabled: bool = True) -> str:
+    """``"pdf"`` or ``"docx"`` from the bytes (``%PDF-``; a zip that is a
+    Word document, python-magic agreeing), or ``ValidationException``. A
+    ``.pdf`` / ``.docx`` file name that contradicts the content is refused
+    (a renamed file); other names are judged by content alone."""
+    def refuse(key: str):
+        return ValidationException([{"field": "file", "message": UPLOAD_MESSAGES[key]}])
+
+    name = (filename or "").strip().lower()
+    claimed = "pdf" if name.endswith(".pdf") else "docx" if name.endswith(".docx") else None
+    if content.startswith(b"%PDF-"):
+        fmt = "pdf"
+    else:
+        problem = kt.check_docx(content)
+        if problem is None:
+            fmt = "docx"
+        elif problem == "TOO_LARGE":
+            raise refuse("docx_too_large")
+        elif content.startswith(kt.OLE_SIGNATURE):
+            raise refuse("old_word")
+        elif claimed == "docx":
+            raise refuse("not_docx")
+        elif claimed == "pdf":
+            raise refuse("not_pdf")
+        else:
+            raise refuse("bad_type")
+    if claimed is not None and claimed != fmt:
+        raise refuse("not_docx" if claimed == "docx" else "not_pdf")
+    if fmt == "docx" and not docx_enabled:
+        raise refuse("docx_off")
+    return fmt
+
+
+# ---------------------------------------------------------------------------
 # PDF parsing off the event loop
 # ---------------------------------------------------------------------------
 
-def _extract_in_slot(content: bytes) -> kt.PdfExtraction:
+def _extract_in_slot(content: bytes, extractor: str = "extract_pdf"):
     """Worker-thread body: parse, then give the parse slot back (also when
     the caller has already given up on a parse that overran)."""
     try:
-        return kt.extract_pdf(content)
+        return getattr(kt, extractor)(content)
     finally:
         _pdf_parse_slots.release()
+
+
+async def _parse_async(content: bytes, extractor: str, *, timeout: float,
+                       slot_wait: float | None):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + (timeout if slot_wait is None else slot_wait)
+    while not _pdf_parse_slots.acquire(blocking=False):
+        if loop.time() >= deadline:
+            raise kt.ExtractionError("TIMEOUT")
+        await asyncio.sleep(0.25)
+    try:
+        future = loop.run_in_executor(None, _extract_in_slot, content, extractor)
+    except BaseException:
+        _pdf_parse_slots.release()  # never started, so the thread won't release
+        raise
+    try:
+        return await asyncio.wait_for(future, timeout=timeout)
+    except TimeoutError as exc:
+        logger.warning("knowledge: %s overran %.0fs (%d bytes)", extractor, timeout, len(content))
+        raise kt.ExtractionError("TIMEOUT") from exc
 
 
 async def extract_pdf_async(content: bytes, *, timeout: float = PDF_PARSE_TIMEOUT_S,
@@ -439,22 +514,13 @@ async def extract_pdf_async(content: bytes, *, timeout: float = PDF_PARSE_TIMEOU
     ``ExtractionError("TIMEOUT")``. An overrun thread cannot be killed,
     but it keeps its slot until it ends, so runaway parses can't pile up.
     """
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + (timeout if slot_wait is None else slot_wait)
-    while not _pdf_parse_slots.acquire(blocking=False):
-        if loop.time() >= deadline:
-            raise kt.ExtractionError("TIMEOUT")
-        await asyncio.sleep(0.25)
-    try:
-        future = loop.run_in_executor(None, _extract_in_slot, content)
-    except BaseException:
-        _pdf_parse_slots.release()  # never started, so the thread won't release
-        raise
-    try:
-        return await asyncio.wait_for(future, timeout=timeout)
-    except TimeoutError as exc:
-        logger.warning("knowledge: PDF parse overran %.0fs (%d bytes)", timeout, len(content))
-        raise kt.ExtractionError("TIMEOUT") from exc
+    return await _parse_async(content, "extract_pdf", timeout=timeout, slot_wait=slot_wait)
+
+
+async def extract_docx_async(content: bytes, *, timeout: float = PDF_PARSE_TIMEOUT_S,
+                             slot_wait: float | None = None) -> kt.DocxExtraction:
+    """``knowledge_text.extract_docx`` under the same slots and deadline."""
+    return await _parse_async(content, "extract_docx", timeout=timeout, slot_wait=slot_wait)
 
 
 # "Similar published content": sections compared per version, and the words
@@ -782,24 +848,24 @@ class KnowledgeService:
         review_due_at: date | None = None,
         document_id: uuid.UUID | None = None,
     ) -> KnowledgeDocumentVersion:
-        """Store a policy PDF and create its version ``UPLOADED``; the
-        ``knowledge_ingest`` job extracts it. With ``document_id`` it is a
-        new version of that document (the published one keeps serving
-        until this one is published). Refuses non-PDF files, files over
-        the size limit and a file already in this school's library."""
+        """Store a policy PDF or Word (DOCX) file and create its version
+        ``UPLOADED``; the ``knowledge_ingest`` job extracts it. With
+        ``document_id`` it is a new version of that document (the published
+        one keeps serving until this one is published). Refuses other file
+        types (by content, and a ``.pdf`` / ``.docx`` name that contradicts
+        the content), files over the size limit and a file already in this
+        school's library."""
         from app.config import settings as app_settings
         from app.services.file_service import get_file_service
 
         tenant_id = get_tenant_id()
         user_id = get_current_user_id()
         tenant = await self._tenant(db, tenant_id)
-        if len(content) > min(PDF_MAX_BYTES, app_settings.max_upload_size_bytes):
-            raise ValidationException([{"field": "file", "message": "The PDF is too large."}])
-        if not content.startswith(b"%PDF-"):
-            raise ValidationException([{
-                "field": "file",
-                "message": "Only PDF files can be added (save Word documents as PDF first).",
-            }])
+        if len(content) > min(UPLOAD_MAX_BYTES, app_settings.max_upload_size_bytes):
+            raise ValidationException([{"field": "file", "message": "The file is too large."}])
+        fmt = validate_upload_format(content, filename,
+                                     docx_enabled=app_settings.knowledge_docx_enabled)
+        mime, ext = FORMAT_MIME[fmt], f".{fmt}"
         doc: KnowledgeDocument | None = None
         if document_id is not None:
             await self._lock_document(db, tenant_id, document_id)
@@ -811,7 +877,7 @@ class KnowledgeService:
         if not language:
             raise ValidationException([{"field": "language", "message": "Language is required."}])
         await self._check_language(db, tenant, language)
-        stem = re.sub(r"\.pdf$", "", (filename or "document").rsplit("/", 1)[-1],
+        stem = re.sub(r"\.(?:pdf|docx)$", "", (filename or "document").rsplit("/", 1)[-1],
                       flags=re.IGNORECASE).replace("_", " ").strip()
         meta = self._validated_meta(title=title or stem or "Document", category=category,
                                     language=language)
@@ -821,17 +887,18 @@ class KnowledgeService:
         await self._refuse_duplicate(db, tenant_id, sha)
 
         file_id = uuid.uuid4()
-        safe_name = re.sub(r"[^\w.\- ]+", "_", filename or "document.pdf")[:200] or "document.pdf"
-        storage_path = f"{tenant_id}/{FileCategory.DOCUMENT.value}/knowledge/{file_id}.pdf"
+        safe_name = re.sub(r"[^\w.\- ]+", "_", filename or f"document{ext}")[:200] \
+            or f"document{ext}"
+        storage_path = f"{tenant_id}/{FileCategory.DOCUMENT.value}/knowledge/{file_id}{ext}"
         try:
-            await get_file_service().put_object(storage_path, content, "application/pdf")
+            await get_file_service().put_object(storage_path, content, mime)
         except Exception as exc:
             logger.warning("knowledge: storing an upload failed (%s)", type(exc).__name__)
             raise ClassUpException("The file could not be stored. Please try again.",
                                    status_code=503) from exc
         db.add(FileEntity(
             id=file_id, tenant_id=tenant_id, storage_path=storage_path, original_name=safe_name,
-            content_type="application/pdf", file_size=len(content),
+            content_type=mime, file_size=len(content),
             file_category=FileCategory.DOCUMENT.value, uploaded_by=user_id,
         ))
         if doc is None:
@@ -847,12 +914,13 @@ class KnowledgeService:
         version = KnowledgeDocumentVersion(
             id=uuid.uuid4(), tenant_id=tenant_id, document_id=doc.id, version_no=version_no,
             status=VersionStatus.UPLOADED.value, source_file_id=file_id, content_sha256=sha,
-            mime_type="application/pdf", created_by=user_id, **dates,
+            mime_type=mime, created_by=user_id, **dates,
         )
         db.add(version)
         await db.flush()
         await self._event(db, doc, version, KnowledgeEventType.UPLOADED, user_id,
-                          {"file_id": str(file_id), "bytes": len(content), "sha256": sha})
+                          {"file_id": str(file_id), "bytes": len(content), "sha256": sha,
+                           "format": fmt})
         await self._commit_unique(db, sha=sha)
         await self.enqueue_ingest(version)
         return version

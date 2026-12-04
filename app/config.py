@@ -288,6 +288,10 @@ class Settings(BaseSettings):
     # runs both dispatchers as web lifespan tasks (refused in production).
     wa_pipeline_v2: bool = False
     wa_dispatch_in_web: bool = False
+    # School knowledge (design §9.3, K2): Word (.docx) uploads. Off refuses
+    # DOCX at upload (rollback switch); PDFs and versions already uploaded
+    # are unaffected.
+    knowledge_docx_enabled: bool = True
     # Capacity (design §12.5, decision D-2): turns run at once by the
     # inbound dispatcher, sends at once by the outbound dispatcher, per
     # worker process. Bounds and their relation to the DB pool are checked
