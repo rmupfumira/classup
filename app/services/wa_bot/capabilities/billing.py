@@ -1,9 +1,11 @@
-"""Billing capabilities: ``fee_balance``, ``payment_history``, ``invoice_pdf``.
+"""Billing capabilities: ``fee_balance``, ``family_balance``,
+``payment_history``, ``invoice_pdf``.
 
-All three call ``billing_service`` — the same functions the parent
+All of them call ``billing_service`` — the same functions the parent
 portal's Fees pages use — under the parent's viewer context, so drafts,
 cancelled invoices and other families' records are excluded by the same
-rules. Requires the ``billing`` feature.
+rules. Every amount shown comes from the service (its one balance
+function); no total shown is computed here. Requires the ``billing`` feature.
 """
 
 from __future__ import annotations
@@ -85,10 +87,14 @@ class FeeBalanceResult(CapabilityResult):
     total_invoiced: Decimal
     total_paid: Decimal
     unpaid: tuple[InvoiceItem, ...]
+    # False: nothing billed or paid yet (F1: "no account activity", not "0.00 owed").
+    has_activity: bool = True
 
     def facts(self, locale: str) -> tuple[FactSpec, ...]:
+        if not self.has_activity:
+            return (c.no_data_fact("fees_billed"),)
         out = [
-            c.money_fact("balance", self.currency, self.balance),
+            c.balance_fact("balance", self.currency, self.balance, locale),
             c.count_fact("unpaid_invoice_count", len(self.unpaid)),
         ]
         for inv in self.unpaid[:CARD_INVOICES]:
@@ -103,10 +109,12 @@ class FeeBalanceResult(CapabilityResult):
         return cards.balance_card(
             self.child_name, self.currency, self.balance,
             [cards.InvoiceLine(i.number, i.due_date, i.balance, i.status) for i in self.unpaid],
-            locale,
+            locale, has_activity=self.has_activity,
         )
 
     def model_summary(self) -> dict[str, Any]:
+        if not self.has_activity:
+            return {"no_account_activity": True}
         return {"in_credit": self.balance < 0, "settled": self.balance == 0,
                 "unpaid_invoices": len(self.unpaid)}
 
@@ -115,8 +123,18 @@ async def _fee_balance(call: CapabilityCall) -> FeeBalanceResult:
     from app.services.billing_service import get_billing_service
 
     db, sid = call.session, call.child.student_id
-    totals = await get_billing_service().get_student_balance(db, sid)
-    unpaid = _open_invoices(await _parent_invoices(call))
+    # The total (one statement) and the invoice lines (a second read) must
+    # describe the same moment: for a parent the total equals the sum of
+    # the visible invoices' balances, so a payment landing between the two
+    # reads shows as a mismatch; read both once more (F13).
+    for attempt in (1, 2):
+        totals = await get_billing_service().get_student_balance(db, sid)
+        invoices = await _parent_invoices(call)
+        lines_total = sum((Decimal(i.balance or 0) for i in invoices if i.status != "CANCELLED"),
+                          Decimal("0.00"))
+        if lines_total == Decimal(totals["balance"]) or attempt == 2:
+            break
+    unpaid = _open_invoices(invoices)
     _first, full, _cls = await c.student_names(db, call.context.tenant_id, sid)
     return FeeBalanceResult(
         child_name=full,
@@ -125,6 +143,95 @@ async def _fee_balance(call: CapabilityCall) -> FeeBalanceResult:
         total_invoiced=Decimal(totals["total_invoiced"]),
         total_paid=Decimal(totals["total_paid"]),
         unpaid=tuple(unpaid),
+        has_activity=bool(totals["invoice_count"] or totals["payment_count"]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# family_balance (design 10.5): every child at this school together
+# ---------------------------------------------------------------------------
+
+class FamilyBalanceRequest(BaseModel):
+    model_config = c.STRICT
+
+
+class FamilyChildItem(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    handle: str
+    child_name: str
+    balance: Decimal
+    has_activity: bool
+    overdue_count: int
+
+
+class FamilyBalanceResult(CapabilityResult):
+    card_kind = "family_balance"
+
+    currency: str
+    children: tuple[FamilyChildItem, ...]
+    # All three summed by billing_service.get_family_balance, never here.
+    net_balance: Decimal
+    total_to_pay: Decimal
+    total_in_credit: Decimal
+    owing_children: int
+    has_activity: bool
+
+    def facts(self, locale: str) -> tuple[FactSpec, ...]:
+        if not self.has_activity:
+            return (c.no_data_fact("fees_billed"),)
+        out = [c.balance_fact(f"balance_{ch.handle}", self.currency, ch.balance, locale)
+               for ch in self.children]
+        out += [
+            c.money_fact("family_total_to_pay", self.currency, self.total_to_pay),
+            c.balance_fact("family_net_balance", self.currency, self.net_balance, locale),
+            c.count_fact("owing_children", self.owing_children),
+        ]
+        return tuple(out)
+
+    def card(self, locale: str) -> str:
+        return cards.family_balance_card(
+            self.currency,
+            [cards.FamilyLine(ch.child_name, ch.balance, ch.has_activity) for ch in self.children],
+            self.total_to_pay, self.net_balance, locale,
+        )
+
+    def model_summary(self) -> dict[str, Any]:
+        if not self.has_activity:
+            return {"no_account_activity": True}
+        return {"children": len(self.children), "owing_children": self.owing_children,
+                "children_in_credit": sum(1 for ch in self.children if ch.balance < 0),
+                "settled": self.total_to_pay == 0}
+
+
+async def _family_balance(call: CapabilityCall) -> FamilyBalanceResult:
+    from app.services.billing_service import get_billing_service
+
+    refs = call.context.children
+    if not refs:
+        raise CapabilityError(ErrorCode.NO_DATA, "no children")
+    family = await get_billing_service().get_family_balance(
+        call.session, call.context.user_id, student_ids=[r.student_id for r in refs],
+    )
+    by_id = {b.student_id: b for b in family.children}
+    children = tuple(
+        FamilyChildItem(handle=r.handle, child_name=by_id[r.student_id].student_name,
+                        balance=by_id[r.student_id].balance,
+                        has_activity=bool(by_id[r.student_id].invoice_count
+                                          or by_id[r.student_id].payment_count),
+                        overdue_count=by_id[r.student_id].overdue_count)
+        for r in refs if r.student_id in by_id
+    )
+    if not children:
+        raise CapabilityError(ErrorCode.NO_DATA, "no linked children")
+    return FamilyBalanceResult(
+        currency=await c.currency_code(call.session, call.context.tenant_id),
+        children=children,
+        net_balance=family.net_balance,
+        total_to_pay=family.total_to_pay,
+        total_in_credit=family.total_in_credit,
+        owing_children=family.owing_children,
+        has_activity=family.has_activity,
     )
 
 
@@ -155,7 +262,7 @@ class PaymentHistoryResult(CapabilityResult):
     payments: tuple[PaymentItem, ...]      # newest first
 
     def facts(self, locale: str) -> tuple[FactSpec, ...]:
-        out = [c.money_fact("balance", self.currency, self.balance),
+        out = [c.balance_fact("balance", self.currency, self.balance, locale),
                c.money_fact("total_paid", self.currency, self.total_paid),
                c.count_fact("payment_count", len(self.payments))]
         for p in self.payments[:FACT_PAYMENTS]:
@@ -262,6 +369,10 @@ FEE_BALANCE = register(CapabilitySpec(
     name="fee_balance", kind=CapabilityKind.READ, request_model=FeeBalanceRequest,
     result_model=FeeBalanceResult, handler=_fee_balance, requires_features=BILLING,
     child_scoped=True,
+))
+FAMILY_BALANCE = register(CapabilitySpec(
+    name="family_balance", kind=CapabilityKind.READ, request_model=FamilyBalanceRequest,
+    result_model=FamilyBalanceResult, handler=_family_balance, requires_features=BILLING,
 ))
 PAYMENT_HISTORY = register(CapabilitySpec(
     name="payment_history", kind=CapabilityKind.READ, request_model=PaymentHistoryRequest,

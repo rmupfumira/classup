@@ -35,6 +35,28 @@ _TEXT: Final[dict[str, dict[str, str]]] = {
         "en": "✅ *{child}* is fully paid up — nothing outstanding.",
         "af": "✅ *{child}* se rekening is ten volle betaal — niks uitstaande nie.",
     },
+    "in_credit_card": {
+        "en": "✅ *{child}* is {amount} in credit — nothing to pay.",
+        "af": "✅ *{child}* is {amount} in krediet — niks om te betaal nie.",
+    },
+    "in_credit": {"en": "{amount} in credit", "af": "{amount} in krediet"},
+    "no_fees": {
+        "en": "No fees have been billed for *{child}* yet.",
+        "af": "Geen fooie is nog vir *{child}* gehef nie.",
+    },
+    "family_title": {"en": "*Fees — all your children*", "af": "*Fooie — al jou kinders*"},
+    "family_paid_up": {"en": "paid up", "af": "ten volle betaal"},
+    "family_no_fees": {"en": "no fees billed yet", "af": "nog geen fooie gehef nie"},
+    "family_to_pay": {"en": "Total to pay: *{amount}*", "af": "Totaal om te betaal: *{amount}*"},
+    "family_net": {"en": "After credits: *{amount}*", "af": "Na krediete: *{amount}*"},
+    "family_nothing": {
+        "en": "✅ Nothing outstanding for any of your children.",
+        "af": "✅ Niks uitstaande vir enige van jou kinders nie.",
+    },
+    "family_none": {
+        "en": "No fees have been billed for your children yet.",
+        "af": "Geen fooie is nog vir jou kinders gehef nie.",
+    },
     "balance_title": {"en": "*{child} — balance*", "af": "*{child} — saldo*"},
     "outstanding": {"en": "Total outstanding: *{amount}*", "af": "Totaal uitstaande: *{amount}*"},
     "no_due": {"en": "no due date", "af": "geen vervaldatum"},
@@ -133,6 +155,15 @@ def money(currency: str, amount: Decimal) -> str:
     return f"{currency} {amount:,.2f}"
 
 
+def balance_money(currency: str, amount: Decimal, locale: str = "en") -> str:
+    """A family's balance: "ZAR 1,234.00" when owed, "ZAR 500.00 in
+    credit" below zero, never a minus sign (the portal's wording)."""
+    amount = Decimal(amount)
+    if amount < 0:
+        return t("in_credit", locale, amount=money(currency, -amount))
+    return money(currency, amount)
+
+
 def fmt_date(value: date, locale: str, style: str = "short") -> str:
     """``short``: 05 Mar 2026; ``day``: Thu 05 Mar; ``long``: Thursday 05
     March 2026; ``daymonth``: 05 Mar."""
@@ -202,9 +233,23 @@ class PaymentLine:
 # Cards
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True, slots=True)
+class FamilyLine:
+    child_name: str
+    balance: Decimal
+    has_activity: bool
+
+
 def balance_card(child_name: str, currency: str, total_outstanding: Decimal,
-                 invoices: Sequence[InvoiceLine], locale: str = "en") -> str:
-    if total_outstanding <= Decimal("0"):
+                 invoices: Sequence[InvoiceLine], locale: str = "en", *,
+                 has_activity: bool = True) -> str:
+    if not has_activity:
+        return f"{t('no_fees', locale, child=child_name)}\n\n{t('back', locale)}"
+    if total_outstanding < Decimal("0"):
+        amount = money(currency, -total_outstanding)
+        return (f"{t('in_credit_card', locale, child=child_name, amount=amount)}\n\n"
+                f"{t('back', locale)}")
+    if total_outstanding == Decimal("0"):
         return f"{t('paid_up', locale, child=child_name)}\n\n{t('back', locale)}"
     lines = [
         t("balance_title", locale, child=child_name),
@@ -318,7 +363,34 @@ def payment_history_card(child_name: str, currency: str, payments: Sequence[Paym
         lines.append(f"• {fmt_date(p.date, locale)} — {money(currency, p.amount)} · "
                      f"{p.method.replace('_', ' ').title()}{ref}")
     lines.append("")
-    lines.append(t("balance_now", locale, amount=money(currency, balance)))
+    lines.append(t("balance_now", locale, amount=balance_money(currency, balance, locale)))
+    return "\n".join(lines)
+
+
+def family_balance_card(currency: str, children: Sequence[FamilyLine], total_to_pay: Decimal,
+                        net_balance: Decimal, locale: str = "en") -> str:
+    """Every child's balance plus the family figures, all computed by
+    ``billing_service.get_family_balance`` (this only formats them)."""
+    if not any(c.has_activity for c in children):
+        return f"{t('family_none', locale)}\n\n{t('back', locale)}"
+    lines = [t("family_title", locale), ""]
+    for c in children:
+        if not c.has_activity:
+            value = t("family_no_fees", locale)
+        elif c.balance == 0:
+            value = t("family_paid_up", locale)
+        else:
+            value = balance_money(currency, c.balance, locale)
+        lines.append(f"• {c.child_name} — {value}")
+    lines.append("")
+    if total_to_pay > 0:
+        lines.append(t("family_to_pay", locale, amount=money(currency, total_to_pay)))
+    else:
+        lines.append(t("family_nothing", locale))
+    if any(c.balance < 0 for c in children):
+        lines.append(t("family_net", locale, amount=balance_money(currency, net_balance, locale)))
+    lines.append("")
+    lines.append(t("back", locale))
     return "\n".join(lines)
 
 

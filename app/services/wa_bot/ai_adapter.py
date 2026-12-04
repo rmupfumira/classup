@@ -81,6 +81,12 @@ AI_TOOLS: Final[tuple[AIToolSpec, ...]] = (
                "Current school-fee balance for one child plus the unpaid invoices "
                "(number, due date, balance, status). Returns card 'balance:<child>'.",
                "fee_balance"),
+    AIToolSpec("get_family_balance",
+               "School-fee balance for all of the parent's children together: each "
+               "child's balance and the family total, added up by the school system. Use "
+               "it when the parent asks about more than one child or the whole family; "
+               "never add single-child balances up yourself. Returns card "
+               "'family_balance'.", "family_balance", 1),
     AIToolSpec("get_payment_history",
                "Payments recorded for one child, newest first, and the balance now.",
                "payment_history"),

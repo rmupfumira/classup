@@ -5,7 +5,9 @@ Same vocabulary and wording as ``whatsapp_menu_bot`` (it reuses that
 module's menu / picker / help builders): ``menu:main``, ``menu:help``,
 ``menu:announcements``, ``menu:<flow>`` and ``pick:<flow>:<child_id>``
 with flow ∈ {balance, attendance, reports, teacher}. Anything else goes
-home to the main menu.
+home to the main menu. v2 only: with two or more children the balance
+picker has one more row, ``menu:family_balance`` (all children together,
+the ``family_balance`` capability).
 
 The picker still carries the child's id in the button (as before); it is
 resolved against this turn's ``TurnContext.children`` (live links), never
@@ -14,6 +16,7 @@ trusted on its own.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import uuid
 from dataclasses import dataclass
@@ -42,6 +45,13 @@ CHILD_FLOWS: Final = {
     "attendance": ("attendance_history", {"days": 7}),
     "reports": ("latest_report", {}),
     "teacher": ("class_teacher", {}),
+}
+
+# The balance picker's "all children" row (v2 only; the legacy menu has none).
+FAMILY_BALANCE_ID: Final = "menu:family_balance"
+_FAMILY_ROW: Final[dict[str, dict[str, str]]] = {
+    "en": {"title": "All children", "description": "Family total"},
+    "af": {"title": "Alle kinders", "description": "Gesinstotaal"},
 }
 
 _ERRORS: Final[dict[str, dict[str, str]]] = {
@@ -97,6 +107,10 @@ class MenuEngine:
         if key == "menu:announcements":
             out = await self._run("announcements", {"limit": 5}, None)
             return self._render(out)
+        if key == FAMILY_BALANCE_ID:
+            if len(self.ctx.children) < 2:
+                return await self.choose_child("balance")
+            return self._render(await self._run("family_balance", {}, None))
         if key.startswith("menu:"):
             flow = key[len("menu:"):]
             if flow in CHILD_FLOWS:
@@ -127,10 +141,17 @@ class MenuEngine:
         out = await self._run("children", {}, None)
         if not out.ok:
             return error_reply(out.error, self.ctx.locale)
-        return child_picker_reply(flow, [
-            (f"pick:{flow}:{c.student_id}", c.first_name, c.class_name, c.teacher_name)
-            for c in out.result.children
-        ])
+        rows = [(f"pick:{flow}:{c.student_id}", c.first_name, c.class_name, c.teacher_name)
+                for c in out.result.children]
+        if flow != "balance" or "billing" not in self.ctx.features:
+            return child_picker_reply(flow, rows)
+        # Balance with several children: one more row for all of them together
+        # (WhatsApp lists hold at most 10 rows).
+        picker = child_picker_reply(flow, rows[:9])
+        section = picker.sections[0]
+        family_row = {"id": FAMILY_BALANCE_ID, **_FAMILY_ROW[cards.norm_locale(self.ctx.locale)]}
+        return dataclasses.replace(
+            picker, sections=[{**section, "rows": [*section["rows"], family_row]}])
 
     async def answer(self, flow: str, child: ChildRef) -> MenuResponse:
         if flow not in CHILD_FLOWS:
