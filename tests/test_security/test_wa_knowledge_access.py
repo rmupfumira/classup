@@ -133,8 +133,12 @@ async def test_other_schools_admin_cannot_reach_a_document(db, school_a, school_
             assert r.status_code == 404, (method, url, r.status_code)
         listed = (await c.get(f"{BASE}/documents")).json()["data"]
         assert ids["doc"] not in {d["id"] for d in listed}
+        # The library UI answers another school's ids with 404 (no hint
+        # that the document exists), for the document link and the version page.
         page = await c.get(f"/settings/knowledge/{ids['doc']}", follow_redirects=False)
-        assert page.status_code == 302 and page.headers["location"] == "/settings/knowledge"
+        assert page.status_code == 404
+        page = await c.get(f"/settings/knowledge/versions/{ids['version']}", follow_redirects=False)
+        assert page.status_code == 404
         # A new upload "into" the other school's document is refused too.
         r = await c.post(f"{BASE}/documents/upload", data={"document_id": ids["doc"]},
                          files={"file": ("p.pdf", b"%PDF-1.4 x", "application/pdf")})
