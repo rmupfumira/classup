@@ -104,6 +104,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
     EXEMPT_PREFIXES = {
         "/static/",
         "/favicon",
+        # Local-disk file links (development only); authorised by their
+        # signed, expiring token like R2's presigned URLs.
+        "/dev-files/",
     }
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:

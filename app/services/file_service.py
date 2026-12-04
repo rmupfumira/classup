@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
+from app.services import local_storage
 from app.exceptions import ForbiddenException, NotFoundException, ValidationException
 from app.models import FileEntity, User
 from app.models.file_entity import FileCategory
@@ -236,14 +237,17 @@ class FileService:
             tenant_id, category, entity_id, file_uuid, file_ext
         )
 
-        # Upload to R2
+        # Upload to R2 (or this machine's disk in local development)
         try:
-            self.s3_client.put_object(
-                Bucket=settings.r2_bucket_name,
-                Key=storage_path,
-                Body=content,
-                ContentType=content_type,
-            )
+            if settings.local_file_storage:
+                local_storage.put(storage_path, content)
+            else:
+                self.s3_client.put_object(
+                    Bucket=settings.r2_bucket_name,
+                    Key=storage_path,
+                    Body=content,
+                    ContentType=content_type,
+                )
         except ClientError as e:
             raise ValidationException([{
                 "field": "file",
@@ -441,6 +445,10 @@ class FileService:
 
     async def put_object(self, storage_path: str, content: bytes, content_type: str) -> None:
         """Store raw bytes at ``storage_path`` in R2 (callers validate first)."""
+        if settings.local_file_storage:
+            await asyncio.to_thread(local_storage.put, storage_path, content)
+            return
+
         def put() -> None:
             self.s3_client.put_object(
                 Bucket=settings.r2_bucket_name, Key=storage_path,
@@ -451,6 +459,8 @@ class FileService:
     async def read_bytes(self, file_entity: FileEntity) -> bytes:
         """The stored file itself (callers authorise via ``get_file``)."""
         key = file_entity.storage_path
+        if settings.local_file_storage:
+            return await asyncio.to_thread(local_storage.get, key)
 
         def fetch() -> bytes:
             obj = self.s3_client.get_object(
@@ -484,6 +494,8 @@ class FileService:
             else:
                 disposition = f"attachment; filename=\"{safe_name}\"; filename*=UTF-8''{encoded_name}"
 
+            if settings.local_file_storage:
+                return local_storage.url(file_entity.storage_path, disposition, expires_in)
             url = self.s3_client.generate_presigned_url(
                 "get_object",
                 Params={

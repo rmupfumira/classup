@@ -282,6 +282,11 @@ class Settings(BaseSettings):
     r2_secret_access_key: str = ""
     r2_bucket_name: str = "classup-files"
     r2_public_url: str | None = None
+    # Where uploaded files live. "auto": Cloudflare R2, except local
+    # development without R2 credentials, which saves to ``local_file_dir``
+    # on this machine. "local" is refused on deployed services.
+    file_storage: Literal["auto", "r2", "local"] = "auto"
+    local_file_dir: str = ".local-files"
 
     # Email (fallback defaults, SMTP config is stored in DB)
     email_from_address: str = "notifications@classup.co.za"
@@ -402,6 +407,11 @@ class Settings(BaseSettings):
                 + ". Generate each with: python -c \"import secrets; "
                 "print(secrets.token_hex(32))\""
             )
+        if self.file_storage == "local":
+            raise UnsafeConfigError(
+                f"FILE_STORAGE=local for APP_ENV={self.app_env}: saving uploads to the "
+                "server's disk is for local development only; use R2."
+            )
         if not (self.settings_encryption_key or "").strip():
             raise UnsafeConfigError(
                 f"SETTINGS_ENCRYPTION_KEY is missing for APP_ENV={self.app_env}: "
@@ -489,6 +499,22 @@ class Settings(BaseSettings):
         """Cap on any request body: one upload plus 1 MB for form fields
         and multipart framing (every upload endpoint takes one file)."""
         return (self.max_upload_size_mb + 1) * 1024 * 1024
+
+    @property
+    def r2_configured(self) -> bool:
+        """R2 credentials are filled in (not empty, not the .env.example text)."""
+        account = (self.r2_account_id or "").strip()
+        return bool(account and self.r2_access_key_id.strip()
+                    and not account.lower().startswith("your-"))
+
+    @property
+    def local_file_storage(self) -> bool:
+        """Save uploads on this machine instead of R2 (development only)."""
+        if self.is_deployed:
+            return False
+        if self.file_storage == "local":
+            return True
+        return self.file_storage == "auto" and not self.r2_configured
 
     @property
     def r2_endpoint_url(self) -> str:

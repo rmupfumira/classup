@@ -429,6 +429,10 @@ def register_routers(app: FastAPI):
             return response
         return RedirectResponse(url="/login", status_code=302)
 
+    # Local-disk file downloads (development only; 404 elsewhere)
+    from app.web.dev_files import router as dev_files_router
+    app.include_router(dev_files_router)
+
     # API routes (versioned)
     app.include_router(api_router, prefix="/api/v1")
 
