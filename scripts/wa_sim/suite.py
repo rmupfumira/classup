@@ -362,7 +362,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", action="append", required=True)
     parser.add_argument("--think", default="auto", choices=("auto", "on", "off"))
-    parser.add_argument("--base-url", default="http://192.168.1.27:8080")
+    parser.add_argument("--base-url", default="http://192.168.1.27:11434")
     parser.add_argument("--scenario", action="append", default=[])
     parser.add_argument("--no-reseed", action="store_true")
     args = parser.parse_args()

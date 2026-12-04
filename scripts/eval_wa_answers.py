@@ -436,7 +436,7 @@ def expected_calls(case: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return out
 
 
-OLLAMA_DEFAULTS = {"url": "http://192.168.1.27:8080", "num_ctx": 8192, "timeout_s": 120.0,
+OLLAMA_DEFAULTS = {"url": "http://192.168.1.27:11434", "num_ctx": 8192, "timeout_s": 120.0,
                    "think": "auto"}
 
 
