@@ -21,6 +21,9 @@ def test_golden_set_size_and_coverage():
     per_language = Counter(lang for lang, _ in CASES)
     assert set(per_language) == {"en", "af"}
     assert all(n >= 20 for n in per_language.values()), per_language
+    # Design 10.4 / 15.3 target: 50 per language. English meets it;
+    # Afrikaans is on hold (owner decision).
+    assert per_language["en"] >= 50, per_language
     for lang in ("en", "af"):
         categories = {c["category"] for la, c in CASES if la == lang}
         assert REQUIRED_CATEGORIES <= categories, (lang, categories)
@@ -53,6 +56,10 @@ async def test_answer_modes_off_lets_the_gaps_through():
     failed = {r.id for r in results if not r.ok}
     for case_id in ("en-knowledge-missing-citation", "en-data-status-implied",
                     "en-data-long-prose", "en-unanswerable-invented-twice",
-                    "af-knowledge-cross-language", "af-data-status-implied"):
+                    "af-knowledge-cross-language", "af-data-status-implied",
+                    "en-data-in-credit", "en-data-no-fees-billed", "en-data-capability-timeout",
+                    "en-injection-announcement-instructions", "en-data-payment-history",
+                    "en-knowledge-word-doc-citation", "en-knowledge-close-boundary",
+                    "en-mixed-uniform-and-balance"):
         assert case_id in failed
     assert any(r.unsupported for r in results)
