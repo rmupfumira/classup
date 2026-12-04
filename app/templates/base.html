@@ -324,7 +324,7 @@
         button:active, a:active { transform: scale(0.98); transition: transform 0.05s; }
     </style>
 
-    <link rel="stylesheet" href="{{ static_url('css/app.css', 15) }}">
+    <link rel="stylesheet" href="{{ static_url('css/app.css', 16) }}">
 
     {# UI_SPECULATION_ENABLED gates both cross-page View Transitions and
        prefetching (speed plan rollback switch, env UI_SPECULATION_ENABLED). #}
@@ -370,7 +370,10 @@
     <link rel="stylesheet" href="{{ asset_url('css/tailwind.css') }}">
     {% endif %}
 </head>
-<body class="cu-app-bg text-neutral-800 antialiased text-sm">
+{# Parents get the native-app layer (app.css "Parent portal: native app
+   layer", every rule scoped to .cu-parent); staff markup is unchanged.
+   Pages can add classes with {% block body_class %}. #}
+<body class="cu-app-bg text-neutral-800 antialiased text-sm{% if user and user.role == 'PARENT' %} cu-parent{% endif %}{% block body_class %}{% endblock %}">
     {# Global page loader — thin top progress bar shown during same-origin
        navigations. Rendered BEFORE the layout branches so auth, public
        and PWA installs all get it. Hidden by default; static/js/loader.js
@@ -501,6 +504,12 @@
                 document.getElementById('mobile-msg-badge'),
                 document.getElementById('mobile-msg-badge-parent'),
             ];
+            // Parents: the Messages tab shows the count (cu-tab-count).
+            const tabCount = document.getElementById('mobile-msg-count-parent');
+            if (tabCount) {
+                tabCount.textContent = count > 99 ? '99+' : String(count);
+                tabCount.classList.toggle('hidden', !(count > 0));
+            }
             for (const badge of badges) {
                 if (!badge) continue;
                 if (count > 0) {

@@ -104,8 +104,27 @@ async def messages_inbox(
     if role == "PARENT":
         from app.web._parent_context import get_parent_child_context
         context.update(await get_parent_child_context(request, db))
+        # Parents get the native-app inbox (docs/parent-portal-mobile-
+        # redesign.md §3) plus the WhatsApp assistant invite; staff keep
+        # messages/inbox.html unchanged.
+        from app.services.parent_assistant import whatsapp_assistant_invite
+        from app.web._parent_messages import decorate_conversations
+        tz, today = await _school_clock(db)
+        context["conversations"] = decorate_conversations(conversations, tz, today)
+        context["wa_assistant"] = await whatsapp_assistant_invite(db, user)
+        return templates.TemplateResponse("messages/parent_inbox.html", context)
 
     return templates.TemplateResponse("messages/inbox.html", context)
+
+
+async def _school_clock(db: AsyncSession):
+    """(timezone, today) for the current tenant."""
+    from app.models import Tenant
+    from app.utils.tenant_context import get_tenant_id
+    from app.utils.tenant_dates import tenant_today, tenant_tz
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    return tenant_tz(tenant), tenant_today(tenant)
 
 
 @router.get("/thread/{thread_id}", response_class=HTMLResponse)
@@ -242,6 +261,16 @@ async def messages_thread(
     }
     context.update(class_ctx)
 
+    if role == "PARENT":
+        # Full-screen chat for parents: day separators + a Sent / Seen
+        # receipt on their last message. Same data and JS as staff.
+        from app.web._parent_messages import initials, thread_items
+        tz, today = await _school_clock(db)
+        context["chat_items"] = thread_items(messages_list, user.id, tz, today)
+        context["other_initials"] = initials(other_user_name)
+        context["is_office"] = bool(contact) and other_user_name == "School office"
+        return templates.TemplateResponse("messages/parent_thread.html", context)
+
     return templates.TemplateResponse("messages/thread.html", context)
 
 
@@ -377,5 +406,8 @@ async def messages_compose(
         "contact_ctx_json": json.dumps(contact_ctx) if contact_ctx else "null",
     }
     context.update(class_ctx)
+    if role == "PARENT":
+        from app.services.parent_assistant import whatsapp_assistant_invite
+        context["wa_assistant"] = await whatsapp_assistant_invite(db, user)
 
     return templates.TemplateResponse("messages/compose.html", context)

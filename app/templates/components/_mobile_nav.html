@@ -9,20 +9,21 @@
   - Teachers with several classes get a "Switch class" row; parents get a
     "Your children" switcher fed by /api/v1/students/my-children.
   Ids kept for other scripts: mobile-menu, mobile-menu-overlay,
-  mobile-msg-badge, mobile-msg-badge-parent, menu-notifications,
+  mobile-msg-badge, mobile-msg-count-parent, menu-notifications,
   menu-notifications-subtitle, pwa-install-trigger.
 #}
 {% set _mt = tenant if tenant is defined and tenant else request.state.tenant %}
 {% set _mf = _mt.features if _mt else {} %}
 {% set _mp = request.url.path %}
 
-{% macro tab(href, label, active, icon, badge_id='') -%}
+{% macro tab(href, label, active, icon, badge_id='', count_id='') -%}
 <a href="{{ href }}" class="cu-tab {% if active %}cu-tab-active{% endif %}" {% if active %}aria-current="page"{% endif %}>
     <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="{{ icon }}"/>
     </svg>
     <span class="cu-tab-label">{{ label }}</span>
     {% if badge_id %}<span id="{{ badge_id }}" class="cu-tab-dot hidden"></span>{% endif %}
+    {% if count_id %}<span id="{{ count_id }}" class="cu-tab-count hidden"></span>{% endif %}
 </a>
 {%- endmacro %}
 
@@ -59,16 +60,18 @@
             {% endif %}
             {{ tab('/messages', 'Messages', _mp.startswith('/messages'), _i_messages, 'mobile-msg-badge') }}
         {% else %}
-            {# Parent IA (Parent Portal iter 1, §4 + P-MOB-01): Home · Learning ·
-               Attendance · Fees · More, labels always visible. Fees only when
-               billing is on; otherwise Messages takes the slot. #}
+            {# Parent IA (docs/parent-portal-mobile-redesign.md §2): Home ·
+               Messages · Learning · Fees · More, labels always visible.
+               Messages is always a tab (with an unread count); Fees only
+               when billing is on, otherwise Attendance takes the slot.
+               Attendance is also the Home "Today" card and in More. #}
             {{ tab('/dashboard', 'Home', _mp == '/dashboard', _i_home) }}
+            {{ tab('/messages', 'Messages', _mp.startswith('/messages'), _i_messages, '', 'mobile-msg-count-parent') }}
             {{ tab('/reports', 'Learning', _mp.startswith('/reports') or _mp.startswith('/timetable'), _i_reports) }}
-            {{ tab('/attendance/my-child', 'Attendance', _mp.startswith('/attendance'), _i_attendance) }}
             {% if _mf.get('billing', false) %}
             {{ tab('/billing/statement', 'Fees', _mp.startswith('/billing'), _i_eft) }}
             {% else %}
-            {{ tab('/messages', 'Messages', _mp.startswith('/messages'), _i_messages, 'mobile-msg-badge-parent') }}
+            {{ tab('/attendance/my-child', 'Attendance', _mp.startswith('/attendance'), _i_attendance) }}
             {% endif %}
         {% endif %}
         <button type="button" class="cu-tab" id="mobile-menu-toggle" aria-label="Menu"
@@ -78,7 +81,6 @@
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 6h16M4 12h16M4 18h16"/>
             </svg>
             <span class="cu-tab-label">{{ 'More' if user.role == 'PARENT' else 'Menu' }}</span>
-            {% if user.role == 'PARENT' and _mf.get('billing', false) %}<span id="mobile-msg-badge-parent" class="cu-tab-dot hidden" aria-hidden="true"></span>{% endif %}
         </button>
     </div>
 </nav>

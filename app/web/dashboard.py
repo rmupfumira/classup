@@ -480,17 +480,11 @@ async def dashboard(
         tenant_id = get_tenant_id()
         tenant = await db.get(Tenant, tenant_id)
         context["tenant"] = tenant
-        # Gentle "connect WhatsApp" card when the school has WhatsApp and
-        # this parent hasn't proved their number (F-02).
-        try:
-            from app.services import whatsapp_verification as wa_verify
-            context["wa_connect_prompt"] = (
-                not wa_verify.is_verified_for(user)
-                and await wa_verify.whatsapp_available(db, user)
-            )
-        except Exception:
-            logger.exception("WhatsApp connect prompt check failed")
-            context["wa_connect_prompt"] = False
+        # WhatsApp assistant invite: "chat" for a connected parent, the
+        # gentle "connect WhatsApp" prompt (F-02) for one who isn't yet.
+        # None when the school has no WhatsApp (never raises).
+        from app.services.parent_assistant import whatsapp_assistant_invite
+        context["wa_assistant"] = await whatsapp_assistant_invite(db, user)
         response = templates.TemplateResponse(template_name, context)
         remember_child(response, parent_data)
         return response

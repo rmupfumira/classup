@@ -347,7 +347,7 @@ class TestOfflinePage:
 
     def test_service_worker_precaches_css_and_fonts(self):
         sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-        assert "const CACHE_VERSION = 'v10';" in sw
+        assert "const CACHE_VERSION = 'v11';" in sw
         urls = sw.split("const PRECACHE_URLS = [", 1)[1].split("];", 1)[0]
         for url in ("/static/css/tailwind.css", "/static/fonts/inter-latin-var.woff2",
                     "/static/fonts/inter-latin-ext-var.woff2", "OFFLINE_URL",

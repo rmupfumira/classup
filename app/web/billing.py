@@ -867,6 +867,9 @@ async def statement_page(
         "how_to_pay": _how_to_pay(tenant),
         "payment_method_labels": _PAYMENT_METHOD_LABELS,
     })
+    # "Questions about fees?" → the WhatsApp assistant, when the school has it.
+    from app.services.parent_assistant import whatsapp_assistant_invite
+    context["wa_assistant"] = await whatsapp_assistant_invite(db, user)
     response = templates.TemplateResponse("billing/statement.html", context)
     remember_child(response, child_ctx)
     return response

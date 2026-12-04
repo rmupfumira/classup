@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+
+{% block title %}{{ other_user_name }} - {{ t('parent_app.messages_title', current_language) }} - {{ app_name }}{% endblock %}
+
+{#-
+    Parent chat screen (docs/parent-portal-mobile-redesign.md §3).
+    Full screen on phones: the app header and tab bar hide while a
+    thread is open (body.cu-chat-screen, app.css). Same API + data as
+    the staff thread (messages/thread.html); only the presentation
+    differs. `chat_items` = app/web/_parent_messages.thread_items.
+-#}
+
+{% block body_class %} cu-chat-screen{% endblock %}
+
+{% block content %}
+{% set _sub_parts = [] %}
+{% if student_name %}{% set _ = _sub_parts.append(student_name.split(' ')[0] if student_name != 'Family' else 'Family') %}{% endif %}
+{% if contact %}{% set _ = _sub_parts.append(contact.topic_label) %}{% elif thread_subject %}{% set _ = _sub_parts.append(thread_subject) %}{% endif %}
+<div class="cu-chat">
+    <header class="cu-chat-bar">
+        <a href="/messages" class="cu-icon-btn -ml-1 text-navy-700" aria-label="{{ t('parent_app.back', current_language) }}">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/></svg>
+        </a>
+        <span class="cu-thread-avatar cu-thread-avatar--sm{% if is_office %} is-office{% endif %}" aria-hidden="true">
+            {% if is_office %}
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="M12 21v-8.25M15.75 21v-8.25M8.25 21v-8.25M3 9l9-6 9 6m-1.5 12V10.332A48.36 48.36 0 0012 9.75c-2.551 0-5.056.2-7.5.582V21M3 21h18M12 6.75h.008v.008H12V6.75z"/></svg>
+            {% else %}{{ other_initials }}{% endif %}
+        </span>
+        <div class="flex-1 min-w-0">
+            <h1 class="text-[0.95rem] font-bold text-navy-900 truncate leading-tight">{{ other_user_name }}</h1>
+            <p class="text-xs text-navy-500 truncate">{{ _sub_parts|join(' · ') }}{% if contact and contact.reference %} · Ref {{ contact.reference }}{% endif %}</p>
+        </div>
+    </header>
+
+    <div id="chat-messages" class="cu-chat-scroll" aria-live="polite">
+        {% if not chat_items %}
+        <p id="chat-empty" class="cu-chat-day">No messages yet. Say hello below.</p>
+        {% endif %}
+        {% for item in chat_items %}
+        {% if item.kind == 'day' %}
+        <p class="cu-chat-day"><span>{{ item.label }}</span></p>
+        {% else %}
+        {% set msg = item.msg %}
+        <div class="cu-msg {{ 'is-own' if item.own else 'is-them' }}">
+            {% if not item.own %}
+            <p class="cu-msg-from">{% if contact and msg.sender_id in contact.staff_labels %}{{ contact.staff_labels[msg.sender_id] }}{% elif msg.sender %}{{ msg.sender.first_name }}{% endif %}</p>
+            {% endif %}
+            <div class="cu-bubble">
+                <p class="whitespace-pre-wrap break-words">{{ msg.body }}</p>
+                {% for a in attachments.get(msg.id, []) %}
+                <button type="button" data-file-id="{{ a.id }}" class="cu-attachment cu-bubble-file">
+                    <svg class="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="{{ 'M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z' if a.is_image else 'M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z' }}"/></svg>
+                    <span class="truncate max-w-[12rem]">{{ a.name }}</span>
+                </button>
+                {% endfor %}
+                <span class="cu-bubble-time">{{ item.time }}</span>
+            </div>
+            {% if item.receipt %}
+            <p class="cu-msg-receipt" data-receipt="{{ item.receipt }}">{% if item.receipt == 'seen' %}<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M2 13l4 4L16 7M10 15l2 2 10-10"/></svg>{{ t('parent_app.seen', current_language) }}{% else %}{{ t('parent_app.sent', current_language) }}{% endif %}</p>
+            {% endif %}
+        </div>
+        {% endif %}
+        {% endfor %}
+    </div>
+
+    <div class="cu-chat-composer">
+        {% if not can_reply %}
+        <p class="py-2 text-sm text-navy-500 text-center" role="status">{{ closed_reason }}</p>
+        {% else %}
+        {% if contact %}<p id="reply-file-name" class="text-xs text-navy-500 px-2 pb-1 hidden"></p>{% endif %}
+        <form id="reply-form" class="flex items-end gap-2">
+            {% if contact %}
+            <label for="reply-file" class="cu-icon-btn bg-navy-50 text-navy-600 cursor-pointer" aria-label="Add a photo or PDF">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"/></svg>
+            </label>
+            <input id="reply-file" type="file" accept="image/jpeg,image/png,application/pdf" class="sr-only">
+            {% endif %}
+            <label for="reply-body" class="sr-only">{{ t('parent_app.type_message', current_language) }}</label>
+            <textarea id="reply-body" rows="1" placeholder="{{ t('parent_app.type_message', current_language) }}"
+                      class="cu-chat-input" required></textarea>
+            <button type="submit" id="send-btn" class="cu-chat-send" aria-label="{{ t('parent_app.send', current_language) }}">
+                <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.478 2.405a.75.75 0 00-.926.94l2.432 7.905H13.5a.75.75 0 010 1.5H4.984l-2.432 7.905a.75.75 0 00.926.94 60.519 60.519 0 0018.445-8.986.75.75 0 000-1.218A60.517 60.517 0 003.478 2.405z"/></svg>
+            </button>
+        </form>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+(function () {
+    const threadId = '{{ thread_id }}';
+    const currentUserId = '{{ user.id }}';
+    const SENT = {{ t('parent_app.sent', current_language)|tojson }};
+    const TODAY = {{ t('parent_app.today', current_language)|tojson }};
+    const chat = document.getElementById('chat-messages');
+    const form = document.getElementById('reply-form');
+    const body = document.getElementById('reply-body');
+    const sendBtn = document.getElementById('send-btn');
+    const file = document.getElementById('reply-file');
+    const fileName = document.getElementById('reply-file-name');
+
+    function toBottom() { if (chat) chat.scrollTop = chat.scrollHeight; }
+    toBottom();
+
+    if (file) file.addEventListener('change', function () {
+        const f = file.files && file.files[0];
+        fileName.textContent = f ? ('Attached: ' + f.name) : '';
+        fileName.classList.toggle('hidden', !f);
+    });
+
+    // Attachments open through a short-lived signed URL.
+    document.querySelectorAll('.cu-attachment').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+            try {
+                const res = await ClassUp.fetch('/api/v1/files/' + btn.dataset.fileId + '/url');
+                const url = res && res.data && (res.data.url || res.data.download_url);
+                if (url) window.open(url, '_blank', 'noopener');
+            } catch (e) { /* toast shown by ClassUp.fetch */ }
+        });
+    });
+
+    function autoResize() {
+        body.style.height = 'auto';
+        body.style.height = Math.min(body.scrollHeight, 140) + 'px';
+        sendBtn.classList.toggle('is-ready', body.value.trim().length > 0);
+    }
+
+    function appendOwn(data) {
+        const empty = document.getElementById('chat-empty');
+        if (empty) empty.remove();
+        chat.querySelectorAll('.cu-msg-receipt').forEach(function (el) { el.remove(); });
+        const days = chat.querySelectorAll('.cu-chat-day span');
+        const lastDay = days.length ? days[days.length - 1].textContent : '';
+        if (lastDay !== TODAY) {
+            const sep = document.createElement('p');
+            sep.className = 'cu-chat-day';
+            sep.innerHTML = '<span>' + ClassUp.escapeHtml(TODAY) + '</span>';
+            chat.appendChild(sep);
+        }
+        const time = new Date(data.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+        const row = document.createElement('div');
+        row.className = 'cu-msg is-own cu-msg-new';
+        row.innerHTML = '<div class="cu-bubble"><p class="whitespace-pre-wrap break-words">' +
+            ClassUp.escapeHtml(data.body) + '</p><span class="cu-bubble-time">' + ClassUp.escapeHtml(time) +
+            '</span></div><p class="cu-msg-receipt" data-receipt="sent">' + ClassUp.escapeHtml(SENT) + '</p>';
+        chat.appendChild(row);
+        toBottom();
+    }
+
+    if (form) {
+        body.addEventListener('input', autoResize);
+        // Keep the newest message in view when the phone keyboard opens.
+        body.addEventListener('focus', function () { setTimeout(toBottom, 250); });
+        form.addEventListener('submit', async function (e) {
+            e.preventDefault();
+            const text = body.value.trim();
+            if (!text) return;
+            sendBtn.disabled = true;
+            try {
+                let files = [];
+                if (file && file.files && file.files[0]) {
+                    const fd = new FormData();
+                    fd.append('file', file.files[0]);
+                    const up = await ClassUp.fetch('/api/v1/messages/contact-attachments', {
+                        method: 'POST', body: fd, rawBody: true,
+                    });
+                    if (up && up.data) files = [up.data.id];
+                }
+                const result = await ClassUp.fetch('/api/v1/messages/thread/' + threadId + '/reply',
+                    { method: 'POST', body: { body: text, attachment_file_ids: files } });
+                if (result && result.data) {
+                    appendOwn(result.data);
+                    body.value = '';
+                    autoResize();
+                    if (file) { file.value = ''; fileName.classList.add('hidden'); }
+                    if (files.length) window.location.reload();
+                    ClassUp.fetch('/api/v1/messages/thread/' + threadId + '/read', { method: 'PUT' }).catch(function () {});
+                }
+            } catch (err) {
+                // ClassUp.fetch already showed a toast
+            } finally {
+                sendBtn.disabled = false;
+                body.focus();
+            }
+        });
+        // Enter sends on a keyboard; on touch devices Enter is a new line.
+        body.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' && !e.shiftKey && !window.matchMedia('(pointer: coarse)').matches) {
+                e.preventDefault();
+                form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit'));
+            }
+        });
+    }
+})();
+</script>
+{% endblock %}
