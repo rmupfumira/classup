@@ -4,7 +4,7 @@ import logging
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MIN_SECRET_LENGTH = 32
@@ -288,6 +288,13 @@ class Settings(BaseSettings):
     # runs both dispatchers as web lifespan tasks (refused in production).
     wa_pipeline_v2: bool = False
     wa_dispatch_in_web: bool = False
+    # Capacity (design §12.5, decision D-2): turns run at once by the
+    # inbound dispatcher, sends at once by the outbound dispatcher, per
+    # worker process. Bounds and their relation to the DB pool are checked
+    # in app/services/wa_bot/timing.py. The worker service sets
+    # DATABASE_POOL_SIZE=20 / DATABASE_MAX_OVERFLOW=10 to match.
+    wa_turn_concurrency: int = Field(8, ge=1, le=20)
+    wa_send_concurrency: int = Field(10, ge=1, le=20)
 
     # Paystack
     paystack_secret_key: str = ""

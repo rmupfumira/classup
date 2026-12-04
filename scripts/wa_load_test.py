@@ -32,7 +32,8 @@ visible; the LISTEN connections are separate (one per inbound worker).
 Usage::
 
     python scripts/wa_load_test.py [--senders 200] [--messages 5]
-        [--inbound-workers 3] [--outbound-workers 3] [--p429 0.03]
+        [--inbound-workers 1] [--outbound-workers 1] [--turn-concurrency 8]
+        [--send-concurrency 10] [--pool-size 20] [--max-overflow 10] [--p429 0.03]
         [--p5xx 0.02] [--latency 0.02,0.15] [--max-seconds 420] [--json OUT]
 
 Never run it against production: it refuses unless ``APP_ENV`` is
@@ -789,9 +790,11 @@ async def run(args) -> dict:
         await asyncio.gather(*(inject(traffic, p, 0, base_ts, rng) for p in sd.phones))
         plans = await harness(explain_claims(sd.phones))
 
-        inbound = [InboundDispatcher(only_phones=sd.phones, listen=True)
+        inbound = [InboundDispatcher(only_phones=sd.phones, listen=True,
+                                     concurrency=args.turn_concurrency)
                    for _ in range(args.inbound_workers)]
-        outbound = [OutboundDispatcher(service_factory=wf.service_factory(meta), listen=False)
+        outbound = [OutboundDispatcher(service_factory=wf.service_factory(meta), listen=False,
+                                       concurrency=args.send_concurrency)
                     for _ in range(args.outbound_workers)]
         tasks += [asyncio.create_task(d.run_forever()) for d in inbound]
         tasks += [asyncio.create_task(outbound_loop(d, sd.phones, stop)) for d in outbound]
@@ -851,11 +854,18 @@ async def run(args) -> dict:
 
 
 def main() -> None:
+    from app.services.wa_bot.timing import SEND_CONCURRENCY, TURN_CONCURRENCY
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--senders", type=int, default=200)
     parser.add_argument("--messages", type=int, default=5)
-    parser.add_argument("--inbound-workers", type=int, default=3)
-    parser.add_argument("--outbound-workers", type=int, default=3)
+    # One worker process runs one of each (the production shape, D-2).
+    parser.add_argument("--inbound-workers", type=int, default=1)
+    parser.add_argument("--outbound-workers", type=int, default=1)
+    parser.add_argument("--turn-concurrency", type=int, default=TURN_CONCURRENCY,
+                        help="turns at once per inbound dispatcher (WA_TURN_CONCURRENCY)")
+    parser.add_argument("--send-concurrency", type=int, default=SEND_CONCURRENCY,
+                        help="sends at once per outbound dispatcher (WA_SEND_CONCURRENCY)")
     parser.add_argument("--p429", type=float, default=0.03)
     parser.add_argument("--p5xx", type=float, default=0.02)
     parser.add_argument("--latency", default="0.02,0.15", help="Meta latency range lo,hi (s)")
