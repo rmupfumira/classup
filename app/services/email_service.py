@@ -832,8 +832,10 @@ class EmailService:
         banking_details: str | None = None,
         payment_instructions: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        raise_errors: bool = False,
     ) -> str | None:
-        """Send an invoice notification to a parent."""
+        """Send an invoice notification to a parent. ``raise_errors``: see
+        ``send`` (the notification outbox passes True)."""
         return await self.send(
             to=to,
             subject=f"Invoice {invoice_number} for {student_name}",
@@ -857,6 +859,7 @@ class EmailService:
             },
             from_name=tenant_name,
             attachments=attachments,
+            raise_errors=raise_errors,
         )
 
     async def send_payment_confirmation(
@@ -953,6 +956,7 @@ class EmailService:
         ics_bytes: bytes,
         ics_filename: str = "event.ics",
         method: str = "REQUEST",
+        raise_errors: bool = False,
     ) -> str | None:
         """Invite a parent to a school event.
 
@@ -991,6 +995,7 @@ class EmailService:
                 "app_name": settings.app_name,
             },
             from_name=tenant_name,
+            raise_errors=raise_errors,
             attachments=[
                 {
                     "filename": ics_filename,
