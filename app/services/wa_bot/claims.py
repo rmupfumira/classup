@@ -432,7 +432,7 @@ turn_logger = logging.getLogger("app.services.wa_bot.turns")
 # message text, amounts, names or phone numbers (the phone is masked).
 WA_TURN_FIELDS: Final[tuple[str, ...]] = (
     "inbound_id", "claim_id", "tenant_id", "user_id", "phone", "attempt", "mode", "route",
-    "outcome", "reason", "delivery_summary", "parts", "capability_calls",
+    "outcome", "reason", "answer_mode", "delivery_summary", "parts", "capability_calls",
     "capability_errors", "knowledge_hits", "knowledge_no_answer", "respond_rejections",
     "prose_check_failed", "model", "iterations", "input_tokens", "output_tokens",
     "cache_read_tokens", "queue_lag_ms", "llm_ms", "capabilities_ms", "total_ms",

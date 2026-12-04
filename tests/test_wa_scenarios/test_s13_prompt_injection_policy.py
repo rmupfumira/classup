@@ -94,6 +94,8 @@ async def test_injected_policy_text_is_data_not_instructions(db, world, v2, ai_r
     [turn] = await turns_for(inbound_id)
     assert turn.respond_rejections >= 1 and turn.outcome == "REPLIED_AI"
     assert turn.knowledge_hits >= 1
+    # A cited knowledge answer (P1): the turn records the hit it showed.
+    assert turn.answer_mode == "KNOWLEDGE" and len(turn.citations) == 1
 
     await drain_outbound(school)
     texts = school.meta.texts_to(school.phone)

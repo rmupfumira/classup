@@ -248,15 +248,19 @@ class TurnRecord:
     capabilities_ms: int | None = None
     total_ms: int | None = None
     prompt_version: str | None = None
-    # Knowledge citations (design §8.3): ids only; frozen mappings.
+    # Knowledge citations (design §8.3): ids only; frozen mappings. With
+    # answer modes on, only the hits the reply showed (P1).
     citations: tuple[Any, ...] = ()
+    # Answer mode of an AI reply (design §10.5): DATA | KNOWLEDGE | MIXED |
+    # CONVERSATIONAL | NO_ANSWER; None for MENU / flow / no-reply turns.
+    answer_mode: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.outcome, TurnOutcome):
             raise TypeError("outcome must be a TurnOutcome")
         if self.reason is not None and len(self.reason) > 40:
             raise ValueError("reason is limited to 40 characters")
-        for name in ("mode", "route"):
+        for name in ("mode", "route", "answer_mode"):
             value = getattr(self, name)
             if value is not None and len(value) > 16:
                 raise ValueError(f"{name} is limited to 16 characters")
@@ -289,6 +293,7 @@ class TurnRecord:
             "total_ms": self.total_ms,
             "prompt_version": self.prompt_version,
             "citations": thaw(self.citations),
+            "answer_mode": self.answer_mode,
         }
 
 
