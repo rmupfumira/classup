@@ -250,8 +250,10 @@ def generate_statement_pdf(
     pdf.set_xy(pdf.l_margin, top + 38)
     _table(
         pdf,
-        [("Date", 0.17, "L"), ("What", 0.38, "L"), ("Charged", 0.15, "R"),
-         ("Paid", 0.15, "R"), ("Balance", 0.15, "R")],
+        # Balance is wide enough for "R12,345.00 in credit": a truncated
+        # "R1,500.00 i..." reads like money owed.
+        [("Date", 0.15, "L"), ("What", 0.31, "L"), ("Charged", 0.15, "R"),
+         ("Paid", 0.15, "R"), ("Balance", 0.24, "R")],
         [(r.date, r.what, r.charged, r.paid, r.balance) for r in rows],
         row_colors=[(None, None, None, _GREEN if r.paid else None, None) for r in rows],
         empty_text="No invoices or payments yet.",

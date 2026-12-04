@@ -411,6 +411,8 @@ Fee items define charges (amount, frequency MONTHLY|TERMLY|ANNUALLY|ONCE_OFF, ap
 
 **Payment integrity** — `record_payment` / `delete_payment` lock the invoice row (`get_invoice(lock=True)`, FOR UPDATE) before checking the balance and recompute amount_paid / balance / status from the live payment rows (`_recompute_invoice_totals`), so concurrent payments can't overpay or drift. `PaymentCreate.idempotency_key` (the invoice page and the Accounting income modal send a `ClassUp.uuid()` per form) makes a retry return the original payment ("Payment already recorded."; same key with a different invoice/amount → 409). A reference number already on a live payment of the school → 409. Invoice numbers come from `_allocate_invoice_numbers` (counter upsert; GREATEST() with the highest existing number, so imported numbers are never reissued).
 
+**One balance function** (`billing_service`): `_ledger_source` is the single rule set for what a balance counts (charges: live, not cancelled, for parents not drafts; payments: live, for parents only those on invoices they can see, so payments on draft/cancelled invoices are left out for parents). `_balances_for` sums it in one SQL statement and backs `get_student_balance`, `get_children_balances` and `get_family_balance` (per child + family `total_to_pay` / `net_balance` / `total_in_credit`, summed in the service); statements list the same rows, so a statement's closing balance always equals the balance. Never compute a balance anywhere else (portal, WhatsApp and PDFs read these). A payment on a DRAFT keeps it a draft (`send_invoice` settles the status); deleting a payment never revives a CANCELLED invoice. Families read "X in credit", never a minus sign. Scenario matrix F1–F14: `tests/test_services/test_billing_scenarios.py` (WhatsApp = portal = PDF).
+
 ## Accounting
 
 In-house single-entry bookkeeping for schools — eliminates the need for a separate package like Sage. One transaction row = one money movement. Gated by `tenant.settings.features.accounting`.
@@ -608,6 +610,8 @@ Every URL we drop into a WhatsApp template button or email hyperlink must surviv
 ## Recent architecture changes (since 2026-03-09)
 
 Kept as a running log — most-recent first.
+
+- **Billing single source + `family_balance`** (WhatsApp orchestrator P0) — `billing_service._balances_for` (one SQL statement over `_ledger_source`) is the only balance computation; statements, portal, WhatsApp (`fee_balance`, `payment_history`, new `family_balance` capability / AI tool `get_family_balance` / MENU "All children" row on the balance picker with ≥ 2 children) and the PDF statement agree, pinned by the F1–F14 scenario tests. WhatsApp balance cards and facts say "in credit" (af "in krediet") and "No fees have been billed yet" instead of 0.00. Open owner decision: parents don't see payments on cancelled invoices (staff do), see design doc 10.8.
 
 - **Languages by jurisdiction** (owner ruling 2026-12-04) — Afrikaans only for schools whose country is South Africa; every other country is English only for now. Source: `CountryProfile.languages` in `jurisdiction_service` (`ZA` = en+af, others en), helpers `tenant_languages(db, tenant)` and `restrict_language(lang, allowed)`. Applied to knowledge articles (authoring/import/approval refused, search and serving English only), the WhatsApp bot reply language (new pipeline `TurnContext.languages` + legacy AI prompt), and the language dropdowns/saves (profile, school settings, parent detail; a posted `af` is stored as `en`). Knowledge PDF import now proposes one draft per page.
 

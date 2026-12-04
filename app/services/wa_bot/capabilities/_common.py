@@ -56,6 +56,14 @@ def money_fact(label: str, currency: str, amount: Decimal) -> FactSpec:
     return FactSpec(FactKind.MONEY, Money(amount, currency), cards.money(currency, amount), label)
 
 
+def balance_fact(label: str, currency: str, amount: Decimal, locale: str) -> FactSpec:
+    """A balance: the value keeps its sign, the display says "in credit"
+    instead of a minus (the portal's wording)."""
+    amount = Decimal(amount)
+    return FactSpec(FactKind.MONEY, Money(amount, currency),
+                    cards.balance_money(currency, amount, locale), label)
+
+
 def date_fact(label: str, value, locale: str) -> FactSpec:
     return FactSpec(FactKind.DATE, value, cards.fmt_date(value, locale), label)
 

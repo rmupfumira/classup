@@ -568,6 +568,19 @@ async def student_statement_pdf(
     if role not in (Role.PARENT.value, Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
         raise ForbiddenException("Access denied")
 
+    filename, pdf_bytes, student, _data = await statement_pdf_document(db, student_id)
+    await audit_pdf(
+        db, request, document_type="fees_statement", document_id=student.id,
+        filename=filename, student_id=student.id,
+    )
+    return pdf_response(pdf_bytes, filename)
+
+
+async def statement_pdf_document(db: AsyncSession, student_id: uuid.UUID):
+    """(filename, PDF bytes, student, the data drawn) for a child's fees
+    statement: the viewer-scoped ``get_student_statement`` laid out by
+    ``generate_statement_pdf``. The data is returned too so the financial
+    scenario tests can compare it with WhatsApp and the portal."""
     billing_service = get_billing_service()
     statement = await billing_service.get_student_statement(db, student_id)
     student = await get_student_service().get_student(db, student_id)
@@ -589,8 +602,7 @@ async def student_statement_pdf(
         ))
     today = date.today()
     htp = _how_to_pay(tenant)
-    pdf_bytes = await asyncio.to_thread(
-        generate_statement_pdf,
+    data = dict(
         school=school_info(tenant),
         student_name=f"{student.first_name} {student.last_name}".strip(),
         class_name=student.school_class.name if student.school_class else None,
@@ -604,15 +616,12 @@ async def student_statement_pdf(
         banking_details=htp["banking_details"],
         payment_instructions=htp["payment_instructions"],
     )
+    pdf_bytes = await asyncio.to_thread(generate_statement_pdf, **data)
     filename = safe_pdf_filename(
         student.first_name, student.last_name, "Fees-Statement", today.isoformat(),
         default="fees-statement",
     )
-    await audit_pdf(
-        db, request, document_type="fees_statement", document_id=student.id,
-        filename=filename, student_id=student.id,
-    )
-    return pdf_response(pdf_bytes, filename)
+    return filename, pdf_bytes, student, data
 
 
 @router.get("/payments/{payment_id}/receipt/pdf")
@@ -785,7 +794,12 @@ async def statement_page(
     # and the existing per-child balance figures. No new calculations.
     child_ctx = await get_parent_child_context(request, db)
     children = child_ctx.get("parent_children", [])
-    balances = {b.student_id: b for b in await billing_service.get_children_balances(db, user_id)}
+    # Per-child and family figures from the service's one balance
+    # function (the same ones WhatsApp's fee_balance / family_balance use).
+    family_balance = await billing_service.get_family_balance(
+        db, user_id, student_ids=[c.id for c in children],
+    )
+    balances = {b.student_id: b for b in family_balance.children}
     today = date.today()
 
     child_ids = [c.id for c in children]
@@ -841,14 +855,13 @@ async def statement_page(
     child_ctx = {**child_ctx, "selected_child": selected,
                  "selected_child_id": selected.id if selected else None}
 
-    family_outstanding = sum((cf["balance"] for cf in children_fees if cf["balance"] > 0), 0)
     context.update({
         **child_ctx,
         "children_fees": children_fees,
         "selected_fees": next((cf for cf in children_fees if selected and cf["child"].id == selected.id), None),
         "family": {
-            "outstanding": family_outstanding,
-            "owing_children": sum(1 for cf in children_fees if cf["balance"] > 0),
+            "outstanding": family_balance.total_to_pay,
+            "owing_children": family_balance.owing_children,
             "overdue": sum((cf["overdue_amount"] for cf in children_fees), 0),
         },
         "how_to_pay": _how_to_pay(tenant),

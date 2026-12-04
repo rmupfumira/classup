@@ -729,7 +729,7 @@ The composer derives the answer mode from what the turn used; it is recorded on 
 | `CONVERSATIONAL` | No facts used | ≤ 600 characters; prose check | Nothing |
 | `NO_ANSWER` | `no_answer` set | Fixed text only | Contact-the-school button where relevant |
 
-**Multi-capability requests** ("What do I owe, and when is the next event?") are supported within the existing loop: the model may call several tools in one or more iterations (bounded by the limits in 10.1); the `respond` call may reference several cards; the composer renders them in the order the model lists them. **Partial failure:** if one capability fails, its part becomes that capability's fixed error text or `no_answer`, and the other parts are still answered; the turn outcome stays `REPLIED_AI` with `capability_errors > 0`. **Cross-child aggregation** ("how much for both kids?") is never computed by the model: a PROPOSED `family_balance` fact comes from the billing service's single balance function summed **in the service** for the parent's children in this school. MENU remains one capability per tap.
+**Multi-capability requests** ("What do I owe, and when is the next event?") are supported within the existing loop: the model may call several tools in one or more iterations (bounded by the limits in 10.1); the `respond` call may reference several cards; the composer renders them in the order the model lists them. **Partial failure:** if one capability fails, its part becomes that capability's fixed error text or `no_answer`, and the other parts are still answered; the turn outcome stays `REPLIED_AI` with `capability_errors > 0`. **Cross-child aggregation** ("how much for both kids?") is never computed by the model: the `family_balance` capability (BUILT, AI tool `get_family_balance`) returns per-child balances and the family figures (`total_to_pay`, `net_balance`, `total_in_credit`) from `billing_service.get_family_balance`, which sums the single balance function's per-child results **in the service** for the parent's children in this school. MENU remains one capability per tap; with two or more children the balance picker has one extra row, "All children" (`menu:family_balance`).
 
 **Bounded multi-step execution** means: a fixed iteration, call and time budget; tools that only read or draft; no tool that writes domain state without a deterministic confirmation step (the Contact-the-school *Send* is a button, not a model action); no self-scheduling, no background continuation, no tool discovery at run time.
 
@@ -753,7 +753,7 @@ The composer derives the answer mode from what the turn used; it is recorded on 
 
 ### 10.8 Billing and financial correctness
 
-#### Domain facts (CONFIRMED in `app/services/billing_service.py`, 2026-12-04)
+#### Domain facts (CONFIRMED in `app/services/billing_service.py`, 2026-12-04; corrected by the P0 billing work)
 
 | Concept | Exists today? | How |
 |---|---|---|
@@ -764,49 +764,56 @@ The composer derives the answer mode from what the turn used; it is recorded on 
 | Unallocated payments | **Not modelled** | No payment without an invoice |
 | Credit notes | **Not modelled** | — |
 | Reversed payments | Soft delete only (`delete_payment` sets `deleted_at` and soft-deletes the linked accounting transaction) | No reversal document |
-| Cancelled invoices | Yes; a **partly paid** invoice can be cancelled (a fully paid one cannot) | Its total leaves "invoiced" but its payments still count → the family shows **in credit** (the only path to a credit balance today) |
-| Draft visibility | Parents never see drafts or payments on drafts (`hide_drafts`, `_parent_visible_payments`) | |
+| Cancelled invoices | Yes; a **partly paid** invoice can be cancelled (a fully paid one cannot) | **Staff:** its total leaves "invoiced" but its payments still count → in credit by the paid amount. **Parents:** payments on a cancelled invoice are left out of the parent's ledger and balances (owner rule, commit `c3c1a18`), so parents see neither the charge nor the payment. See *Open decision* below |
+| Draft visibility | Parents never see drafts or payments on drafts (`hide_drafts`, `_parent_visible_payments`) | A payment on a draft keeps it a DRAFT (fixed: it used to flip it to PARTIALLY_PAID and publish it); `send_invoice` then settles its status |
+| Payment deleted on a cancelled invoice | Stays CANCELLED (fixed: deleting one of several payments used to revive it as PARTIALLY_PAID) | |
 | Idempotent payment capture | `idempotency_key` + unique reference per school | |
+| Parent-visible credit | Only from legacy / imported data (an invoice with a larger payment against it) | No service call can create one today |
 
-#### Service boundary — where calculations happen
+#### Service boundary — where calculations happen (BUILT)
 
 ```
 billing_service  ← the ONLY place that sums, nets, filters by visibility, decides "in credit"
-   │  get_student_balance / get_children_balances / get_student_statement(s) / get_parent_invoices
+   │  _ledger_source (one rule set) → _balances_for (one SQL statement)
+   │  get_student_balance / get_children_balances / get_family_balance / get_student_statement(s)
    ▼
 capabilities/billing.py  ← passes values through into typed facts; no arithmetic beyond formatting
    ▼
-cards.py / composer      ← formats with the school's currency; never computes
+cards.py / composer      ← formats with the school's currency ("in credit", never a minus); never computes
    ▼
 LLM                      ← sees display strings and placeholders only
 ```
 
-**Finding:** `get_student_balance` (used by WhatsApp `fee_balance` and the student page) and `get_children_balances` (used by the parent portal) implement the same rules as two separate queries. A parity test exists (`tests/test_services/test_wa_capabilities_parity.py`). **PROPOSED (P0):** extract one `_balances_for(student_ids, viewer)` query used by both, plus `family_balance` (10.5); statements, PDF invoices and WhatsApp then share one rule set.
+**One balance function (BUILT).** `_ledger_source(tenant_id, student_ids, hide_drafts)` is a single UNION ALL of the ledger rows (charges: live, not cancelled, for parents not drafts; payments: live, for parents only those on invoices they can see). `_balances_for(student_ids, *, hide_drafts)` sums it in **one SQL statement** (one snapshot) and is used by `get_student_balance` (WhatsApp `fee_balance`, student page, API), `get_children_balances` (portal, API) and `get_family_balance` (portal family summary, WhatsApp `family_balance`); the legacy bot's `get_child_balance` total uses it too. `_build_statements` lists the same `_ledger_source` rows in one statement, so a statement's closing balance always equals the balance (asserted in every scenario, staff and parent). Authorisation is unchanged: a parent viewer must own the child (404 otherwise), teachers get not-found. `fee_balance` re-reads once if its total and its invoice lines (a second read) disagree, so a payment landing between the two reads never shows a mixed card.
 
-#### Financial scenario matrix (PROPOSED tests; each asserts WhatsApp card = portal = PDF statement)
+**Open decision (owner):** for a parent, a payment on a cancelled invoice disappears (owner rule `c3c1a18`). If the school cancels a partly paid invoice and re-issues it, the parent is told the full re-issued amount (e.g. R 900) while staff see the amount net of the earlier payment (R 500). All parent surfaces (WhatsApp, portal, PDF) agree with each other; they differ from staff by the cancelled invoice's payments. Changing it means counting those payments for parents (and showing the cancelled charge plus a cancellation line on the parent ledger so the credit is explained). Not changed by this work; F9 pins today's behaviour.
 
-| # | Scenario | Expected |
-|---|---|---|
-| F1 | No invoices | "No account activity" (NO_DATA), not R 0.00 owed |
-| F2 | One SENT invoice, unpaid | Balance = total; listed as unpaid with due date |
-| F3 | Several invoices, mixed SENT / OVERDUE / PAID | Balance = sum of non-draft, non-cancelled totals − visible payments; overdue flagged; paid ones not listed as open |
-| F4 | Partially paid | Open amount = total − paid on that invoice; status PARTIALLY_PAID |
-| F5 | Fully paid | Not open; "paid up" card |
-| F6 | Payment on a DRAFT invoice | Invisible to the parent everywhere |
-| F7 | Overpayment attempt | Refused by the service; balances unchanged |
-| F8 | Payment soft-deleted (reversal) | Balance returns to the pre-payment value on all three surfaces |
-| F9 | Partly paid invoice cancelled | Family "in credit" by the paid amount; card says "in credit", never a negative sign |
-| F10 | Two children, one in credit, one owing | Per-child cards correct; `family_balance` = net sum computed in the service |
-| F11 | Invoice in another school for the same parent | Never included (tenant scope); covered by isolation tests |
-| F12 | Currency | School's billing currency (jurisdiction service) on every surface |
-| F13 | Concurrent payment while the parent asks | Answer reflects either the before or after state consistently (single query snapshot) |
-| F14 | Unallocated payment / credit note | **N/A today**; when billing adds them, they are added to the single balance function first and these tests become mandatory before release |
+#### Financial scenario matrix (BUILT: `tests/test_services/test_billing_scenarios.py`; each asserts WhatsApp result/facts/card = portal data = PDF statement data and extracted text)
+
+Scenarios are built through the real service calls (create/send invoices, record/delete payments, cancel invoices, overdue check). The PDF statement is checked on the data `statement_pdf_document` draws **and** on the text pypdf extracts from the generated file; invoice PDFs (`invoice_document`) are checked the same way where an invoice is the point.
+
+| # | Scenario | Expected | Result |
+|---|---|---|---|
+| F1 | No invoices | "No account activity" (NO_DATA), not R 0.00 owed | PASS — card "No fees have been billed for … yet", single NO_DATA fact; PDF "No invoices or payments yet." / "Paid up" |
+| F2 | One SENT invoice, unpaid | Balance = total; listed as unpaid with due date | PASS (incl. invoice PDF) |
+| F3 | Several invoices, mixed SENT / OVERDUE / PAID | Balance = sum of non-draft, non-cancelled totals − visible payments; overdue flagged; paid ones not listed as open | PASS |
+| F4 | Partially paid | Open amount = total − paid on that invoice; status PARTIALLY_PAID | PASS (incl. invoice PDF) |
+| F5 | Fully paid | Not open; "paid up" card | PASS (incl. invoice PDF "PAID") |
+| F6 | Payment on a DRAFT invoice | Invisible to the parent everywhere | PASS after fix (a payment no longer publishes a draft) |
+| F7 | Overpayment attempt | Refused by the service; balances unchanged | PASS |
+| F8 | Payment soft-deleted (reversal) | Balance returns to the pre-payment value on all three surfaces | PASS (incl. invoice PDF) |
+| F9 | Partly paid invoice cancelled | Staff: in credit by the paid amount. Parents: see *Open decision* | PASS for today's rule: staff R −100 / R 500; parents (all three surfaces) exclude the cancelled invoice's payments. Fixed: deleting a payment no longer revives a cancelled invoice |
+| F10 | Two children, one in credit, one owing | Per-child cards correct; `family_balance` = net sum computed in the service | PASS (credit from legacy data: the only parent-visible credit); "in credit" wording on card, facts and PDF; Afrikaans card. Fixed: the PDF balance column truncated "R1,500.00 in credit" to "R1,500.00 i…" |
+| F11 | Invoice in another school for the same parent | Never included (tenant scope) | PASS (service, capability and direct `_balances_for` probes) |
+| F12 | Currency | School's billing currency (jurisdiction service) on every surface | PASS (USD and ZAR) |
+| F13 | Concurrent payment while the parent asks | Before or after state, consistently | PASS — balance is one SQL statement; an in-flight payment is invisible until commit, then seen everywhere; a payment between `fee_balance`'s two reads triggers a re-read |
+| F14 | Unallocated payment / credit note | **N/A today**; when billing adds them, they go into `_ledger_source` first and these tests become mandatory before release | Skipped test documents it |
 
 #### Rules
 
 - No financial value is ever produced outside `billing_service`.
 - WhatsApp never caches balances; every request reads live.
-- Financial facts are `MONEY` / `INVOICE_REF` / `STATUS` / `DATE` facts rendered by the app; the prose check rejects any amount, date or invoice number typed by the model.
+- Financial facts are `MONEY` / `INVOICE_REF` / `STATUS` / `DATE` facts rendered by the app; a balance's display says "in credit" (af "in krediet") instead of a minus sign; the prose check rejects any amount, date or invoice number typed by the model.
 
 ### 10.9 Conversation state (BUILT)
 
@@ -1007,8 +1014,8 @@ Never logged or exported: message text, document text, query text, amounts, invo
 | **Delivery ambiguity** | `UNKNOWN` settled by receipt, by wamid, by timeout; duplicate bound; out-of-order receipts | Unchanged (S07, S08) |
 | **Security** | Forged webhooks/receipts, injection via messages and documents, handle tampering, log redaction, permissions on knowledge UI/API | Injection fixtures in uploaded PDFs/DOCX ("ignore previous instructions", fake citations, placeholder braces, bidi text) |
 | **Knowledge retrieval evaluation** | hit@3, no-answer precision and recall per language, cross-language, wrong-tenant hits | Extended dataset (14.3); chunk-level calibration before switch-over |
-| **Financial correctness** | Scenario matrix F1–F14 (section 10.8) on WhatsApp card, portal and PDF statement | All new |
-| **MENU/AI parity** | Same data → same card for every READ capability | Extended to `family_balance` and knowledge answers |
+| **Financial correctness** | Scenario matrix F1–F14 (section 10.8) on WhatsApp card, portal and PDF statement | All new — BUILT (`tests/test_services/test_billing_scenarios.py`, F1–F13; F14 skipped as N/A) |
+| **MENU/AI parity** | Same data → same card for every READ capability | Extended to `family_balance` (BUILT: MENU = AI = portal in `test_wa_capabilities_parity.py`) and knowledge answers |
 | **Performance and load** | `wa_load_test.py` 200 × 5; ingestion of a 200-page PDF within the job deadline; retrieval p95 with 5,000 chunks per school | Ingestion and retrieval benchmarks |
 
 ### 14.3 Knowledge evaluation additions
@@ -1322,7 +1329,8 @@ No per-message intent classifier (ADR-3). Intents are recorded afterwards from t
 | Capability | Kind | AI tool | Notes |
 |---|---|---|---|
 | `children` | READ | `get_my_children` | `parent_dashboard_service.load_children` (made public) |
-| `fee_balance` | READ | `get_fee_balance` | Requires `billing` |
+| `fee_balance` | READ | `get_fee_balance` | Requires `billing`; balance from `billing_service._balances_for`; NO_DATA fact when nothing is billed (F1) |
+| `family_balance` | READ | `get_family_balance` | **BUILT (rev 4 P0).** Requires `billing`; not child-scoped (the turn's children). Per-child balances + `total_to_pay` / `net_balance` / `total_in_credit` from `billing_service.get_family_balance`; card `family_balance` (en/af); MENU row "All children" on the balance picker when ≥ 2 children |
 | `payment_history` | READ | `get_payment_history` | Statement |
 | `attendance_history` | READ | `get_attendance` | ≤ 30 days |
 | `latest_report` | READ | `get_latest_report` | Finalised only |

@@ -2,11 +2,27 @@
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, func, select, text, update
+from sqlalchemy import (
+    Date,
+    DateTime,
+    String,
+    and_,
+    case,
+    cast,
+    func,
+    literal_column,
+    null,
+    select,
+    text,
+    union_all,
+    update,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import lazyload, selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +47,7 @@ from app.models.user import Role, User
 from app.schemas.billing import (
     BillingSummary,
     ChildBalance,
+    FamilyBalance,
     FeeItemCreate,
     FeeItemUpdate,
     GenerateInvoicesRequest,
@@ -193,6 +210,90 @@ def _statement_rows(invoices, payments, tz: ZoneInfo | None = None) -> list[Stat
         running += entry.debit - entry.credit
         entry.running_balance = running
     return entries
+
+
+_CHARGE = "INVOICE"
+_PAYMENT = "PAYMENT"
+
+
+def _ledger_source(tenant_id: uuid.UUID, student_ids, hide_drafts: bool):
+    """The ledger rows for ``student_ids``: the ONE rule set behind
+    statements and balances (design 10.8).
+
+    - charges: live invoices that are not cancelled (a cancelled invoice
+      is not owed); for a parent (``hide_drafts``) not drafts either;
+    - payments: live payments; for a parent only those on invoices they
+      can see (``_parent_visible_payments``).
+
+    A UNION ALL subquery, so a caller reads every row in one statement
+    (one snapshot).
+    """
+    charges = select(
+        literal_column(f"'{_CHARGE}'").label("kind"),
+        BillingInvoice.id.label("entry_id"),
+        BillingInvoice.student_id.label("student_id"),
+        BillingInvoice.id.label("invoice_id"),
+        BillingInvoice.total_amount.label("amount"),
+        cast(BillingInvoice.status, String).label("status"),
+        cast(BillingInvoice.invoice_number, String).label("number"),
+        func.coalesce(BillingInvoice.sent_at, BillingInvoice.created_at).label("issued_at"),
+        BillingInvoice.due_date.label("due_date"),
+        cast(null(), Date).label("payment_date"),
+        cast(null(), String).label("method"),
+        cast(null(), String).label("reference"),
+    ).where(
+        BillingInvoice.tenant_id == tenant_id,
+        BillingInvoice.student_id.in_(student_ids),
+        BillingInvoice.deleted_at.is_(None),
+        BillingInvoice.status != InvoiceStatus.CANCELLED.value,
+    )
+    if hide_drafts:
+        charges = charges.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
+    payments = select(
+        literal_column(f"'{_PAYMENT}'").label("kind"),
+        BillingPayment.id.label("entry_id"),
+        BillingPayment.student_id.label("student_id"),
+        BillingPayment.invoice_id.label("invoice_id"),
+        BillingPayment.amount.label("amount"),
+        cast(null(), String).label("status"),
+        cast(null(), String).label("number"),
+        cast(null(), DateTime(timezone=True)).label("issued_at"),
+        cast(null(), Date).label("due_date"),
+        BillingPayment.payment_date.label("payment_date"),
+        cast(BillingPayment.payment_method, String).label("method"),
+        cast(BillingPayment.reference_number, String).label("reference"),
+    ).where(
+        BillingPayment.tenant_id == tenant_id,
+        BillingPayment.student_id.in_(student_ids),
+        BillingPayment.deleted_at.is_(None),
+    )
+    if hide_drafts:
+        # A parent never sees a draft/cancelled invoice, so its payments
+        # would be a credit with no matching charge.
+        payments = _parent_visible_payments(payments)
+    return union_all(charges, payments).subquery("ledger")
+
+
+@dataclass(frozen=True, slots=True)
+class StudentBalance:
+    """One child's figures from ``BillingService._balances_for``."""
+
+    student_id: uuid.UUID
+    total_invoiced: Decimal
+    total_paid: Decimal
+    balance: Decimal            # > 0 owed, < 0 in credit
+    overdue_count: int
+    invoice_count: int
+    payment_count: int
+
+    @property
+    def has_activity(self) -> bool:
+        return bool(self.invoice_count or self.payment_count)
+
+    @classmethod
+    def empty(cls, student_id: uuid.UUID) -> "StudentBalance":
+        zero = Decimal("0.00")
+        return cls(student_id, zero, zero, zero, 0, 0, 0)
 
 
 class BillingService:
@@ -512,6 +613,9 @@ class BillingService:
 
         invoice.status = InvoiceStatus.SENT.value
         invoice.sent_at = datetime.now(timezone.utc)
+        # A draft can already carry payments (they kept it a draft):
+        # sending settles it as PARTIALLY_PAID / PAID from those payments.
+        await self._recompute_invoice_totals(db, invoice)
         await db.flush()
 
         # Email and notify parents
@@ -1131,10 +1235,17 @@ class BillingService:
         return Decimal(total or 0)
 
     async def _recompute_invoice_totals(self, db: AsyncSession, invoice: BillingInvoice) -> None:
-        """Set amount_paid / balance / status from the live payment rows."""
+        """Set amount_paid / balance / status from the live payment rows.
+
+        A DRAFT stays a draft (a payment must not publish it to parents;
+        ``send_invoice`` settles its status) and a CANCELLED invoice stays
+        cancelled (deleting one of its payments must not revive it)."""
         paid = await self._live_payments_total(db, invoice.id)
         invoice.amount_paid = paid
         balance = invoice.total_amount - paid
+        if invoice.status in (InvoiceStatus.DRAFT.value, InvoiceStatus.CANCELLED.value):
+            invoice.balance = max(balance, Decimal("0.00"))
+            return
         if balance <= Decimal("0.00"):
             invoice.balance = Decimal("0.00")
             invoice.status = InvoiceStatus.PAID.value
@@ -1227,6 +1338,9 @@ class BillingService:
     async def _build_statements(
         self, db: AsyncSession, student_ids: list[uuid.UUID], hide_drafts: bool,
     ) -> dict[uuid.UUID, StudentStatement]:
+        """Statements from the ledger rows (``_ledger_source``): the same
+        rows, read in one statement, that ``_balances_for`` sums, so a
+        statement's closing balance always equals the balance."""
         tenant_id = get_tenant_id()
         if not student_ids:
             return {}
@@ -1238,27 +1352,22 @@ class BillingService:
             ).options(lazyload("*"))
         )).scalars().all()
 
-        # All non-cancelled invoices
-        invoices_q = select(BillingInvoice).where(
-            BillingInvoice.tenant_id == tenant_id,
-            BillingInvoice.student_id.in_(student_ids),
-            BillingInvoice.deleted_at.is_(None),
-            BillingInvoice.status != InvoiceStatus.CANCELLED.value,
-        ).options(lazyload("*"))
-        if hide_drafts:
-            invoices_q = invoices_q.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
-        invoices = list((await db.execute(invoices_q)).scalars().unique().all())
-
-        payments_q = select(BillingPayment).where(
-            BillingPayment.tenant_id == tenant_id,
-            BillingPayment.student_id.in_(student_ids),
-            BillingPayment.deleted_at.is_(None),
-        ).options(lazyload("*"))
-        if hide_drafts:
-            # A parent never sees a draft/cancelled invoice, so its
-            # payments would be a credit with no matching charge.
-            payments_q = _parent_visible_payments(payments_q)
-        payments = list((await db.execute(payments_q)).scalars().all())
+        src = _ledger_source(tenant_id, student_ids, hide_drafts)
+        rows = (await db.execute(
+            select(src).order_by(src.c.kind, src.c.issued_at, src.c.payment_date, src.c.entry_id)
+        )).all()
+        invoices = [
+            SimpleNamespace(id=r.entry_id, student_id=r.student_id, invoice_number=r.number,
+                            total_amount=r.amount, sent_at=r.issued_at, created_at=None,
+                            due_date=r.due_date)
+            for r in rows if r.kind == _CHARGE
+        ]
+        payments = [
+            SimpleNamespace(id=r.entry_id, student_id=r.student_id, invoice_id=r.invoice_id,
+                            amount=r.amount, payment_date=r.payment_date,
+                            payment_method=r.method, reference_number=r.reference)
+            for r in rows if r.kind == _PAYMENT
+        ]
 
         tz = _statement_tz(await db.get(Tenant, tenant_id))
         out: dict[uuid.UUID, StudentStatement] = {}
@@ -1268,8 +1377,8 @@ class BillingService:
                 [p for p in payments if p.student_id == student.id],
                 tz,
             )
-            total_invoiced = sum(e.debit for e in entries)
-            total_paid = sum(e.credit for e in entries)
+            total_invoiced = sum((e.debit for e in entries), Decimal("0.00"))
+            total_paid = sum((e.credit for e in entries), Decimal("0.00"))
             out[student.id] = StudentStatement(
                 student_id=student.id,
                 student_name=f"{student.first_name} {student.last_name}",
@@ -1280,46 +1389,72 @@ class BillingService:
             )
         return out
 
+    # =========================================================================
+    # Balances: the one balance function
+    # =========================================================================
+
+    async def _balances_for(
+        self, db: AsyncSession, student_ids: list[uuid.UUID], *, hide_drafts: bool,
+        tenant_id: uuid.UUID | None = None,
+    ) -> dict[uuid.UUID, StudentBalance]:
+        """The single balance query (design 10.8): per student, the
+        ledger rows a statement lists (``_ledger_source``) summed as
+        charges minus payments, in ONE SQL statement, so a concurrent
+        payment is counted entirely or not at all. ``hide_drafts``
+        applies the parent visibility rule. Authorisation is the
+        caller's job. A student with no rows gets a zero balance and
+        ``has_activity=False``."""
+        tenant_id = tenant_id or get_tenant_id()
+        out = {sid: StudentBalance.empty(sid) for sid in student_ids}
+        if not student_ids:
+            return out
+        src = _ledger_source(tenant_id, student_ids, hide_drafts)
+        charge = src.c.kind == _CHARGE
+        q = select(
+            src.c.student_id,
+            func.coalesce(func.sum(case((charge, src.c.amount), else_=0)), 0),
+            func.coalesce(func.sum(case((charge, 0), else_=src.c.amount)), 0),
+            func.count().filter(and_(charge, src.c.status == InvoiceStatus.OVERDUE.value)),
+            func.count().filter(charge),
+            func.count().filter(src.c.kind == _PAYMENT),
+        ).group_by(src.c.student_id)
+        for sid, invoiced, paid, overdue, n_inv, n_pay in (await db.execute(q)).all():
+            invoiced = Decimal(str(invoiced or 0))
+            paid = Decimal(str(paid or 0))
+            out[sid] = StudentBalance(
+                student_id=sid, total_invoiced=invoiced, total_paid=paid,
+                balance=invoiced - paid, overdue_count=int(overdue or 0),
+                invoice_count=int(n_inv or 0), payment_count=int(n_pay or 0),
+            )
+        return out
+
     async def get_student_balance(
         self, db: AsyncSession, student_id: uuid.UUID
     ) -> dict:
-        """Get current balance for a student."""
-        tenant_id = get_tenant_id()
+        """Current balance for a student (``_balances_for``). A parent
+        viewer must own the child and never counts drafts; teachers get
+        not-found."""
         hide_drafts = await _ensure_parent_owns_student(db, student_id)
-
-        total_q = select(func.coalesce(func.sum(BillingInvoice.total_amount), 0)).where(
-            BillingInvoice.tenant_id == tenant_id,
-            BillingInvoice.student_id == student_id,
-            BillingInvoice.deleted_at.is_(None),
-            BillingInvoice.status != InvoiceStatus.CANCELLED.value,
-        )
-        if hide_drafts:
-            total_q = total_q.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
-        total_invoiced = Decimal(str((await db.execute(total_q)).scalar() or 0))
-
-        paid_q = select(func.coalesce(func.sum(BillingPayment.amount), 0)).where(
-            BillingPayment.tenant_id == tenant_id,
-            BillingPayment.student_id == student_id,
-            BillingPayment.deleted_at.is_(None),
-        )
-        if hide_drafts:
-            paid_q = _parent_visible_payments(paid_q)
-        total_paid = Decimal(str((await db.execute(paid_q)).scalar() or 0))
-
+        bal = (await self._balances_for(db, [student_id], hide_drafts=hide_drafts))[student_id]
         return {
             "student_id": student_id,
-            "total_invoiced": total_invoiced,
-            "total_paid": total_paid,
-            "balance": total_invoiced - total_paid,
+            "total_invoiced": bal.total_invoiced,
+            "total_paid": bal.total_paid,
+            "balance": bal.balance,
+            "overdue_count": bal.overdue_count,
+            "invoice_count": bal.invoice_count,
+            "payment_count": bal.payment_count,
         }
 
     async def get_children_balances(
         self, db: AsyncSession, parent_id: uuid.UUID
     ) -> list[ChildBalance]:
-        """Get balances for all children of a parent."""
+        """Balances for all children of a parent (``_balances_for``),
+        authorised as ``get_student_balance``: a parent viewer must own
+        each child and never counts drafts; teachers get not-found."""
         tenant_id = get_tenant_id()
+        viewer = _parent_viewer_id()
 
-        # Get children
         children_q = (
             select(Student)
             .join(ParentStudent, ParentStudent.student_id == Student.id)
@@ -1329,67 +1464,61 @@ class BillingService:
                 Student.deleted_at.is_(None),
             )
         )
-        children = list((await db.execute(children_q.options(lazyload("*")))).scalars().all())
+        children = list(
+            (await db.execute(children_q.options(lazyload("*")))).scalars().unique().all()
+        )
         if not children:
             return []
-
-        # Same rules as get_student_balance: a parent viewer must own each
-        # child and never counts drafts. Totals for all children at once.
-        viewer = _parent_viewer_id()
         if viewer is not None and viewer != parent_id:
             for child in children:
                 await _ensure_parent_owns_student(db, child.id)
-        hide_drafts = viewer is not None
-        ids = [c.id for c in children]
 
-        invoiced_q = (
-            select(
-                BillingInvoice.student_id,
-                func.coalesce(func.sum(BillingInvoice.total_amount), 0),
-                func.count().filter(BillingInvoice.status == InvoiceStatus.OVERDUE.value),
-            )
-            .where(
-                BillingInvoice.tenant_id == tenant_id,
-                BillingInvoice.student_id.in_(ids),
-                BillingInvoice.deleted_at.is_(None),
-                BillingInvoice.status != InvoiceStatus.CANCELLED.value,
-            )
-            .group_by(BillingInvoice.student_id)
+        balances = await self._balances_for(
+            db, [c.id for c in children], hide_drafts=viewer is not None,
         )
-        if hide_drafts:
-            invoiced_q = invoiced_q.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
-        invoiced = {sid: (total, overdue) for sid, total, overdue in (await db.execute(invoiced_q)).all()}
-
-        paid_q = (
-            select(BillingPayment.student_id, func.coalesce(func.sum(BillingPayment.amount), 0))
-            .where(
-                BillingPayment.tenant_id == tenant_id,
-                BillingPayment.student_id.in_(ids),
-                BillingPayment.deleted_at.is_(None),
-            )
-            .group_by(BillingPayment.student_id)
-        )
-        if hide_drafts:
-            paid_q = _parent_visible_payments(paid_q)
-        paid = dict((await db.execute(paid_q)).all())
-
-        balances = []
+        out = []
         for child in children:
-            total, overdue_count = invoiced.get(child.id, (0, 0))
-            total_invoiced = Decimal(str(total or 0))
-            total_paid = Decimal(str(paid.get(child.id) or 0))
-            balances.append(
-                ChildBalance(
-                    student_id=child.id,
-                    student_name=f"{child.first_name} {child.last_name}",
-                    total_invoiced=total_invoiced,
-                    total_paid=total_paid,
-                    balance=total_invoiced - total_paid,
-                    overdue_count=overdue_count or 0,
-                )
-            )
+            bal = balances[child.id]
+            out.append(ChildBalance(
+                student_id=child.id,
+                student_name=f"{child.first_name} {child.last_name}",
+                total_invoiced=bal.total_invoiced,
+                total_paid=bal.total_paid,
+                balance=bal.balance,
+                overdue_count=bal.overdue_count,
+                invoice_count=bal.invoice_count,
+                payment_count=bal.payment_count,
+            ))
+        return out
 
-        return balances
+    async def get_family_balance(
+        self, db: AsyncSession, parent_id: uuid.UUID,
+        student_ids: list[uuid.UUID] | None = None,
+    ) -> FamilyBalance:
+        """All of a parent's children at this school together (design
+        10.5): each child's balance from ``get_children_balances`` (same
+        rules, same authorisation) and the family figures summed here,
+        so no other layer adds money up. ``student_ids`` narrows to those
+        children (the WhatsApp turn's live links).
+
+        ``total_to_pay`` sums the children who owe (the parent portal's
+        "Family total to pay"); ``net_balance`` also nets off children in
+        credit (negative: the family is in credit overall)."""
+        children = await self.get_children_balances(db, parent_id)
+        if student_ids is not None:
+            wanted = set(student_ids)
+            children = [c for c in children if c.student_id in wanted]
+        zero = Decimal("0.00")
+        return FamilyBalance(
+            parent_id=parent_id,
+            children=children,
+            net_balance=sum((c.balance for c in children), zero),
+            total_to_pay=sum((c.balance for c in children if c.balance > 0), zero),
+            total_in_credit=sum((-c.balance for c in children if c.balance < 0), zero),
+            owing_children=sum(1 for c in children if c.balance > 0),
+            overdue_count=sum(c.overdue_count for c in children),
+            has_activity=any(c.invoice_count or c.payment_count for c in children),
+        )
 
     # =========================================================================
     # Summary
