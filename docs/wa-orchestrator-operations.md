@@ -274,7 +274,7 @@ SELECT tenant_id, extraction_report -> 'failure' ->> 'code' AS code, count(*)
 | `SOURCE_MISSING` | The file row was deleted before the job ran | Upload again |
 | `STUCK` | The sweep re-queued it 3 times without a result | See 11.2 |
 
-The admin retries from the version page (`POST /api/v1/knowledge/versions/{id}/retry`) or uploads a different file. Logs: `knowledge: extraction failed for version … (CODE, tenant …)`; success logs `knowledge: extracted version …: N sections, M chunks`.
+The admin retries from the version page (`/settings/knowledge/versions/{id}`, which calls `POST /api/v1/knowledge/versions/{id}/retry`) or uploads a different file; the page shows each code in plain language (`app/web/knowledge_labels.py`, `knowledge.failure_*` translations) and a stuck version (> 15 min in `UPLOADED`/`EXTRACTING`) gets the same Retry button. Logs: `knowledge: extraction failed for version … (CODE, tenant …)`; success logs `knowledge: extracted version …: N sections, M chunks`.
 
 ### 11.2 Stuck versions
 
