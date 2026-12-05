@@ -80,7 +80,8 @@ def _plan_features(**flags):
     given feature flags."""
     plan = SimpleNamespace(features=flags, name="Test Plan")
     sub = SimpleNamespace(plan=plan, status="ACTIVE")
-    svc = SimpleNamespace(get_tenant_subscription=AsyncMock(return_value=sub))
+    svc = SimpleNamespace(get_tenant_subscription=AsyncMock(return_value=sub),
+                          get_access_snapshot=AsyncMock(return_value=sub))
     return svc
 
 

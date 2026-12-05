@@ -1,9 +1,14 @@
 """Subscription management service for tenant billing."""
 
+import copy
 import logging
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import MappingProxyType
+from typing import Any
 
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,8 +39,97 @@ GRACE_PERIOD_DAYS = 7
 MAX_FAILED_PAYMENTS = 3
 
 
+@dataclass(frozen=True)
+class PlanSnapshot:
+    """Read-only copy of a subscription plan, safe to share across requests
+    (the catalogue is platform-wide; it never holds tenant data)."""
+
+    id: uuid.UUID
+    name: str
+    currency: str
+    max_students: int | None
+    max_staff: int | None
+    trial_days: int
+    is_active: bool
+    deleted: bool
+    features: Mapping[str, Any]
+
+    @classmethod
+    def from_plan(cls, plan: SubscriptionPlan) -> "PlanSnapshot":
+        return cls(
+            id=plan.id,
+            name=plan.name,
+            currency=plan.currency,
+            max_students=plan.max_students,
+            max_staff=plan.max_staff,
+            trial_days=plan.trial_days,
+            is_active=bool(plan.is_active),
+            deleted=getattr(plan, "deleted_at", None) is not None,
+            features=MappingProxyType(copy.deepcopy(dict(plan.features or {}))),
+        )
+
+
+async def get_plan_snapshot(db: AsyncSession, plan_id: uuid.UUID | None) -> PlanSnapshot | None:
+    """The plan as an immutable snapshot, cached process-wide for 5 minutes
+    (``app.services.config_cache.plan_cache``). Saving or deleting a plan
+    drops the cache in this process at once and, via Redis, in the others.
+    Use it where only the plan's catalogue fields are needed (feature
+    gates); code that changes a plan loads the ORM row as before."""
+    if plan_id is None:
+        return None
+    from app.services.config_cache import plan_cache
+
+    async def load() -> PlanSnapshot | None:
+        plan = await db.get(SubscriptionPlan, plan_id)
+        return PlanSnapshot.from_plan(plan) if plan is not None else None
+
+    return await plan_cache.get(str(plan_id), load, db=db)
+
+
+@dataclass(frozen=True)
+class SubscriptionAccess:
+    """What the WhatsApp / feature gates read: the tenant's current
+    subscription status (always read fresh, never cached) plus its plan
+    snapshot. Duck-types the fields ``subscription_block_reason`` and
+    ``sub.plan.features`` callers use."""
+
+    status: str
+    trial_end: date | None
+    grace_period_end: date | None
+    plan_id: uuid.UUID | None
+    plan: PlanSnapshot | None
+
+
 class SubscriptionService:
     """Manages subscription plans, tenant subscriptions, and billing."""
+
+    async def get_access_snapshot(
+        self, db: AsyncSession, tenant_id: uuid.UUID
+    ) -> SubscriptionAccess | None:
+        """The tenant's current subscription status + cached plan, in one
+        light query (no ORM row, no eager-loaded plan / tenant). Same row as
+        ``get_tenant_subscription``. The verdict itself is not cached: the
+        status is read on every call, so a suspension bites at once."""
+        row = (await db.execute(
+            select(
+                TenantSubscription.status,
+                TenantSubscription.trial_end,
+                TenantSubscription.grace_period_end,
+                TenantSubscription.plan_id,
+            )
+            .where(TenantSubscription.tenant_id == tenant_id)
+            .order_by(TenantSubscription.created_at.desc())
+            .limit(1)
+        )).first()
+        if row is None:
+            return None
+        return SubscriptionAccess(
+            status=row.status,
+            trial_end=row.trial_end,
+            grace_period_end=row.grace_period_end,
+            plan_id=row.plan_id,
+            plan=await get_plan_snapshot(db, row.plan_id),
+        )
 
     # ── Plans ──────────────────────────────────────────────────
 

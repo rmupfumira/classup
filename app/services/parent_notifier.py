@@ -107,7 +107,9 @@ async def _can_notify_whatsapp(
     # tenant flags stay in lockstep across bot + notifications.
     try:
         from app.services.subscription_service import get_subscription_service
-        sub = await get_subscription_service().get_tenant_subscription(
+        # Status read fresh; the plan comes from the process-wide catalogue
+        # cache (one light query instead of subscription + plan rows).
+        sub = await get_subscription_service().get_access_snapshot(
             db, user.tenant_id,
         )
         plan_features = (sub.plan.features if sub and sub.plan else None) or {}
@@ -387,11 +389,10 @@ async def notify_parent_invite(
             # flag, so we proceed rather than silently lose a parent
             # signup WhatsApp.
             try:
-                from app.models import SubscriptionPlan
                 from app.services.subscription_service import get_subscription_service
                 sub_service = get_subscription_service()
-                sub = await sub_service.get_tenant_subscription(db, tenant_id)
-                plan = await db.get(SubscriptionPlan, sub.plan_id) if sub else None
+                sub = await sub_service.get_access_snapshot(db, tenant_id)
+                plan = sub.plan if sub else None
                 plan_features = (plan.features if plan else {}) or {}
                 if not plan_features.get("whatsapp_enabled"):
                     logger.info(

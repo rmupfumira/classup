@@ -209,7 +209,8 @@ def _sub(status: str, *, trial_end=None, grace_period_end=None, **features):
 
 
 def _patch_sub(sub):
-    svc = SimpleNamespace(get_tenant_subscription=AsyncMock(return_value=sub))
+    svc = SimpleNamespace(get_tenant_subscription=AsyncMock(return_value=sub),
+                          get_access_snapshot=AsyncMock(return_value=sub))
     return patch(
         "app.services.subscription_service.get_subscription_service",
         return_value=svc,
