@@ -68,7 +68,6 @@
                         <th style="text-align:right">Amount</th>
                         <th>How often</th>
                         <th>Who pays</th>
-                        <th>Dates</th>
                         <th>Status</th>
                         <th style="text-align:right"><span class="sr-only">Actions</span></th>
                     </tr>
@@ -90,13 +89,13 @@
                             {% if item.applies_to_term %}<span class="ml-1 cu-chip-navy">{{ term('term', cap=True) }} {{ item.applies_to_term }} only</span>{% endif %}
                         </td>
                         <td class="text-navy-600">{{ who_pays(item) }}</td>
-                        <td class="text-navy-600 whitespace-nowrap">{{ when(item) or '—' }}</td>
                         <td>
                             {% if item.is_active %}
                             <span class="cu-status cu-status-finalized"><span class="cu-status-dot"></span>In use</span>
                             {% else %}
                             <span class="cu-status cu-status-draft"><span class="cu-status-dot"></span>Not in use</span>
                             {% endif %}
+                            {% if when(item) %}<div class="mt-1 text-xs text-navy-500 whitespace-nowrap">{{ when(item) }}</div>{% endif %}
                         </td>
                         <td style="text-align:right">
                             <div class="flex items-center justify-end gap-1">

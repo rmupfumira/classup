@@ -188,7 +188,7 @@
     "invoices": "Invoices",
     "payments": "Payments",
     "statement": "Account Statement",
-    "generate_invoices": "Generate Invoices",
+    "generate_invoices": "Create invoices",
     "record_payment": "Record Payment",
     "add_fee_item": "Add Fee Item",
     "edit_fee_item": "Edit Fee Item",

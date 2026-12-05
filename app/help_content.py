@@ -392,9 +392,9 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
                 "tip": "Set up all your fee items first, before you start invoicing.",
             },
             {
-                "title": "Generate invoices in bulk",
+                "title": "Create invoices for many learners at once",
                 "body": (
-                    "Go to Billing → Invoices → Generate Invoices. Pick the fee items you want to include and the billing period. "
+                    "Go to School fees → Create invoices. Pick the fees you want to include and the billing period. "
                     "The system creates one invoice per eligible student, numbered INV-YYYY-NNNN."
                 ),
                 "tip": None,

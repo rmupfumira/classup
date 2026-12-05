@@ -76,7 +76,7 @@
             <li>
                 <div class="flex items-center justify-between gap-3 rounded-2xl px-3 py-2.5 min-h-[44px] bg-navy-50 text-navy-800">
                     <span class="text-sm font-semibold truncate">{{ cf.child.full_name }}</span>
-                    <span class="text-sm font-bold whitespace-nowrap {{ 'text-rose-700' if cf.overdue_amount > 0 else ('text-emerald-700' if cf.balance <= 0 else '') }}">{{ cf.balance|money(currency) if cf.balance > 0 else 'Paid up' }}</span>
+                    <span class="text-sm font-bold whitespace-nowrap {{ 'text-rose-700' if cf.overdue_amount > 0 else ('text-emerald-700' if cf.balance <= 0 else '') }}">{{ cf.balance|money(currency) if cf.balance > 0 else ('In credit' if cf.balance < 0 else 'Paid in full') }}</span>
                 </div>
             </li>
             {% endfor %}

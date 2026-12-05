@@ -338,3 +338,16 @@ async def test_prorate_switch_and_fee_messages_tab(school, db):
     })
     await db.refresh(school["tenant"])
     assert school["tenant"].settings["billing"]["prorate_new_enrolments"] is True
+
+
+def test_school_words_mid_sentence_are_lower_case():
+    """Schools that saved "Parents" read "which parents still owe" in a
+    sentence; acronyms stay as typed."""
+    from types import SimpleNamespace
+
+    from app.services.terminology import term_for
+
+    school = SimpleNamespace(settings={"terminology": {"parents": "Parents", "bursar": "SGB treasurer"}})
+    assert term_for(school, "parents") == "parents"
+    assert term_for(school, "parents", cap=True) == "Parents"
+    assert term_for(school, "bursar") == "SGB treasurer"

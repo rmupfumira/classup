@@ -188,7 +188,7 @@
     "invoices": "Fakture",
     "payments": "Betalings",
     "statement": "Rekeningstate",
-    "generate_invoices": "Genereer Fakture",
+    "generate_invoices": "Skep fakture",
     "record_payment": "Teken Betaling Aan",
     "add_fee_item": "Voeg Fooi-item By",
     "edit_fee_item": "Wysig Fooi-item",

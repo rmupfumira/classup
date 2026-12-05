@@ -70,8 +70,15 @@ def terms_for(tenant: Any | None) -> dict[str, str]:
 
 
 def _shape(word: str, cap: bool) -> str:
-    if cap and word:
+    """Sentence start (cap) or mid-sentence. Schools often saved their
+    words capitalised ("Parents"); mid-sentence that reads as a heading,
+    so the first letter is lowered, except for acronyms ("SGB")."""
+    if not word:
+        return word
+    if cap:
         return word[0].upper() + word[1:]
+    if word[0].isupper() and not word[:2].isupper():
+        return word[0].lower() + word[1:]
     return word
 
 

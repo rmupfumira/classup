@@ -128,3 +128,10 @@ in and out of the school's banks. New tables only where a concept doesn't exist.
   - API: `/api/v1/billing/fee-categories`, `/students/{id}/fee-arrangements`, `/fee-adjustments` (school admin only).
   - Tests: `test_fee_engine.py`, `test_fee_structures.py`, `tests/test_api/test_fee_setup_api.py`.
   - Not yet: pro-rata switch in Settings (read from `tenant.settings.billing.prorate_new_enrolments`, default off), a link from the learner profile to the learner fees page (after the Phase 1 wording branch merges, to avoid conflicts).
+- **Phase 1 — done** (merged from two branches): school-language billing and accounting pages, status and payment-method words, collection rate tile, nav ("School fees", "Accounts", Subscription under Setup), no fee details for teachers (optional three-word status), school-editable fee messages (`/settings/fee-messages`), PDFs in school language.
+- **Five-persona review, 2026-12-05** (local copy of the demo school, migration 000301 applied, downgrade/upgrade checked):
+  - Principal (`/billing`): billed, collected, collection rate, outstanding, overdue each answered in one tile. Fixed: school words saved capitalised ("Parents") read as headings mid-sentence (now lower-cased, acronyms kept); "Generate Invoices" → "Create invoices". Open: "expected income" tile belongs to Phase 7 reports.
+  - Bursar (`/billing/fee-items`, learner fees): added a Form 4 tuition that replaces the school-wide one and a 10 % second-child discount through the UI; learner preview showed the grade amount and discount lines correctly. Fixed: action buttons clipped on narrow desktops (dates folded into the status column).
+  - Teacher: every billing page and fee API refused (403); learner page carries no amounts.
+  - Parent (375 px): outstanding, overdue, how to pay, office contact, fees due, payment history, statement all present. Fixed: "Paid up" → "Paid in full" / "In credit". Open: payment arrangements (Phase 6); online payment deferred (decision D5).
+  - Learner: no access (no learner login).
