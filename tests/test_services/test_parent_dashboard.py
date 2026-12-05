@@ -176,6 +176,11 @@ class TestNeedsAttentionInvoices:
         assert len(invoice_items) == 2
         # Overdue sorts first (ordering_key = -10 < positive days)
         assert "overdue" in invoice_items[0].detail.lower()
+        # School language: what it is, how much, since when.
+        assert invoice_items[0].title.startswith("School fees")
+        assert invoice_items[0].title.endswith("outstanding")
+        assert invoice_items[0].detail.startswith("Overdue since ")
+        assert invoice_items[1].detail.startswith("Due ")
         # UI metadata — regressions here hide the whole urgency redesign.
         assert invoice_items[0].urgency == "critical"
         assert invoice_items[0].icon == "invoice"
@@ -222,6 +227,32 @@ class TestNeedsAttentionInvoices:
         pd = await build_parent_dashboard(db, parent.id, test_tenant.id)
         invoice_items = [i for i in pd.needs_attention if i.kind == "invoice"]
         assert invoice_items == []
+
+    @pytest.mark.asyncio
+    async def test_due_today_reads_as_school_fees(
+        self, db: AsyncSession, test_tenant: Tenant, parent_with_child,
+        test_admin: User,
+    ):
+        parent = parent_with_child["parent"]
+        child = parent_with_child["student"]
+        today = date.today()
+        db.add(BillingInvoice(
+            id=uuid.uuid4(), tenant_id=test_tenant.id, student_id=child.id,
+            invoice_number="INV-TEST-0004", billing_period_start=today,
+            billing_period_end=today + timedelta(days=30), due_date=today,
+            subtotal=Decimal("75.00"), total_amount=Decimal("75.00"),
+            amount_paid=Decimal("0.00"), balance=Decimal("75.00"),
+            status="SENT", created_by=test_admin.id,
+        ))
+        await db.commit()
+
+        pd = await build_parent_dashboard(db, parent.id, test_tenant.id)
+        [item] = [i for i in pd.needs_attention if i.kind == "invoice"]
+        assert item.title.startswith("School fees") and "$75.00 outstanding" in item.title
+        assert item.detail.startswith("Due today · ")
+        assert "INV-TEST-0004" in item.detail
+        assert item.primary_label == "View invoice"
+        assert item.badge_text == "DUE TODAY"
 
 
 class TestNeedsAttentionRsvps:

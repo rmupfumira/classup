@@ -115,3 +115,38 @@ class TestInvoicePdfPaymentState:
     def test_letter_code_currency_format(self):
         text = _pdf_text(_render(currency="USD", total_amount="2300"))
         assert "USD 2,300.00" in text
+
+
+class TestSchoolLanguage:
+    """terminology.md: a school fee invoice, for a learner (the school's
+    word), with the parent or guardian, and the school's own logo."""
+
+    def test_headings(self):
+        text = _pdf_text(_render(student_label="Learner", guardian_name="Rudo Mahachi"))
+        assert "SCHOOL FEE INVOICE" in text
+        assert "FOR LEARNER" in text
+        assert "Parent or guardian: Rudo Mahachi" in text
+        for heading in ("FEE", "QTY", "AMOUNT", "TOTAL"):
+            assert heading in text
+        assert "DESCRIPTION" not in text and "UNIT PRICE" not in text
+        assert "BILLED TO" not in text.upper()
+        assert "HOW TO PAY" in text.upper()
+
+    def test_school_word_is_used(self):
+        assert "FOR PUPIL" in _pdf_text(_render(student_label="Pupil"))
+
+    def test_school_logo_is_used_and_bad_logo_falls_back(self):
+        with_icon = _render()
+        with_logo = _render(logo_path="/static/img/icons/icon-512.png")
+        assert with_logo.startswith(b"%PDF") and with_logo != with_icon
+        # Missing, outside the static folder, or not an image: the ClassUp icon.
+        for bad in ("/static/img/nope.png", "/static/../config.py", "/static/js/app.js",
+                    "tenant/LOGO/missing.png"):
+            assert _render(logo_path=bad).startswith(b"%PDF")
+
+    def test_load_logo_rejects_non_images(self):
+        from app.services.pdf_brand import load_logo
+        assert load_logo(None) is None
+        assert load_logo("/static/js/app.js") is None
+        assert load_logo("/static/../app/config.py") is None
+        assert load_logo("/static/img/icons/icon-512.png").startswith(bytes.fromhex("89504e47"))

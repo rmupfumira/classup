@@ -6,9 +6,13 @@ base.html.
 
 from __future__ import annotations
 
+import io
+import logging
 from pathlib import Path
 
 from fpdf import FPDF
+
+logger = logging.getLogger(__name__)
 
 NAVY = (27, 58, 107)          # #1B3A6B
 NAVY_900 = (14, 27, 52)       # #0e1b34
@@ -26,6 +30,43 @@ LOGO_PATH = (
 )
 
 HEADER_H = 36.0
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+MAX_LOGO_BYTES = 2 * 1024 * 1024
+_IMAGE_MAGIC = (bytes.fromhex("89504e470d0a1a0a"), bytes.fromhex("ffd8ff"))  # PNG, JPEG
+
+
+def load_logo(logo_path: str | None) -> bytes | None:
+    """The school's own logo (``tenant.logo_path``) as PNG/JPEG bytes, or
+    None when it isn't set or can't be read: the header then shows the
+    ClassUp icon. ``/static/...`` paths are read from the app's static
+    folder; anything else is a file-storage key (R2, or the local dev
+    store). Blocking: call it from the PDF drawing thread."""
+    if not logo_path or not str(logo_path).strip():
+        return None
+    key = str(logo_path).strip()
+    try:
+        if key.startswith("/static/"):
+            path = (STATIC_DIR / key[len("/static/"):]).resolve()
+            if STATIC_DIR.resolve() not in path.parents or not path.is_file():
+                return None
+            data = path.read_bytes()
+        else:
+            from app.config import settings
+            if settings.local_file_storage:
+                from app.services import local_storage
+                data = local_storage.get(key)
+            else:
+                from app.services.file_service import get_file_service
+                obj = get_file_service().s3_client.get_object(
+                    Bucket=settings.r2_bucket_name, Key=key)
+                data = obj["Body"].read(MAX_LOGO_BYTES + 1)
+    except Exception:
+        logger.info("School logo %r not readable; using the ClassUp icon", key)
+        return None
+    if not data or len(data) > MAX_LOGO_BYTES or not data.startswith(_IMAGE_MAGIC):
+        return None
+    return data
 
 
 class BrandedPDF(FPDF):
@@ -88,18 +129,30 @@ def draw_header(
     org_lines: list[str],
     doc_title: str,
     doc_subtitle: str = "",
+    logo: bytes | None = None,
 ) -> None:
     """Full-bleed navy band: logo + organisation on the left, document
     title (gold) + subtitle on the right, gold accent rule underneath.
-    Leaves the cursor just below the band."""
+    ``logo``: the school's own logo bytes (``load_logo``); without it, or
+    if it won't draw, the ClassUp icon. Leaves the cursor just below the
+    band."""
     pdf.set_fill_color(*NAVY)
     pdf.rect(0, 0, pdf.w, HEADER_H, style="F")
     pdf.set_fill_color(*GOLD)
     pdf.rect(0, HEADER_H, pdf.w, 1.2, style="F")
 
     x = pdf.l_margin
-    if LOGO_PATH.exists():
+    drawn = False
+    if logo:
+        try:
+            pdf.image(io.BytesIO(logo), x=x, y=9, h=16, keep_aspect_ratio=True, w=16)
+            drawn = True
+        except Exception:
+            logger.info("School logo could not be drawn; using the ClassUp icon")
+    if not drawn and LOGO_PATH.exists():
         pdf.image(str(LOGO_PATH), x=x, y=9, w=16, h=16)
+        drawn = True
+    if drawn:
         x += 21
 
     right_w = 70
@@ -120,7 +173,11 @@ def draw_header(
 
     rx = pdf.w - pdf.r_margin - right_w
     pdf.set_xy(rx, 9)
-    pdf.set_font("Helvetica", "B", 20)
+    size = 20
+    pdf.set_font("Helvetica", "B", size)
+    while size > 12 and pdf.get_string_width(safe(doc_title)) > right_w:
+        size -= 1
+        pdf.set_font("Helvetica", "B", size)
     pdf.set_text_color(*GOLD)
     pdf.cell(right_w, 9, safe(doc_title), align="R")
     if doc_subtitle:

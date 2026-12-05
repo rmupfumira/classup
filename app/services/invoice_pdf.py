@@ -17,6 +17,7 @@ from app.services.pdf_brand import (
     eyebrow,
     fit,
     info_card,
+    load_logo,
     safe,
 )
 
@@ -39,8 +40,15 @@ def generate_invoice_pdf(
     amount_paid: Any = None,
     balance_due: Any = None,
     cancelled: bool = False,
+    student_label: str = "Learner",
+    guardian_name: str | None = None,
+    logo_path: str | None = None,
 ) -> bytes:
-    """Generate a PDF invoice and return the bytes.
+    """Generate a PDF school fee invoice and return the bytes.
+
+    ``student_label`` is the school's word for a student (terminology),
+    ``guardian_name`` the parent or guardian shown under the child's name
+    when known, ``logo_path`` the school's logo (ClassUp icon otherwise).
 
     ``amount_paid`` / ``balance_due`` are optional (backward-compatible):
     when given, the PDF shows Total / Amount paid / Balance due and a
@@ -71,21 +79,27 @@ def generate_invoice_pdf(
         pdf,
         org_name=tenant_name,
         org_lines=[address, contact],
-        doc_title="INVOICE",
+        doc_title="SCHOOL FEE INVOICE",
         doc_subtitle=invoice_number,
+        logo=load_logo(logo_path),
     )
 
     content_w = pdf.w - pdf.l_margin - pdf.r_margin
     top = pdf.get_y()
 
-    # --- Billed to (left) ---
-    eyebrow(pdf, "Billed to", pdf.l_margin, top)
+    # --- For {learner} (left), with the parent or guardian if known ---
+    eyebrow(pdf, f"For {student_label}", pdf.l_margin, top)
     pdf.set_xy(pdf.l_margin, top + 5)
     pdf.set_font("Helvetica", "B", 13)
     pdf.set_text_color(*NAVY_900)
     pdf.cell(content_w * 0.5, 7, fit(pdf, student_name, content_w * 0.5))
-    eyebrow(pdf, "Invoice number", pdf.l_margin, top + 16)
-    pdf.set_xy(pdf.l_margin, top + 21)
+    if guardian_name:
+        pdf.set_xy(pdf.l_margin, top + 12)
+        pdf.set_font("Helvetica", "", 9)
+        pdf.set_text_color(*NAVY_500)
+        pdf.cell(content_w * 0.5, 4, fit(pdf, f"Parent or guardian: {guardian_name}", content_w * 0.5))
+    eyebrow(pdf, "Invoice number", pdf.l_margin, top + 18)
+    pdf.set_xy(pdf.l_margin, top + 23)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(*NAVY_900)
     pdf.cell(content_w * 0.5, 5, safe(invoice_number))
@@ -130,10 +144,10 @@ def generate_invoice_pdf(
         pdf.set_font("Helvetica", "B", 8)
         pdf.set_fill_color(*NAVY)
         pdf.set_text_color(*WHITE)
-        pdf.cell(col_desc, 9, "  DESCRIPTION", fill=True)
+        pdf.cell(col_desc, 9, "  FEE", fill=True)
         pdf.cell(col_qty, 9, "QTY", fill=True, align="C")
-        pdf.cell(col_unit, 9, "UNIT PRICE", fill=True, align="R")
-        pdf.cell(col_total, 9, "AMOUNT  ", fill=True, align="R")
+        pdf.cell(col_unit, 9, "AMOUNT", fill=True, align="R")
+        pdf.cell(col_total, 9, "TOTAL  ", fill=True, align="R")
         pdf.ln()
         pdf.set_text_color(*NAVY_900)
 
@@ -197,7 +211,7 @@ def generate_invoice_pdf(
     if not cancelled and banking_details and banking_details.strip():
         info_card(pdf, "Banking details", banking_details)
     if not cancelled and payment_instructions and payment_instructions.strip():
-        info_card(pdf, "Payment instructions", payment_instructions)
+        info_card(pdf, "How to pay", payment_instructions)
 
     buf = io.BytesIO()
     pdf.output(buf)

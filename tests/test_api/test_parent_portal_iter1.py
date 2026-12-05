@@ -436,7 +436,9 @@ class TestDashboardAdditions:
         assert len(invoices) == 1
         card = invoices[0]
         assert card.child_label == "Amy"
-        assert "2 overdue invoices" in card.title and "$150.00" in card.title
+        assert card.title == "School fees for Amy: $150.00 outstanding"
+        assert "2 overdue invoices" in card.detail and "overdue since" in card.detail
+        assert card.primary_label == "View school fees"
         assert card.primary_url == f"/billing/statement?child_id={fam['amy'].id}"
         # Family total (2+ children) — sum of stored balances, own family only.
         assert pd.family_outstanding == Decimal("150.00")
