@@ -97,6 +97,22 @@
             </div>
         </div>
 
+        <div class="cu-card p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-1">What {{ term('teachers') }} see</h3>
+            <p class="text-sm text-navy-500 mb-4">
+                Off by default: {{ term('teachers') }} see nothing about school fees.
+                Switch this on to show {{ term('teachers') }} a short fee status on a {{ term('student') }}'s page:
+                &ldquo;Account up to date&rdquo;, &ldquo;Outstanding fees&rdquo; or &ldquo;Refer to school administration&rdquo;.
+                It never shows amounts, invoices or payments.
+            </p>
+            <div class="flex items-center min-h-[44px]">
+                <input type="checkbox" name="billing_teacher_fee_status" id="billing_teacher_fee_status" value="on"
+                       {% if ((tenant.settings or {}).get('billing') or {}).get('teacher_fee_status', false) %}checked{% endif %}
+                       class="h-4 w-4 rounded border-navy-200 text-navy-600 focus:ring-navy-500">
+                <label for="billing_teacher_fee_status" class="ml-2 block text-sm text-navy-700">Show {{ term('teachers') }} a fee status (no amounts)</label>
+            </div>
+        </div>
+
         <div class="flex justify-end">
             <button type="submit" class="cu-btn-primary">
                 Save Changes

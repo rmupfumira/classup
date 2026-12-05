@@ -65,3 +65,10 @@ from jinja2 import pass_context  # noqa: E402
 from app.services.terminology import jinja_term  # noqa: E402
 
 templates.env.globals["term"] = pass_context(jinja_term)
+
+# Payment methods in plain words (Cash, Bank transfer, EFT, ...): the one
+# mapping the PDFs use too. Pages reach it through billing/_status.html.
+from app.services.document_pdf import PAYMENT_METHOD_LABELS, payment_method_label  # noqa: E402
+
+templates.env.globals["payment_method_label"] = payment_method_label
+templates.env.globals["PAYMENT_METHOD_LABELS"] = PAYMENT_METHOD_LABELS

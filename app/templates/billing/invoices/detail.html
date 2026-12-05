@@ -3,16 +3,8 @@
 {% block title %}Invoice {{ invoice.invoice_number }} - {{ app_name }}{% endblock %}
 
 {% from "components/_pdf_actions.html" import pdf_actions %}
+{% from "billing/_status.html" import invoice_status, payment_method, payment_method_options %}
 {% block content %}
-{% set invoice_status_map = {
-    'DRAFT':          ('cu-status-draft',      'Draft'),
-    'SENT':           ('cu-status-scheduled',  'Sent'),
-    'PARTIALLY_PAID': ('cu-status-progress',   'Partially Paid'),
-    'PAID':           ('cu-status-finalized',  'Paid'),
-    'OVERDUE':        ('cu-status-danger',     'Overdue'),
-    'CANCELLED':      ('cu-status-draft',      'Cancelled'),
-} %}
-{% set st_cls, st_label = invoice_status_map.get(invoice.status, ('cu-status-draft', invoice.status)) %}
 {% set back_url = '/billing/invoices' if is_admin else '/billing/statement' %}
 
 {% if user.role == 'PARENT' %}
@@ -58,7 +50,8 @@
             {{ pdf_actions('/billing/invoices/' ~ invoice.id ~ '/pdf',
                            title='Invoice ' ~ invoice.invoice_number,
                            text=((_child.first_name ~ "'s ") if _child else '') ~ 'invoice ' ~ invoice.invoice_number,
-                           label='invoice ' ~ invoice.invoice_number) }}
+                           label='invoice ' ~ invoice.invoice_number,
+                           download_text='Download invoice') }}
         </div>
         <dl class="mt-4 pt-4 border-t border-navy-100 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
             <div><dt class="text-xs text-navy-500">For</dt><dd class="font-semibold text-navy-900">{{ (_child.first_name ~ ' ' ~ _child.last_name) if _child else '' }}</dd></div>
@@ -97,14 +90,14 @@
 
     {# ------ Payments ------ #}
     <section class="cu-card overflow-hidden" aria-labelledby="inv-payments-h">
-        <div class="px-5 py-3 border-b border-navy-100"><h2 id="inv-payments-h" class="text-base font-bold text-navy-900">Payments received</h2></div>
+        <div class="px-5 py-3 border-b border-navy-100"><h2 id="inv-payments-h" class="text-base font-bold text-navy-900">Payment history</h2></div>
         {% if _active_payments %}
         <ul class="divide-y divide-navy-100">
             {% for payment in _active_payments %}
             <li class="px-5 py-3 flex items-center justify-between gap-3">
                 <span class="min-w-0">
                     <span class="block text-sm font-medium text-navy-900">{{ payment.payment_date.strftime('%d %b %Y') }}</span>
-                    <span class="block text-xs text-navy-500 truncate">{{ payment_method_labels.get(payment.payment_method, payment.payment_method|replace('_', ' ')|capitalize) }}{% if payment.reference_number %} &middot; {{ payment.reference_number }}{% endif %}</span>
+                    <span class="block text-xs text-navy-500 truncate">{{ payment_method(payment.payment_method) }}{% if payment.reference_number %} &middot; {{ payment.reference_number }}{% endif %}</span>
                 </span>
                 <span class="text-right">
                     <span class="block text-sm font-bold text-emerald-700 whitespace-nowrap">{{ payment.amount|money(currency) }}</span>
@@ -112,7 +105,7 @@
                                    title='Payment receipt ' ~ payment.payment_date.strftime('%d %b %Y'),
                                    text=((_child.first_name ~ "'s ") if _child else '') ~ 'payment receipt',
                                    label='receipt for the ' ~ payment.payment_date.strftime('%d %b %Y') ~ ' payment',
-                                   download_text='Receipt', share_text='Share') }}
+                                   download_text='Download receipt', share_text='Share') }}
                 </span>
             </li>
             {% endfor %}
@@ -142,13 +135,10 @@
                     </svg>
                 </a>
                 <div>
-                    <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance · Invoice</span>
+                    <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">School fee invoice</span>
                     <div class="flex items-center gap-3 flex-wrap">
                         <h1 class="cu-page-title leading-tight text-white">{{ invoice.invoice_number }}</h1>
-                        <span class="cu-status {{ st_cls }}">
-                            <span class="cu-status-dot"></span>
-                            {{ st_label }}
-                        </span>
+                        {{ invoice_status(invoice.status) }}
                     </div>
                     <p class="mt-2 text-sm text-white/80">
                         Created {{ invoice.created_at.strftime('%B %d, %Y') }}
@@ -190,10 +180,10 @@
 
     {# ------ Invoice info card ------ #}
     <div class="cu-card p-6">
-        <h2 class="text-lg font-bold text-navy-800 mb-4">Invoice Details</h2>
+        <h2 class="text-lg font-bold text-navy-800 mb-4">Who it's for and when it's due</h2>
         <dl class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-4 text-sm">
             <div>
-                <dt class="text-navy-500 font-medium">Student</dt>
+                <dt class="text-navy-500 font-medium">{{ term('student', cap=True) }}</dt>
                 <dd class="text-navy-800 font-semibold mt-0.5">
                     {% if invoice.student %}
                     <a href="/students/{{ invoice.student.id }}" class="cu-tap inline-flex items-center text-navy-700 hover:text-navy-900 underline-offset-2 hover:underline">
@@ -205,7 +195,7 @@
                 </dd>
             </div>
             <div>
-                <dt class="text-navy-500 font-medium">Class</dt>
+                <dt class="text-navy-500 font-medium">{{ term('class', cap=True) }}</dt>
                 <dd class="text-navy-800 font-semibold mt-0.5">
                     {% if invoice.student and invoice.student.school_class %}
                     {{ invoice.student.school_class.name }}
@@ -215,7 +205,7 @@
                 </dd>
             </div>
             <div>
-                <dt class="text-navy-500 font-medium">Billing Period</dt>
+                <dt class="text-navy-500 font-medium">Period</dt>
                 <dd class="text-navy-800 font-semibold mt-0.5">
                     {% if invoice.billing_period_start and invoice.billing_period_end %}
                     {{ invoice.billing_period_start.strftime('%b %d, %Y') }} – {{ invoice.billing_period_end.strftime('%b %d, %Y') }}
@@ -226,7 +216,7 @@
             </div>
             <div>
                 <dt class="text-navy-500 font-medium flex items-center gap-2">
-                    Due Date
+                    Due date
                     {% if is_admin and invoice.status != 'CANCELLED' %}
                     <button type="button" id="due-date-edit-btn"
                             class="cu-tap inline-flex items-center justify-center text-xs text-navy-700 hover:text-navy-900 underline font-semibold"
@@ -251,7 +241,7 @@
                 {% endif %}
             </div>
             <div>
-                <dt class="text-navy-500 font-medium">Created By</dt>
+                <dt class="text-navy-500 font-medium">Created by</dt>
                 <dd class="text-navy-800 font-semibold mt-0.5">
                     {% if invoice.created_by_user %}
                     {{ invoice.created_by_user.first_name }} {{ invoice.created_by_user.last_name }}
@@ -272,15 +262,15 @@
     {# ------ Line items table ------ #}
     <div class="cu-table-wrap">
         <div class="px-6 py-4 border-b border-navy-100">
-            <h2 class="text-lg font-bold text-navy-800">Line Items</h2>
+            <h2 class="text-lg font-bold text-navy-800">Fees on this invoice</h2>
         </div>
         <div class="overflow-x-auto">
             <table class="cu-table cu-table--stack">
                 <thead>
                     <tr>
-                        <th>Description</th>
+                        <th>Fee</th>
                         <th style="text-align:right">Qty</th>
-                        <th style="text-align:right">Unit Price</th>
+                        <th style="text-align:right">Amount</th>
                         <th style="text-align:right">Total</th>
                     </tr>
                 </thead>
@@ -289,22 +279,18 @@
                     <tr>
                         <td class="text-navy-800 cu-stack-primary">{{ item.description }}</td>
                         <td data-label="Qty" style="text-align:right" class="text-navy-700">{{ item.quantity }}</td>
-                        <td data-label="Unit price" style="text-align:right" class="text-navy-700">{{ currency }} {{ "%.2f"|format(item.unit_amount) }}</td>
+                        <td data-label="Amount" style="text-align:right" class="text-navy-700">{{ currency }} {{ "%.2f"|format(item.unit_amount) }}</td>
                         <td data-label="Total" style="text-align:right" class="font-semibold text-navy-800">{{ currency }} {{ "%.2f"|format(item.total_amount) }}</td>
                     </tr>
                     {% endfor %}
                     {% if not invoice.items %}
                     <tr>
-                        <td colspan="4" style="padding: 2rem; text-align:center;" class="text-navy-400">No line items.</td>
+                        <td colspan="4" style="padding: 2rem; text-align:center;" class="text-navy-400">No fees on this invoice.</td>
                     </tr>
                     {% endif %}
                 </tbody>
                 <tfoot style="background: #f4f7fb;">
                     <tr>
-                        <td colspan="3" style="text-align:right; padding: 0.75rem 1rem;" class="font-medium text-navy-600">Subtotal</td>
-                        <td style="text-align:right; padding: 0.75rem 1rem;" class="font-semibold text-navy-800">{{ currency }} {{ "%.2f"|format(invoice.subtotal) }}</td>
-                    </tr>
-                    <tr style="border-top: 1px solid #dce4f0;">
                         <td colspan="3" style="text-align:right; padding: 0.75rem 1rem;" class="font-bold text-navy-800">Total</td>
                         <td style="text-align:right; padding: 0.75rem 1rem;" class="font-extrabold text-navy-800">{{ currency }} {{ "%.2f"|format(invoice.total_amount) }}</td>
                     </tr>
@@ -315,16 +301,16 @@
 
     {# ------ Payment summary ------ #}
     <div class="cu-card p-6">
-        <h2 class="text-lg font-bold text-navy-800 mb-4">Payment Summary</h2>
+        <h2 class="text-lg font-bold text-navy-800 mb-4">Payments</h2>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div class="flex items-center justify-between rounded-2xl px-4 py-3 border border-emerald-200 bg-emerald-50">
-                <span class="text-sm text-emerald-700 font-semibold">Amount Paid</span>
+                <span class="text-sm text-emerald-700 font-semibold">Paid so far</span>
                 <span class="text-lg font-bold text-emerald-800">{{ currency }} {{ "%.2f"|format(invoice.amount_paid) }}</span>
             </div>
             <div class="flex items-center justify-between rounded-2xl px-4 py-3 border
                         {% if invoice.balance > 0 %}bg-gold-50 border-gold-200{% else %}bg-navy-50 border-navy-100{% endif %}">
                 <span class="text-sm font-semibold {% if invoice.balance > 0 %}text-gold-800{% else %}text-navy-600{% endif %}">
-                    Balance Outstanding
+                    Still owed
                 </span>
                 <span class="text-lg font-bold {% if invoice.balance > 0 %}text-gold-800{% else %}text-navy-700{% endif %}">
                     {{ currency }} {{ "%.2f"|format(invoice.balance) }}
@@ -338,7 +324,7 @@
     {% if active_payments %}
     <div class="cu-table-wrap">
         <div class="px-6 py-4 border-b border-navy-100">
-            <h2 class="text-lg font-bold text-navy-800">Payments</h2>
+            <h2 class="text-lg font-bold text-navy-800">Payments received</h2>
         </div>
         <div class="overflow-x-auto">
             <table class="cu-table cu-table--stack">
@@ -348,7 +334,7 @@
                         <th>Method</th>
                         <th>Reference</th>
                         <th style="text-align:right">Amount</th>
-                        <th>Recorded By</th>
+                        <th>Recorded by</th>
                         {% if is_admin %}
                         <th style="text-align:right"></th>
                         {% endif %}
@@ -359,7 +345,7 @@
                     <tr>
                         <td class="text-navy-800 cu-stack-primary">{{ payment.payment_date.strftime('%b %d, %Y') }}</td>
                         <td data-label="Method">
-                            <span class="cu-chip-navy">{{ payment.payment_method | replace('_', ' ') | title }}</span>
+                            <span class="cu-chip-navy">{{ payment_method(payment.payment_method) }}</span>
                         </td>
                         <td data-label="Reference" class="text-navy-600">{{ payment.reference_number or '—' }}</td>
                         <td data-label="Amount" style="text-align:right" class="font-semibold text-navy-800">{{ currency }} {{ "%.2f"|format(payment.amount) }}</td>
@@ -394,7 +380,7 @@
     {# ------ Record payment form (admin only, not paid/cancelled) ------ #}
     {% if is_admin and invoice.status not in ('PAID', 'CANCELLED') %}
     <div class="cu-card p-6">
-        <h2 class="text-lg font-bold text-navy-800 mb-4">Record Payment</h2>
+        <h2 class="text-lg font-bold text-navy-800 mb-4">Record a payment</h2>
         <form id="record-payment-form" class="space-y-4">
             {# One key per page load: a double-click or retry resends it and the
                API returns the original payment instead of booking a second. #}
@@ -412,23 +398,18 @@
                     </div>
                 </div>
                 <div>
-                    <label for="payment-method" class="block text-sm font-medium text-navy-700 mb-1">Payment Method</label>
+                    <label for="payment-method" class="block text-sm font-medium text-navy-700 mb-1">How it was paid</label>
                     <select id="payment-method" name="payment_method" required class="cu-select">
-                        <option value="CASH">Cash</option>
-                        <option value="BANK_TRANSFER">Bank Transfer</option>
-                        <option value="EFT">EFT</option>
-                        <option value="CARD">Card</option>
-                        <option value="CHEQUE">Cheque</option>
-                        <option value="OTHER">Other</option>
+                        {{ payment_method_options('CASH') }}
                     </select>
                 </div>
                 <div>
-                    <label for="payment-reference" class="block text-sm font-medium text-navy-700 mb-1">Reference Number</label>
+                    <label for="payment-reference" class="block text-sm font-medium text-navy-700 mb-1">Reference</label>
                     <input type="text" id="payment-reference" name="reference_number" maxlength="100"
                            placeholder="e.g. receipt or transaction number" class="cu-input">
                 </div>
                 <div>
-                    <label for="payment-date" class="block text-sm font-medium text-navy-700 mb-1">Payment Date</label>
+                    <label for="payment-date" class="block text-sm font-medium text-navy-700 mb-1">Date paid</label>
                     <input type="date" id="payment-date" name="payment_date" required class="cu-input">
                 </div>
             </div>
@@ -445,7 +426,7 @@
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
                     </svg>
-                    Record Payment
+                    Record a payment
                 </button>
             </div>
         </form>
@@ -602,7 +583,7 @@ async function recordPayment() {
         errorDiv.classList.remove('hidden');
     } finally {
         submitBtn.disabled = false;
-        submitBtn.textContent = 'Record Payment';
+        submitBtn.textContent = 'Record a payment';
     }
 }
 

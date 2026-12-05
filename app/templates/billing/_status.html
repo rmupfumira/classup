@@ -1,0 +1,51 @@
+{#-
+    Shared school-fee wording (docs/school-finance/terminology.md §2).
+    One place for invoice status pills and payment-method words, so every
+    billing page says the same thing:
+
+        {% from "billing/_status.html" import invoice_status, invoice_status_options, payment_method %}
+        {{ invoice_status(invoice.status) }}
+        {{ payment_method(payment.payment_method) }}
+
+    The stored values (DRAFT, BANK_TRANSFER, ...) never reach the screen.
+-#}
+
+{#- Stored invoice status -> (pill class, words the bursar sees). Class names
+    are written in full so the Tailwind/CSS build keeps them. -#}
+{% set INVOICE_STATUS_WORDS = {
+    'DRAFT':          ('cu-status-draft',     'Draft'),
+    'SENT':           ('cu-status-scheduled', 'Awaiting payment'),
+    'PARTIALLY_PAID': ('cu-status-progress',  'Part-paid'),
+    'PAID':           ('cu-status-finalized', 'Paid in full'),
+    'OVERDUE':        ('cu-status-danger',    'Overdue'),
+    'CANCELLED':      ('cu-status-draft',     'Cancelled'),
+} %}
+
+{% macro invoice_status_label(status) -%}
+{{ INVOICE_STATUS_WORDS.get(status, ('cu-status-draft', (status or '')|replace('_', ' ')|capitalize))[1] }}
+{%- endmacro %}
+
+{% macro invoice_status(status) -%}
+{%- set _cls, _label = INVOICE_STATUS_WORDS.get(status, ('cu-status-draft', (status or '')|replace('_', ' ')|capitalize)) -%}
+<span class="cu-status {{ _cls }}"><span class="cu-status-dot"></span>{{ _label }}</span>
+{%- endmacro %}
+
+{#- <option>s for a status filter, in lifecycle order. -#}
+{% macro invoice_status_options(current) -%}
+{% for value in ('DRAFT', 'SENT', 'PARTIALLY_PAID', 'PAID', 'OVERDUE', 'CANCELLED') %}
+<option value="{{ value }}" {% if current == value %}selected{% endif %}>{{ INVOICE_STATUS_WORDS[value][1] }}</option>
+{% endfor %}
+{%- endmacro %}
+
+{#- Payment method in plain words (Cash, Bank transfer, EFT, Card, Cheque,
+    Other) — the same mapping the PDFs use (document_pdf.PAYMENT_METHOD_LABELS). -#}
+{% macro payment_method(method) -%}
+{{ payment_method_label(method) }}
+{%- endmacro %}
+
+{#- <option>s for a payment-method picker. -#}
+{% macro payment_method_options(current=None) -%}
+{% for value, label in PAYMENT_METHOD_LABELS.items() %}
+<option value="{{ value }}" {% if current == value %}selected{% endif %}>{{ label }}</option>
+{% endfor %}
+{%- endmacro %}

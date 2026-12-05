@@ -1,6 +1,7 @@
 """Student web routes for HTML pages."""
 
 import asyncio
+import logging
 import csv
 import io
 import uuid
@@ -29,6 +30,8 @@ from app.utils.tenant_context import (
 )
 from app.web.helpers import get_teacher_class_context
 from app.utils.current_tenant import current_tenant
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/students")
 
@@ -427,6 +430,45 @@ async def students_export_pdf(
     return pdf_response(pdf_bytes, filename)
 
 
+# Teacher fee status (docs/school-finance/terminology.md §2): three phrases,
+# never an amount. Off by default; Settings → Billing switches it on.
+TEACHER_FEE_UP_TO_DATE = "Account up to date"
+TEACHER_FEE_OUTSTANDING = "Outstanding fees"
+TEACHER_FEE_REFER = "Refer to school administration"
+
+
+def teacher_fee_status_enabled(tenant) -> bool:
+    """``tenant.settings.billing.teacher_fee_status`` (default False)."""
+    settings_ = (getattr(tenant, "settings", None) or {}) if tenant else {}
+    return bool((settings_.get("billing") or {}).get("teacher_fee_status", False))
+
+
+def teacher_fee_status_label(balance, overdue_count: int) -> str:
+    """The phrase for a learner's fee account: overdue → refer to the
+    office; anything owed → outstanding; otherwise up to date."""
+    if overdue_count and overdue_count > 0:
+        return TEACHER_FEE_REFER
+    if balance is not None and balance > 0:
+        return TEACHER_FEE_OUTSTANDING
+    return TEACHER_FEE_UP_TO_DATE
+
+
+async def teacher_fee_status_for(db: AsyncSession, student_id: uuid.UUID) -> str | None:
+    """The teacher-facing phrase for one learner, from the shared balance
+    query (drafts not counted: only what the family has been sent). The
+    caller has already checked the teacher may open this learner's page;
+    only the phrase leaves this function, never the figures."""
+    from app.services.billing_service import get_billing_service
+    try:
+        bal = (await get_billing_service()._balances_for(
+            db, [student_id], hide_drafts=True,
+        ))[student_id]
+    except Exception:
+        logger.exception("Teacher fee status lookup failed")
+        return None
+    return teacher_fee_status_label(bal.balance, bal.overdue_count)
+
+
 @router.get("/{student_id}", response_class=HTMLResponse)
 async def student_detail(
     request: Request,
@@ -506,11 +548,26 @@ async def student_detail(
             ).order_by(_Subject.name)
         )).scalars().all()
 
+    # School fees on this page: admins get the Financials tab (when the
+    # school uses billing); teachers never do. A teacher sees at most a
+    # three-word fee status, only if the school switched it on.
+    staff_billing_on = bool(((tenant.features if tenant else {}) or {}).get("billing", False))
+    teacher_fee_status = None
+    if (
+        user.role == Role.TEACHER.value
+        and staff_billing_on
+        and teacher_fee_status_enabled(tenant)
+    ):
+        teacher_fee_status = await teacher_fee_status_for(db, student.id)
+
     context = {
         "request": request,
         "user": user,
         "student": student,
         "pending_invitations": pending_invitations,
+        "show_financials": staff_billing_on and permissions.can_view_billing()
+        and user.role != Role.TEACHER.value,
+        "teacher_fee_status": teacher_fee_status,
         "tenant": tenant,
         "subject_rows": subject_rows,
         "all_subjects": all_subjects,

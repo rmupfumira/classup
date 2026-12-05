@@ -1,7 +1,8 @@
 {% extends "base.html" %}
 
-{% block title %}{{ t('billing.title', current_language) }} - {{ app_name }}{% endblock %}
+{% block title %}{{ term('school_fees', cap=True) }} - {{ app_name }}{% endblock %}
 
+{% from "billing/_status.html" import invoice_status, payment_method %}
 {% block content %}
 <div class="space-y-6">
 
@@ -10,9 +11,9 @@
         <div class="relative flex flex-col md:flex-row md:items-end md:justify-between gap-6">
             <div class="max-w-xl">
                 <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance</span>
-                <h1 class="cu-page-title leading-tight text-white">{{ t('billing.title', current_language) }}</h1>
+                <h1 class="cu-page-title leading-tight text-white">{{ term('school_fees', cap=True) }}</h1>
                 <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                    {{ t('billing.dashboard_subtitle', current_language) }}
+                    How much the school has billed, how much has come in, and which {{ term('parents') }} still owe.
                 </p>
             </div>
             <div class="flex flex-col sm:flex-row gap-3 shrink-0">
@@ -26,27 +27,32 @@
         </div>
     </section>
 
-    {# ------ Stat tiles ------ #}
-    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+    {# ------ How is the school doing on fees? (principal / bursar view) ------ #}
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-4" aria-label="School fees at a glance">
         <div class="cu-stat-tile">
-            <div class="cu-stat-tile-label">{{ t('billing.total_invoiced', current_language) }}</div>
+            <div class="cu-stat-tile-label">Fees billed</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money"><span class="cu-stat-unit">{{ currency }}</span>{{ "{:,.2f}".format(summary.total_invoiced) }}</div>
-            <div class="cu-stat-tile-hint">{{ summary.invoice_count }} invoice{{ 's' if summary.invoice_count != 1 else '' }}</div>
+            <div class="cu-stat-tile-hint">Everything invoiced to {{ term('parents') }} ({{ summary.invoice_count }} invoice{{ 's' if summary.invoice_count != 1 else '' }})</div>
         </div>
         <div class="cu-stat-tile">
-            <div class="cu-stat-tile-label">{{ t('billing.total_collected', current_language) }}</div>
+            <div class="cu-stat-tile-label">Fees collected</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money"><span class="cu-stat-unit">{{ currency }}</span>{{ "{:,.2f}".format(summary.total_collected) }}</div>
-            <div class="cu-stat-tile-hint">{{ summary.payment_count }} payment{{ 's' if summary.payment_count != 1 else '' }}</div>
+            <div class="cu-stat-tile-hint">Money received against those invoices ({{ summary.payment_count }} payment{{ 's' if summary.payment_count != 1 else '' }})</div>
         </div>
         <div class="cu-stat-tile">
-            <div class="cu-stat-tile-label">{{ t('billing.outstanding', current_language) }}</div>
+            <div class="cu-stat-tile-label">Fee collection rate</div>
+            <div class="cu-stat-tile-value">{% if collection_rate is not none %}{{ collection_rate }}%{% else %}&mdash;{% endif %}</div>
+            <div class="cu-stat-tile-hint">{% if collection_rate is not none %}Fees collected out of fees billed{% else %}Shows once the school has billed fees{% endif %}</div>
+        </div>
+        <div class="cu-stat-tile">
+            <div class="cu-stat-tile-label">Outstanding school fees</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money"><span class="cu-stat-unit">{{ currency }}</span>{{ "{:,.2f}".format(summary.total_outstanding) }}</div>
-            <div class="cu-stat-tile-hint">Awaiting payment</div>
+            <div class="cu-stat-tile-hint">Still owed by {{ term('parents') }}, due or not yet due</div>
         </div>
         <div class="cu-stat-tile">
-            <div class="cu-stat-tile-label">{{ t('billing.overdue', current_language) }}</div>
+            <div class="cu-stat-tile-label">Overdue school fees</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money"><span class="cu-stat-unit">{{ currency }}</span>{{ "{:,.2f}".format(summary.total_overdue) }}</div>
-            <div class="cu-stat-tile-hint">{{ summary.overdue_count }} overdue</div>
+            <div class="cu-stat-tile-hint">Past the due date and not yet paid ({{ summary.overdue_count }} invoice{{ 's' if summary.overdue_count != 1 else '' }})</div>
         </div>
     </section>
 
@@ -60,8 +66,8 @@
                 </svg>
             </div>
             <div class="flex-1 min-w-0">
-                <p class="text-sm font-semibold text-navy-800">{{ t('billing.fee_items', current_language) }}</p>
-                <p class="text-xs text-navy-500">{{ t('billing.manage_fee_items', current_language) }}</p>
+                <p class="text-sm font-semibold text-navy-800">Fees</p>
+                <p class="text-xs text-navy-500">What the school charges</p>
             </div>
             <svg class="w-4 h-4 text-navy-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/>
@@ -76,8 +82,8 @@
                 </svg>
             </div>
             <div class="flex-1 min-w-0">
-                <p class="text-sm font-semibold text-navy-800">{{ t('billing.invoices', current_language) }}</p>
-                <p class="text-xs text-navy-500">{{ t('billing.view_all_invoices', current_language) }}</p>
+                <p class="text-sm font-semibold text-navy-800">School fee invoices</p>
+                <p class="text-xs text-navy-500">Every invoice, and what's still owed</p>
             </div>
             <svg class="w-4 h-4 text-navy-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/>
@@ -92,8 +98,8 @@
                 </svg>
             </div>
             <div class="flex-1 min-w-0">
-                <p class="text-sm font-semibold text-navy-800">{{ t('billing.payments', current_language) }}</p>
-                <p class="text-xs text-navy-500">{{ t('billing.view_all_payments', current_language) }}</p>
+                <p class="text-sm font-semibold text-navy-800">Payments received</p>
+                <p class="text-xs text-navy-500">Every payment the school has recorded</p>
             </div>
             <svg class="w-4 h-4 text-navy-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/>
@@ -108,8 +114,8 @@
                 </svg>
             </div>
             <div class="flex-1 min-w-0">
-                <p class="text-sm font-semibold text-navy-800">Bulk payment upload</p>
-                <p class="text-xs text-navy-500">Pay many invoices in one spreadsheet</p>
+                <p class="text-sm font-semibold text-navy-800">Record many payments at once</p>
+                <p class="text-xs text-navy-500">Bulk upload from one spreadsheet</p>
             </div>
             <svg class="w-4 h-4 text-navy-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/>
@@ -124,8 +130,8 @@
                 </svg>
             </div>
             <div class="flex-1 min-w-0">
-                <p class="text-sm font-semibold text-navy-800">Arrears Report</p>
-                <p class="text-xs text-navy-500">Ageing &amp; outstanding balances</p>
+                <p class="text-sm font-semibold text-navy-800">Outstanding fees by age</p>
+                <p class="text-xs text-navy-500">Which families owe, and for how long</p>
             </div>
             <svg class="w-4 h-4 text-navy-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/>
@@ -139,37 +145,26 @@
         {# Recent invoices (2/3 width) #}
         <div class="2xl:col-span-2 cu-card">
             <div class="px-4 sm:px-6 py-2 sm:py-4 flex items-center justify-between gap-3">
-                <h3 class="text-base font-semibold text-navy-800">{{ t('billing.recent_invoices', current_language) }}</h3>
+                <h3 class="text-base font-semibold text-navy-800">Latest invoices</h3>
                 <a href="/billing/invoices" class="inline-flex items-center min-h-[44px] shrink-0 text-sm font-medium text-navy-600 hover:text-navy-800">{{ t('billing.view_all', current_language) }} →</a>
             </div>
 
             {% if recent_invoices %}
-            {# Status map so each row's pill maps consistently #}
-            {% set invoice_status_map = {
-                'DRAFT':          ('cu-status-draft',      'Draft'),
-                'SENT':           ('cu-status-scheduled',  'Sent'),
-                'PARTIALLY_PAID': ('cu-status-progress',   'Partial'),
-                'PAID':           ('cu-status-finalized',  'Paid'),
-                'OVERDUE':        ('cu-status-danger',     'Overdue'),
-                'CANCELLED':      ('cu-status-draft',      'Cancelled'),
-            } %}
-
             {# Desktop table #}
             <div class="hidden md:block overflow-x-auto">
                 <table class="cu-table">
                     <thead>
                         <tr>
                             <th>Invoice</th>
-                            <th>Student</th>
+                            <th>{{ term('student', cap=True) }}</th>
                             <th>Status</th>
                             <th style="text-align:right">Amount</th>
-                            <th style="text-align:right">Balance</th>
+                            <th style="text-align:right">Still owed</th>
                             <th class="whitespace-nowrap">Due date</th>
                         </tr>
                     </thead>
                     <tbody>
                         {% for invoice in recent_invoices %}
-                        {% set st_cls, st_label = invoice_status_map.get(invoice.status, ('cu-status-draft', invoice.status)) %}
                         <tr>
                             <td>
                                 <a href="/billing/invoices/{{ invoice.id }}" class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600 whitespace-nowrap">
@@ -184,12 +179,7 @@
                                     <span class="text-sm text-navy-700 whitespace-nowrap">{{ invoice.student.first_name }} {{ invoice.student.last_name }}</span>
                                 </div>
                             </td>
-                            <td>
-                                <span class="cu-status {{ st_cls }}">
-                                    <span class="cu-status-dot"></span>
-                                    {{ st_label }}
-                                </span>
-                            </td>
+                            <td>{{ invoice_status(invoice.status) }}</td>
                             <td style="text-align:right" class="whitespace-nowrap font-medium text-navy-800">
                                 {{ currency }} {{ "{:,.2f}".format(invoice.total_amount) }}
                             </td>
@@ -209,7 +199,6 @@
             {# Mobile cards #}
             <div class="md:hidden border-t border-navy-50">
                 {% for invoice in recent_invoices %}
-                {% set st_cls, st_label = invoice_status_map.get(invoice.status, ('cu-status-draft', invoice.status)) %}
                 <a href="/billing/invoices/{{ invoice.id }}" class="block p-4 border-b border-navy-50 hover:bg-navy-50 transition-colors">
                     <div class="flex items-center justify-between gap-2 mb-2">
                         <div class="flex items-center gap-2 min-w-0">
@@ -221,10 +210,7 @@
                                 <p class="text-xs text-navy-500">{{ invoice.invoice_number }}</p>
                             </div>
                         </div>
-                        <span class="cu-status {{ st_cls }}">
-                            <span class="cu-status-dot"></span>
-                            {{ st_label }}
-                        </span>
+                        {{ invoice_status(invoice.status) }}
                     </div>
                     <div class="flex items-center justify-between text-sm">
                         <span class="text-navy-500">Due {{ invoice.due_date.strftime('%b %d, %Y') }}</span>
@@ -232,7 +218,7 @@
                     </div>
                     {% if invoice.balance > 0 %}
                     <div class="text-right mt-1">
-                        <span class="text-xs text-gold-700 font-medium">Balance: {{ currency }} {{ "{:,.2f}".format(invoice.balance) }}</span>
+                        <span class="text-xs text-gold-700 font-medium">Still owed: {{ currency }} {{ "{:,.2f}".format(invoice.balance) }}</span>
                     </div>
                     {% endif %}
                 </a>
@@ -263,7 +249,7 @@
         {# Recent payments (1/3 width) #}
         <div class="cu-card">
             <div class="px-4 sm:px-6 py-2 sm:py-4 flex items-center justify-between gap-3">
-                <h3 class="text-base font-semibold text-navy-800">{{ t('billing.recent_payments', current_language) }}</h3>
+                <h3 class="text-base font-semibold text-navy-800">Latest payments received</h3>
                 <a href="/billing/payments" class="inline-flex items-center min-h-[44px] shrink-0 text-sm font-medium text-navy-600 hover:text-navy-800">{{ t('billing.view_all', current_language) }} →</a>
             </div>
 
@@ -286,7 +272,7 @@
                                 <p class="text-xs text-navy-500 truncate">
                                     {{ payment.invoice.invoice_number }}
                                     {% if payment.payment_method %}
-                                    · {{ payment.payment_method }}
+                                    · {{ payment_method(payment.payment_method) }}
                                     {% endif %}
                                 </p>
                             </div>

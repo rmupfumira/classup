@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 
-{% block title %}Payments - {{ app_name }}{% endblock %}
+{% block title %}Payments received - {{ app_name }}{% endblock %}
 
 {% from "components/_pdf_actions.html" import pdf_actions %}
+{% from "billing/_status.html" import payment_method %}
 {% block content %}
 <style>.cu-stretched-link::after { content: ""; position: absolute; inset: 0; }</style>
 <div class="space-y-6">
@@ -11,9 +12,9 @@
     <section class="cu-hero">
         <div class="max-w-xl">
             <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance</span>
-            <h1 class="cu-page-title leading-tight text-white">Payments</h1>
+            <h1 class="cu-page-title leading-tight text-white">Payments received</h1>
             <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                {{ total }} payment{{ 's' if total != 1 else '' }} recorded against invoices.
+                Every school fee payment the school has recorded, newest first. {{ total }} payment{{ 's' if total != 1 else '' }}.
             </p>
         </div>
     </section>
@@ -26,12 +27,12 @@
                 <thead>
                     <tr>
                         <th>Date</th>
-                        <th>Invoice #</th>
-                        <th>Student</th>
+                        <th>Invoice</th>
+                        <th>{{ term('student', cap=True) }}</th>
                         <th style="text-align:right">Amount</th>
-                        <th>Method</th>
+                        <th>How paid</th>
                         <th>Reference</th>
-                        <th>Recorded By</th>
+                        <th>Recorded by</th>
                         <th>Receipt</th>
                     </tr>
                 </thead>
@@ -74,7 +75,7 @@
                         </td>
                         <td>
                             {% if payment.payment_method %}
-                            <span class="cu-chip-navy">{{ payment.payment_method | replace('_', ' ') }}</span>
+                            <span class="cu-chip-navy">{{ payment_method(payment.payment_method) }}</span>
                             {% else %}
                             <span class="text-navy-400">—</span>
                             {% endif %}
@@ -103,7 +104,7 @@
                         {{ payment.payment_date.strftime('%Y-%m-%d') if payment.payment_date else payment.created_at.strftime('%Y-%m-%d') }}
                     </span>
                     {% if payment.payment_method %}
-                    <span class="cu-chip-navy">{{ payment.payment_method | replace('_', ' ') }}</span>
+                    <span class="cu-chip-navy">{{ payment_method(payment.payment_method) }}</span>
                     {% endif %}
                 </div>
                 <div class="flex items-center justify-between">
@@ -170,7 +171,7 @@
             </svg>
         </div>
         <p class="cu-empty-title">No payments recorded</p>
-        <p class="cu-empty-text">Payments will appear here once they are recorded against invoices.</p>
+        <p class="cu-empty-text">Payments show here once they're recorded against a school fee invoice.</p>
     </div>
     {% endif %}
 </div>

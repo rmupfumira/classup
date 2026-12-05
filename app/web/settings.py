@@ -439,6 +439,7 @@ async def settings_billing_save(
     billing_payment_instructions: str = Form(""),
     billing_overdue_reminders_enabled: str | None = Form(None),
     billing_overdue_reminder_interval_days: int = Form(7),
+    billing_teacher_fee_status: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
     """Save billing settings."""
@@ -454,12 +455,17 @@ async def settings_billing_save(
     tenant = await db.get(Tenant, tenant_id)
 
     if tenant:
-        settings = tenant.settings or {}
+        settings = dict(tenant.settings or {})
         settings["billing_currency"] = billing_currency
         settings["billing_banking_details"] = billing_banking_details
         settings["billing_payment_instructions"] = billing_payment_instructions
         settings["billing_overdue_reminders_enabled"] = billing_overdue_reminders_enabled is not None
         settings["billing_overdue_reminder_interval_days"] = max(1, min(90, billing_overdue_reminder_interval_days))
+        # Teachers see a three-word fee status on a learner's page (never
+        # amounts). Off unless the school switches it on.
+        billing_opts = dict(settings.get("billing") or {})
+        billing_opts["teacher_fee_status"] = billing_teacher_fee_status is not None
+        settings["billing"] = billing_opts
         tenant.settings = settings
 
         await db.commit()
