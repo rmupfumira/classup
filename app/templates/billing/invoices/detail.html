@@ -377,6 +377,33 @@
     </div>
     {% endif %}
 
+    {# ------ Messages sent to the family about this invoice (admin) ------ #}
+    {% if is_admin %}
+    {% set TONE = {'ok': 'cu-chip-emerald', 'wait': 'cu-chip-navy', 'skip': 'cu-chip-gold', 'fail': 'cu-chip-rose'} %}
+    <section class="cu-table-wrap" aria-labelledby="inv-messages-h">
+        <div class="px-6 py-4 border-b border-navy-100">
+            <h2 id="inv-messages-h" class="text-lg font-bold text-navy-800">Messages sent</h2>
+            <p class="text-xs text-navy-500 mt-0.5">What the school sent the family about this invoice: the invoice, reminders and receipts.</p>
+        </div>
+        {% if messages_sent %}
+        <ul class="divide-y divide-navy-50">
+            {% for m in messages_sent %}
+            <li class="px-6 py-3 flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-4">
+                <div class="min-w-0 flex-1">
+                    <p class="text-sm font-semibold text-navy-800">{{ m.what }}</p>
+                    <p class="text-xs text-navy-500">{{ m.when.strftime('%d %b %Y, %H:%M') }} · {{ m.channel }} · to {{ m.recipient }}</p>
+                    {% if m.detail %}<p class="text-xs text-navy-500">{{ m.detail }}</p>{% endif %}
+                </div>
+                <span class="{{ TONE.get(m.tone, 'cu-chip-navy') }} self-start sm:self-center">{{ m.status }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p class="px-6 py-4 text-sm text-navy-500">Nothing sent yet.{% if invoice.status == 'DRAFT' %} Drafts are not sent to {{ term('parents') }}.{% endif %}</p>
+        {% endif %}
+    </section>
+    {% endif %}
+
     {# ------ Record payment form (admin only, not paid/cancelled) ------ #}
     {% if is_admin and invoice.status not in ('PAID', 'CANCELLED') %}
     <div class="cu-card p-6">

@@ -34,6 +34,7 @@ def test_worker_schedules_every_registered_job():
         "year_end": ({2}, {0}),
         "event_reminders": (None, {0, 15, 30, 45}),
         "billing_overdue": ({4}, {0}),
+        "billing_reminders": (None, {5}),
         "notifications_archive": ({3}, {30}),
         "whatsapp_retention": ({3}, {15}),
         "knowledge_lifecycle": ({1}, {45}),
@@ -273,22 +274,41 @@ async def test_billing_overdue_job_only_for_billing_schools(db, test_tenant, mon
     from app.services.billing_service import BillingService
 
     billing = await _second_school(db, billing=True)
-    marked, reminded = [], []
+    marked = []
 
     async def fake_check(self, session):
         marked.append(get_tenant_id())
         return 2 if get_tenant_id() == billing.id else 0
 
-    async def fake_remind(self, session):
-        reminded.append(get_tenant_id())
-        return 0
-
     monkeypatch.setattr(BillingService, "check_overdue_invoices", fake_check)
-    monkeypatch.setattr(BillingService, "send_overdue_reminders", fake_remind)
     result = await jobs.run_now("billing_overdue")
-    assert billing.id in marked and billing.id in reminded
+    assert billing.id in marked
     assert test_tenant.id not in marked  # billing off
-    assert result[str(billing.id)] == {"marked": 2, "reminded": 0}
+    # Status marking only: reminders are the billing_reminders job.
+    assert result[str(billing.id)] == {"marked": 2}
+
+
+async def test_billing_reminders_job_only_for_billing_schools(db, test_tenant, monkeypatch):
+    from app.services import billing_reminder_service
+    from app.services import notification_outbox_service as outbox
+
+    billing = await _second_school(db, billing=True)
+    seen, kicked = [], []
+
+    async def fake_run(session, tenant_id, now=None):
+        assert get_tenant_id() == tenant_id
+        seen.append(tenant_id)
+        return {"invoices": 1, "email": 1} if tenant_id == billing.id else None
+
+    async def fake_kick(session):
+        kicked.append(get_tenant_id())
+
+    monkeypatch.setattr(billing_reminder_service, "run_due_reminders", fake_run)
+    monkeypatch.setattr(outbox, "kick_pending", fake_kick)
+    result = await jobs.run_now("billing_reminders")
+    assert billing.id in seen and test_tenant.id not in seen
+    assert result[str(billing.id)] == {"invoices": 1, "email": 1}
+    assert kicked.count(billing.id) == 1
 
 
 async def test_year_end_job_calls_the_daily_run(monkeypatch):

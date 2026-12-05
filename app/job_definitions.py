@@ -40,7 +40,7 @@ async def event_reminders(ctx) -> dict:
 
 
 @scheduled("billing_overdue", hour={4}, minute={0},
-           description="Mark overdue invoices and send overdue reminders")
+           description="Mark overdue invoices (reminders are billing_reminders)")
 async def billing_overdue(ctx) -> dict:
     from app.services.billing_service import get_billing_service
 
@@ -48,10 +48,29 @@ async def billing_overdue(ctx) -> dict:
 
     async def one(db: AsyncSession, tenant_id: uuid.UUID):
         marked = await svc.check_overdue_invoices(db)
-        reminded = await svc.send_overdue_reminders(db)
-        return {"marked": marked, "reminded": reminded} if marked or reminded else None
+        return {"marked": marked} if marked else None
 
     return await for_each_tenant("billing_overdue", one, feature="billing")
+
+
+@scheduled("billing_reminders", minute={5},
+           description="Send payment reminders on each school's schedule, at its local send hour")
+async def billing_reminders(ctx) -> dict:
+    # Hourly; each school acts once its own clock reaches its send hour.
+    # Idempotent: one billing_reminder_log row per invoice, step and
+    # channel, so a re-run or retry sends nothing twice. Email / WhatsApp
+    # are outbox rows, sent by the outbox after this school commits.
+    from app.services import notification_outbox_service as outbox
+    from app.services.billing_reminder_service import run_due_reminders
+
+    async def one(db: AsyncSession, tenant_id: uuid.UUID):
+        stats = await run_due_reminders(db, tenant_id)
+        if stats:
+            await db.commit()
+            await outbox.kick_pending(db)
+        return stats
+
+    return await for_each_tenant("billing_reminders", one, feature="billing")
 
 
 @scheduled("notifications_archive", hour={3}, minute={30},

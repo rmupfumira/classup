@@ -186,19 +186,25 @@ async def billing_dashboard(
 
     billing_service = get_billing_service()
 
-    # Safety net for when the nightly ``billing_overdue`` job isn't running
-    # (e.g. no worker): at most once every 6 hours per school, in its own
-    # session. Both steps lock the rows they change, so this can't race
-    # the job into duplicate reminders.
+    # Safety net for when the ``billing_overdue`` / ``billing_reminders``
+    # jobs aren't running (e.g. no worker): at most once every 6 hours per
+    # school, in its own session. Marking locks the rows it changes and
+    # each reminder is guarded by its unique reminder-log row, so this
+    # can't race the jobs into duplicates.
     from app.database import get_db_context
     from app.services import notification_rate_limit
     try:
         if not await notification_rate_limit.should_skip(
             "billing_overdue_safety_net", get_tenant_id(), ttl_seconds=6 * 3600,
         ):
+            from app.services import notification_outbox_service as outbox
+            from app.services.billing_reminder_service import run_due_reminders
+
             async with get_db_context() as side_db:
                 await billing_service.check_overdue_invoices(side_db)
-                await billing_service.send_overdue_reminders(side_db)
+                await run_due_reminders(side_db, get_tenant_id())
+                await side_db.commit()
+                await outbox.kick_pending(side_db)
     except Exception:
         logger.exception("Billing overdue safety net failed")
 
@@ -352,10 +358,20 @@ async def learner_fees_page(
 
     tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
+
+    from app.services import billing_reminder_service as reminders
+
+    school_today = await reminders.school_today(db)
+    holds = await reminders.list_holds(db, student_id)
     context = {
         "request": request,
         "user": user,
         "student": student,
+        "reminder_hold": next((h for h in holds if h.deleted_at is None and h.until_date >= school_today), None),
+        "past_holds": [h for h in holds if h.deleted_at is not None or h.until_date < school_today][:5],
+        "sibling_count": len(await reminders.sibling_ids(db, student_id)),
+        "reminders_on": reminders.get_policy(tenant)["enabled"],
+        "school_today": school_today,
         "fee_items": fee_items,
         "fee_names": {f.id: f.name for f in fee_items},
         "arrangements": arrangements,
@@ -645,6 +661,10 @@ async def invoice_detail(
         response = templates.TemplateResponse("billing/invoices/detail.html", context)
         remember_child(response, child_ctx)
         return response
+    if context["is_admin"]:
+        from app.services.billing_reminder_service import invoice_timeline
+
+        context["messages_sent"] = await invoice_timeline(db, invoice)
     return templates.TemplateResponse("billing/invoices/detail.html", context)
 
 

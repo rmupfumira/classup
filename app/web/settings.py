@@ -392,6 +392,12 @@ async def settings_webhooks(
 # === Billing ===
 
 
+def _reminders_on(tenant) -> bool:
+    from app.services.billing_reminder_service import get_policy
+
+    return bool(get_policy(tenant)["enabled"])
+
+
 @router.get("/billing", response_class=HTMLResponse)
 async def settings_billing(
     request: Request,
@@ -426,6 +432,7 @@ async def settings_billing(
             "tenant": tenant,
             "currencies": currencies,
             "billing_currency": await jurisdiction_service.billing_currency_code(db, tenant),
+            "reminders_on": _reminders_on(tenant),
             "active_tab": "billing",
         },
     )
@@ -437,8 +444,6 @@ async def settings_billing_save(
     billing_currency: str = Form("USD"),
     billing_banking_details: str = Form(""),
     billing_payment_instructions: str = Form(""),
-    billing_overdue_reminders_enabled: str | None = Form(None),
-    billing_overdue_reminder_interval_days: int = Form(7),
     billing_teacher_fee_status: str | None = Form(None),
     billing_prorate_new_enrolments: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
@@ -460,8 +465,7 @@ async def settings_billing_save(
         settings["billing_currency"] = billing_currency
         settings["billing_banking_details"] = billing_banking_details
         settings["billing_payment_instructions"] = billing_payment_instructions
-        settings["billing_overdue_reminders_enabled"] = billing_overdue_reminders_enabled is not None
-        settings["billing_overdue_reminder_interval_days"] = max(1, min(90, billing_overdue_reminder_interval_days))
+        # Payment reminders are saved on their own page (/settings/payment-reminders).
         # Teachers see a three-word fee status on a learner's page (never
         # amounts). Off unless the school switches it on.
         billing_opts = dict(settings.get("billing") or {})
@@ -590,6 +594,42 @@ async def settings_fee_messages_save(
     tenant.settings = settings
     await db.commit()
     return RedirectResponse(url="/settings/fee-messages?saved=1", status_code=302)
+
+
+# === Payment reminders (schedule; saved through PUT /api/v1/billing/reminder-policy) ===
+
+
+@router.get("/payment-reminders", response_class=HTMLResponse)
+async def settings_payment_reminders(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """When parents are reminded about unpaid fees, and how."""
+    from app.services import billing_reminder_service as reminders
+
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login?next=/settings/payment-reminders", status_code=302)
+    if get_current_user_role() not in ("SUPER_ADMIN", "SCHOOL_ADMIN"):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    current_user = await get_auth_service().get_current_user(db, user_id)
+    tenant = await current_tenant(request, db)
+    policy = reminders.get_policy(tenant)
+    return templates.TemplateResponse(
+        "settings/payment_reminders.html",
+        {
+            "request": request, "user": current_user, "tenant": tenant,
+            "policy": policy,
+            "steps": [{**s, "label": reminders.describe_step(s["offset_days"])} for s in policy["steps"]],
+            "send_hours": reminders.SEND_HOURS,
+            "channel_labels": reminders.CHANNEL_LABELS,
+            "min_offset": reminders.MIN_OFFSET, "max_offset": reminders.MAX_OFFSET,
+            "max_steps": reminders.MAX_STEPS,
+            "school_timezone": (tenant.settings or {}).get("timezone") if tenant else None,
+            "active_tab": "payment_reminders",
+        },
+    )
 
 
 # === Grade Levels ===

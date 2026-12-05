@@ -36,6 +36,41 @@
         {% endif %}
     </section>
 
+    <section class="cu-card p-4 md:p-6" aria-labelledby="hold-title">
+        <h2 id="hold-title" class="text-base font-bold text-navy-800">Payment reminders</h2>
+        {% if reminder_hold %}
+        <div class="mt-2 rounded-2xl bg-amber-50 ring-1 ring-amber-200 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+            <p class="text-sm text-amber-900 flex-1">
+                <strong>Paused until {{ reminder_hold.until_date.strftime('%d %b %Y') }}.</strong>
+                {{ student.first_name }}'s {{ term('parents') }} get no payment reminders until then. Reason: {{ reminder_hold.reason }}
+            </p>
+            <button type="button" data-onclick="endHold('{{ reminder_hold.id }}')" class="cu-btn-soft min-h-[44px] shrink-0">Resume reminders now</button>
+        </div>
+        {% else %}
+        <p class="text-xs text-navy-500 mt-0.5">
+            {% if reminders_on %}
+            {{ student.first_name }}'s {{ term('parents') }} get the school's payment reminders.
+            Pause them when a {{ term('parent') }} has agreed when they will pay.
+            {% else %}
+            Payment reminders are off for the school (<a href="/settings/payment-reminders" class="underline">Settings › Payment reminders</a>). You can still set a pause now.
+            {% endif %}
+        </p>
+        <div class="mt-3">
+            <button type="button" data-onclick="openHoldModal()" class="cu-btn-primary min-h-[44px]">Pause reminders until…</button>
+        </div>
+        {% endif %}
+        {% if past_holds %}
+        <details class="mt-3">
+            <summary class="text-xs text-navy-500 cursor-pointer min-h-[44px] flex items-center">Earlier pauses</summary>
+            <ul class="mt-1 space-y-1">
+                {% for h in past_holds %}
+                <li class="text-xs text-navy-600">Until {{ h.until_date.strftime('%d %b %Y') }}{% if h.deleted_at %} (resumed {{ h.deleted_at.strftime('%d %b %Y') }}){% endif %} · {{ h.reason }}</li>
+                {% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+    </section>
+
     <section class="cu-table-wrap" aria-labelledby="arr-title">
         <div class="px-4 md:px-6 pt-4 pb-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             <h2 id="arr-title" class="text-base font-bold text-navy-800">Special arrangements</h2>
@@ -102,6 +137,32 @@
         </div>
     </form>
 </dialog>
+
+<dialog id="hold-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-lg backdrop:bg-black/50" aria-labelledby="hold-modal-title">
+    <form id="hold-form" class="p-6 space-y-4">
+        <h2 id="hold-modal-title" class="text-lg font-bold text-navy-800">Pause payment reminders</h2>
+        <p class="text-sm text-navy-600">No reminders go to {{ student.first_name }}'s {{ term('parents') }} until and including this date. Invoices and receipts still go out.</p>
+        <div>
+            <label for="h-until" class="block text-sm font-medium text-navy-700 mb-1">Pause until</label>
+            <input id="h-until" type="date" required min="{{ school_today.isoformat() }}" class="cu-input min-h-[44px]">
+        </div>
+        <div>
+            <label for="h-reason" class="block text-sm font-medium text-navy-700 mb-1">Reason <span class="text-navy-400 font-normal">(for the school's records)</span></label>
+            <input id="h-reason" required maxlength="500" class="cu-input min-h-[44px]" placeholder="e.g. Agreed to pay on the 25th">
+        </div>
+        {% if sibling_count %}
+        <div class="flex items-center min-h-[44px]">
+            <input id="h-family" type="checkbox" class="h-5 w-5 rounded border-navy-200">
+            <label for="h-family" class="ml-3 text-sm text-navy-700">Also pause for {{ student.first_name }}'s brothers and sisters ({{ sibling_count }})</label>
+        </div>
+        {% endif %}
+        <div id="h-error" role="alert" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+        <div class="flex justify-end gap-3 pt-2">
+            <button type="button" data-onclick="closeHoldModal()" class="cu-btn-soft min-h-[44px]">Cancel</button>
+            <button type="submit" id="h-submit" class="cu-btn-primary min-h-[44px]">Pause reminders</button>
+        </div>
+    </form>
+</dialog>
 {% endblock %}
 
 {% block scripts %}
@@ -136,6 +197,43 @@ el('arr-form').addEventListener('submit', async (e) => {
     ClassUp.toast('Saved', 'success');
     window.location.reload();
 });
+
+const HOLD_URL = '/api/v1/billing/students/{{ student.id }}/reminder-holds';
+function openHoldModal() { el('hold-form').reset(); el('h-error').classList.add('hidden'); el('hold-modal').showModal(); }
+function closeHoldModal() { el('hold-modal').close(); }
+
+el('hold-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = {
+        until_date: el('h-until').value,
+        reason: el('h-reason').value.trim(),
+        include_siblings: !!(el('h-family') && el('h-family').checked),
+    };
+    if (!body.until_date || !body.reason) {
+        el('h-error').textContent = 'Choose a date and give a reason.';
+        el('h-error').classList.remove('hidden');
+        return;
+    }
+    el('h-submit').disabled = true;
+    const res = await fetch(HOLD_URL, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(body) });
+    el('h-submit').disabled = false;
+    let data = {}; try { data = await res.json(); } catch (err) { /* empty */ }
+    if (!res.ok) {
+        el('h-error').textContent = data.message || data.errors?.[0]?.message || 'Could not pause reminders. Please try again.';
+        el('h-error').classList.remove('hidden');
+        return;
+    }
+    ClassUp.toast(data.message || 'Reminders paused', 'success');
+    window.location.reload();
+});
+
+async function endHold(id) {
+    if (!(await ClassUp.confirm('Resume payment reminders now? The next reminder that is due goes out at the school\'s usual time.', { confirmText: 'Resume' }))) return;
+    const res = await fetch(`/api/v1/billing/reminder-holds/${id}`, { method: 'DELETE', credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+    if (!res.ok) { ClassUp.toast('Could not resume reminders. Please try again.', 'error'); return; }
+    ClassUp.toast('Reminders resumed', 'success');
+    window.location.reload();
+}
 
 async function removeArr(id) {
     if (!(await ClassUp.confirm('Remove this arrangement? New invoices will use the normal fee. Invoices already sent keep it.', { danger: true, confirmText: 'Remove' }))) return;

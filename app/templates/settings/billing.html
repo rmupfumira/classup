@@ -32,6 +32,7 @@
             <a href="/settings/terminology" class="{{ inactive }}">Terminology</a>
             <a href="/settings/billing" class="{{ active }}">Billing</a>
             <a href="/settings/fee-messages" class="{{ inactive }}">Fee messages</a>
+            <a href="/settings/payment-reminders" class="{{ inactive }}">Payment reminders</a>
             <a href="/settings/year-end" class="border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold">Year End</a>
             <a href="/settings/messaging" class="border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold">Messaging</a>
             <a href="/settings/webhooks" class="{{ inactive }}">Webhooks</a>
@@ -78,24 +79,13 @@
         </div>
 
         <div class="cu-card p-6">
-            <h3 class="text-lg font-medium text-navy-900 mb-1">Overdue Reminders</h3>
-            <p class="text-sm text-navy-500 mb-4">Automatically send recurring email and in-app reminders to parents with overdue invoices.</p>
-            <div class="space-y-4">
-                <div class="flex items-center">
-                    <input type="checkbox" name="billing_overdue_reminders_enabled" id="billing_overdue_reminders_enabled" value="on"
-                           {% if (tenant.settings or {}).get('billing_overdue_reminders_enabled', false) %}checked{% endif %}
-                           class="h-4 w-4 rounded border-navy-200 text-navy-600 focus:ring-navy-500">
-                    <label for="billing_overdue_reminders_enabled" class="ml-2 block text-sm text-navy-700">Enable overdue invoice reminders</label>
-                </div>
-                <div>
-                    <label for="billing_overdue_reminder_interval_days" class="block text-sm font-medium text-navy-700 mb-1">Reminder interval (days)</label>
-                    <input type="number" name="billing_overdue_reminder_interval_days" id="billing_overdue_reminder_interval_days"
-                           value="{{ (tenant.settings or {}).get('billing_overdue_reminder_interval_days', 7) }}"
-                           min="1" max="90"
-                           class="cu-input w-24">
-                    <p class="mt-1 text-xs text-navy-500">How often to re-send reminders for each overdue invoice (1–90 days).</p>
-                </div>
-            </div>
+            <h3 class="text-lg font-medium text-navy-900 mb-1">Payment reminders</h3>
+            <p class="text-sm text-navy-500 mb-4">
+                Reminders to {{ term('parents') }} before and after the due date, by email, WhatsApp and in the app,
+                are set on their own page.
+                {% if reminders_on %}They are <strong>on</strong>.{% else %}They are <strong>off</strong>.{% endif %}
+            </p>
+            <a href="/settings/payment-reminders" class="cu-btn-soft min-h-[44px]">Set payment reminders</a>
         </div>
 
         <div class="cu-card p-6">

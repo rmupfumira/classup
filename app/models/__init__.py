@@ -56,6 +56,7 @@ from app.models.billing import (
     InvoiceStatus,
     PaymentMethod,
 )
+from app.models.billing_reminder import BillingReminderHold, BillingReminderLog
 from app.models.subscription import (
     SubscriptionPlan,
     TenantSubscription,
@@ -210,6 +211,8 @@ __all__ = [
     "SystemSettings",
     # Billing
     "BillingFeeAdjustment",
+    "BillingReminderHold",
+    "BillingReminderLog",
     "BillingFeeAssignment",
     "BillingFeeCategory",
     "BillingFeeItem",
