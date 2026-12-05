@@ -240,13 +240,29 @@ async def _send_invoice_email(row: NotificationOutbox, user, factory) -> SendOut
             tenant_address=p.get("tenant_address"), tenant_phone=p.get("tenant_phone"),
             tenant_email=p.get("tenant_email"), banking_details=p.get("banking_details"),
             payment_instructions=p.get("payment_instructions"), attachments=attachments,
-            raise_errors=True,
+            raise_errors=True, tenant=await _school(row, factory),
+            billing_period=p.get("billing_period"),
         )
     except Exception as exc:
         return classify_email_error(exc)
     if attachments and msg_id is not None:
         await _audit_invoice_pdf(row, user, attachments[0]["filename"], factory)
     return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
+
+
+async def _school(row: NotificationOutbox, factory):
+    """The school record (for its fee message wording), or None: the
+    email then uses the default wording."""
+    from app.models import Tenant
+    from app.utils.rls import tenant_scope
+
+    try:
+        with tenant_scope(row.tenant_id):
+            async with factory() as db:
+                return await db.get(Tenant, row.tenant_id)
+    except Exception:
+        logger.warning("outbox %s: school lookup failed; default wording", row.id, exc_info=True)
+        return None
 
 
 async def _invoice_pdf(row: NotificationOutbox, factory) -> tuple[list | None, bool]:

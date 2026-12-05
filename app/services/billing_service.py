@@ -58,6 +58,7 @@ from app.schemas.billing import (
     StudentStatement,
 )
 from app.services.invoice_pdf import money
+from app.services.fee_messages import billing_period_text
 from app.services.jurisdiction_service import billing_currency_symbol
 from app.services.pdf_share import audit_emailed_pdf
 from app.utils.access_scope import parent_student_ids
@@ -1906,6 +1907,9 @@ class BillingService:
                         banking_details=tenant_settings.get("billing_banking_details"),
                         payment_instructions=tenant_settings.get("billing_payment_instructions"),
                         attachments=attachments,
+                        tenant=tenant,
+                        invoice_amount=money(currency, invoice.total_amount),
+                        billing_period=billing_period_text(invoice),
                     )
                     if attachments and message_id is not None:
                         emailed.append(parent.id)
@@ -2153,6 +2157,7 @@ class BillingService:
                 "due_date": due_date_str,
                 "view_url": view_url,
                 "tenant_name": tenant.name,
+                "billing_period": billing_period_text(inv),
                 "line_items": [{
                     "description": item.description,
                     "quantity": item.quantity,
@@ -2282,6 +2287,9 @@ class BillingService:
                     banking_details=banking_details,
                     payment_instructions=payment_instructions,
                     attachments=attachments,
+                    tenant=tenant,
+                    billing_period=billing_period_text(invoice),
+                    outstanding_amount=f"{currency} {invoice.balance:.2f}",
                 )
                 if attachments and message_id is not None:
                     emailed.append(parent.id)
@@ -2426,6 +2434,7 @@ class BillingService:
                         view_url=view_url,
                         tenant_name=tenant_name,
                         attachments=attachments,
+                        tenant=tenant,
                     )
                     if attachments and message_id is not None:
                         emailed.append(parent.id)

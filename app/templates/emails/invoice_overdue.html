@@ -1,25 +1,23 @@
 {% extends "base_email.html" %}
 
-{% block title %}Overdue: Invoice {{ invoice_number }} - {{ student_name }}{% endblock %}
+{% block title %}School fees outstanding - {{ student_name }}{% endblock %}
 
-{% block preheader %}Invoice {{ invoice_number }} for {{ student_name }} is now overdue. Outstanding: {{ outstanding_balance }}.{% endblock %}
+{% block preheader %}School fees for {{ student_name }} are overdue. Outstanding: {{ outstanding_balance }}.{% endblock %}
 
 {% block content %}
 <div style="font-size: 11px; font-weight: 800; color: #9f1239; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 12px 0; font-family: 'Inter', Arial, Helvetica, sans-serif;">
-    Payment overdue
+    School fees overdue
 </div>
 
 <h1 class="h1-mobile" style="margin: 0 0 16px 0; font-size: 26px; font-weight: 800; color: #0e1b34; line-height: 1.25; letter-spacing: -0.02em; font-family: 'Inter', Arial, Helvetica, sans-serif;">
-    Friendly reminder.
+    School fees outstanding.
 </h1>
 
-<p style="margin: 0 0 16px 0; font-size: 16px; color: #162f57; line-height: 1.6;">
-    Hi {{ parent_name }},
-</p>
-
-<p style="margin: 0 0 24px 0; font-size: 16px; color: #162f57; line-height: 1.6;">
-    Invoice <strong style="color: #0e1b34;">{{ invoice_number }}</strong> for <strong style="color: #0e1b34;">{{ student_name }}</strong> is now overdue. The details are below.
-</p>
+{# Greeting, message and sign-off: the school's own text (Settings ->
+   Messages to parents), escaped by app.services.fee_messages. #}
+<div style="margin: 0 0 8px 0;">
+{{ message_html }}
+</div>
 
 {# ===== Overdue summary card ===== #}
 <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 28px 0;">
@@ -28,19 +26,19 @@
             <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
                 <tr>
                     <td style="padding-bottom: 16px;">
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Invoice Number</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Invoice number</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 18px; font-weight: 700; color: #0e1b34;">{{ invoice_number }}</p>
                     </td>
                 </tr>
                 <tr>
                     <td style="padding-bottom: 16px;">
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Outstanding Balance</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Outstanding amount</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 28px; font-weight: 800; color: #9f1239; letter-spacing: -0.01em;">{{ outstanding_balance }}</p>
                     </td>
                 </tr>
                 <tr>
                     <td>
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Original Due Date</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Due date</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 16px; font-weight: 700; color: #9f1239;">{{ due_date }}</p>
                     </td>
                 </tr>
@@ -49,16 +47,12 @@
     </tr>
 </table>
 
-<p style="margin: 0 0 24px 0; font-size: 14px; color: #3a5f96; line-height: 1.6;">
-    Please settle the balance when you can. If you've already made this payment, please disregard this reminder.
-</p>
-
 {# ===== Banking details ===== #}
 {% if banking_details %}
 <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 16px 0;">
     <tr>
         <td style="padding: 16px 18px; background-color: #fdf9ec; border: 1px solid #f4df8e; border-radius: 12px;">
-            <p style="margin: 0 0 8px 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 800; color: #7f5b1c; letter-spacing: 0.08em; text-transform: uppercase;">Banking Details</p>
+            <p style="margin: 0 0 8px 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 800; color: #7f5b1c; letter-spacing: 0.08em; text-transform: uppercase;">Banking details</p>
             <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 14px; color: #162f57; line-height: 1.65; white-space: pre-line;">{{ banking_details }}</p>
         </td>
     </tr>
@@ -70,7 +64,7 @@
 <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 24px 0;">
     <tr>
         <td style="padding: 16px 18px; background-color: #f4f7fb; border: 1px solid #e3ebf5; border-radius: 12px;">
-            <p style="margin: 0 0 8px 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 800; color: #3a5f96; letter-spacing: 0.08em; text-transform: uppercase;">Payment Instructions</p>
+            <p style="margin: 0 0 8px 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 800; color: #3a5f96; letter-spacing: 0.08em; text-transform: uppercase;">How to pay</p>
             <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 14px; color: #162f57; line-height: 1.65; white-space: pre-line;">{{ payment_instructions }}</p>
         </td>
     </tr>

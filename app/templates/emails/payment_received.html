@@ -1,8 +1,8 @@
 {% extends "base_email.html" %}
 
-{% block title %}Payment Received - {{ invoice_number }}{% endblock %}
+{% block title %}Payment received - {{ student_name }}{% endblock %}
 
-{% block preheader %}We've recorded {{ payment_amount }} toward {{ student_name }}'s invoice {{ invoice_number }}.{% endblock %}
+{% block preheader %}We have received your payment of {{ payment_amount }} for {{ student_name }}.{% endblock %}
 
 {% block content %}
 <div style="font-size: 11px; font-weight: 800; color: #047857; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 12px 0; font-family: 'Inter', Arial, Helvetica, sans-serif;">
@@ -13,13 +13,11 @@
     Thank you.
 </h1>
 
-<p style="margin: 0 0 16px 0; font-size: 16px; color: #162f57; line-height: 1.6;">
-    Hi {{ parent_name }},
-</p>
-
-<p style="margin: 0 0 24px 0; font-size: 16px; color: #162f57; line-height: 1.6;">
-    A payment has been recorded for <strong style="color: #0e1b34;">{{ student_name }}</strong>'s invoice <strong style="color: #0e1b34;">{{ invoice_number }}</strong>.
-</p>
+{# Greeting, message and sign-off: the school's own text (Settings ->
+   Messages to parents), escaped by app.services.fee_messages. #}
+<div style="margin: 0 0 8px 0;">
+{{ message_html }}
+</div>
 
 {# ===== Payment summary ===== #}
 <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 28px 0;">
@@ -28,19 +26,19 @@
             <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
                 <tr>
                     <td style="padding-bottom: 16px;">
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Payment Amount</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Amount paid</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 28px; font-weight: 800; color: #047857; letter-spacing: -0.01em;">{{ payment_amount }}</p>
                     </td>
                 </tr>
                 <tr>
                     <td style="padding-bottom: 16px;">
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Payment Method</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Paid by</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 16px; font-weight: 700; color: #0e1b34;">{{ payment_method }}</p>
                     </td>
                 </tr>
                 <tr>
                     <td>
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Remaining Balance</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Still outstanding</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 16px; font-weight: 700; color: {% if remaining_balance != '0.00' and remaining_balance != '0' %}#a07420{% else %}#047857{% endif %};">{{ remaining_balance }}</p>
                     </td>
                 </tr>
