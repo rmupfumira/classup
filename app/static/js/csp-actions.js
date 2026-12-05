@@ -5,7 +5,7 @@
  * longer runs inline handler attributes (the onclick attribute). Templates write
  * the same thing as a data attribute instead:
  *
- *     <button data-onclick="openEditModal('{{ id }}')">
+ *     <button data-onclick="openCreateModal()">
  *     <select data-onchange="this.form.submit()">
  *     <form data-onsubmit="saveRules(event)">
  *

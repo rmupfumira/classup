@@ -160,7 +160,7 @@ async def test_api_reports_and_csv_split_currencies(db, test_tenant, test_admin)
         assert {t["currency"] for t in cash["totals"]} == {"ZAR", "USD"}
 
         csv = (await c.get(f"/api/v1/accounting/reports/profit-loss.csv?{q}")).text
-        assert "Expense total,,,ZAR,300" in csv and "Expense total,,,USD,40" in csv
+        assert "Spending total,,,ZAR,300" in csv and "Spending total,,,USD,40" in csv
         csv = (await c.get(f"/api/v1/accounting/reports/expenses-by-category.csv?{q}")).text
         assert ",Total,,ZAR,300" in csv and ",Total,,USD,40" in csv
 
