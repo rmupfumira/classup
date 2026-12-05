@@ -1,0 +1,117 @@
+# School fee management: audit, gap analysis and enhancement plan
+
+2026-12-05. Branch `school-finance` (from staging 8fb61ca). Companion: `terminology.md`.
+
+This evolves the existing billing and accounting modules. No second ledger, no parallel invoice or
+payment model, no silent edits to history. Every change below names the existing component it
+extends.
+
+## 1. What exists today (sources of truth)
+
+| Concept | Source of truth | Where |
+|---|---|---|
+| Fees a school charges | `billing_fee_items` | `app/models/billing.py:74` |
+| What a family owes | `billing_invoices` + `billing_invoice_items`; balances from the shared ledger `_ledger_source` (charges UNION payments) | `billing_service.py:219-274` |
+| Money received | `billing_payments` (row-locked, idempotent, unique reference) | `billing_service.py:883-986` |
+| The school's books | `accounting_transactions`, single-entry, cash basis. Each fee payment auto-posts one INCOME row to 4000 Tuition Fees | `accounting_service.py:976` |
+| Messages to parents | Notification outbox (retries, dedupe, lifecycle) for bulk invoices only; everything else sends directly | `notification_outbox_service.py` |
+| Scheduled work | `app/jobs.py` registry; one billing job (`billing_overdue`, 04:00 UTC) | `job_definitions.py:42` |
+| School wording | `tenant.settings.terminology` (8 keys), read only by the WhatsApp AI engine | `models/tenant.py:142` |
+| Parent finance on WhatsApp | Live capabilities: fee_balance, family_balance, payment_history, invoice_pdf, scoped to own children | `wa_bot/capabilities/billing.py` |
+
+## 2. Capability matrix
+
+| Capability | Status | Existing | Gap | Enhancement |
+|---|---|---|---|---|
+| Fee configuration | Partially | Amount, MONTHLY/TERMLY/ANNUALLY/ONCE_OFF, scope ALL/CLASS/DAY_SCHOLARS/BOARDERS, term pin | No categories, grade or learner level, effective dates, optional fees, overrides; CLASS scope not enforced; form offers WEEKLY/QUARTERLY that the API rejects | Fee categories; grade-level scope; learner fee assignments (override, exempt, opt-in); effective-from/to; optional flag; explicit precedence |
+| Discounts, bursaries, sibling discounts | Not implemented | None (line amounts ≥ 0) | — | Fee adjustments (percentage or fixed; sibling, staff, bursary, scholarship, exemption, early payment) applied as visible negative invoice lines |
+| Recurring billing | Not implemented | Frequency is a label only | Every invoice run is manual | Per-school billing schedule + `billing_recurring` job in school timezone, idempotent per learner/fee/period |
+| Invoice generation | Partially | Manual batch, safe numbering, term filter | No duplicate guard, never draft, no pro-rata, `class_id` ignored, `is_active` ignored, single-create not tenant-checked | Period key + unique guard; draft-or-send option; mid-term joiner pro-rata; fixes |
+| Payment processing | Fully (manual capture) | Locked, idempotent, accounting auto-post, XLSX import | No online fee payment (owner: deferred) | Keep; show "How to pay" (banking details) as the parent's Make Payment |
+| Payment allocation | Not implemented | Payment belongs to exactly one invoice; no overpayment | No split, no unmatched payments, no credit | Allocation table; payment may cover several invoices or sit as account credit; oldest-first default policy |
+| Credit notes, refunds, reversals | Not implemented | Payment soft-delete, invoice cancel (leaves payments live) | History changes silently, no reason recorded | Credit notes, refunds and payment reversals as their own records with reason + user; cancel of a part-paid invoice moves money to credit |
+| Payment plans | Not implemented | — | — | Payment arrangement with instalments over existing invoices; reminders follow instalments |
+| Parent account statements | Partially | One ledger for statements + balances, family view, PDF | All-time only; other reports use the stored `balance` | Date range + opening balance; all totals from the ledger |
+| Payment reminders | Partially | Overdue only, fixed interval, off by default | No before-due reminders, no pause per family, same-day duplicates, runs on page load, server date, email ignores opt-out | Configurable schedule (e.g. −7, −3, 0, +3, +7, +14, +30 days), channels per step, per-family pause, sent-log with dedupe, through the outbox, school timezone |
+| Notification lifecycle | Implemented, not integrated | Outbox with PENDING→SENT/FAILED/DEAD + retries | Only bulk invoices use it | Route all fee messages through it; timeline per invoice |
+| Template customisation | Needs improvement | Fixed English email files | — | School-editable email + in-app text with variables (defaults in `terminology.md`); WhatsApp stays Meta-approved |
+| Terminology configuration | Implemented, not integrated | 8 keys stored | Web, emails, PDFs ignore it | `term()` helper in Jinja + services; new keys (principal, bursar, school_fees, campus, term) |
+| Financial reporting | Partially | Fee summary (all-time), arrears by class, P&L, cash position | No collection rate, no date filters, "90+" bucket starts at 61 days | Principal dashboard, collection rate, expected fee income, outstanding by age (fixed buckets), invoice + payment registers, discounts/bursaries, credit and refunds, filters |
+| Accounting integration | Partially | Payments → income (4000), locked, deletion cascades | All fees post to 4000; refunds don't exist | Fee category → income account; refunds post as money out; reversals reverse the posting. Stays cash basis, single-entry (see D3) |
+| Audit trail | Needs improvement | URL-level write log, no record ids | No who-changed-what on invoices/payments | Service-level audit events with record id + before/after for every financial write |
+| Teacher visibility | Partially | Blocked at API/service | Empty "Financials" tab shown to teachers | Hide; optional three-word status (off by default) |
+| Campus | Not implemented | Multi-school = separate tenants | — | Decision D1 |
+| AI assistant (finance) | Partially | Parent WhatsApp: balance, history, invoice PDF (live data) | No next-due date, no payment arrangement answer; no staff assistant | Extend parent tools; staff finance questions = decision D2 |
+| SMS | Not implemented | No provider | — | Decision D4 |
+
+## 3. Bugs found (fix first, phase 0)
+
+1. `create_invoice` doesn't check the learner/fee belong to the school (cross-tenant reference).
+2. CLASS-scoped fees billed to every learner; inactive fees billable; request `class_id` ignored.
+3. Arrears "90+ days" bucket starts at 61 days.
+4. OVERDUE → PARTIALLY_PAID → OVERDUE flip resends the overdue notice nightly.
+5. Overdue check + reminders run on every admin `/billing` load (side effect, races the job); server date, not school timezone.
+6. Fee form offers WEEKLY and QUARTERLY; API rejects them.
+7. Due-date edit only works on drafts but generated invoices are never drafts.
+8. Payments list reads `payment.reference` (field is `reference_number`): Reference column always "—".
+9. Single-invoice and overdue emails ignore the parent's email opt-out.
+10. Accounting auto-post not in a savepoint (a DB error there can poison the payment transaction).
+11. Two lookups missing a tenant filter (`_replayed_payment`, `link_billing_payment` existing-row check).
+12. Resending an invoice resets `sent_at`, moving its statement date.
+13. Afrikaans "termly" translated as "quarterly".
+14. Summary "collected" counts payments on cancelled and draft invoices; four places sum the stored balance instead of the ledger.
+
+## 4. Architecture of the enhancement
+
+Principle: billing stays the record of what is owed and paid; accounting stays the record of money
+in and out of the school's banks. New tables only where a concept doesn't exist.
+
+**Extended, not replaced**
+- `billing_fee_items`: + `category_id`, `grade_level_id`, `effective_from`, `effective_to`, `is_optional`, `income_account_id` (nullable; else category's account).
+- `billing_invoice_items`: + `tenant_id` (closes the RLS gap), `line_type` (FEE / ADJUSTMENT), `period_key`, `adjustment_id`; partial unique (tenant, student via invoice, fee_item_id, period_key) guards duplicates.
+- `billing_payments`: `invoice_id` becomes nullable (kept for compatibility = the first invoice it paid); + `reversed_at`, `reversal_reason`, `reversed_by`.
+- `tenant.settings.billing` (JSONB): schedule, reminder policy, message templates, allocation policy, teacher status visibility.
+- `tenant.settings.terminology`: new keys.
+- Outbox: new kinds `fee_reminder`, `payment_received`, `invoice_issued` (single sends).
+- Jobs: `billing_recurring` and a new `billing_reminders` (hourly, acts at the school's local send hour); `billing_overdue` keeps status marking only.
+
+**Genuinely new**
+- `billing_fee_categories`: school-configurable list, seeded from `terminology.md` §5.
+- `billing_fee_assignments`: per learner: fee item, override amount, exempt, opted-in (for optional fees).
+- `billing_adjustments`: discount/bursary/scholarship/sibling/staff/exemption rules (scope: school, grade, class, learner; percentage or fixed; effective dates).
+- `billing_payment_allocations`: payment → invoice amounts. Unallocated remainder = account credit, visible as "Payments not yet matched".
+- `billing_credit_notes`: amount, reason, invoice, issued by; reduces what's owed via the ledger.
+- `billing_refunds`: money paid back to a family; posts an EXPENSE-side row ("Fee refunds", new system account 4950 contra-income) through accounting.
+- `billing_payment_plans` + `billing_plan_instalments`.
+- `billing_reminder_log`: invoice/plan instalment × policy step × channel, unique, with outbox id.
+- `billing_reminder_holds`: pause reminders for a learner/family until a date, with reason.
+
+**Precedence (one charge per learner per fee per period)**
+1. Learner assignment marked exempt → no charge.
+2. Learner assignment with an override amount → that amount.
+3. Optional fee → charged only if the learner opted in.
+4. Fee scope match, most specific first: learner > class > grade > residence (day/boarder) > all.
+5. Effective dates must cover the period start.
+6. Then adjustments apply (most specific per type; sibling discount by birth order within the family).
+
+## 5. Decisions for the owner
+
+- **D1 Campus.** No campus concept exists; multi-campus schools run as separate ClassUp schools today. Options: (a) add a Campus entity (classes belong to a campus; fees and reports filter by it), (b) keep separate tenants. Recommendation: (a) later, after this programme; not needed for any phase here.
+- **D2 Staff finance AI.** ClassUp has no staff AI assistant. Recommendation: extend the parent WhatsApp tools now (next due date, payment arrangement, receipts); build a staff "ask finance" panel on the billing dashboard as a separate, later piece.
+- **D3 Accrual accounting.** Books are cash basis. Recommendation: stay cash basis (what most small schools and their accountants expect); "outstanding school fees" lives in billing reports, not the books.
+- **D4 SMS.** No provider. Recommendation: WhatsApp + email + in-app now; add SMS (e.g. Clickatell/BulkSMS) when a school asks.
+- **D5 Parent online payment.** Still deferred (owner decision). "Make payment" shows the school's banking details + reference.
+
+## 6. Delivery phases (each: backend, UI, tests, docs; each shippable to staging alone)
+
+| Phase | Scope | Acceptance |
+|---|---|---|
+| 0 Fixes | Bugs 1–14 | Regression tests for each |
+| 1 School language | `term()` helper + new terminology keys; rewrite billing/accounting/parent wording, status words, emails, PDFs to the standard; hide teacher Financials tab; Subscription out of Finance; customisable email templates | Five-persona checklist per screen; tests updated |
+| 2 Fee structures | Categories, scopes incl. grade, learner assignments, optional fees, effective dates, adjustments (discounts, bursaries, sibling), precedence engine used by generation; duplicate guard; draft-or-send; pro-rata | Precedence + duplicate tests; invoice shows discount lines |
+| 3 Automatic invoicing | Billing schedule settings + `billing_recurring` job (school timezone, idempotent, observable) | Job twice = one invoice; mid-month joiner pro-rata |
+| 4 Payment reminders | Reminder policy UI, holds, reminder log, all fee messages via outbox, per-invoice message timeline | No duplicates across job + retries; opt-outs honoured |
+| 5 Payments, credits, refunds | Allocations, unmatched payments, account credit, credit notes, refunds, reversals, accounting posting per fee category | Ledger and accounting reconcile in tests |
+| 6 Payment arrangements | Plans + instalments, reminders by instalment, parent view | Plan doesn't change invoices |
+| 7 Principal and bursar reports | Fee overview (billed, collected, outstanding, overdue, collection rate, expected income), outstanding by age, registers, discounts/bursaries, credits/refunds, monthly summary, filters | Totals equal ledger totals |
+| 8 Assistant + audit | Parent WhatsApp: next payment due, arrangements, receipts; financial audit events with before/after | Scoped to own children; audit rows on every financial write |
