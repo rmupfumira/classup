@@ -24,7 +24,8 @@
                 <span class="block text-sm font-semibold text-navy-800 truncate">{{ school.school_name }}</span>
                 <span class="block text-xs text-navy-500">{{ school.role | replace('_', ' ') | title }}</span>
             </span>
-            <button type="submit" class="cu-btn-gold min-h-[44px] px-4 !rounded-full text-sm shrink-0">
+            <button type="submit" aria-label="Switch to {{ school.school_name }}"
+                    class="cu-btn-gold min-h-[44px] px-4 !rounded-full text-sm shrink-0">
                 Switch
             </button>
         </form>

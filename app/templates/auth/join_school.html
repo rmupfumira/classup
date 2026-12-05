@@ -3,9 +3,11 @@
 {% block title %}Add a school - {{ app_name }}{% endblock %}
 
 {#-
-    "Add this school to your account" (app/services/school_join_service.py).
-    mode: confirm | other_account | password | invalid.
-    Never names the person's other schools.
+    Opening an invitation (app/web/auth.py register_page,
+    app/services/school_join_service.py).
+    mode: confirm | other_account | choose | separate | invalid.
+    Never names the person's other schools, and "choose" looks the same
+    whether or not the invited email already has an account.
 -#}
 
 {% block auth_content %}
@@ -18,7 +20,16 @@
             {% if mode == 'invalid' %}
             <h2 class="text-2xl font-bold text-neutral-800">This link has stopped working</h2>
             {% elif mode == 'other_account' %}
-            <h2 class="text-2xl font-bold text-neutral-800">This invitation is for someone else</h2>
+            <h2 class="text-2xl font-bold text-neutral-800">This invitation was sent to a different email</h2>
+            {% elif mode == 'separate' %}
+            <h2 class="text-2xl font-bold text-neutral-800">Your child is connected</h2>
+            {% elif mode == 'choose' %}
+            <h2 class="text-2xl font-bold text-neutral-800">You're invited to {{ app_name }}</h2>
+            <p class="mt-2 text-neutral-500">
+                <span class="font-semibold text-neutral-800">{{ school_name }}</span>
+                has invited you to connect
+                <span class="font-semibold text-neutral-800">{{ student_name }}</span>.
+            </p>
             {% else %}
             <h2 class="text-2xl font-bold text-neutral-800">Add {{ school_name }} to your account</h2>
             <p class="mt-2 text-neutral-500">
@@ -30,15 +41,18 @@
         </div>
 
         <div class="cu-card p-6 sm:p-8">
-            {% if error %}
+            {% if error and not password_error %}
             <div class="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg" role="alert">
                 <span class="text-red-700">{{ error }}</span>
             </div>
             {% endif %}
 
             {% if mode == 'confirm' %}
-            <p class="text-sm text-neutral-600 mb-6">
+            <p class="text-sm text-neutral-600">
                 You'll keep one sign-in and can switch between your schools from your account menu.
+            </p>
+            <p class="text-sm text-neutral-600 mt-2 mb-6">
+                Your name and phone number will be shared with {{ school_name }}.
             </p>
             <form method="POST" action="/register/join">
                 <input type="hidden" name="code" value="{{ code }}">
@@ -52,7 +66,7 @@
 
             {% elif mode == 'other_account' %}
             <p class="text-sm text-neutral-700">
-                This invitation is for <span class="font-semibold">{{ masked_email }}</span>.
+                This invitation was sent to <span class="font-semibold">{{ masked_email }}</span>.
                 You're signed in as another account.
             </p>
             <p class="text-sm text-neutral-500 mt-2">
@@ -66,30 +80,59 @@
                 <a href="/dashboard" class="inline-flex items-center min-h-[44px] px-2 text-neutral-500 hover:text-neutral-700">Back to my dashboard</a>
             </p>
 
-            {% elif mode == 'password' %}
-            <p class="text-sm text-neutral-700 mb-4">
-                You already have a {{ app_name }} account. Enter your {{ app_name }} password to add
-                <span class="font-semibold">{{ school_name }}</span>.
+            {% elif mode == 'choose' %}
+            <h3 class="text-base font-semibold text-neutral-800">Sign in with your {{ app_name }} password</h3>
+            <p class="text-sm text-neutral-600 mt-1 mb-4">
+                Already use {{ app_name }}? Enter your password to add {{ school_name }} to your account.
+                Your name and phone number will be shared with {{ school_name }}.
             </p>
             <form method="POST" action="/register/join/password" class="space-y-4">
                 <input type="hidden" name="code" value="{{ code }}">
                 <input type="hidden" name="next" value="{{ next or '/dashboard' }}">
                 <div>
-                    <label class="block text-sm font-medium text-neutral-700">Email</label>
+                    <p class="block text-sm font-medium text-neutral-700">Email</p>
                     <p class="mt-1 text-sm text-neutral-800">{{ masked_email }}</p>
                 </div>
                 <div>
-                    <label for="password" class="block text-sm font-medium text-neutral-700">Password</label>
-                    <input type="password" id="password" name="password" required autocomplete="current-password"
-                           class="cu-input mt-1 min-h-[44px]">
+                    <label for="join-password" class="block text-sm font-medium text-neutral-700">Password</label>
+                    <input type="password" id="join-password" name="password" required autocomplete="current-password"
+                           class="cu-input mt-1 min-h-[44px]"
+                           {% if password_error %}aria-invalid="true" aria-describedby="join-password-error"{% endif %}>
+                    {% if password_error and error %}
+                    <p id="join-password-error" class="mt-2 text-sm text-red-700" role="alert">{{ error }}</p>
+                    {% endif %}
                 </div>
+                <label class="flex items-center gap-3 min-h-[44px] text-sm text-neutral-700 cursor-pointer">
+                    <input type="checkbox" name="remember_me" value="true"
+                           class="h-4 w-4 rounded border-neutral-300 text-primary-600 focus:ring-primary-500">
+                    Keep me signed in
+                </label>
                 <button type="submit" class="cu-btn-gold w-full min-h-[44px] !py-3 !rounded-full text-base">
-                    Add {{ school_name }}
+                    Sign in and add {{ school_name }}
                 </button>
             </form>
-            <p class="mt-4 text-center text-sm">
-                <a href="/forgot-password" class="inline-flex items-center min-h-[44px] px-2 font-medium text-primary-600 hover:text-primary-500">Forgot your password?</a>
+            <p class="mt-3 text-center text-sm">
+                <a href="/forgot-password?next={{ ('/register?code=' ~ code) | urlencode }}"
+                   class="inline-flex items-center min-h-[44px] px-2 font-medium text-primary-600 hover:text-primary-500">Forgot your password?</a>
             </p>
+            <p class="text-xs text-neutral-500 text-center">
+                Not your account? Ask the school to use a different email address.
+            </p>
+
+            <div class="border-t border-neutral-200 mt-6 pt-6">
+                <h3 class="text-base font-semibold text-neutral-800">New to {{ app_name }}?</h3>
+                <a href="/register?code={{ code_q }}&amp;new=1"
+                   class="mt-3 w-full min-h-[44px] !py-3 rounded-full border border-neutral-300 text-base text-neutral-800 hover:bg-neutral-50 inline-flex items-center justify-center">
+                    Create a password
+                </a>
+            </div>
+
+            {% elif mode == 'separate' %}
+            <p class="text-sm text-neutral-700">{{ message }}</p>
+            <a href="/dashboard"
+               class="cu-btn-gold w-full mt-6 min-h-[44px] !py-3 !rounded-full text-base inline-flex items-center justify-center">
+                Continue
+            </a>
 
             {% else %}
             <p class="text-sm text-neutral-700">Ask the school to send you a new invitation.</p>

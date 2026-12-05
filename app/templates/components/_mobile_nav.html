@@ -160,7 +160,10 @@
                 <span class="w-8 h-8 rounded-xl bg-navy-50 flex items-center justify-center flex-shrink-0">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg>
                 </span>
-                Switch school
+                <span class="min-w-0">
+                    <span class="block">Switch school</span>
+                    {% if _mt %}<span class="block text-[11px] text-navy-500 truncate">Now: {{ _mt.name }}</span>{% endif %}
+                </span>
             </a>
             {% endif %}
             <a href="/logout" class="flex items-center gap-3 px-2.5 py-2 rounded-2xl text-sm font-medium text-error-600 hover:bg-error-50">

@@ -196,6 +196,8 @@ def create_mfa_challenge_token(
     tenant_id: uuid.UUID | None = None,
     token_version: int | None = None,
     remember: bool = False,
+    join: dict | None = None,
+    switch_from: uuid.UUID | None = None,
 ) -> str:
     """Short-lived JWT the client submits with the MFA code to finish
     login. 5-minute lifespan — enough for an authenticator open +
@@ -214,6 +216,14 @@ def create_mfa_challenge_token(
     }
     if token_version is not None:
         payload["tv"] = int(token_version)
+    if join:
+        # Join intent (school_join_service): which invitation to accept for
+        # this person once the code checks out. Signed and single use with
+        # the challenge; nothing is written before MFA succeeds.
+        payload["join"] = join
+    if switch_from is not None:
+        # School switch: the session being left, revoked once MFA succeeds.
+        payload["swf"] = str(switch_from)
     return _encode(payload)
 
 

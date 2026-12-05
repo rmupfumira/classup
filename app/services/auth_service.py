@@ -69,6 +69,10 @@ class LoginResult:
     tokens: LoginResponse | None = None
     mfa_token: str | None = None
     remember: bool = False
+    # Joining a school (school_join_service): set when the join ran.
+    joined: object | None = None
+    # School switch: the user id of the session being left.
+    switched_from: uuid.UUID | None = None
 
     @property
     def mfa_required(self) -> bool:
@@ -310,8 +314,26 @@ class AuthService:
 
         await login_throttle.record_success(keys)
         remember = bool(payload.get("rm"))
+
+        from app.services import school_join_service
+
+        joined = None
+        if payload.get("join"):
+            # A password join waited for this code: only now is anything
+            # written (school_join_service.finish_join_after_mfa).
+            joined = await school_join_service.finish_join_after_mfa(db, user, payload["join"])
+            if joined.linked:
+                user = joined.user
+        switched_from = None
+        if payload.get("swf"):
+            try:
+                switched_from = uuid.UUID(payload["swf"])
+            except (TypeError, ValueError):
+                switched_from = None
+            await school_join_service.record_switch(db, None, user)
         tokens = await self.issue_tokens(db, user, remember=remember)
-        return LoginResult(user=user, tokens=tokens, remember=remember)
+        return LoginResult(user=user, tokens=tokens, remember=remember,
+                           joined=joined, switched_from=switched_from)
 
     async def switch_school(
         self, db: AsyncSession, current: User, tenant_id: uuid.UUID, remember: bool,
@@ -322,15 +344,20 @@ class AuthService:
         from app.services import school_join_service
 
         target = await school_join_service.switch_target(db, current, tenant_id)
-        await school_join_service.record_switch(db, current, target)
         if getattr(target, "totp_enabled", False) and not getattr(current, "totp_enabled", False):
+            # The current session stays until the code checks out; the
+            # switch is audited (and the old session revoked) only then.
             challenge = create_mfa_challenge_token(
                 target.id, target.tenant_id,
                 token_version=target.token_version or 0, remember=remember,
+                switch_from=current.id,
             )
-            return LoginResult(user=target, mfa_token=challenge, remember=remember)
+            return LoginResult(user=target, mfa_token=challenge, remember=remember,
+                               switched_from=current.id)
         tokens = await self.issue_tokens(db, target, remember=remember)
-        return LoginResult(user=target, tokens=tokens, remember=remember)
+        await school_join_service.record_switch(db, current, target)
+        return LoginResult(user=target, tokens=tokens, remember=remember,
+                           switched_from=current.id)
 
     async def issue_tokens(
         self, db: AsyncSession, user: User, remember: bool = False,
@@ -409,6 +436,14 @@ class AuthService:
         existing_user = await self._get_user_by_email(db, request.email, invitation.tenant_id)
         if existing_user:
             raise ConflictException("An account with this email already exists")
+
+        # The email already has a ClassUp account at another school: that is
+        # "add this school to your account" (school_join_service, proven by
+        # the existing password), never a second account with a new password.
+        from app.services import school_join_service
+
+        if await school_join_service.existing_accounts(db, request.email):
+            raise ConflictException(school_join_service.USE_EXISTING_ACCOUNT)
 
         # Create user. ``phone`` is now required on the request (2026-
         # 10-09 redesign); if the parent ticks WhatsApp opt-in, mirror

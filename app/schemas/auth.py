@@ -190,6 +190,9 @@ class ForgotPasswordRequest(BaseModel):
     """Forgot password request."""
 
     email: EmailStr
+    # Same-site page to return to after the reset (e.g. the invitation
+    # being joined). Checked with safe_next_path; anything else is dropped.
+    next: str | None = Field(None, max_length=300)
 
 
 class ForgotPasswordResponse(BaseModel):

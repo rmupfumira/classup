@@ -127,7 +127,7 @@ async def test_join_links_all_rows_the_password_verified(db, schools):
         r1 = await _user(db, one, email)
         r2 = await _user(db, two, email)
         info = await _invite(db, third, email)
-        new = await join.join_with_password(db, info, PASSWORD)
+        new = (await join.join_with_password(db, info, PASSWORD)).user
         rows = (await db.execute(select(User).where(User.id.in_([r1.id, r2.id, new.id]))
                                  .execution_options(populate_existing=True))).scalars().all()
         assert len({r.person_id for r in rows}) == 1 and rows[0].person_id

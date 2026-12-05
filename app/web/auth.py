@@ -177,7 +177,10 @@ async def login_mfa_submit(
     db: AsyncSession = Depends(get_db),
 ):
     """Check the TOTP / backup code against the MFA challenge cookie and
-    only then set the session cookies."""
+    only then set the session cookies.
+
+    The challenge may carry a school join (the join runs only now) or a
+    school switch (the session being left is revoked only now)."""
     next = safe_next_path(next)
     challenge = request.cookies.get(MFA_COOKIE) or ""
     try:
@@ -205,18 +208,35 @@ async def login_mfa_submit(
             status_code=e.status_code,
         )
 
-    redirect = RedirectResponse(url=next, status_code=302)
-    set_auth_cookies(redirect, result.tokens, remember=result.remember)
-    clear_mfa_cookie(redirect)
-    return redirect
+    if result.switched_from is not None:
+        await _revoke_current_refresh(request)
+    if result.joined is not None and not result.joined.linked:
+        # Signed in at the school they already use; the inviting school's
+        # separate account was not joined.
+        response = _separate_account_page(request, result.joined)
+    else:
+        response = RedirectResponse(url=next, status_code=302)
+    set_auth_cookies(response, result.tokens, remember=result.remember)
+    clear_mfa_cookie(response)
+    return response
+
+
+async def _revoke_current_refresh(request: Request) -> None:
+    """Burn this browser's refresh token (the session being left)."""
+    try:
+        await get_auth_service().revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
+    except Exception:  # noqa: BLE001 - never block the switch over this
+        logger.exception("Could not revoke the previous refresh token")
 
 
 def _join_page(request: Request, mode: str, *, status_code: int = 200, **ctx):
     """The "add this school to your account" screens (auth/join_school.html).
 
     ``mode``: ``confirm`` (signed in as the invited email), ``other_account``
-    (signed in as someone else), ``password`` (not signed in, the email
-    already has an account) or ``invalid`` (dead link, signed in)."""
+    (signed in as someone else), ``choose`` (not signed in — the same screen
+    whatever the email's status: sign in with your ClassUp password, or
+    create one), ``separate`` (the inviting school already had a separate
+    account for this email) or ``invalid`` (dead link)."""
     return templates.TemplateResponse(
         "auth/join_school.html",
         {
@@ -226,6 +246,17 @@ def _join_page(request: Request, mode: str, *, status_code: int = 200, **ctx):
             **ctx,
         },
         status_code=status_code,
+    )
+
+
+def _separate_account_page(request: Request, joined):
+    from app.services import school_join_service as join
+
+    return _join_page(
+        request, "separate",
+        message=join.SEPARATE_ACCOUNT_MESSAGE.format(
+            school=joined.school_name or "the school",
+            child=joined.student_name or "your child"),
     )
 
 
@@ -244,10 +275,13 @@ async def _session_user(db: AsyncSession):
 
 
 def _invite_ctx(invite, code: str, next: str = "/dashboard") -> dict:
+    from urllib.parse import quote
+
     from app.services.school_join_service import mask_email
 
     return {
         "code": code,
+        "code_q": quote(code, safe=""),
         "school_name": invite.school_name,
         "student_name": invite.student_name,
         "masked_email": mask_email(invite.email),
@@ -262,12 +296,44 @@ def _remembered(request: Request) -> bool:
     return bool(payload.get("rm"))
 
 
+def _register_form(request: Request, invite, code: str, *, email: str = "",
+                   error: str | None = None, status_code: int = 200):
+    """The new-account form, pre-filled from the invitation (2026-10-09
+    redesign: as little to type as possible)."""
+    ctx = {
+        "request": request,
+        "code": code or "",
+        "email": email,
+        "first_name": "",
+        "last_name": "",
+        "phone": "",
+        "suggest_whatsapp": False,
+        "student_name": "",
+        "school_name": "",
+        "error": error,
+        "current_language": get_current_language(),
+    }
+    if invite is not None:
+        invitation = invite.invitation
+        ctx.update(
+            email=invite.email,
+            first_name=invitation.first_name or "",
+            last_name=invitation.last_name or "",
+            phone=invitation.parent_phone or "",
+            suggest_whatsapp=bool(invitation.suggest_whatsapp_opt_in),
+            student_name=invite.student_name,
+            school_name=invite.school_name,
+        )
+    return templates.TemplateResponse("auth/register.html", ctx, status_code=status_code)
+
+
 @router.get("/register", response_class=HTMLResponse)
 @limiter.limit(INVITATION_VERIFY_LIMIT)
 async def register_page(
     request: Request,
     code: str | None = None,
     email: str | None = None,
+    new: str | None = None,
     error: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
@@ -278,9 +344,10 @@ async def register_page(
     * signed in as the invited email (any school): one tap to add the
       school to the account;
     * signed in as another email: sign out first (nothing is linked);
-    * not signed in, the email already has a ClassUp account: enter the
-      existing password to add the school;
-    * a new email: the registration form, pre-filled from the invitation.
+    * not signed in: one neutral screen — "Sign in with your ClassUp
+      password" or "New to ClassUp? Create a password" (``?new=1``, the
+      registration form). It looks the same whether or not the email has
+      an account, so the code doesn't reveal that.
 
     None of these screens names the person's other schools.
     """
@@ -304,43 +371,12 @@ async def register_page(
             return _join_page(request, "confirm", error=error, **ctx)
         return _join_page(request, "other_account", **ctx)
 
-    if invite is not None and await join.has_existing_account(db, invite.email):
-        return _join_page(request, "password", error=error, **_invite_ctx(invite, code))
-
-    # 2026-10-09 redesign: pre-fill everything we know from the
-    # invitation so the parent has as little to type as possible.
-    # Mobile + WhatsApp suggestion also come from the invitation row.
-    first_name = last_name = student_name = school_name = pre_phone = ""
-    pre_email = email or ""
-    suggest_whatsapp = False
-    if invite is not None:
-        invitation = invite.invitation
-        first_name = invitation.first_name or ""
-        last_name = invitation.last_name or ""
-        pre_email = invitation.email
-        pre_phone = invitation.parent_phone or ""
-        suggest_whatsapp = bool(invitation.suggest_whatsapp_opt_in)
-        student_name = invite.student_name
-        school_name = invite.school_name
-    elif not error:
-        error = join.INVALID_INVITE
-
-    return templates.TemplateResponse(
-        "auth/register.html",
-        {
-            "request": request,
-            "code": code or "",
-            "email": pre_email,
-            "first_name": first_name,
-            "last_name": last_name,
-            "phone": pre_phone,
-            "suggest_whatsapp": suggest_whatsapp,
-            "student_name": student_name,
-            "school_name": school_name,
-            "error": error,
-            "current_language": get_current_language(),
-        },
-    )
+    if invite is None:
+        return _register_form(request, None, code, email=email or "",
+                              error=error or join.INVALID_INVITE)
+    if new:
+        return _register_form(request, invite, code, error=error)
+    return _join_page(request, "choose", error=error, **_invite_ctx(invite, code))
 
 
 @router.post("/register/join", response_class=HTMLResponse)
@@ -362,15 +398,19 @@ async def register_join_with_session(
     invite = await join.load_invite(db, code)
     if invite is None:
         return _join_page(request, "invalid", error=join.INVALID_INVITE, status_code=410)
+    ctx = _invite_ctx(invite, code)
     try:
-        user = await join.join_with_session(db, invite, session_user)
+        joined = await join.join_with_session(db, invite, session_user)
     except ClassUpException as e:
+        await db.rollback()
         mode = "other_account" if e.status_code == 403 else "confirm"
-        return _join_page(request, mode, error=e.message, status_code=e.status_code,
-                          **_invite_ctx(invite, code))
+        return _join_page(request, mode, error=e.message, status_code=e.status_code, **ctx)
 
+    if not joined.linked:
+        return _separate_account_page(request, joined)
     remember = _remembered(request)
-    tokens = await get_auth_service().issue_tokens(db, user, remember=remember)
+    tokens = await get_auth_service().issue_tokens(db, joined.user, remember=remember)
+    await _revoke_current_refresh(request)
     redirect = RedirectResponse(url="/dashboard", status_code=302)
     set_auth_cookies(redirect, tokens, remember=remember)
     return redirect
@@ -382,29 +422,50 @@ async def register_join_with_password(
     request: Request,
     code: str = Form(...),
     password: str = Form(""),
+    remember_me: bool = Form(False),
     next: str = Form("/dashboard"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Not signed in, the invited email already has a ClassUp account: the
-    existing password adds the school (no second password). Then signs in
-    at the new school (through the 2FA step when the account uses it)."""
+    """Not signed in: the existing ClassUp password adds the school (no
+    second password), then signs in at it. With two-factor on, nothing is
+    written until the code checks out: the join travels in the signed,
+    single-use MFA challenge and runs in ``complete_mfa``."""
+    from urllib.parse import quote
+
     from app.services import school_join_service as join
+    from app.utils.security import create_mfa_challenge_token
 
     next = safe_next_path(next)
     invite = await join.load_invite(db, code)
     if invite is None:
-        return templates.TemplateResponse(
-            "auth/register.html",
-            {"request": request, "code": code, "error": join.INVALID_INVITE,
-             "current_language": get_current_language()},
-            status_code=410,
-        )
+        return _register_form(request, None, code, error=join.INVALID_INVITE, status_code=410)
+    ctx = _invite_ctx(invite, code, next)
     try:
-        user = await join.join_with_password(db, invite, password)
-        result = await get_auth_service().after_password(db, user, False)
+        verified = await join.verify_join_password(db, invite, password)
+        source = verified[0]
+        if join.needs_mfa(verified):
+            if not source.is_active:
+                raise ClassUpException("Your account is inactive", 401)
+            challenge = create_mfa_challenge_token(
+                source.id, source.tenant_id, token_version=source.token_version or 0,
+                remember=remember_me, join=join.join_intent(invite, verified),
+            )
+            redirect = RedirectResponse(
+                url=f"/login/mfa?next={quote(next, safe='/?&=')}", status_code=302,
+            )
+            set_mfa_cookie(redirect, challenge)
+            return redirect
+        joined = await join._join(db, invite, source=source, verified=verified)
+        if not joined.linked:
+            response = _separate_account_page(request, joined)
+            tokens = await get_auth_service().issue_tokens(db, source, remember=remember_me)
+            set_auth_cookies(response, tokens, remember=remember_me)
+            return response
+        result = await get_auth_service().after_password(db, joined.user, remember_me)
     except ClassUpException as e:
-        return _join_page(request, "password", error=e.message, status_code=e.status_code,
-                          **_invite_ctx(invite, code, next))
+        await db.rollback()
+        return _join_page(request, "choose", error=e.message, status_code=e.status_code,
+                          password_error=True, **ctx)
     return _finish_login(result, next)
 
 
@@ -428,7 +489,13 @@ async def register_submit(
     ``email_opt_in`` come from the two checkboxes on the form —
     unticked checkboxes don't post, so we coerce to bool via "is
     this value set".
+
+    An email that already has a ClassUp account is sent to the join
+    screen (sign in with the existing password) instead.
     """
+    from app.exceptions import ConflictException
+    from app.services import school_join_service as join
+
     wants_whatsapp = whatsapp_opt_in is not None
     wants_email = email_opt_in is not None if email_opt_in is not None else True
     try:
@@ -452,23 +519,38 @@ async def register_submit(
             status_code=302,
         )
 
+    except ConflictException as e:
+        if e.message == join.USE_EXISTING_ACCOUNT:
+            invite = await join.load_invite(db, invitation_code)
+            if invite is not None:
+                return _join_page(request, "choose", error=e.message, status_code=409,
+                                  **_invite_ctx(invite, invitation_code))
+        return _register_error(request, e.message, invitation_code, email, first_name,
+                               last_name, phone, wants_whatsapp)
     except Exception as e:
-        # Re-render registration page with error
-        return templates.TemplateResponse(
-            "auth/register.html",
-            {
-                "request": request,
-                "error": str(e.message) if hasattr(e, "message") else "Registration failed",
-                "code": invitation_code,
-                "email": email,
-                "first_name": first_name,
-                "last_name": last_name,
-                "phone": phone,
-                "suggest_whatsapp": wants_whatsapp,
-                "current_language": get_current_language(),
-            },
-            status_code=400,
-        )
+        return _register_error(
+            request, str(e.message) if hasattr(e, "message") else "Registration failed",
+            invitation_code, email, first_name, last_name, phone, wants_whatsapp)
+
+
+def _register_error(request, message, code, email, first_name, last_name, phone,
+                    wants_whatsapp):
+    """Re-render the registration page with an error."""
+    return templates.TemplateResponse(
+        "auth/register.html",
+        {
+            "request": request,
+            "error": message,
+            "code": code,
+            "email": email,
+            "first_name": first_name,
+            "last_name": last_name,
+            "phone": phone,
+            "suggest_whatsapp": wants_whatsapp,
+            "current_language": get_current_language(),
+        },
+        status_code=400,
+    )
 
 
 @router.get("/register/teacher", response_class=HTMLResponse)
@@ -620,20 +702,24 @@ async def logout(request: Request, next: str | None = None):
 
 
 @router.get("/forgot-password", response_class=HTMLResponse)
-async def forgot_password_page(request: Request):
-    """Render the forgot password page."""
+async def forgot_password_page(request: Request, next: str | None = None):
+    """Render the forgot password page. ``next`` (same-site only) is where
+    the reset link brings the person back to, e.g. the invitation."""
     return templates.TemplateResponse(
         "auth/forgot_password.html",
         {
             "request": request,
+            "next": safe_next_path(next, default="") if next else "",
             "current_language": get_current_language(),
         },
     )
 
 
 @router.get("/reset-password", response_class=HTMLResponse)
-async def reset_password_page(request: Request, token: str | None = None):
-    """Render the password reset page."""
+async def reset_password_page(request: Request, token: str | None = None,
+                              next: str | None = None):
+    """Render the password reset page. After the reset the person goes to
+    ``next`` (same-site only) or the login page."""
     if not token:
         return RedirectResponse(url="/forgot-password", status_code=302)
 
@@ -642,6 +728,7 @@ async def reset_password_page(request: Request, token: str | None = None):
         {
             "request": request,
             "token": token,
+            "next": safe_next_path(next, default="/login") if next else "/login",
             "current_language": get_current_language(),
         },
     )
@@ -852,11 +939,11 @@ async def switch_school_submit(
         result = await get_auth_service().switch_school(db, user, target_id, _remembered(request))
     except ClassUpException as e:
         return await _switch_page(request, db, user, next, e.message, e.status_code)
-    response = _finish_login(result, next)
-    if result.mfa_required:
-        # The 2FA step signs in at the new school; this session ends here.
-        clear_auth_cookies(response)
-    return response
+    # With two-factor, this session stays until the code checks out
+    # (login_mfa_submit then revokes it); otherwise it ends now.
+    if not result.mfa_required:
+        await _revoke_current_refresh(request)
+    return _finish_login(result, next)
 
 
 @router.post("/profile/contact-choice", response_class=HTMLResponse)

@@ -91,6 +91,10 @@ _LINK_RE = re.compile(r"^LINKCLASSUP(\d{6})$")
 
 class ConsentSource(str, Enum):
     PARENT_VERIFIED = "PARENT_VERIFIED"
+    # The parent ticked "message me on WhatsApp" themselves, number not
+    # (yet) proven by a LINK code — e.g. the contact choice after joining
+    # a second school.
+    PARENT_OPTED_IN = "PARENT_OPTED_IN"
     ADMIN_ENTERED = "ADMIN_ENTERED"
     LEGACY = "LEGACY"
 

@@ -139,6 +139,9 @@ async def login_mfa(
     (10 wrong codes in 15 minutes lock the account for 15 minutes).
     """
     result = await get_auth_service().complete_mfa(db, body.mfa_token, body.code)
+    if result.switched_from is not None:
+        # A school switch finished: the session being left ends now.
+        await get_auth_service().revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
     set_auth_cookies(response, result.tokens, remember=result.remember)
 
     return APIResponse(
@@ -270,10 +273,17 @@ async def forgot_password(
     rows = unique_rows
     several = len(rows) > 1
 
+    from urllib.parse import quote
+
+    from app.web._parent_context import safe_next_path
+
+    back_to = safe_next_path(body.next, default="") if body.next else ""
     email_service = get_email_service()
     for user, school_name in rows:
         reset_token = create_password_reset_token(user.id, password_hash=user.password_hash)
         reset_url = f"{settings.app_base_url}/reset-password?token={reset_token}"
+        if back_to:
+            reset_url += f"&next={quote(back_to, safe='')}"
         try:
             await email_service.send_password_reset(
                 to=user.email,
@@ -803,5 +813,7 @@ async def switch_school(
                 "mfa_token": result.mfa_token,
             },
         )
+    # The session being left can't mint new tokens any more.
+    await auth_service.revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
     set_auth_cookies(response, result.tokens, remember=remember)
     return APIResponse(data=result.tokens, message="Switched school.")

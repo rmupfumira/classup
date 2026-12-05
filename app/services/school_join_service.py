@@ -37,6 +37,7 @@ from app.exceptions import (
     ClassUpException,
     ForbiddenException,
     UnauthorizedException,
+    ValidationException,
 )
 from app.models import InvitationStatus, ParentInvitation, Student, Tenant, User
 from app.models.user import Role
@@ -47,6 +48,11 @@ logger = logging.getLogger(__name__)
 INVALID_INVITE = (
     "This invitation link is no longer valid. It may have expired or already "
     "been used. Ask the school to send a new one."
+)
+
+USE_EXISTING_ACCOUNT = (
+    "We can't create a new password for this email. If you already use ClassUp, "
+    "choose \"Sign in with your ClassUp password\" to add this school."
 )
 
 
@@ -213,9 +219,32 @@ async def _all_person_rows(db: AsyncSession, user: User) -> list[User]:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class JoinResult:
+    """Outcome of a join.
+
+    ``linked`` is False when the parent already had an account at the
+    inviting school that this proof does not cover (another password, or
+    linked to someone else): the child is linked to that account, but it
+    is NOT joined to the person — they sign in at that school separately.
+    """
+
+    user: User
+    linked: bool = True
+    school_name: str = ""
+    student_name: str = ""
+
+
+SEPARATE_ACCOUNT_MESSAGE = (
+    "You already have a separate account at {school}, so we've connected {child} "
+    "to that account. Sign in at {school} with that account's own password, or "
+    "contact the school if you don't know it."
+)
+
+
 async def join_with_session(
     db: AsyncSession, invite: InviteInfo, session_user: User,
-) -> User:
+) -> JoinResult:
     """Signed in as the invited email: add the school with one tap."""
     if (
         session_user is None
@@ -223,25 +252,24 @@ async def join_with_session(
         or session_user.role == Role.SUPER_ADMIN.value
         or not session_user.is_active
         or session_user.deleted_at is not None
-        or not same_email(session_user.email, invite.invitation.email)
+        or not same_email(session_user.email, invite.email)
     ):
         raise ForbiddenException(
-            "This invitation is for a different email address. Sign out and open the link again."
+            "This invitation was sent to a different email address. Sign out and open the link again."
         )
     return await _join(db, invite, source=session_user, verified=[session_user])
 
 
-async def join_with_password(
+async def verify_join_password(
     db: AsyncSession, invite: InviteInfo, password: str,
-) -> User:
-    """Not signed in, the invited email already has an account: the
-    existing ClassUp password proves it is the same person.
-
-    Counts towards the same per-account lockout as sign-in."""
+) -> list[User]:
+    """Check the existing ClassUp password for the invited email. Returns
+    the verified rows, best source first. Writes nothing (the join happens
+    after any two-factor step). Same per-account lockout as sign-in."""
     from app.services import login_throttle
     from app.utils.security import verify_password
 
-    email = invite.invitation.email
+    email = invite.email
     keys = login_throttle.login_keys(email, None)
     await login_throttle.check(keys)
 
@@ -249,7 +277,10 @@ async def join_with_password(
     verified = [u for u in candidates if verify_password(password or "", u.password_hash)]
     if not verified:
         await login_throttle.record_failure(keys)
-        raise UnauthorizedException("That password is not right. Try again or reset it.")
+        raise UnauthorizedException(
+            "That password didn't work. Check it and try again, reset it, or "
+            "create a password if you're new to ClassUp."
+        )
     await login_throttle.record_success(keys)
 
     # Prefer a row already linked to a person, then the latest sign-in.
@@ -257,63 +288,117 @@ async def join_with_password(
         u.person_id is None,
         -(u.last_login_at.timestamp() if u.last_login_at else 0),
     ))
+    return verified
+
+
+def needs_mfa(verified: list[User]) -> bool:
+    return bool(verified) and bool(verified[0].totp_enabled)
+
+
+def join_intent(invite: InviteInfo, verified: list[User]) -> dict:
+    """What to join once two-factor succeeds (carried in the signed,
+    single-use MFA challenge)."""
+    return {"inv": str(invite.invitation.id), "uids": [str(u.id) for u in verified]}
+
+
+async def join_with_password(
+    db: AsyncSession, invite: InviteInfo, password: str,
+) -> JoinResult:
+    """Password join for an account without two-factor (callers with
+    two-factor use verify_join_password + the MFA challenge)."""
+    verified = await verify_join_password(db, invite, password)
+    if needs_mfa(verified):
+        raise UnauthorizedException("Enter your two-factor code to continue.")
     return await _join(db, invite, source=verified[0], verified=verified)
+
+
+async def finish_join_after_mfa(db: AsyncSession, source: User, intent: dict) -> JoinResult:
+    """Two-factor passed for ``source``: run the join the challenge carried.
+    The invitation must still be pending and name the source's email."""
+    try:
+        inv_id = uuid.UUID(str(intent.get("inv")))
+    except (TypeError, ValueError):
+        raise ValidationException(INVALID_INVITE)
+    with rls_bypass("join school: invitation named by a verified two-factor challenge"):
+        invitation = await db.get(ParentInvitation, inv_id)
+    if invitation is None:
+        raise ValidationException(INVALID_INVITE)
+    invite = await load_invite(db, invitation.invitation_code)
+    if invite is None or not same_email(invite.email, source.email):
+        raise ValidationException(INVALID_INVITE)
+    wanted = {str(x) for x in intent.get("uids") or []}
+    verified = [source] + [
+        u for u in await existing_accounts(db, invite.email)
+        if str(u.id) in wanted and u.id != source.id
+        and u.password_hash == source.password_hash
+    ]
+    return await _join(db, invite, source=source, verified=verified)
 
 
 async def _join(
     db: AsyncSession, invite: InviteInfo, *, source: User, verified: list[User],
-) -> User:
+) -> JoinResult:
     """Create (or reuse) the parent row at the invitation's school, link
-    the rows by person_id and accept the invitation. Commits."""
+    the rows by person_id and accept the invitation. Commits.
+
+    An existing account at the inviting school is joined to the person only
+    when this proof covers it (it is one of the proven rows, already
+    carries this person_id, or shares the source's password hash — only
+    this flow copies hashes). Anything else — e.g. an account someone else
+    registered with this email — gets the child linked but stays separate.
+    """
     from app.services.auth_service import get_auth_service
 
     invitation = invite.invitation
     school_id = invitation.tenant_id
     person_id = source.person_id or uuid.uuid4()
-
-    # Link every row the proof covers (the session row, or each row the
-    # password verified for) that is not linked to someone yet.
-    for row in verified:
-        if row.person_id is None:
-            with tenant_scope(row.tenant_id):
-                row.person_id = person_id
-                await db.flush()
+    proven_ids = {u.id for u in verified}
 
     with tenant_scope(school_id):
         existing = (await db.execute(
             select(User).where(
                 User.tenant_id == school_id,
-                func.lower(User.email) == invitation.email.lower(),
+                func.lower(User.email) == invite.email.lower(),
                 User.deleted_at.is_(None),
             )
         )).scalars().first()
 
+    linked = True
+    if existing is not None:
+        if existing.role != Role.PARENT.value:
+            raise JoinRefused(
+                "This email already has a staff account at this school. "
+                "Ask the school to link your child to it."
+            )
+        if not existing.is_active:
+            raise JoinRefused(
+                "Your account at this school is switched off. Please contact the school."
+            )
+        covered = (
+            existing.id in proven_ids
+            or (existing.person_id is not None and existing.person_id == person_id)
+            or (existing.person_id is None and existing.password_hash == source.password_hash)
+        )
+        linked = covered
+
+    # Link every row the proof covers that is not linked to someone yet.
+    if linked:
+        for row in verified:
+            if row.person_id is None:
+                with tenant_scope(row.tenant_id):
+                    row.person_id = person_id
+                    await db.flush()
+
+    with tenant_scope(school_id):
         if existing is not None:
-            # Already has an account at this school (e.g. a second child).
-            if existing.role != Role.PARENT.value:
-                await db.rollback()
-                raise JoinRefused(
-                    "This email already has a staff account at this school. "
-                    "Ask the school to link your child to it."
-                )
-            if not existing.is_active:
-                await db.rollback()
-                raise JoinRefused(
-                    "Your account at this school is switched off. Please contact the school."
-                )
-            if existing.person_id is None:
+            if linked and existing.person_id is None:
                 existing.person_id = person_id
-            elif existing.person_id != person_id:
-                await db.rollback()
-                raise JoinRefused(
-                    "We couldn't add this school to your account. Please contact the school."
-                )
             target = existing
             created = False
         else:
             target = User(
                 tenant_id=school_id,
-                email=invitation.email,
+                email=invite.email,
                 password_hash=source.password_hash,
                 first_name=source.first_name or invitation.first_name or "",
                 last_name=source.last_name or invitation.last_name or "",
@@ -324,8 +409,9 @@ async def _join(
                     source.whatsapp_verified_at if source.whatsapp_phone else None
                 ),
                 # Consent is per school (POPIA): WhatsApp stays off until the
-                # parent says yes on this school's dashboard; email keeps the
-                # registration default (on) and is asked about there too.
+                # parent says yes on this school's dashboard. Email has no
+                # "not answered" state; it keeps the registration default and
+                # the dashboard card asks (unticked) until answered.
                 whatsapp_opted_in=False,
                 email_opted_in=True,
                 contact_choice_pending=True,
@@ -342,20 +428,22 @@ async def _join(
             created = True
         await db.flush()
 
+        # Only this school's own ids in the (school-readable) audit row.
         await _audit(
             db, "auth.join_school", target, school_id, invite.school_name,
             {"invitation_id": str(invitation.id), "student_id": str(invitation.student_id),
-             "new_account": created, "from_user_id": str(source.id)},
+             "new_account": created, "linked": linked},
         )
         # Links the child, marks the invitation ACCEPTED, commits, and tells
         # the school's admins — the same path as a new sign-up.
         await get_auth_service().accept_parent_invitation(db, invitation, target)
 
     logger.info(
-        "join school: user %s joined school %s (new row=%s, person %s)",
-        target.id, school_id, created, person_id,
+        "join school: user %s joined school %s from user %s (new row=%s, linked=%s, person %s)",
+        target.id, school_id, source.id, created, linked, person_id if linked else None,
     )
-    return target
+    return JoinResult(user=target, linked=linked, school_name=invite.school_name,
+                      student_name=invite.student_name)
 
 
 # ---------------------------------------------------------------------------
@@ -377,15 +465,19 @@ async def switch_target(db: AsyncSession, current: User, tenant_id: uuid.UUID) -
 
 
 async def record_switch(db: AsyncSession, current: User, target: User) -> None:
-    """Audit a school switch (a write: it starts a new session)."""
+    """Audit a school switch that succeeded (a write: a new session).
+
+    The row is readable by the target school's admins, so it carries no
+    ids from the school being left; those go to the app log only."""
     with tenant_scope(target.tenant_id):
         tenant = await db.get(Tenant, target.tenant_id)
         await _audit(
             db, "auth.switch_school", target, target.tenant_id,
-            tenant.name if tenant else None,
-            {"from_user_id": str(current.id), "from_tenant_id": str(current.tenant_id)},
+            tenant.name if tenant else None, {},
         )
         await db.commit()
+    logger.info("switch school: user %s -> user %s (school %s)",
+                current.id if current else None, target.id, target.tenant_id)
 
 
 # ---------------------------------------------------------------------------
@@ -426,8 +518,11 @@ def save_contact_choice(user: User, *, email: bool, whatsapp: bool) -> None:
     if wants_wa and not user.whatsapp_opted_in:
         user.whatsapp_consent_at = _now()
         user.whatsapp_consent_version = CONSENT_VERSION
-        if user.whatsapp_verified_at is not None:
-            user.whatsapp_consent_source = ConsentSource.PARENT_VERIFIED.value
+        user.whatsapp_consent_source = (
+            ConsentSource.PARENT_VERIFIED.value
+            if user.whatsapp_verified_at is not None
+            else ConsentSource.PARENT_OPTED_IN.value
+        )
     user.whatsapp_opted_in = wants_wa
     user.contact_choice_pending = False
 

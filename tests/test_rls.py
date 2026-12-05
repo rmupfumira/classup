@@ -505,6 +505,8 @@ ALLOWED_BYPASSES = {
      "join school: existing accounts for the invited email"),
     ("app/services/school_join_service.py",
      "join school: linked accounts of the same person"),
+    ("app/services/school_join_service.py",
+     "join school: invitation named by a verified two-factor challenge"),
     ("app/services/teacher_invitation_service.py",
      "invitation: look up teacher invitation by code"),
     ("app/services/token_version.py", "auth: token version check"),
