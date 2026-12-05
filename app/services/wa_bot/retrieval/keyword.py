@@ -76,7 +76,8 @@ class KeywordRetriever:
             any_words = any_words or had_words
             searched.append(doc_lang)
             qualifying = [c.hit for c in candidates
-                          if c.rank >= cfg.min_rank and c.coverage >= cfg.min_coverage]
+                          if c.rank >= _min_rank(cfg, c.query_lexemes)
+                          and c.coverage >= cfg.min_coverage]
             if qualifying:
                 cross = doc_lang != lang
                 hits = tuple(replace(h, cross_language=cross) for h in qualifying[:limit])
@@ -178,6 +179,21 @@ class KeywordRetriever:
             seen.add(c.hit.section_id)
             out.append(c)
         return out[:CANDIDATE_LIMIT], True
+
+
+# ts_rank_cd sums cover weights, so a one-word query can only reach
+# ``min_rank`` when the word is in a heading (weight A = 1.0) or appears
+# twice in the body (B = 0.4 each). "What is the school uniform?" reduces
+# to the single word "uniform" and missed a body-only "Uniform. Learners
+# wear…" passage (Ollama evaluation, 2026-12-05). A single-lexeme query
+# needs one body mention instead.
+SINGLE_LEXEME_MIN_RANK = 0.4
+
+
+def _min_rank(cfg: ks.SearchConfig, query_lexemes: int) -> float:
+    if query_lexemes <= 1:
+        return min(cfg.min_rank, SINGLE_LEXEME_MIN_RANK)
+    return cfg.min_rank
 
 
 def _check_tenant(tenant_id: uuid.UUID) -> None:

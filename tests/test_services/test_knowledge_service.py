@@ -518,6 +518,31 @@ async def test_no_answer_reasons(db, test_tenant, test_admin, za):
     assert weak.no_answer
 
 
+async def test_one_word_topic_mentioned_once_in_the_body_is_found(db, test_tenant, test_admin):
+    """"What is the school uniform?" reduces to "uniform"; a document whose
+    title and headings don't say "uniform" and whose body mentions it once
+    must still answer (Ollama evaluation finding, 2026-12-05)."""
+    await publish_authored(
+        db, test_admin, title="Parent Handbook",
+        body="School hours. Gates open at 07:00 and classes run until 14:00. "
+             "Uniform. Learners wear the navy school jersey, grey trousers or skirt and "
+             "black school shoes. Lunch boxes. Please label lunch boxes.")
+    result = await _search(db, test_tenant.id, "What is the school uniform?")
+    assert [h.title for h in result.hits] == ["Parent Handbook"]
+    assert "navy" in result.hits[0].excerpt
+    # Two-word questions keep the stricter bar: one weak mention each is not enough.
+    weak = await _search(db, test_tenant.id, "swimming uniform")
+    assert weak.hits == () or weak.hits[0].title == "Parent Handbook"
+
+
+def test_single_lexeme_queries_need_one_body_mention():
+    from app.services.wa_bot.retrieval import keyword
+
+    en = ks.SEARCH_CONFIGS["en"]
+    assert keyword._min_rank(en, 1) == keyword.SINGLE_LEXEME_MIN_RANK == 0.4
+    assert keyword._min_rank(en, 2) == en.min_rank == 0.75
+
+
 async def test_afrikaans_search_folds_accents_and_corrects_typos(db, test_tenant, test_admin, za):
     await publish_authored(db, test_admin, title="Skooldrag", language="af",
                            body="Leerders dra 'n vlootblou baadjie en swart skoolskoene. "

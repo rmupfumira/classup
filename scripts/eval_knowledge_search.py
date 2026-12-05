@@ -183,7 +183,7 @@ def cross_validated_hit3(scored: list[Scored]) -> float | None:
 HANDBOOK_TITLES = {"en": "Parent Handbook", "af": "Ouerhandleiding"}
 
 
-async def seed(fixture: dict, *, handbook: bool = False) -> dict:
+async def seed(fixture: dict, *, handbook: bool = False, untitled: bool = False) -> dict:
     """Two schools with an admin each and every fixture article published
     as an authored document (one section), then indexed as chunks.
 
@@ -231,16 +231,19 @@ async def seed(fixture: dict, *, handbook: bool = False) -> dict:
         handbooks: dict[tuple[str, str], tuple] = {}
         for art in fixture["articles"]:
             school = made[art["tenant"]]
-            if handbook:
+            if handbook or untitled:
                 slot = (art["tenant"], art["language"])
                 if slot not in handbooks:
                     handbooks[slot] = (await new_document(
                         school, HANDBOOK_TITLES[art["language"]], None, art["language"]), [0])
                 version, counter = handbooks[slot]
                 counter[0] += 1
+                # untitled: no section heading, so the topic word is only in
+                # the body (plain-text documents, PDFs without headings).
                 section = KnowledgeSection(id=uuid.uuid4(), tenant_id=school["tenant_id"],
                                            version_id=version.id, ordinal=counter[0],
-                                           heading=art["title"], body=art["body"])
+                                           heading=None if untitled else art["title"],
+                                           body=art["body"])
             else:
                 version = await new_document(school, art["title"], art.get("category"),
                                              art["language"])
@@ -335,6 +338,9 @@ async def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
     parser.add_argument("--json", type=Path, default=None, help="write the full report here")
+    parser.add_argument("--untitled", action="store_true",
+                        help="one document per school/language whose sections have no "
+                             "heading: the topic word appears only in the body")
     parser.add_argument("--handbook", action="store_true",
                         help="one multi-section document per school and language")
     parser.add_argument("--use-best", action="store_true",
@@ -349,7 +355,7 @@ async def main(argv: list[str] | None = None) -> int:
     fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
     report: dict = {"extensions": await extensions(), "phase1": {}, "phase2": {}}
     print("Extensions:", report["extensions"])
-    made = await seed(fixture, handbook=args.handbook)
+    made = await seed(fixture, handbook=args.handbook, untitled=args.untitled)
     try:
         best: dict[str, SearchConfig] = {}
         for language in LANGUAGES:
