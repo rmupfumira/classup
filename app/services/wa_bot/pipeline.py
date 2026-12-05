@@ -630,7 +630,12 @@ async def _link_turn(session: AsyncSession, turn: _Turn,
         linked = await steps.linked_by_message(session, from_phone, received_at)
         logger.info("v2 turn: LINK re-run for %s answered from the stored outcome",
                     mask_phone(from_phone))
-    reply_text = wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT
+    if linked is not None:
+        reply_text = wa_verify.LINK_OK_TEXT
+    elif code is not None:
+        reply_text = await wa_verify.link_fail_text(session, from_phone)
+    else:
+        reply_text = wa_verify.LINK_FAIL_TEXT
     if linked is not None:
         turn.tenant_id, turn.user_id = linked.tenant_id, linked.id
     return turn.plan(TurnOutcome.REPLIED_FLOW, TextReply(body=reply_text), effects=effects)

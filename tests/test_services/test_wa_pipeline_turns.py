@@ -637,6 +637,20 @@ async def test_link_redeem_and_redaction_commit_together(db, fam, runtime):
         await _drop_link_codes(fam)
 
 
+async def test_link_from_an_unregistered_number_says_so(db, fam, runtime):
+    from app.services import whatsapp_verification as wa_verify
+
+    claim = await s.store_and_claim("263719000555", s.text_msg("LINK CLASSUP 123456"))
+    plan = await pipeline.run_turn(claim)
+    assert plan.turn.route == "link"
+    assert bodies(plan) == [wa_verify.LINK_UNKNOWN_NUMBER_TEXT]
+    assert plan.effects.link.expected_user_id is None
+    assert "123456" not in repr(plan)
+    assert await s.commit(claim, plan)
+    row = await s.inbound_row(claim.inbound_id)
+    assert row.text == "LINK CLASSUP ******"
+
+
 async def test_redacted_link_rerun_answers_from_the_record(db, fam, runtime):
     """A LINK message whose code is already redacted (stale-backlog
     redaction, re-queued DEAD row) never redeems and never reaches MENU /
