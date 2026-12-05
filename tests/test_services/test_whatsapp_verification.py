@@ -349,6 +349,28 @@ class TestWebhookLink:
         assert (await _reload(parents.a)).whatsapp_verified_at is None
         assert wa_svc.sent[-1][1] == wa.LINK_FAIL_TEXT
 
+    async def test_unregistered_number_is_told_so(self, db, parents, wa_svc):
+        # The code was issued for the number on the profile; the parent
+        # messages from a different number ClassUp has never seen.
+        issued = await wa.issue_code(db, parents.a, parents.a.whatsapp_phone)
+        await db.commit()
+        await _send_text("+263719000555", f"LINK CLASSUP {issued.code}")
+        assert (await _reload(parents.a)).whatsapp_verified_at is None
+        [(to, body)] = wa_svc.sent
+        assert to == "263719000555"
+        assert body == wa.LINK_UNKNOWN_NUMBER_TEXT
+        assert "isn't registered on ClassUp" in body
+        assert "Thandi" not in body
+
+    async def test_link_fail_text_known_vs_unknown(self, db, parents):
+        assert await wa.link_fail_text(db, "+263719000555") == wa.LINK_UNKNOWN_NUMBER_TEXT
+        # A number on an account, even with no code, is not "unregistered".
+        assert await wa.link_fail_text(db, parents.b.whatsapp_phone) == wa.LINK_FAIL_TEXT
+        # A number with an open code is not "unregistered" either.
+        await wa.issue_code(db, parents.a, "+263719000777")
+        await db.flush()
+        assert await wa.link_fail_text(db, "+263719000777") == wa.LINK_FAIL_TEXT
+
     async def test_reused_code_via_webhook(self, db, parents, wa_svc):
         issued = await wa.issue_code(db, parents.a, parents.a.whatsapp_phone)
         await db.commit()

@@ -157,7 +157,8 @@ async def handle_link(db: AsyncSession, from_phone: str, code: str) -> LinkOutco
     linked = await wa_verify.redeem(db, from_phone, code)
     return LinkOutcome(
         linked=linked,
-        reply_text=wa_verify.LINK_OK_TEXT if linked else wa_verify.LINK_FAIL_TEXT,
+        reply_text=(wa_verify.LINK_OK_TEXT if linked
+                    else await wa_verify.link_fail_text(db, from_phone)),
     )
 
 

@@ -65,6 +65,13 @@ CONSENT_WORDING = (
 # Parent-facing wording (WhatsApp). Neutral: no names, no account data.
 LINK_OK_TEXT = "✅ WhatsApp connected to your ClassUp account."
 LINK_FAIL_TEXT = "That code didn't work — get a new one in the ClassUp app."
+# The sender's number has no account and no open code: almost always the
+# parent typed a different number in the app than the one they message from.
+LINK_UNKNOWN_NUMBER_TEXT = (
+    "This WhatsApp number isn't registered on ClassUp. In the ClassUp app, "
+    "open Profile → WhatsApp, enter the number you're messaging from, and "
+    "get a new code."
+)
 CONNECT_PROMPT_TEXT = (
     "To keep your children's information safe, connect this number in "
     "the ClassUp app first: Profile → WhatsApp → Connect."
@@ -348,6 +355,32 @@ async def _linkable_user(db: AsyncSession, match: WhatsAppLinkCode) -> User | No
     ):
         return None
     return user
+
+
+async def link_fail_text(db: AsyncSession, from_phone: str) -> str:
+    """The reply for a code that didn't link. A number ClassUp doesn't know
+    (no user has it, no code was issued for it) gets the plain "not
+    registered" reply; anything else gets the neutral one. Names nobody."""
+    digits = phone_digits(from_phone)
+    if digits:
+        has_code = (await db.execute(
+            select(WhatsAppLinkCode.id).where(
+                WhatsAppLinkCode.phone_digits == digits,
+                WhatsAppLinkCode.used_at.is_(None),
+                WhatsAppLinkCode.expires_at > _now(),
+            ).limit(1)
+        )).first() is not None
+        if has_code:
+            return LINK_FAIL_TEXT
+        has_user = (await db.execute(
+            select(User.id).where(
+                User.whatsapp_phone_digits == digits,
+                User.deleted_at.is_(None),
+            ).limit(1)
+        )).first() is not None
+        if has_user:
+            return LINK_FAIL_TEXT
+    return LINK_UNKNOWN_NUMBER_TEXT
 
 
 async def preview_redeem(db: AsyncSession, from_phone: str, code: str) -> User | None:
