@@ -280,16 +280,16 @@ def test_new_worker_does_not_reload_half_filled_form(new_context):
 
     assert page.evaluate("() => window.__notReloaded === true"), "page reloaded on its own"
     assert field.input_value() == "Half-typed name"
-    assert page.evaluate("() => navigator.serviceWorker.controller.scriptURL") == old_script, (
-        "new worker took control without the user asking"
+    # The new worker takes over quietly: no toast, no reload, form intact.
+    page.wait_for_function(
+        "() => navigator.serviceWorker.controller && "
+        "navigator.serviceWorker.controller.scriptURL.includes('e2e-update')",
+        timeout=15000,
     )
-    page.wait_for_selector("#pwa-update-toast", timeout=5000)
-
-    # Tapping Reload applies the update and reloads.
-    with page.expect_navigation(wait_until="load", timeout=15000):
-        page.click("#pwa-update-btn")
-    page.evaluate(WAIT_CONTROLLED_JS)
-    assert "e2e-update" in page.evaluate("() => navigator.serviceWorker.controller.scriptURL")
+    assert page.evaluate("() => window.__notReloaded === true"), "page reloaded on its own"
+    assert field.input_value() == "Half-typed name"
+    assert page.locator("#pwa-update-toast").count() == 0
+    assert old_script != page.evaluate("() => navigator.serviceWorker.controller.scriptURL")
     # Leave the registration on the canonical script for later tests.
     page.evaluate("() => navigator.serviceWorker.register('/sw.js', {scope: '/'})")
 
@@ -396,7 +396,7 @@ def test_manifest_screenshots_exist_with_declared_sizes():
         assert s.get("label")
 
 
-def test_service_worker_waits_for_the_user_and_never_caches_pages():
+def test_service_worker_never_skips_waiting_on_install_and_never_caches_pages():
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
     install = sw.split("addEventListener('install'", 1)[1].split("addEventListener('activate'", 1)[0]
     assert "skipWaiting" not in install, "install must not skip waiting"
@@ -410,10 +410,13 @@ def test_service_worker_waits_for_the_user_and_never_caches_pages():
     assert re.search(r"text\\/html\|application\\/json\|application\\/pdf\|text\\/csv", sw)
 
 
-def test_pwa_js_only_reloads_on_user_request():
+def test_pwa_js_updates_quietly_and_never_reloads():
+    """No "New version available" prompt: a waiting worker is told to take
+    over (no toast), and a controller change never reloads the page."""
     js = (STATIC / "js" / "pwa.js").read_text(encoding="utf-8")
-    block = js.split("'controllerchange'", 1)[1].split("});", 1)[0]
-    assert "userRequestedUpdate" in block
+    assert "New version available" not in js and "pwa-update-toast" not in js
+    assert "SKIP_WAITING" in js
+    assert "location.reload" not in js
 
 
 def test_push_js_shares_the_in_flight_key_request():

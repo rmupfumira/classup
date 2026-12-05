@@ -24,16 +24,16 @@
  * Login / logout wipe the runtime cache (never the precache), so nothing
  * picked up during one session survives into the next.
  *
- * Updates: a new worker installs and then WAITS. It only takes over when the
- * user taps "Reload" on the "New version available" toast (pwa.js posts
- * SKIP_WAITING), or when every ClassUp tab has been closed. This way an
- * update never reloads a page with a half-filled form.
+ * Updates: a new worker installs, then pwa.js tells it to take over at once
+ * (SKIP_WAITING) without reloading any page and without asking the user.
+ * Open pages keep their state (a half-filled form is never lost); the next
+ * navigation is served by the new worker.
  *
  * Bump CACHE_VERSION below on every meaningful UI/static asset change so
  * phones pick up the new worker and drop the old caches.
  */
 
-const CACHE_VERSION = 'v11';
+const CACHE_VERSION = 'v12';
 const PRECACHE = `classup-precache-${CACHE_VERSION}`;
 const RUNTIME = `classup-runtime-${CACHE_VERSION}`;
 const RUNTIME_PREFIX = 'classup-runtime-';
@@ -307,7 +307,7 @@ async function staleWhileRevalidate(request) {
 
 // ============================================================================
 // Messaging
-//   SKIP_WAITING   — the user tapped "Reload" on the update toast
+//   SKIP_WAITING   — pwa.js: a new version is installed, take over now
 //   CLEAR_RUNTIME  — a page signalled a session boundary (login page shown)
 // ============================================================================
 self.addEventListener('message', (event) => {

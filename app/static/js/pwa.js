@@ -11,9 +11,11 @@
  *    `ClassUp.installApp()` so any UI element can trigger it
  * 4. Shows a one-time iOS install hint (since iOS Safari has no install API —
  *    only a manual "Add to Home Screen" via the Share menu)
- * 5. Notifies when a new SW version is waiting and offers a one-tap reload.
- *    The page only reloads when the user taps "Reload" — never on its own,
- *    so a half-filled form is never lost to an update.
+ * 5. Applies a new SW version quietly: the waiting worker is told to take
+ *    over, with no toast and no reload. The current page keeps running as
+ *    it is (a half-filled form is never lost); the next page the user opens
+ *    is served by the new worker. The old update prompt made no
+ *    sense to parents and, once dismissed, came back on every page.
  */
 
 (function () {
@@ -34,10 +36,6 @@
   // ---------------------------------------------------------------------------
   // Service worker — register on load to avoid blocking first paint
   // ---------------------------------------------------------------------------
-  // Set only when the user taps "Reload" on the update toast. A new worker
-  // taking control for any other reason (first install, another tab) must
-  // never reload this page — it may hold a half-filled form.
-  let userRequestedUpdate = false;
 
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     // The login page marks a session boundary: ask the worker to drop its
@@ -52,65 +50,28 @@
         .then((reg) => {
           // A worker may already be waiting from an earlier visit.
           if (reg.waiting && navigator.serviceWorker.controller) {
-            showUpdateToast(reg);
+            applyUpdate(reg);
           }
-          // Listen for updates
           reg.addEventListener('updatefound', () => {
             const newSW = reg.installing;
             if (!newSW) return;
             newSW.addEventListener('statechange', () => {
               if (newSW.state === 'installed' && navigator.serviceWorker.controller) {
-                // A new SW is waiting. Offer reload toast (non-blocking).
-                showUpdateToast(reg);
+                applyUpdate(reg);
               }
             });
           });
         })
         .catch((err) => console.warn('[PWA] SW registration failed:', err));
 
-      // Reload once the new worker has taken over — but only if the user
-      // asked for it. One-shot, guarded so we don't loop.
-      let refreshing = false;
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (!userRequestedUpdate || refreshing) return;
-        refreshing = true;
-        window.location.reload();
-      });
+      // No reload when a new worker takes control: this page keeps its
+      // state; the next navigation uses the new worker.
     });
   }
 
-  function showUpdateToast(reg) {
-    // Don't pile up — only one update toast at a time
-    if (document.getElementById('pwa-update-toast')) return;
-
-    const toast = document.createElement('div');
-    toast.id = 'pwa-update-toast';
-    toast.className =
-      'fixed bottom-20 md:bottom-4 left-1/2 -translate-x-1/2 z-[200] ' +
-      'bg-neutral-800 text-white text-sm rounded-full shadow-lg px-4 py-2.5 ' +
-      'flex items-center gap-3 animate-slide-up max-w-[calc(100vw-2rem)]';
-    toast.innerHTML = `
-      <svg class="w-4 h-4 text-accent-400 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M16 12V8a4 4 0 00-8 0v4M5 12h14l-1 8H6l-1-8z" />
-      </svg>
-      <span>New version available</span>
-      <button id="pwa-update-btn" class="ml-2 text-accent-400 font-medium hover:text-accent-300">Reload</button>
-      <button id="pwa-update-dismiss" class="text-neutral-400 hover:text-white" aria-label="Dismiss">
-        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-        </svg>
-      </button>
-    `;
-    document.body.appendChild(toast);
-
-    document.getElementById('pwa-update-btn').onclick = () => {
-      userRequestedUpdate = true;
-      const waiting = reg.waiting;
-      // The controllerchange listener reloads once the new worker is active.
-      if (waiting) waiting.postMessage({ type: 'SKIP_WAITING' });
-      else window.location.reload();
-    };
-    document.getElementById('pwa-update-dismiss').onclick = () => toast.remove();
+  function applyUpdate(reg) {
+    const waiting = reg.waiting;
+    if (waiting) waiting.postMessage({ type: 'SKIP_WAITING' });
   }
 
   // ---------------------------------------------------------------------------
