@@ -9,10 +9,10 @@
     <section class="cu-hero">
         <div class="flex flex-col md:flex-row md:items-end md:justify-between gap-6">
             <div class="max-w-2xl">
-                <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance · Accounting</span>
+                <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance · Accounts</span>
                 <h1 class="cu-page-title leading-tight text-white">Income</h1>
                 <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                    Money received. Invoice payments from <a href="/billing" class="underline underline-offset-2 hover:text-gold-300">Billing</a> appear here automatically; use <strong>+ Record income</strong> for grants, donations, or fundraising.
+                    Money the school receives. School fee payments recorded under <a href="/billing" class="underline underline-offset-2 hover:text-gold-300">School fees</a> appear here automatically; use <strong>+ Record income</strong> for grants, donations or fundraising.
                 </p>
             </div>
             <div class="flex gap-3 shrink-0">
@@ -35,7 +35,7 @@
                 <tr>
                     <th>Date</th>
                     <th>Source</th>
-                    <th>Student</th>
+                    <th>{{ term('student', cap=True) }}</th>
                     <th>Description</th>
                     <th>Bank</th>
                     <th style="text-align:right">Amount</th>
@@ -54,11 +54,11 @@
     <form class="p-6" data-onsubmit="submitInc(event)">
         <h3 class="text-lg font-bold text-navy-800 mb-4">Record income</h3>
         <p id="inc-helper" class="text-xs text-navy-500 mb-4">
-            Use this for grants, donations, fundraising, or any income that isn't from invoiced fees.
+            Use this for grants, donations, fundraising, or any income that isn't from school fees.
         </p>
         <p id="inc-invoice-helper" class="hidden text-xs text-navy-700 bg-navy-50 border border-navy-100 rounded-2xl p-3 mb-4">
-            Invoice-only category selected. Pick the student + their invoice; this will record a payment in Billing
-            and the matching accounting entry is auto-posted.
+            School fees only category selected. Pick the {{ term('student') }} and their invoice; this records a school fee payment
+            and the matching income entry is added automatically from school fees.
         </p>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -169,7 +169,7 @@ async function load(initial) {
         return;
     }
     if (!items.length) {
-        body.innerHTML = '<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">No income recorded yet. Invoice payments from Billing land here automatically; use <strong>+ Record income</strong> for grants, donations, or fundraising.</td></tr>';
+        body.innerHTML = '<tr><td colspan="7" class="text-center text-navy-400" style="padding: 2rem;">No income recorded yet. School fee payments recorded under School fees appear here automatically; use <strong>+ Record income</strong> for grants, donations, or fundraising.</td></tr>';
         return;
     }
     body.innerHTML = items.map(t => `
@@ -179,17 +179,17 @@ async function load(initial) {
                 <div class="flex items-start justify-between gap-3">
                     <span class="min-w-0">
                         <span class="font-semibold text-navy-800">${t.account_name || '—'}</span>
-                        ${t.is_auto_linked ? '<span class="ml-1 cu-chip-navy">Billing</span>' : ''}
+                        ${t.is_auto_linked ? '<span class="ml-1 cu-chip-navy" title="Added automatically from school fees">School fees</span>' : ''}
                     </span>
                     <span class="sm:hidden whitespace-nowrap font-bold text-emerald-700">+${fmt(t.amount, t.currency)}</span>
                 </div>
             </td>
-            <td data-label="Student" class="text-navy-600 ${t.student_name ? '' : 'cu-stack-hide'}">${t.student_name || '—'}</td>
+            <td data-label="{{ term('student', cap=True) }}" class="text-navy-600 ${t.student_name ? '' : 'cu-stack-hide'}">${t.student_name || '—'}</td>
             <td data-label="Description" class="text-navy-600 ${t.description || t.reference ? '' : 'cu-stack-hide'}"><div>${t.description || ''}${t.reference ? `<div class="text-xs text-navy-400">Ref: ${t.reference}</div>` : ''}</div></td>
             <td data-label="Bank" class="text-navy-600">${t.bank_account_name || '—'}</td>
             <td data-label="Amount" style="text-align:right" class="cu-stack-hide whitespace-nowrap font-bold text-emerald-700">+${fmt(t.amount, t.currency)}</td>
             <td class="${t.is_auto_linked ? 'cu-stack-hide' : 'cu-stack-actions'}" style="text-align:right">
-                ${t.is_auto_linked ? '<span class="text-xs text-navy-400">Auto</span>' : `<button data-onclick="deleteTx('${t.id}')" class="cu-btn-soft !py-1.5 !px-3 !text-xs !text-rose-700">Delete</button>`}
+                ${t.is_auto_linked ? '<span class="text-xs text-navy-400">Added automatically from school fees</span>' : `<button data-onclick="deleteTx('${t.id}')" class="cu-btn-soft !py-1.5 !px-3 !text-xs !text-rose-700">Delete</button>`}
             </td>
         </tr>
     `).join('');
@@ -205,7 +205,7 @@ async function loadOptions(initial) {
     ]);
     _accounts = a.data || []; _banks = b.data || [];
     document.getElementById('i-account').innerHTML = '<option value="">—</option>' + _accounts.map(a => {
-        const tag = a.invoice_only ? ' — Invoice only' : '';
+        const tag = a.invoice_only ? ' — School fees only' : '';
         return `<option value="${a.id}" data-invoice-only="${a.invoice_only ? '1' : ''}">${a.code} — ${a.name}${tag}</option>`;
     }).join('');
     document.getElementById('i-bank').innerHTML = '<option value="">—</option>' + _banks.map(b => `<option value="${b.id}" ${b.is_default ? 'selected' : ''}>${b.name}</option>`).join('');
@@ -329,7 +329,7 @@ async function submitInc(e) {
             };
             await ClassUp.fetch('/api/v1/billing/payments', { method: 'POST', body: JSON.stringify(body) });
             document.getElementById('inc-modal').close();
-            ClassUp.toast('Payment recorded. Income posted automatically.', 'success');
+            ClassUp.toast('Payment recorded. Income added automatically from school fees.', 'success');
         } else {
             const body = {
                 date: document.getElementById('i-date').value,

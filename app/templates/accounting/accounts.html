@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Chart of Accounts - {{ app_name }}{% endblock %}
+{% block title %}Categories - {{ app_name }}{% endblock %}
 
 {% block content %}
 <div class="space-y-6">
@@ -9,10 +9,10 @@
     <section class="cu-hero">
         <div class="flex flex-col md:flex-row md:items-end md:justify-between gap-6">
             <div class="max-w-xl">
-                <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance · Accounting</span>
-                <h1 class="cu-page-title leading-tight text-white">Chart of Accounts</h1>
+                <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance · Accounts</span>
+                <h1 class="cu-page-title leading-tight text-white">Categories</h1>
                 <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                    Income and expense categories used to classify every transaction.
+                    Income and spending categories (chart of accounts). Every entry is filed under one of these.
                 </p>
             </div>
             <div class="flex gap-3 shrink-0">
@@ -20,7 +20,7 @@
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/>
                     </svg>
-                    Add account
+                    Add category
                 </button>
             </div>
         </div>
@@ -35,7 +35,7 @@
 
 <dialog id="acct-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-md backdrop:bg-black/50">
     <form class="p-6" data-onsubmit="submitAccount(event)">
-        <h3 class="text-lg font-bold text-navy-800 mb-4" id="acct-title">Add account</h3>
+        <h3 class="text-lg font-bold text-navy-800 mb-4" id="acct-title">Add category</h3>
         <input type="hidden" id="a-id">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -46,7 +46,7 @@
                 <label class="block text-xs font-medium text-navy-700 mb-1">Type</label>
                 <select id="a-type" required class="cu-select">
                     <option value="INCOME">Income</option>
-                    <option value="EXPENSE">Expense</option>
+                    <option value="EXPENSE">Spending (expense)</option>
                     <option value="ASSET">Asset</option>
                     <option value="LIABILITY">Liability</option>
                     <option value="EQUITY">Equity</option>
@@ -64,16 +64,16 @@
                 <label class="inline-flex items-start gap-2 text-sm">
                     <input type="checkbox" id="a-invoice-only" class="mt-0.5">
                     <span>
-                        <span class="font-semibold text-navy-800">Invoice-only</span>
+                        <span class="font-semibold text-navy-800">School fees only</span>
                         <span class="block text-xs text-navy-500">
-                            Income on this account is only accepted via an invoice payment —
+                            Income in this category is only accepted as a school fee payment —
                             the manual "Record income" form switches to invoice mode when it's picked.
-                            Use this for fees you bill through the Billing module (tuition, boarding, uniforms&hellip;).
+                            Use this for fees you charge through School fees (tuition, boarding, uniforms&hellip;).
                         </span>
                     </span>
                 </label>
                 <p id="a-invoice-only-locked" class="hidden text-xs text-navy-500 mt-1">
-                    This is the system Tuition account — invoice-only is locked on.
+                    This is the system school fees category — "School fees only" is locked on.
                 </p>
             </div>
         </div>
@@ -91,7 +91,7 @@
 const INITIAL = JSON.parse(document.getElementById('acct-initial').textContent);
 const TYPE_META = {
     INCOME: { label: 'Income', chipClass: 'cu-chip-emerald' },
-    EXPENSE: { label: 'Expense', chipClass: 'cu-chip-gold' },
+    EXPENSE: { label: 'Spending', chipClass: 'cu-chip-gold' },
     ASSET: { label: 'Asset', chipClass: 'cu-chip-navy' },
     LIABILITY: { label: 'Liability', chipClass: 'cu-chip-rose' },
     EQUITY: { label: 'Equity', chipClass: 'cu-chip-neutral' },
@@ -119,7 +119,7 @@ async function load(initial) {
         wrap.innerHTML = `
             <div class="cu-card cu-empty">
                 <p class="cu-empty-title">No accounts yet</p>
-                <p class="cu-empty-text">Click <strong>+ Add account</strong> above to create your first income or expense category. A starter chart of accounts is usually seeded automatically when a school is created.</p>
+                <p class="cu-empty-text">Click <strong>+ Add category</strong> above to create your first income or spending category. A starter set of categories is usually seeded automatically when a school is created.</p>
             </div>`;
         return;
     }
@@ -138,7 +138,7 @@ async function load(initial) {
                 <div class="px-5 py-3 border-b border-navy-100 flex items-center justify-between">
                     <div class="flex items-center gap-3">
                         <h2 class="text-base font-bold text-navy-800">${meta.label}</h2>
-                        <span class="${meta.chipClass}">${arr.length} account${arr.length === 1 ? '' : 's'}</span>
+                        <span class="${meta.chipClass}">${arr.length} categor${arr.length === 1 ? 'y' : 'ies'}</span>
                     </div>
                 </div>
                 <div class="overflow-x-auto">
@@ -151,7 +151,7 @@ async function load(initial) {
                                     <span class="sm:hidden font-mono font-normal text-navy-500 mr-1">${a.code}</span>
                                     ${a.name}
                                     ${a.is_system ? '<span class="ml-1 cu-chip-neutral">System</span>' : ''}
-                                    ${a.invoice_only ? '<span class="ml-1 cu-chip-navy" title="Credited only via invoice payments">Invoice-only</span>' : ''}
+                                    ${a.invoice_only ? '<span class="ml-1 cu-chip-navy" title="Added automatically from school fees">School fees only</span>' : ''}
                                     ${!a.is_active ? '<span class="ml-1 cu-chip-neutral">Inactive</span>' : ''}
                                 </td>
                                 <td class="text-navy-500 text-xs ${a.description ? '' : 'cu-stack-hide'}"><div class="text-left">${a.description || ''}</div></td>
@@ -174,7 +174,7 @@ async function load(initial) {
 
 function openAccount(a) {
     const isEdit = a && a.id;
-    document.getElementById('acct-title').textContent = isEdit ? 'Edit account' : 'Add account';
+    document.getElementById('acct-title').textContent = isEdit ? 'Edit category' : 'Add category';
     document.getElementById('a-id').value = isEdit ? a.id : '';
     document.getElementById('a-code').value = isEdit ? a.code : '';
     document.getElementById('a-code').disabled = !!isEdit;

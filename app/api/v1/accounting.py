@@ -386,7 +386,7 @@ async def list_vendors(
 async def create_vendor(body: VendorIn, db: AsyncSession = Depends(get_db)):
     v = await get_accounting_service().create_vendor(db, **body.model_dump())
     await db.commit()
-    return APIResponse(data=_vendor_dict(v), message="Vendor created")
+    return APIResponse(data=_vendor_dict(v), message="Supplier added")
 
 
 @router.put("/vendors/{vendor_id}", response_model=APIResponse[dict])
@@ -397,7 +397,7 @@ async def update_vendor(
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
     v = await get_accounting_service().update_vendor(db, vendor_id, **fields)
     await db.commit()
-    return APIResponse(data=_vendor_dict(v), message="Vendor updated")
+    return APIResponse(data=_vendor_dict(v), message="Supplier updated")
 
 
 @router.delete("/vendors/{vendor_id}", response_model=APIResponse[dict])
@@ -405,7 +405,7 @@ async def update_vendor(
 async def delete_vendor(vendor_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     await get_accounting_service().delete_vendor(db, vendor_id)
     await db.commit()
-    return APIResponse(data={"deleted": True}, message="Vendor deactivated")
+    return APIResponse(data={"deleted": True}, message="Supplier deactivated")
 
 
 # ──────────────── Transactions ────────────────
@@ -452,7 +452,7 @@ async def record_expense(body: ExpenseIn, db: AsyncSession = Depends(get_db)):
         receipt_file_id=body.receipt_file_id,
     )
     await db.commit()
-    return APIResponse(data=_tx_dict(tx), message="Expense recorded")
+    return APIResponse(data=_tx_dict(tx), message="Spending recorded")
 
 
 @router.post("/income", response_model=APIResponse[dict])
@@ -592,7 +592,7 @@ async def profit_loss_csv(
     if from_date > to_date:
         raise HTTPException(status_code=400, detail="from_date must be ≤ to_date")
     pl = await get_accounting_service().profit_and_loss(db, from_date, to_date)
-    rows: list[list] = [[f"Profit & Loss  {from_date.isoformat()} to {to_date.isoformat()}"], []]
+    rows: list[list] = [[f"Income and spending (profit and loss)  {from_date.isoformat()} to {to_date.isoformat()}"], []]
     rows.append(["Section", "Code", "Name", "Currency", "Total"])
     for r in pl["income"]:
         rows.append(["Income", r["code"], r["name"], r["currency"], str(r["total"])])
@@ -600,12 +600,12 @@ async def profit_loss_csv(
         rows.append(["Income total", "", "", t["currency"], str(t["income_total"])])
     rows.append([])
     for r in pl["expense"]:
-        rows.append(["Expense", r["code"], r["name"], r["currency"], str(r["total"])])
+        rows.append(["Spending", r["code"], r["name"], r["currency"], str(r["total"])])
     for t in pl["totals"]:
-        rows.append(["Expense total", "", "", t["currency"], str(t["expense_total"])])
+        rows.append(["Spending total", "", "", t["currency"], str(t["expense_total"])])
     rows.append([])
     for t in pl["totals"]:
-        rows.append(["Net profit / (loss)", "", "", t["currency"], str(t["net_profit"])])
+        rows.append(["Surplus / (shortfall)", "", "", t["currency"], str(t["net_profit"])])
     return _csv_response(
         f"profit-loss_{from_date.isoformat()}_{to_date.isoformat()}.csv", rows
     )
@@ -624,7 +624,7 @@ async def expenses_by_category_csv(
     grand: dict[str, Decimal] = {}
     for r in rows_in:
         grand[r["currency"]] = grand.get(r["currency"], Decimal("0")) + r["total"]
-    rows: list[list] = [[f"Expenses by category  {from_date.isoformat()} to {to_date.isoformat()}"], []]
+    rows: list[list] = [[f"Spending by category  {from_date.isoformat()} to {to_date.isoformat()}"], []]
     rows.append(["Code", "Category", "Entries", "Currency", "Total", "Share %"])
     for r in rows_in:
         g = grand[r["currency"]]
@@ -644,7 +644,7 @@ async def cash_position_csv(
     db: AsyncSession = Depends(get_db),
 ):
     cp = await get_accounting_service().cash_position(db, as_of=as_of)
-    rows: list[list] = [[f"Cash position as of {cp['as_of']}"], []]
+    rows: list[list] = [[f"Money in the bank (cash position) as of {cp['as_of']}"], []]
     rows.append(["Account", "Bank", "Type", "Currency", "Balance"])
     for b in cp["banks"]:
         rows.append([

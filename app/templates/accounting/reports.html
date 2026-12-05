@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Accounting Reports - {{ app_name }}{% endblock %}
+{% block title %}Accounts reports - {{ app_name }}{% endblock %}
 
 {% block content %}
 <div class="space-y-6">
@@ -8,10 +8,10 @@
     {# ------ Hero ------ #}
     <section class="cu-hero">
         <div class="max-w-2xl">
-            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance · Accounting</span>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance · Accounts</span>
             <h1 class="cu-page-title leading-tight text-white">Reports</h1>
             <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                High-level totals live on the <a href="/accounting" class="underline underline-offset-2 hover:text-gold-300">accounting dashboard</a>;
+                High-level totals live on the <a href="/accounting" class="underline underline-offset-2 hover:text-gold-300">accounts overview</a>;
                 this page is the itemised view — pick one report at a time.
             </p>
         </div>
@@ -25,9 +25,9 @@
             <div class="w-full sm:w-auto sm:min-w-[220px]">
                 <label for="report-select" class="block text-xs font-medium text-navy-700 mb-1">Report</label>
                 <select id="report-select" class="cu-select">
-                    <option value="pl">Profit &amp; Loss</option>
-                    <option value="cat">Expenses by category</option>
-                    <option value="cash">Cash position</option>
+                    <option value="pl">Income and spending (profit and loss)</option>
+                    <option value="cat">Spending by category</option>
+                    <option value="cash">Money in the bank (cash position)</option>
                     <option value="tx">Transactions (full list)</option>
                 </select>
             </div>
@@ -44,7 +44,7 @@
                 <button data-onclick="setRange('month')" class="cu-pill cu-tap">This month</button>
                 <button data-onclick="setRange('quarter')" class="cu-pill cu-tap">Quarter</button>
                 <button data-onclick="setRange('year')" class="cu-pill cu-tap">Year</button>
-                <button data-onclick="setRange('ytd')" class="cu-pill cu-tap">YTD</button>
+                <button data-onclick="setRange('ytd')" class="cu-pill cu-tap">This year so far</button>
             </div>
 
             <div class="sm:ml-auto flex items-center gap-2 w-full sm:w-auto">
@@ -67,7 +67,7 @@
     {# ------ The report card — contents swap by selection ------ #}
     <div class="cu-card">
         <div class="px-5 py-4 border-b border-navy-100">
-            <h2 id="report-title" class="text-base font-bold text-navy-800">Profit &amp; Loss</h2>
+            <h2 id="report-title" class="text-base font-bold text-navy-800">Income and spending (profit and loss)</h2>
             <p id="report-subtitle" class="text-xs text-navy-500">—</p>
         </div>
         <div id="report-body" class="p-3 sm:p-5">
@@ -91,9 +91,9 @@ const fmtEach = (lines, key) => lines.map(t => `<div>${fmt(t[key], t.currency)}<
 function isoDate(d) { return d.toISOString().slice(0, 10); }
 
 const REPORT_META = {
-    pl:   { title: 'Profit & Loss',        needsRange: true },
-    cat:  { title: 'Expenses by category', needsRange: true },
-    cash: { title: 'Cash position',        needsRange: false },
+    pl:   { title: 'Income and spending (profit and loss)', needsRange: true },
+    cat:  { title: 'Spending by category', needsRange: true },
+    cash: { title: 'Money in the bank (cash position)', needsRange: false },
     tx:   { title: 'Transactions',         needsRange: true },
 };
 
@@ -146,7 +146,7 @@ async function loadPL(from, to) {
     const incRows = d.income.length ? d.income.map(rowHtml).join('') :
         '<tr><td colspan="3" style="padding: 1rem; text-align: center;" class="text-navy-400 text-sm">No income in range.</td></tr>';
     const expRows = d.expense.length ? d.expense.map(rowHtml).join('') :
-        '<tr><td colspan="3" style="padding: 1rem; text-align: center;" class="text-navy-400 text-sm">No expenses in range.</td></tr>';
+        '<tr><td colspan="3" style="padding: 1rem; text-align: center;" class="text-navy-400 text-sm">No spending in range.</td></tr>';
     return `
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div>
@@ -162,12 +162,12 @@ async function loadPL(from, to) {
                 </table></div>
             </div>
             <div>
-                <h3 class="text-xs font-bold text-gold-700 uppercase tracking-wider mb-2">Expenses</h3>
+                <h3 class="text-xs font-bold text-gold-700 uppercase tracking-wider mb-2">Spending</h3>
                 <div class="overflow-x-auto"><table class="cu-table">
                     <tbody>${expRows}</tbody>
                     <tfoot>
                         <tr style="border-top: 2px solid #c2d2e7; background: #fdf9ec;">
-                            <td colspan="2" style="padding: 0.75rem;" class="font-bold text-navy-800">Total expenses</td>
+                            <td colspan="2" style="padding: 0.75rem;" class="font-bold text-navy-800">Total spending</td>
                             <td style="padding: 0.75rem; text-align: right;" class="whitespace-nowrap font-bold text-gold-700">${fmtEach(totals, 'expense_total')}</td>
                         </tr>
                     </tfoot>
@@ -175,7 +175,7 @@ async function loadPL(from, to) {
             </div>
         </div>
         <div class="mt-4 pt-4 border-t border-navy-100 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-            <p class="text-sm font-bold text-navy-800">Net profit / (loss)</p>
+            <p class="text-sm font-bold text-navy-800">Surplus / (shortfall)</p>
             <div class="text-right">${totals.map(t => `<p class="text-xl font-extrabold whitespace-nowrap ${t.net_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}">${fmt(t.net_profit, t.currency)}</p>`).join('')}</div>
         </div>
     `;
@@ -185,7 +185,7 @@ async function loadCategories(from, to) {
     document.getElementById('report-subtitle').textContent = `${from} to ${to}`;
     const res = await ClassUp.fetch(`/api/v1/accounting/reports/expenses-by-category?from_date=${from}&to_date=${to}`);
     const rows = res.data || [];
-    if (!rows.length) return '<p class="text-center text-navy-400 py-6 text-sm">No expenses in range.</p>';
+    if (!rows.length) return '<p class="text-center text-navy-400 py-6 text-sm">No spending in range.</p>';
     const grand = {};
     for (const r of rows) grand[r.currency] = (grand[r.currency] || 0) + Number(r.total || 0);
     const grandLines = Object.entries(grand).map(([currency, total]) => ({ currency, total }));
@@ -266,7 +266,7 @@ async function loadCash() {
             </tbody>
             <tfoot>
                 <tr style="border-top: 2px solid #c2d2e7; background: #f4f7fb;">
-                    <td style="padding: 0.75rem 1rem; background: #f4f7fb;" class="cu-sticky-col font-bold text-navy-800">Total cash on hand</td>
+                    <td style="padding: 0.75rem 1rem; background: #f4f7fb;" class="cu-sticky-col font-bold text-navy-800">Total in the bank</td>
                     <td colspan="2" style="padding: 0.75rem 1rem;"></td>
                     <td style="padding: 0.75rem 1rem; text-align: right;" class="whitespace-nowrap font-extrabold text-navy-800">${fmtEach((d.totals || []).filter(t => t.currency === Acct.HOME || t.total), 'total')}</td>
                 </tr>
@@ -291,7 +291,7 @@ async function loadTx(from, to) {
     const badge = (t) => t === 'INCOME'
         ? '<span class="cu-chip-emerald">Income</span>'
         : t === 'EXPENSE'
-        ? '<span class="cu-chip-gold">Expense</span>'
+        ? '<span class="cu-chip-gold">Spending</span>'
         : '<span class="cu-chip-navy">Transfer</span>';
     return `
         <div class="overflow-x-auto"><table class="cu-table cu-table--stack">

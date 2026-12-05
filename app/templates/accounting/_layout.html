@@ -3,14 +3,14 @@
    Phones: one swipeable row (the active pill is scrolled into view);
    md+: wraps as before. #}
 <nav class="cu-card p-2 flex flex-nowrap md:flex-wrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
-     aria-label="Accounting sections" data-acct-nav>
+     aria-label="Accounts sections" data-acct-nav>
     {% set items = [
-        ('/accounting', 'Dashboard'),
-        ('/accounting/expenses', 'Expenses'),
+        ('/accounting', 'Overview'),
+        ('/accounting/expenses', 'Spending'),
         ('/accounting/income', 'Income'),
-        ('/accounting/vendors', 'Vendors'),
-        ('/accounting/banks', 'Banks'),
-        ('/accounting/accounts', 'Chart of Accounts'),
+        ('/accounting/vendors', 'Suppliers'),
+        ('/accounting/banks', 'Bank accounts'),
+        ('/accounting/accounts', 'Categories'),
         ('/accounting/reports', 'Reports'),
     ] %}
     {% for url, label in items %}
