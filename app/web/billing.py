@@ -120,14 +120,41 @@ def _plain_invoice_status(invoice, today: date) -> tuple[str, str]:
     status = (invoice.status or "").upper()
     balance = invoice.balance or 0
     if status == "PAID" or (balance <= 0 and status not in ("DRAFT", "CANCELLED")):
-        return "paid", "Paid"
+        return "paid", "Paid, thank you"
     if status == "CANCELLED":
         return "info", "Cancelled"
     if status == "OVERDUE" or (invoice.due_date and invoice.due_date < today):
         return "overdue", "Overdue"
     if status == "PARTIALLY_PAID":
-        return "due", "Part paid"
-    return "due", "To pay"
+        return "due", "Part-paid"
+    return "due", "Due"
+
+
+def fee_collection_rate(summary) -> int | None:
+    """Fee collection rate: fees collected ÷ fees billed, as a whole
+    percentage (terminology.md §1). None when nothing has been billed yet."""
+    billed = summary.total_invoiced or 0
+    if billed <= 0:
+        return None
+    return int(round((summary.total_collected or 0) * 100 / billed))
+
+
+def next_payment_due(children_fees: list[dict], today: date) -> dict | None:
+    """The family's next payment: the open invoice with the earliest due date
+    from today on, and the amount still owed on it (summed when several
+    invoices fall due that day). None when nothing is due today or later."""
+    upcoming = [
+        row["invoice"] for cf in children_fees for row in cf["to_pay"]
+        if row["status_mod"] == "due" and row["invoice"].due_date
+        and row["invoice"].due_date >= today and (row["invoice"].balance or 0) > 0
+    ]
+    if not upcoming:
+        return None
+    first = min(inv.due_date for inv in upcoming)
+    return {
+        "date": first,
+        "amount": sum((inv.balance for inv in upcoming if inv.due_date == first), 0),
+    }
 
 
 # =========================================================================
@@ -195,6 +222,7 @@ async def billing_dashboard(
         "request": request,
         "user": user,
         "summary": summary,
+        "collection_rate": fee_collection_rate(summary),
         "recent_invoices": recent_invoices,
         "recent_payments": recent_payments,
         "currency": currency,
@@ -255,7 +283,7 @@ async def arrears_report(
     class_id: uuid.UUID | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Arrears / ageing report page."""
+    """Outstanding fees by age: which families owe, and for how long."""
     redirect = _require_auth(request)
     if redirect:
         return redirect
@@ -309,7 +337,7 @@ async def arrears_export_csv(
     class_id: uuid.UUID | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Export arrears report to CSV."""
+    """Export "Outstanding fees by age" to CSV."""
     redirect = _require_auth(request)
     if redirect:
         return redirect
@@ -329,7 +357,12 @@ async def arrears_export_csv(
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Student", "Class", "Total Due", "Total Paid", "Outstanding", "Not yet due", "1-30 days overdue", "31-60 days overdue", "61-90 days overdue", "Over 90 days overdue"])
+    from app.services.terminology import term_for
+    writer.writerow([
+        term_for(tenant, "student", cap=True), term_for(tenant, "class", cap=True),
+        "Fees billed", "Paid", "Outstanding", "Not yet due", "1-30 days overdue",
+        "31-60 days overdue", "61-90 days overdue", "Over 90 days overdue",
+    ])
     for d in arrears_data:
         s = d["student"]
         class_name = s.school_class.name if s and s.school_class else ""
@@ -351,7 +384,7 @@ async def arrears_export_csv(
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=arrears_report_{today}.csv"},
+        headers={"Content-Disposition": f"attachment; filename=outstanding_fees_by_age_{today}.csv"},
     )
 
 
@@ -877,6 +910,7 @@ async def statement_page(
             "owing_children": family_balance.owing_children,
             "overdue": sum((cf["overdue_amount"] for cf in children_fees), 0),
         },
+        "next_payment_due": next_payment_due(children_fees, today),
         "how_to_pay": _how_to_pay(tenant),
         "payment_method_labels": _PAYMENT_METHOD_LABELS,
     })

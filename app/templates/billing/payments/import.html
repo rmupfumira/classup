@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Bulk Payment Upload - {{ app_name }}{% endblock %}
+{% block title %}Record many payments at once - {{ app_name }}{% endblock %}
 
 {% block content %}
 <div class="space-y-6">
@@ -8,17 +8,17 @@
     {# ------ Hero ------ #}
     <section class="cu-hero">
         <div class="flex items-start gap-4">
-            <a href="/billing" class="cu-btn-ghost-dark !px-3 shrink-0" aria-label="Back to billing">
+            <a href="/billing" class="cu-btn-ghost-dark !px-3 shrink-0" aria-label="Back to {{ term('school_fees') }}">
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/>
                 </svg>
             </a>
             <div class="max-w-xl">
                 <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance</span>
-                <h1 class="cu-page-title leading-tight text-white">Bulk payment upload</h1>
+                <h1 class="cu-page-title leading-tight text-white">Record many payments at once</h1>
                 <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                    For days when one payer (e.g. a church or a company) pays for dozens of students at once.
-                    Download the pre-populated template, fill the amounts, and upload it back.
+                    For days when one payer (e.g. a church or a company) pays for many {{ term('students') }} at once.
+                    Download the spreadsheet, fill in the amounts, and upload it back.
                 </p>
             </div>
         </div>
@@ -28,8 +28,8 @@
     <section class="cu-card p-6 space-y-3">
         <h2 class="text-base font-bold text-navy-800">1. Download the template</h2>
         <p class="text-sm text-navy-600 leading-relaxed">
-            Each row has the student's name, their oldest unpaid invoice, and the current balance pre-filled —
-            just type the payment amount, date, and (optionally) a reference number. Leave rows blank for students who aren't being paid for.
+            Each row already has the {{ term('student') }}'s name, their oldest unpaid invoice, and what's still owed.
+            Type the amount paid, the date, and (optionally) a reference. Leave rows blank for {{ term('students') }} who aren't being paid for.
         </p>
         <a href="/api/v1/billing/payments/import/template.xlsx" class="cu-btn-primary">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75">
@@ -76,7 +76,7 @@
             </div>
         </div>
         <div class="pt-2">
-            <a href="/billing" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-600 hover:text-navy-800">← Back to billing</a>
+            <a href="/billing" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-600 hover:text-navy-800">← Back to {{ term('school_fees') }}</a>
         </div>
     </section>
 </div>
@@ -112,10 +112,10 @@ async function submitUpload(ev) {
         }
         const d = body.data || {};
         const bits = [
-            `<strong>${d.success || 0}</strong> rows imported`,
+            `<strong>${d.success || 0}</strong> payments recorded`,
         ];
-        if ((d.failed || 0) > 0) bits.push(`<strong class="text-rose-700">${d.failed} failed</strong>`);
-        bits.push(`out of ${d.total || 0}`);
+        if ((d.failed || 0) > 0) bits.push(`<strong class="text-rose-700">${d.failed} not recorded</strong>`);
+        bits.push(`out of ${d.total || 0} rows`);
         summary.innerHTML = bits.join(' · ');
         errBody.innerHTML = '';
         if ((d.errors || []).length) {

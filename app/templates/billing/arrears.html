@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Arrears Report - {{ app_name }}{% endblock %}
+{% block title %}Outstanding fees by age - {{ app_name }}{% endblock %}
 
 {% block head %}
 <style>
@@ -22,9 +22,9 @@
         <div class="relative flex flex-col md:flex-row md:items-end md:justify-between gap-6">
             <div class="max-w-xl">
                 <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance</span>
-                <h1 class="cu-page-title leading-tight text-white">Arrears / Ageing Report</h1>
+                <h1 class="cu-page-title leading-tight text-white">Outstanding fees by age</h1>
                 <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                    Outstanding balances with ageing breakdown.
+                    Which families owe, and for how long.
                 </p>
             </div>
             <div class="flex items-center gap-2 shrink-0 print:hidden">
@@ -48,9 +48,9 @@
     {# ------ Class filter ------ #}
     <section class="cu-card p-4 print:hidden">
         <form method="get" class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3">
-            <label for="arrears-class" class="text-sm font-medium text-navy-700">Filter by class:</label>
+            <label for="arrears-class" class="text-sm font-medium text-navy-700">Filter by {{ term('class') }}:</label>
             <select id="arrears-class" name="class_id" data-onchange="this.form.submit()" class="cu-select sm:max-w-xs">
-                <option value="">All Classes</option>
+                <option value="">All {{ term('classes') }}</option>
                 {% for cls in classes %}
                 <option value="{{ cls.id }}" {% if current_class_id and (current_class_id|string) == (cls.id|string) %}selected{% endif %}>
                     {{ cls.name }}
@@ -63,11 +63,11 @@
     {# ------ Summary tiles ------ #}
     <section class="grid grid-cols-1 min-[420px]:grid-cols-2 xl:grid-cols-4 gap-4">
         <div class="cu-stat-tile">
-            <div class="cu-stat-tile-label">Total Due</div>
+            <div class="cu-stat-tile-label">Fees billed</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money !whitespace-normal"><span class="cu-stat-unit">{{ currency }}</span><span class="whitespace-nowrap">{{ "{:,.2f}".format(totals.total_due) }}</span></div>
         </div>
         <div class="cu-stat-tile">
-            <div class="cu-stat-tile-label">Total Paid</div>
+            <div class="cu-stat-tile-label">Paid</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money !whitespace-normal"><span class="cu-stat-unit">{{ currency }}</span><span class="whitespace-nowrap">{{ "{:,.2f}".format(totals.total_paid) }}</span></div>
         </div>
         <div class="cu-stat-tile">
@@ -75,29 +75,29 @@
             <div class="cu-stat-tile-value cu-stat-tile-value--money !whitespace-normal"><span class="cu-stat-unit">{{ currency }}</span><span class="whitespace-nowrap">{{ "{:,.2f}".format(totals.outstanding) }}</span></div>
         </div>
         <div class="cu-stat-tile">
-            <div class="cu-stat-tile-label">90+ Days Overdue</div>
+            <div class="cu-stat-tile-label">Over 90 days overdue</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money !whitespace-normal"><span class="cu-stat-unit">{{ currency }}</span><span class="whitespace-nowrap">{{ "{:,.2f}".format(totals.days_90_plus) }}</span></div>
         </div>
     </section>
 
     {# ------ Arrears table ------ #}
     {% if arrears_data %}
-    <p class="cu-scroll-hint print:hidden">Amounts in {{ currency }}. Swipe sideways for the ageing columns</p>
+    <p class="cu-scroll-hint print:hidden">Amounts in {{ currency }}. Swipe sideways to see how long each amount has been owed</p>
     <div class="cu-table-wrap">
         <div class="cu-table-scroll">
             <table class="cu-table">
                 <thead>
                     <tr>
-                        <th class="cu-sticky-col">Student</th>
-                        <th>Class</th>
-                        <th style="text-align:right">Total Due</th>
+                        <th class="cu-sticky-col">{{ term('student', cap=True) }}</th>
+                        <th>{{ term('class', cap=True) }}</th>
+                        <th style="text-align:right">Fees billed</th>
                         <th style="text-align:right">Paid</th>
                         <th style="text-align:right">Outstanding</th>
                         <th style="text-align:right">Not yet due</th>
-                        <th style="text-align:right">1&ndash;30 days</th>
-                        <th style="text-align:right">31&ndash;60 days</th>
-                        <th style="text-align:right">61&ndash;90 days</th>
-                        <th style="text-align:right">Over 90 days</th>
+                        <th style="text-align:right">1&ndash;30 days overdue</th>
+                        <th style="text-align:right">31&ndash;60 days overdue</th>
+                        <th style="text-align:right">61&ndash;90 days overdue</th>
+                        <th style="text-align:right">Over 90 days overdue</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -156,8 +156,8 @@
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>
             </svg>
         </div>
-        <p class="cu-empty-title">No outstanding balances</p>
-        <p class="cu-empty-text">All invoices are fully paid or there are no active invoices.</p>
+        <p class="cu-empty-title">No outstanding school fees</p>
+        <p class="cu-empty-text">Every invoice is paid in full, or none have been sent yet.</p>
     </div>
     {% endif %}
 </div>

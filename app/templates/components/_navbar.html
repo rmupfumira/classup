@@ -14,7 +14,7 @@
                        ('Classes', '/classes', _np.startswith('/classes'))] %}
     {% if _nf.get('exam_management', false) %}{% set _primary = _primary + [('Exams', '/exams', _np.startswith('/exams'))] %}{% endif %}
     {% set _primary = _primary + [('Reports', '/reports', _np.startswith('/reports'))] %}
-    {% if _nf.get('billing', false) %}{% set _primary = _primary + [('Billing', '/billing', _np.startswith('/billing'))] %}{% endif %}
+    {% if _nf.get('billing', false) %}{% set _primary = _primary + [(term('school_fees', cap=True), '/billing', _np.startswith('/billing'))] %}{% endif %}
 {% elif user.role == 'TEACHER' %}
     {% set _primary = [('Dashboard', '/dashboard', _np == '/dashboard'),
                        ('Attendance', '/attendance', _np.startswith('/attendance'))] %}

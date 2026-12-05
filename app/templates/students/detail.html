@@ -33,6 +33,18 @@
                         · {{ student.school_class.grade_level_rel.name }}
                     {% endif %}
                 </p>
+                {% if teacher_fee_status is defined and teacher_fee_status %}
+                {# Teacher fee status: three phrases only, never amounts (Settings → Billing). #}
+                <p class="mt-3" data-teacher-fee-status>
+                    {% if teacher_fee_status == 'Account up to date' %}
+                    <span class="cu-status cu-status-finalized"><span class="cu-status-dot"></span>{{ teacher_fee_status }}</span>
+                    {% elif teacher_fee_status == 'Outstanding fees' %}
+                    <span class="cu-status cu-status-progress"><span class="cu-status-dot"></span>{{ teacher_fee_status }}</span>
+                    {% else %}
+                    <span class="cu-status cu-status-danger"><span class="cu-status-dot"></span>{{ teacher_fee_status }}</span>
+                    {% endif %}
+                </p>
+                {% endif %}
             </div>
             {% if permissions.can_manage_students() %}
             <div class="flex flex-col sm:flex-row gap-3 shrink-0">
@@ -51,11 +63,13 @@
             {% if is_parent_view %}
             {% set _tabs = [('overview', 'Overview'), ('academics', 'Learning'), ('attendance', 'Attendance')] + ([('financials', 'Fees')] if billing_on else []) %}
             {% else %}
+            {# Financials: admins only, and only when the school uses billing.
+               Teachers never see fee amounts (terminology.md §3). #}
             {% set _tabs = [
                 ('overview', 'Overview'),
                 ('academics', 'Academics'),
                 ('attendance', 'Attendance'),
-                ('financials', 'Financials'),
+            ] + ([('financials', 'Financials')] if show_financials else []) + [
                 ('reports', 'Reports'),
             ] %}
             {% endif %}
@@ -567,36 +581,38 @@
     </div>
 
     <!-- ========================================================= -->
-    <!-- FINANCIALS TAB                                             -->
+    <!-- FINANCIALS TAB (admins only)                               -->
     <!-- ========================================================= -->
+    {% if show_financials %}
     <div data-tab-panel="financials" class="hidden grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div class="lg:col-span-2 space-y-6">
             <div class="cu-card p-6">
-                <h3 class="text-lg font-semibold text-navy-900 mb-1">Invoices</h3>
-                <p class="text-xs text-navy-500 mb-4">Every invoice + payment on this student.</p>
+                <h3 class="text-lg font-semibold text-navy-900 mb-1">School fee invoices</h3>
+                <p class="text-xs text-navy-500 mb-4">Every invoice sent for this {{ term('student') }}, and what's still owed.</p>
                 <div id="financials-invoices" class="text-sm text-navy-500">Loading…</div>
             </div>
         </div>
         <div class="space-y-6">
             <div class="cu-card p-6">
-                <h3 class="text-lg font-semibold text-navy-900 mb-3">Balance</h3>
+                <h3 class="text-lg font-semibold text-navy-900 mb-3">Fee account</h3>
                 <div id="financials-balance" class="text-sm text-navy-500">—</div>
                 {% if user.role in ('SCHOOL_ADMIN', 'SUPER_ADMIN') and tenant and (tenant.features or {}).get('billing') %}
                 <div class="mt-4 pt-4 border-t border-navy-100">
-                    <p class="text-xs font-semibold text-navy-600 mb-2">Fees statement</p>
+                    <p class="text-xs font-semibold text-navy-600 mb-2">Account statement</p>
                     {{ pdf_actions('/billing/students/' ~ student.id ~ '/statement/pdf',
-                                   title=student.first_name ~ ' ' ~ student.last_name ~ ' fees statement',
-                                   text=student.first_name ~ "'s fees statement",
-                                   label=student.first_name ~ "'s fees statement") }}
+                                   title=student.first_name ~ ' ' ~ student.last_name ~ ' account statement',
+                                   text=student.first_name ~ "'s account statement",
+                                   label=student.first_name ~ "'s account statement") }}
                 </div>
                 {% endif %}
             </div>
             <div class="cu-card p-6">
-                <h3 class="text-lg font-semibold text-navy-900 mb-3">Recent payments</h3>
+                <h3 class="text-lg font-semibold text-navy-900 mb-3">Payments received</h3>
                 <div id="financials-payments" class="text-sm text-navy-500">—</div>
             </div>
         </div>
     </div>
+    {% endif %}
 
     <!-- ========================================================= -->
     <!-- REPORTS TAB — big list of finalised cards                 -->
@@ -626,7 +642,7 @@
     const loaders = IS_PARENT_VIEW ? {} : {
         academics: loadAcademics,
         attendance: loadAttendance,
-        financials: loadFinancials,
+        {% if show_financials %}financials: loadFinancials,{% endif %}
         reports: loadReports,
     };
 
@@ -674,7 +690,9 @@
         const abs = Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         return `${v < 0 ? '-' : ''}${sym}${abs}`;
     }
-    const STATUS_WORDS = { PAID: 'Paid', PARTIALLY_PAID: 'Part paid', OVERDUE: 'Overdue', SENT: 'Sent', DRAFT: 'Draft', CANCELLED: 'Cancelled', FINALIZED: 'Published' };
+    // Invoice words match billing/_status.html (terminology.md §2).
+    const STATUS_WORDS = { PAID: 'Paid in full', PARTIALLY_PAID: 'Part-paid', OVERDUE: 'Overdue', SENT: 'Awaiting payment', DRAFT: 'Draft', CANCELLED: 'Cancelled', FINALIZED: 'Published' };
+    const PAYMENT_METHOD_WORDS = {{ PAYMENT_METHOD_LABELS | tojson }};
 
     // ───── Academics: reports list + progress ─────
     async function loadAcademics() {
@@ -815,6 +833,7 @@
         }
     }
 
+    {% if show_financials %}{# teachers never get the fee loader or its API calls #}
     // ───── Financials tab ─────
     async function loadFinancials() {
         const invBox = document.getElementById('financials-invoices');
@@ -827,9 +846,9 @@
             const d = b.data || {};
             balBox.innerHTML = `
                 <dl class="space-y-2 text-sm">
-                    <div class="flex justify-between"><dt class="text-navy-500">Total invoiced</dt><dd>${fmtMoney(d.total_invoiced, d.currency)}</dd></div>
-                    <div class="flex justify-between"><dt class="text-navy-500">Total paid</dt><dd>${fmtMoney(d.total_paid, d.currency)}</dd></div>
-                    <div class="flex justify-between text-base pt-2 border-t border-navy-50"><dt class="font-semibold">Outstanding</dt>
+                    <div class="flex justify-between"><dt class="text-navy-500">Fees billed</dt><dd>${fmtMoney(d.total_invoiced, d.currency)}</dd></div>
+                    <div class="flex justify-between"><dt class="text-navy-500">Paid</dt><dd>${fmtMoney(d.total_paid, d.currency)}</dd></div>
+                    <div class="flex justify-between text-base pt-2 border-t border-navy-50"><dt class="font-semibold">Still owed</dt>
                         <dd class="font-semibold ${Number(d.balance ?? d.outstanding_balance) > 0 ? 'text-danger-700' : 'text-success-700'}">${fmtMoney(d.balance ?? d.outstanding_balance, d.currency)}</dd></div>
                 </dl>`;
         } catch (err) {
@@ -847,10 +866,10 @@
                     <table class="min-w-full text-sm">
                         <thead class="bg-navy-50 border-b border-navy-100">
                             <tr>
-                                <th class="px-3 py-2 text-left text-xs font-medium text-navy-500 uppercase">Number</th>
+                                <th class="px-3 py-2 text-left text-xs font-medium text-navy-500 uppercase">Invoice</th>
                                 <th class="px-3 py-2 text-left text-xs font-medium text-navy-500 uppercase">Due</th>
                                 <th class="px-3 py-2 text-right text-xs font-medium text-navy-500 uppercase">Total</th>
-                                <th class="px-3 py-2 text-right text-xs font-medium text-navy-500 uppercase">Balance</th>
+                                <th class="px-3 py-2 text-right text-xs font-medium text-navy-500 uppercase">Still owed</th>
                                 <th class="px-3 py-2 text-left text-xs font-medium text-navy-500 uppercase">Status</th>
                                 <th class="px-3 py-2"></th>
                             </tr>
@@ -889,7 +908,7 @@
             // StudentStatement has `entries` (type INVOICE / PAYMENT).
             const pays = (d.payments || (d.entries || []).filter(e => e.type === 'PAYMENT').map(e => ({
                 amount: e.credit, payment_date: e.date,
-                payment_method: (e.description || '').replace('Payment - ', '').replace('_', ' '),
+                payment_method: (m => PAYMENT_METHOD_WORDS[m] || m.replace('_', ' '))((e.description || '').replace('Payment - ', '')),
                 reference: e.reference,
             }))).slice(0, 10);
             if (!pays.length) {
@@ -911,6 +930,7 @@
             payBox.innerHTML = '';
         }
     }
+    {% endif %}{# /show_financials #}
 
     // ───── Reports tab ─────
     async function loadReports() {

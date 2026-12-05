@@ -1,17 +1,9 @@
 {% extends "base.html" %}
 
-{% block title %}Invoices - {{ app_name }}{% endblock %}
+{% block title %}School fee invoices - {{ app_name }}{% endblock %}
 
+{% from "billing/_status.html" import invoice_status, invoice_status_options %}
 {% block content %}
-{# Status map for consistent invoice pills throughout the page #}
-{% set invoice_status_map = {
-    'DRAFT':          ('cu-status-draft',      'Draft'),
-    'SENT':           ('cu-status-scheduled',  'Sent'),
-    'PARTIALLY_PAID': ('cu-status-progress',   'Partially Paid'),
-    'PAID':           ('cu-status-finalized',  'Paid'),
-    'OVERDUE':        ('cu-status-danger',     'Overdue'),
-    'CANCELLED':      ('cu-status-draft',      'Cancelled'),
-} %}
 
 <div class="space-y-6">
 
@@ -20,9 +12,9 @@
         <div class="relative flex flex-col md:flex-row md:items-end md:justify-between gap-6">
             <div class="max-w-xl">
                 <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance</span>
-                <h1 class="cu-page-title leading-tight text-white">Invoices</h1>
+                <h1 class="cu-page-title leading-tight text-white">School fee invoices</h1>
                 <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                    {{ total }} invoice{{ 's' if total != 1 else '' }} total. Manage billing across all students.
+                    Every school fee invoice, and what's still owed. {{ total }} invoice{{ 's' if total != 1 else '' }}.
                 </p>
             </div>
             <div class="flex flex-col sm:flex-row gap-3 shrink-0">
@@ -30,7 +22,7 @@
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/>
                     </svg>
-                    Generate Invoices
+                    Create invoices
                 </a>
             </div>
         </div>
@@ -41,9 +33,9 @@
         <form method="get" class="flex flex-col sm:flex-row gap-3 sm:items-end">
             {% if classes %}
             <div class="sm:w-56 w-full">
-                <label for="class_id" class="block text-sm font-medium text-navy-700 mb-1">Class</label>
+                <label for="class_id" class="block text-sm font-medium text-navy-700 mb-1">{{ term('class', cap=True) }}</label>
                 <select name="class_id" id="class_id" class="cu-select">
-                    <option value="">All Classes</option>
+                    <option value="">All {{ term('classes') }}</option>
                     {% for cls in classes %}
                     <option value="{{ cls.id }}" {% if current_class_id and (current_class_id|string) == (cls.id|string) %}selected{% endif %}>
                         {{ cls.name }}
@@ -55,13 +47,8 @@
             <div class="sm:w-48 w-full">
                 <label for="status" class="block text-sm font-medium text-navy-700 mb-1">Status</label>
                 <select name="status" id="status" class="cu-select">
-                    <option value="">All Statuses</option>
-                    <option value="DRAFT" {% if current_status == 'DRAFT' %}selected{% endif %}>Draft</option>
-                    <option value="SENT" {% if current_status == 'SENT' %}selected{% endif %}>Sent</option>
-                    <option value="PARTIALLY_PAID" {% if current_status == 'PARTIALLY_PAID' %}selected{% endif %}>Partially Paid</option>
-                    <option value="PAID" {% if current_status == 'PAID' %}selected{% endif %}>Paid</option>
-                    <option value="OVERDUE" {% if current_status == 'OVERDUE' %}selected{% endif %}>Overdue</option>
-                    <option value="CANCELLED" {% if current_status == 'CANCELLED' %}selected{% endif %}>Cancelled</option>
+                    <option value="">All statuses</option>
+                    {{ invoice_status_options(current_status) }}
                 </select>
             </div>
             <div>
@@ -84,19 +71,18 @@
             <table class="cu-table">
                 <thead>
                     <tr>
-                        <th>Invoice #</th>
-                        <th>Student</th>
+                        <th>Invoice</th>
+                        <th>{{ term('student', cap=True) }}</th>
                         <th style="text-align:right">Amount</th>
                         <th style="text-align:right">Paid</th>
-                        <th style="text-align:right">Balance</th>
+                        <th style="text-align:right">Still owed</th>
                         <th>Status</th>
-                        <th>Due Date</th>
+                        <th>Due date</th>
                         <th style="text-align:right">Actions</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for invoice in invoices %}
-                    {% set st_cls, st_label = invoice_status_map.get(invoice.status, ('cu-status-draft', invoice.status)) %}
                     <tr>
                         <td>
                             <a href="/billing/invoices/{{ invoice.id }}" class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600 whitespace-nowrap">
@@ -117,12 +103,7 @@
                             class="whitespace-nowrap font-semibold {% if invoice.balance > 0 %}text-gold-700{% else %}text-emerald-700{% endif %}">
                             {{ currency }} {{ "{:,.2f}".format(invoice.balance) }}
                         </td>
-                        <td>
-                            <span class="cu-status {{ st_cls }}">
-                                <span class="cu-status-dot"></span>
-                                {{ st_label }}
-                            </span>
-                        </td>
+                        <td>{{ invoice_status(invoice.status) }}</td>
                         <td class="text-navy-600 whitespace-nowrap">
                             {% if invoice.due_date %}
                                 {{ invoice.due_date.strftime('%b %d, %Y') }}
@@ -147,7 +128,6 @@
         {# Mobile cards #}
         <div class="md:hidden border-t border-navy-50">
             {% for invoice in invoices %}
-            {% set st_cls, st_label = invoice_status_map.get(invoice.status, ('cu-status-draft', invoice.status)) %}
             <a href="/billing/invoices/{{ invoice.id }}" class="block p-4 border-b border-navy-50 last:border-b-0 hover:bg-navy-50 transition-colors">
                 <div class="flex items-start justify-between gap-2">
                     <div class="flex items-center gap-3 min-w-0">
@@ -161,10 +141,7 @@
                             <p class="text-xs text-navy-500">{{ invoice.invoice_number }}</p>
                         </div>
                     </div>
-                    <span class="cu-status {{ st_cls }}">
-                        <span class="cu-status-dot"></span>
-                        {{ st_label }}
-                    </span>
+                    {{ invoice_status(invoice.status) }}
                 </div>
                 <div class="mt-3 grid grid-cols-3 gap-2 text-xs tabular-nums">
                     <div>
@@ -176,7 +153,7 @@
                         <p class="font-medium text-navy-600">{{ currency }} {{ "{:,.2f}".format(invoice.amount_paid) }}</p>
                     </div>
                     <div>
-                        <p class="text-navy-500">Balance</p>
+                        <p class="text-navy-500">Still owed</p>
                         <p class="font-semibold {% if invoice.balance > 0 %}text-gold-700{% else %}text-emerald-700{% endif %}">
                             {{ currency }} {{ "{:,.2f}".format(invoice.balance) }}
                         </p>
@@ -232,9 +209,9 @@
         </p>
         <p class="cu-empty-text">
             {% if current_class_id or current_status %}
-                Try adjusting your filters or generate new invoices.
+                Try different filters, or create new invoices.
             {% else %}
-                Get started by generating invoices for your students.
+                Create the first school fee invoices for your {{ term('students') }}.
             {% endif %}
         </p>
         <div class="mt-5">
@@ -242,7 +219,7 @@
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
                 </svg>
-                Generate Invoices
+                Create invoices
             </a>
         </div>
     </div>
