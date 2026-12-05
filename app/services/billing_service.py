@@ -800,6 +800,13 @@ class BillingService:
 
         tenant_id = get_tenant_id()
         user_id = get_current_user_id()
+        # One invoice run per school at a time (held until commit): a second
+        # run started meanwhile then sees the first run's invoices and skips
+        # those learners instead of hitting the period unique index.
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+            {"k": f"billing-generate:{tenant_id}"},
+        )
         tenant = await db.get(Tenant, tenant_id)
         school_type = tenant.school_type if tenant else None
         billing_settings = ((tenant.settings if tenant else None) or {}).get("billing") or {}

@@ -606,22 +606,51 @@ class TestInvoiceNumbers:
         db.add(fee)
         await db.commit()
 
-        async def generate():
+        async def generate(month: int):
             async with _client(world["admin"]) as c:
                 return await c.post("/api/v1/billing/invoices/generate", json={
                     "class_id": str(world["class"].id),
                     "student_ids": [str(k.id) for k in world["kids"]],
                     "fee_item_ids": [str(fee.id)],
+                    "billing_period_start": date(2027, month, 1).isoformat(),
                     "due_date": (date.today() + timedelta(days=7)).isoformat(),
                 })
 
-        results = await asyncio.gather(generate(), generate(), generate())
+        # Three different months at once: 9 invoices, numbers unique and
+        # gap-free.
+        results = await asyncio.gather(generate(1), generate(2), generate(3))
         assert [r.status_code for r in results] == [200, 200, 200]
         async with async_session_factory() as s:
             numbers = sorted((await s.execute(select(BillingInvoice.invoice_number).where(
                 BillingInvoice.tenant_id == world["tenant"].id))).scalars())
         year = date.today().year
         assert numbers == [f"INV-{year}-{n:04d}" for n in range(1, 10)]
+
+    async def test_concurrent_runs_for_the_same_month_bill_once(self, db, world):
+        fee = BillingFeeItem(
+            id=uuid.uuid4(), tenant_id=world["tenant"].id, name="Tuition", amount=Decimal("50.00"),
+            frequency="MONTHLY", applies_to="ALL", is_active=True, display_order=0,
+        )
+        db.add(fee)
+        await db.commit()
+
+        async def generate():
+            async with _client(world["admin"]) as c:
+                return await c.post("/api/v1/billing/invoices/generate", json={
+                    "class_id": str(world["class"].id),
+                    "student_ids": [str(k.id) for k in world["kids"]],
+                    "fee_item_ids": [str(fee.id)],
+                    "billing_period_start": "2027-02-01",
+                    "due_date": (date.today() + timedelta(days=7)).isoformat(),
+                })
+
+        results = await asyncio.gather(generate(), generate(), generate())
+        assert [r.status_code for r in results] == [200, 200, 200]
+        assert sorted(r.json()["data"]["invoices_created"] for r in results) == [0, 0, 3]
+        async with async_session_factory() as s:
+            count = len((await s.execute(select(BillingInvoice.id).where(
+                BillingInvoice.tenant_id == world["tenant"].id))).scalars().all())
+        assert count == 3
 
     async def test_counter_continues_after_existing_numbers(self, db, world):
         """A number already in the table (imported / pre-counter data) is
