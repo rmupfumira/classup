@@ -64,6 +64,13 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
         # Target of composite (tenant_id, user_id) foreign keys, e.g.
         # whatsapp_conversations: a row can't point at another school's user.
         UniqueConstraint("tenant_id", "id", name="uq_users_tenant_id"),
+        # Rows of the same person at several schools (school switcher,
+        # shared password / two-factor).
+        Index(
+            "idx_users_person_id",
+            "person_id",
+            postgresql_where=text("person_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -144,6 +151,18 @@ class User(Base, TimestampMixin, SoftDeleteMixin):
     )
     last_login_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # One person, several schools: the per-school rows of the same person
+    # share this id. Set ONLY by the verified join flow (valid session for
+    # the invited email, or the existing ClassUp password) — never by email
+    # equality alone. Password, reset and two-factor changes apply to every
+    # linked row; the avatar menu offers "Switch school" between them.
+    # See app/services/school_join_service.py.
+    person_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    # A row created by joining a second school: that school's dashboard asks
+    # how it may reach the parent (consent is per school) until answered.
+    contact_choice_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"),
     )
     # Session generation (F-09). Embedded in access / refresh tokens as
     # ``tv``; bumping it (password change or reset, deactivation, role

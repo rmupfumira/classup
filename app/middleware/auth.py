@@ -98,7 +98,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
     # Exempt pages that still get a silent refresh on GET, so a returning
     # user with a valid refresh cookie lands on the dashboard rather than
     # the login form.
-    REFRESH_ON_GET = {"/", "/login"}
+    # /register too: an invitation link opened while signed in becomes
+    # "add this school to your account" (school_join_service), which needs
+    # the checked (token version) and refreshed session.
+    REFRESH_ON_GET = {"/", "/login", "/register"}
 
     # Path prefixes that don't require authentication
     EXEMPT_PREFIXES = {

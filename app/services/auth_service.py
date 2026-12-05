@@ -229,6 +229,13 @@ class AuthService:
         preauth = create_preauth_token(email, [u.id for u in matches], remember=remember)
         return MultipleTenantsException(choices, preauth_token=preauth)
 
+    async def after_password(
+        self, db: AsyncSession, user: User, remember: bool,
+    ) -> LoginResult:
+        """Public name of :meth:`_after_password` (joining a school signs in
+        through the same active / two-factor rules as login)."""
+        return await self._after_password(db, user, remember)
+
     async def _after_password(
         self, db: AsyncSession, user: User, remember: bool,
     ) -> LoginResult:
@@ -289,6 +296,9 @@ class AuthService:
                 remaining.pop(idx)
                 user.totp_backup_codes = remaining
                 ok = True
+                # A used backup code is used for every school of the person.
+                from app.services import school_join_service
+                await school_join_service.propagate_credentials(db, user, mfa=True)
 
         if not ok:
             await login_throttle.record_failure(keys)
@@ -302,6 +312,25 @@ class AuthService:
         remember = bool(payload.get("rm"))
         tokens = await self.issue_tokens(db, user, remember=remember)
         return LoginResult(user=user, tokens=tokens, remember=remember)
+
+    async def switch_school(
+        self, db: AsyncSession, current: User, tenant_id: uuid.UUID, remember: bool,
+    ) -> LoginResult:
+        """Sign the same person in at another of their schools (rows linked
+        by ``person_id`` only). A target that needs two-factor the current
+        session hasn't done gets an MFA challenge instead of tokens."""
+        from app.services import school_join_service
+
+        target = await school_join_service.switch_target(db, current, tenant_id)
+        await school_join_service.record_switch(db, current, target)
+        if getattr(target, "totp_enabled", False) and not getattr(current, "totp_enabled", False):
+            challenge = create_mfa_challenge_token(
+                target.id, target.tenant_id,
+                token_version=target.token_version or 0, remember=remember,
+            )
+            return LoginResult(user=target, mfa_token=challenge, remember=remember)
+        tokens = await self.issue_tokens(db, target, remember=remember)
+        return LoginResult(user=target, tokens=tokens, remember=remember)
 
     async def issue_tokens(
         self, db: AsyncSession, user: User, remember: bool = False,
@@ -404,18 +433,43 @@ class AuthService:
         db.add(user)
         await db.flush()
 
-        # Link parent to student
-        parent_student = ParentStudent(
-            parent_id=user.id,
-            student_id=invitation.student_id,
-            relationship_type="PARENT",
-            is_primary=True,  # First registered parent is primary
+        await self.accept_parent_invitation(db, invitation, user)
+
+        return RegisterResponse(
+            user_id=user.id,
+            email=user.email,
+            first_name=user.first_name,
+            last_name=user.last_name,
         )
-        db.add(parent_student)
 
-        # Mark invitation as accepted
+    async def accept_parent_invitation(
+        self, db: AsyncSession, invitation: ParentInvitation, user: User,
+    ) -> None:
+        """Accept ``invitation`` for the (already flushed) parent ``user``
+        at the invitation's school: link the child, mark the invitation
+        ACCEPTED, commit, then tell the school's admins.
+
+        The one acceptance path for a new sign-up and for a parent joining
+        a second school (``school_join_service``). Run it inside
+        ``tenant_scope(invitation.tenant_id)``.
+        """
+        if user.tenant_id != invitation.tenant_id:
+            raise ValidationException("Invalid invitation code or email")
+        already = await db.execute(
+            select(ParentStudent.id).where(
+                ParentStudent.parent_id == user.id,
+                ParentStudent.student_id == invitation.student_id,
+            )
+        )
+        if already.first() is None:
+            db.add(ParentStudent(
+                parent_id=user.id,
+                student_id=invitation.student_id,
+                relationship_type="PARENT",
+                is_primary=True,  # First registered parent is primary
+            ))
+
         invitation.mark_accepted()
-
         await db.commit()
 
         # Fire-and-forget admin notification — a parent completing
@@ -424,17 +478,9 @@ class AuthService:
         try:
             await self._notify_admins_parent_signed_up(db, user, invitation)
         except Exception:
-            import logging
-            logging.getLogger(__name__).exception(
+            logger.exception(
                 "Failed to notify admins of parent signup (user_id=%s)", user.id,
             )
-
-        return RegisterResponse(
-            user_id=user.id,
-            email=user.email,
-            first_name=user.first_name,
-            last_name=user.last_name,
-        )
 
     async def _notify_admins_parent_signed_up(
         self,

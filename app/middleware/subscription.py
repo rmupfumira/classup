@@ -73,6 +73,13 @@ EXEMPT_PATHS = {
     "/api/v1/whatsapp/webhook",
     "/api/v1/paystack/webhook",
     "/unsubscribe",
+    # Joining / switching school: a lapsed school must not trap a parent
+    # who also belongs to another school.
+    "/register/join",
+    "/register/join/password",
+    "/switch-school",
+    "/api/v1/auth/switch-school",
+    "/profile/contact-choice",
 }
 
 EXEMPT_PREFIXES = (

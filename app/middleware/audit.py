@@ -59,6 +59,20 @@ AUTH_PATHS = {
     "/register/teacher",
     "/forgot-password",
     "/reset-password",
+    "/register/join",
+    "/register/join/password",
+    "/switch-school",
+    "/api/v1/auth/switch-school",
+}
+
+# Writes whose SUCCESS the service records itself, with the right school,
+# user and details (school_join_service: auth.join_school /
+# auth.switch_school). The middleware still records their failures.
+SELF_AUDITED_ON_SUCCESS = {
+    "/register/join",
+    "/register/join/password",
+    "/switch-school",
+    "/api/v1/auth/switch-school",
 }
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -140,6 +154,9 @@ class AuditMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         response = await call_next(request)
+
+        if path in SELF_AUDITED_ON_SUCCESS and getattr(response, "status_code", 500) < 400:
+            return response
 
         try:
             snapshot = self._snapshot(request, response, path, method)
@@ -295,6 +312,10 @@ class AuditMiddleware(BaseHTTPMiddleware):
     def _action_for(path: str, method: str, status: int, is_auth: bool) -> str:
         """Produce a short, normalised action key from method + path."""
         if is_auth:
+            if "switch-school" in path:
+                return "auth.switch_school.failed" if status >= 400 else "auth.switch_school"
+            if path.startswith("/register/join"):
+                return "auth.join_school.failed" if status >= 400 else "auth.join_school"
             if "login" in path:
                 return "auth.login.failed" if status >= 400 else "auth.login"
             if "logout" in path:

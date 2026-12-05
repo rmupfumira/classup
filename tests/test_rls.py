@@ -498,6 +498,13 @@ ALLOWED_BYPASSES = {
     ("app/services/auth_service.py", "auth: verify parent invitation code"),
     ("app/services/email_service.py", "email: recipient id for List-Unsubscribe"),
     ("app/services/invitation_service.py", "invitation: look up parent invitation by code"),
+    # One person, several schools: the invitation names the email to look
+    # for; linked rows are found by person_id only. Writes run per school
+    # under tenant_scope (school_join_service).
+    ("app/services/school_join_service.py",
+     "join school: existing accounts for the invited email"),
+    ("app/services/school_join_service.py",
+     "join school: linked accounts of the same person"),
     ("app/services/teacher_invitation_service.py",
      "invitation: look up teacher invitation by code"),
     ("app/services/token_version.py", "auth: token version check"),

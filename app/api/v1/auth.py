@@ -1,9 +1,11 @@
 """Authentication API endpoints."""
 
 import logging
+import uuid
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -254,6 +256,18 @@ async def forgot_password(
 
     with rls_bypass("auth: forgot password by email"):
         rows = (await db.execute(stmt)).all()
+    # Rows of one person (linked by person_id) share a password: one link
+    # resets it everywhere, so they get one email, naming no school.
+    seen_people: set = set()
+    unique_rows = []
+    for user, school_name in rows:
+        if user.person_id is not None:
+            if user.person_id in seen_people:
+                continue
+            seen_people.add(user.person_id)
+            school_name = None
+        unique_rows.append((user, school_name))
+    rows = unique_rows
     several = len(rows) > 1
 
     email_service = get_email_service()
@@ -314,8 +328,14 @@ async def reset_password(
         raise UnauthorizedException("Invalid or expired reset token")
 
     # token_version is bumped by the ORM hook (password_hash changed).
+    from app.services import school_join_service
+
     with account_scope(user.tenant_id, "auth: super admin password reset"):
         user.password_hash = hash_password(body.password)
+        await db.flush()
+    # One person, several schools: one password (rows linked by person_id).
+    await school_join_service.propagate_credentials(db, user, password=True)
+    with account_scope(user.tenant_id, "auth: super admin password reset"):
         await db.commit()
 
     return APIResponse(message="Password reset successfully. You can now log in.")
@@ -438,6 +458,9 @@ async def two_factor_verify(
     plain, hashed = totp_service.generate_backup_codes()
     user.totp_backup_codes = hashed
     user.totp_enabled = True
+    await db.flush()
+    from app.services import school_join_service
+    await school_join_service.propagate_credentials(db, user, mfa=True)
     await db.commit()
 
     return APIResponse(
@@ -492,6 +515,9 @@ async def two_factor_disable(
     user.totp_secret = None
     user.totp_enabled = False
     user.totp_backup_codes = []
+    await db.flush()
+    from app.services import school_join_service
+    await school_join_service.propagate_credentials(db, user, mfa=True)
     await db.commit()
     return APIResponse(message="Two-factor disabled.")
 
@@ -522,6 +548,9 @@ async def change_password(
         raise UnauthorizedException("Current password is incorrect")
 
     user.password_hash = hash_password(body.new_password)
+    await db.flush()
+    from app.services import school_join_service
+    await school_join_service.propagate_credentials(db, user, password=True)
     await db.commit()
     await db.refresh(user)
 
@@ -735,3 +764,44 @@ async def trial_signup(
         logger.exception("Failed to send trial confirmation email")
 
     return APIResponse(message="Thank you! We'll be in touch within 24 hours to set up your free trial.")
+
+
+class SwitchSchoolRequest(BaseModel):
+    tenant_id: uuid.UUID
+
+
+@router.post("/switch-school", response_model=APIResponse[LoginResponse])
+async def switch_school(
+    request: Request,
+    response: Response,
+    body: SwitchSchoolRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Sign in at another school of the same person (rows linked by
+    ``person_id`` through the verified join flow only).
+
+    Sets the session cookies the same way login does. Refuses rows that
+    aren't linked, inactive or deleted rows, other people and super
+    admins (403). If the target school's account needs two-factor the
+    current session hasn't done, returns ``mfa_required`` like login."""
+    from app.utils.security import decode_refresh_token
+
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        raise UnauthorizedException("Not authenticated")
+    auth_service = get_auth_service()
+    current = await auth_service.get_current_user(db, user_id)
+    old_refresh = decode_refresh_token(request.cookies.get(REFRESH_COOKIE) or "") or {}
+    remember = bool(old_refresh.get("rm", False))
+    result = await auth_service.switch_school(db, current, body.tenant_id, remember)
+    if result.mfa_required:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "mfa_required",
+                "message": "Enter the 6-digit code from your authenticator.",
+                "mfa_token": result.mfa_token,
+            },
+        )
+    set_auth_cookies(response, result.tokens, remember=remember)
+    return APIResponse(data=result.tokens, message="Switched school.")

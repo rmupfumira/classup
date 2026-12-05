@@ -188,6 +188,15 @@
                         </svg>
                         {{ t('nav.profile', current_language) }}
                     </a>
+                    {% if user.person_id and user.role != 'SUPER_ADMIN' %}
+                    {# Same person at several schools (school_join_service). #}
+                    <a href="/switch-school" class="flex items-center gap-3 px-4 py-2 min-h-[44px] text-sm text-navy-700 hover:bg-navy-50 transition-colors">
+                        <svg class="h-4 w-4 text-navy-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5" />
+                        </svg>
+                        Switch school
+                    </a>
+                    {% endif %}
                     {% if user.role in ['SUPER_ADMIN', 'SCHOOL_ADMIN'] %}
                     <a href="/settings" class="flex items-center gap-3 px-4 py-2 text-sm text-navy-700 hover:bg-navy-50 transition-colors">
                         <svg class="h-4 w-4 text-navy-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">

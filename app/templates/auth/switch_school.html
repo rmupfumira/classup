@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+
+{% block title %}Switch school - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="max-w-lg mx-auto space-y-5">
+    <header>
+        <h1 class="cu-page-title">Switch school</h1>
+        <p class="mt-1 text-sm text-navy-500">You use one sign-in for all your schools.</p>
+    </header>
+
+    {% if error %}
+    <div class="p-4 bg-red-50 border border-red-200 rounded-lg" role="alert">
+        <span class="text-red-700 text-sm">{{ error }}</span>
+    </div>
+    {% endif %}
+
+    <div class="cu-card divide-y divide-navy-50">
+        {% for school in schools %}
+        <form method="POST" action="/switch-school" class="flex items-center justify-between gap-3 p-4">
+            <input type="hidden" name="tenant_id" value="{{ school.tenant_id }}">
+            <input type="hidden" name="next" value="{{ next or '/dashboard' }}">
+            <span class="min-w-0">
+                <span class="block text-sm font-semibold text-navy-800 truncate">{{ school.school_name }}</span>
+                <span class="block text-xs text-navy-500">{{ school.role | replace('_', ' ') | title }}</span>
+            </span>
+            <button type="submit" class="cu-btn-gold min-h-[44px] px-4 !rounded-full text-sm shrink-0">
+                Switch
+            </button>
+        </form>
+        {% else %}
+        <p class="p-4 text-sm text-navy-500">
+            You only belong to one school. When another school invites you, open the invitation
+            while signed in to add it here.
+        </p>
+        {% endfor %}
+    </div>
+</div>
+{% endblock %}
