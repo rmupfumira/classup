@@ -896,9 +896,11 @@ class EmailService:
         tenant_name: str,
         attachments: list[dict[str, Any]] | None = None,
         tenant: Any | None = None,
+        raise_errors: bool = False,
     ) -> str | None:
         """Send a payment confirmation to a parent. Subject and message come
-        from the school's ``payment_received`` template (fee_messages)."""
+        from the school's ``payment_received`` template (fee_messages).
+        ``raise_errors``: see ``send`` (the notification outbox passes True)."""
         from app.services import fee_messages
 
         subject, message_html = fee_messages.render_html(tenant, "payment_received", {
@@ -928,6 +930,7 @@ class EmailService:
             },
             from_name=tenant_name,
             attachments=attachments,
+            raise_errors=raise_errors,
         )
 
     async def send_overdue_reminder(
@@ -946,20 +949,24 @@ class EmailService:
         tenant: Any | None = None,
         invoice_amount: str | None = None,
         billing_period: str | None = None,
+        template_key: str = "overdue_reminder",
+        raise_errors: bool = False,
     ) -> str | None:
-        """Send an overdue invoice reminder to a parent.
+        """Send a payment reminder to a parent: ``template_key``
+        ``overdue_reminder`` (after the due date) or ``payment_reminder``
+        (the friendly one, before or on the due date).
 
         Includes banking_details + payment_instructions so the parent
         can pay without first opening the portal (2026-11-18 audit —
         the overdue reminder used to send parents to the portal to find
         the bank account, which defeated the nudge).
 
-        Subject and message come from the school's ``overdue_reminder``
-        template (fee_messages).
+        Subject and message come from the school's ``template_key``
+        template (fee_messages). ``raise_errors``: see ``send``.
         """
         from app.services import fee_messages
 
-        subject, message_html = fee_messages.render_html(tenant, "overdue_reminder", {
+        subject, message_html = fee_messages.render_html(tenant, template_key, {
             **fee_messages.school_variables(tenant, tenant_name),
             "guardian_name": parent_name,
             "student_name": student_name,
@@ -986,9 +993,11 @@ class EmailService:
                 "app_name": settings.app_name,
                 "banking_details": banking_details,
                 "payment_instructions": payment_instructions,
+                "friendly": template_key == "payment_reminder",
             },
             from_name=tenant_name,
             attachments=attachments,
+            raise_errors=raise_errors,
         )
 
     async def send_event_invitation(

@@ -29,7 +29,11 @@ Kinds (``kind``) and what writes them:
 * ``attendance_alert`` / ``attendance_pickup``: the attendance engine
 * ``announcement``: URGENT / EMERGENCY announcements (announcement_service)
 * ``event_invite``: event create / update / cancel, email carries the .ics
-* ``invoice_sent``: invoices from bulk generation (billing_service)
+* ``invoice_sent``: invoices from bulk generation and single sends (billing_service)
+* ``fee_reminder``: payment reminders (billing_reminder_service, the
+  ``billing_reminders`` job); re-checked just before sending, dropped if
+  the invoice was paid or cancelled in the meantime
+* ``payment_received``: the receipt for a recorded payment (billing_service)
 
 Writers build rows with ``outbox_row`` and insert them with ``queue`` in
 the same transaction as the change, then call ``kick_pending`` after the
@@ -77,13 +81,16 @@ class SendOutcome:
 
 # kind -> (email preference event or None, WhatsApp preference event).
 # None: the email went to every audience parent before the outbox (event
-# invitations, invoices), so no per-event email preference applies.
+# invitations), so no per-event email preference applies. Every fee
+# message honours the parent's email opt-out and "invoices" preference.
 KIND_PREFS: dict[str, tuple[str | None, str]] = {
     "attendance_alert": ("attendance", "attendance"),
     "attendance_pickup": ("attendance", "attendance"),
     "announcement": ("announcements", "announcements"),
     "event_invite": (None, "events"),
-    "invoice_sent": (None, "invoices"),
+    "invoice_sent": ("invoices", "invoices"),
+    "fee_reminder": ("invoices", "invoices"),
+    "payment_received": ("invoices", "invoices"),
 }
 
 
@@ -154,6 +161,9 @@ async def _prepare(row: NotificationOutbox, factory) -> tuple[Any, Any, SendOutc
         user = await db.get(User, row.recipient_user_id) if row.recipient_user_id else None
         if user is None or not user.is_active or user.deleted_at is not None:
             return None, None, SendOutcome(False, skipped=True, error="Parent account is gone")
+        stale = await _source_gone(row, factory)
+        if stale is not None:
+            return user, None, stale
         email_event, wa_event = KIND_PREFS.get(row.kind, ("attendance", "attendance"))
         if row.channel == OutboxChannel.EMAIL.value:
             if email_event is None:
@@ -178,6 +188,10 @@ async def _send_email(row: NotificationOutbox, user, factory=None) -> SendOutcom
     p = row.payload or {}
     if row.kind == "invoice_sent":
         return await _send_invoice_email(row, user, _session_factory(factory))
+    if row.kind == "fee_reminder":
+        return await _send_reminder_email(row, user, _session_factory(factory))
+    if row.kind == "payment_received":
+        return await _send_receipt_email(row, user, _session_factory(factory))
     svc = get_email_service()
     try:
         if row.kind == "announcement":
@@ -250,6 +264,118 @@ async def _send_invoice_email(row: NotificationOutbox, user, factory) -> SendOut
     return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
 
 
+async def _source_gone(row: NotificationOutbox, factory) -> SendOutcome | None:
+    """Fee messages about something that changed since they were queued:
+    a reminder for an invoice paid / cancelled / deleted meanwhile, or a
+    receipt for a payment that was removed. Fills in the live outstanding
+    amount on a reminder. None = still send."""
+    if row.kind not in ("fee_reminder", "payment_received"):
+        return None
+    from app.models import BillingInvoice, BillingPayment
+    from app.utils.rls import tenant_scope
+
+    p = row.payload or {}
+    with tenant_scope(row.tenant_id):
+        async with factory() as db:
+            if row.kind == "payment_received":
+                pay = (await db.execute(select(BillingPayment.deleted_at).where(
+                    BillingPayment.id == uuid.UUID(str(p["payment_id"])),
+                    BillingPayment.tenant_id == row.tenant_id,
+                ))).one_or_none()
+                if pay is None or pay[0] is not None:
+                    return SendOutcome(False, skipped=True,
+                                       error="The payment was removed before the receipt went out")
+                return None
+            inv = (await db.execute(select(
+                BillingInvoice.status, BillingInvoice.balance, BillingInvoice.deleted_at,
+            ).where(
+                BillingInvoice.id == uuid.UUID(str(p["invoice_id"])),
+                BillingInvoice.tenant_id == row.tenant_id,
+            ))).one_or_none()
+    if (inv is None or inv.deleted_at is not None or inv.status in ("PAID", "CANCELLED", "DRAFT")
+            or inv.balance is None or inv.balance <= 0):
+        return SendOutcome(False, skipped=True, error="Paid or cancelled before the reminder went out")
+    from app.services.invoice_pdf import money
+
+    row.payload = {**p, "outstanding_amount": money(p.get("currency") or "", inv.balance)}
+    return None
+
+
+async def _send_reminder_email(row: NotificationOutbox, user, factory) -> SendOutcome:
+    """A payment reminder in the school's own words (fee_messages
+    ``payment_reminder`` / ``overdue_reminder``) with the invoice PDF."""
+    from app.services.email_service import get_email_service
+
+    p = row.payload or {}
+    try:
+        attachments, gone = await _invoice_pdf(row, factory)
+    except Exception:
+        logger.exception("outbox %s: invoice PDF failed; sending the reminder without it", row.id)
+        attachments, gone = None, False
+    if gone:
+        return SendOutcome(False, skipped=True, error="Invoice was deleted before the reminder went out")
+    try:
+        msg_id = await get_email_service().send_overdue_reminder(
+            to=user.email, parent_name=user.first_name, student_name=p["student_name"],
+            invoice_number=p["invoice_number"], outstanding_balance=p["outstanding_amount"],
+            due_date=p["due_date"], view_url=p["view_url"], tenant_name=p["tenant_name"],
+            banking_details=p.get("banking_details"),
+            payment_instructions=p.get("payment_instructions"), attachments=attachments,
+            tenant=await _school(row, factory), invoice_amount=p.get("invoice_amount"),
+            billing_period=p.get("billing_period"),
+            template_key=p.get("template_key") or "overdue_reminder", raise_errors=True,
+        )
+    except Exception as exc:
+        return classify_email_error(exc)
+    if attachments and msg_id is not None:
+        await _audit_invoice_pdf(row, user, attachments[0]["filename"], factory)
+    return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
+
+
+async def _send_receipt_email(row: NotificationOutbox, user, factory) -> SendOutcome:
+    """Payment received, in the school's own words, with the receipt PDF
+    drawn here from the stored payment."""
+    from app.models import BillingInvoice, BillingPayment, Tenant
+    from app.services import document_pdf
+    from app.services.email_service import get_email_service
+    from app.utils.rls import tenant_scope
+
+    p = row.payload or {}
+    attachments = None
+    try:
+        with tenant_scope(row.tenant_id):
+            async with factory() as db:
+                payment = (await db.execute(select(BillingPayment).where(
+                    BillingPayment.id == uuid.UUID(str(p["payment_id"])),
+                    BillingPayment.tenant_id == row.tenant_id,
+                ))).scalar_one_or_none()
+                invoice = (await db.execute(select(BillingInvoice).where(
+                    BillingInvoice.id == uuid.UUID(str(p["invoice_id"])),
+                    BillingInvoice.tenant_id == row.tenant_id,
+                ))).scalar_one_or_none()
+                tenant = await db.get(Tenant, row.tenant_id)
+                if payment is not None and invoice is not None:
+                    filename, pdf = await document_pdf.receipt_document(db, payment, invoice, tenant)
+                    attachments = [{"filename": filename, "content": pdf}]
+    except Exception:
+        logger.exception("outbox %s: receipt PDF failed; sending without it", row.id)
+        attachments = None
+    try:
+        msg_id = await get_email_service().send_payment_confirmation(
+            to=user.email, parent_name=user.first_name, student_name=p["student_name"],
+            invoice_number=p["invoice_number"], payment_amount=p["payment_amount"],
+            remaining_balance=p["remaining_balance"], payment_method=p.get("payment_method") or "",
+            view_url=p["view_url"], tenant_name=p["tenant_name"], attachments=attachments,
+            tenant=await _school(row, factory), raise_errors=True,
+        )
+    except Exception as exc:
+        return classify_email_error(exc)
+    if attachments and msg_id is not None:
+        await _audit_invoice_pdf(row, user, attachments[0]["filename"], factory,
+                                 document_type="payment_receipt", document_id=p["payment_id"])
+    return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
+
+
 async def _school(row: NotificationOutbox, factory):
     """The school record (for its fee message wording), or None: the
     email then uses the default wording."""
@@ -284,9 +410,11 @@ async def _invoice_pdf(row: NotificationOutbox, factory) -> tuple[list | None, b
     return [{"filename": filename, "content": pdf}], False
 
 
-async def _audit_invoice_pdf(row: NotificationOutbox, user, filename: str, factory) -> None:
-    """``pdf.email`` audit row, as the admin who generated the invoice
-    (the same actor the in-request send recorded)."""
+async def _audit_invoice_pdf(row: NotificationOutbox, user, filename: str, factory,
+                             document_type: str = "invoice", document_id: str | None = None) -> None:
+    """``pdf.email`` audit row, as the admin who generated the invoice or
+    recorded the payment (the same actor the in-request send recorded);
+    no actor for the reminder job."""
     from app.services.pdf_share import audit_emailed_pdf
     from app.utils.rls import tenant_scope
     from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
@@ -300,7 +428,7 @@ async def _audit_invoice_pdf(row: NotificationOutbox, user, filename: str, facto
         with tenant_scope(row.tenant_id):
             async with factory() as db:
                 await audit_emailed_pdf(
-                    db, document_type="invoice", document_id=p["invoice_id"],
+                    db, document_type=document_type, document_id=document_id or p["invoice_id"],
                     student_id=p.get("student_id"), recipient_ids=[user.id], filename=filename,
                 )
                 await db.commit()
@@ -340,6 +468,30 @@ def _whatsapp_attempts(row: NotificationOutbox, user, svc, language: str) -> lis
         subject = (f"Event: {p['event_title']} — {p['event_when']}{where}. "
                    "Check email for details + calendar invite.")
         return [("event_invited", lambda: svc.send_event_invited(phone, language=language, **kw),
+                 _body_preview_from_args((), kw)),
+                announcement(subject[:120])]
+    if row.kind == "fee_reminder":
+        balance = p.get("outstanding_amount") or ""
+        if p.get("overdue"):
+            kw = dict(student_name=p["student_name"], formatted_balance=balance,
+                      due_date=p["due_date"], invoice_id=p["invoice_id"])
+            subject = (f"Reminder: {p['invoice_number']} for {p['student_name']} is overdue "
+                       f"({balance}). Due was {p['due_date']}.")
+            return [("invoice_overdue", lambda: svc.send_invoice_overdue(phone, language=language, **kw),
+                     _body_preview_from_args((), kw)),
+                    announcement(subject[:120])]
+        # No Meta-approved "due soon" template: the approved announcement
+        # template carries the friendly reminder.
+        subject = (f"Friendly reminder: school fees for {p['student_name']} "
+                   f"({balance}) are due {p['due_date']}.")
+        return [announcement(subject[:120])]
+    if row.kind == "payment_received":
+        kw = dict(parent_name=user.first_name or "there", formatted_amount=p["payment_amount"],
+                  student_name=p["student_name"], invoice_number=p["invoice_number"],
+                  payment_date=p["payment_date"], invoice_id=p["invoice_id"])
+        subject = (f"Payment of {p['payment_amount']} received for {p['student_name']} on "
+                   f"{p['invoice_number']}. Outstanding now: {p['remaining_balance']}.")
+        return [("payment_received", lambda: svc.send_payment_received(phone, language=language, **kw),
                  _body_preview_from_args((), kw)),
                 announcement(subject[:120])]
     if row.kind == "invoice_sent":

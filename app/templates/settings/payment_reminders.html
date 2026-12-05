@@ -1,0 +1,212 @@
+{% extends "base.html" %}
+
+{% block title %}Payment reminders - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <section class="cu-hero">
+        <div>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Configuration</span>
+            <h1 class="cu-page-title leading-tight text-white">Settings</h1>
+            <p class="mt-2 text-sm text-white/80">When {{ term('parents') }} are reminded about unpaid {{ term('school_fees') }}, and how.</p>
+        </div>
+    </section>
+
+    <!-- Tabs -->
+    <div class="border-b border-navy-100">
+        <nav class="-mb-px flex space-x-6 overflow-x-auto">
+            {% set inactive = 'border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold' %}
+            <a href="/settings/general" class="{{ inactive }}">General</a>
+            <a href="/settings/features" class="{{ inactive }}">Features</a>
+            <a href="/settings/grade-levels" class="{{ inactive }}">Grade Levels</a>
+            <a href="/settings/terminology" class="{{ inactive }}">Terminology</a>
+            <a href="/settings/billing" class="{{ inactive }}">Billing</a>
+            <a href="/settings/fee-messages" class="{{ inactive }}">Fee messages</a>
+            <a href="/settings/payment-reminders" class="border-gold-500 text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold" aria-current="page">Payment reminders</a>
+            <a href="/settings/year-end" class="{{ inactive }}">Year End</a>
+            <a href="/settings/messaging" class="{{ inactive }}">Messaging</a>
+            <a href="/settings/webhooks" class="{{ inactive }}">Webhooks</a>
+        </nav>
+    </div>
+
+    {% if policy.get('migrated_from_overdue_reminders') %}
+    <div class="rounded-2xl bg-sky-50 ring-1 ring-sky-200 p-4" role="status">
+        <p class="text-sm text-sky-800">This schedule was made from your earlier &ldquo;overdue reminders&rdquo; setting, so {{ term('parents') }} keep getting the same reminders. Change it below and save to make it your own.</p>
+    </div>
+    {% endif %}
+
+    <form id="reminder-form" class="space-y-6" novalidate>
+        <section class="cu-card p-6" aria-labelledby="rem-on-h">
+            <h2 id="rem-on-h" class="text-lg font-medium text-navy-900 mb-1">Send payment reminders</h2>
+            <p class="text-sm text-navy-500 mb-4">
+                Reminders go only to {{ term('parents') }} with fees still to pay. Paid, cancelled and draft invoices are never reminded,
+                and each reminder goes out once. {{ term('parents')|capitalize }} who switched off email or WhatsApp messages are not sent those.
+            </p>
+            <div class="flex items-center min-h-[44px]">
+                <input type="checkbox" id="rem-enabled" {% if policy.enabled %}checked{% endif %}
+                       class="h-5 w-5 rounded border-navy-200 text-navy-600 focus:ring-navy-500">
+                <label for="rem-enabled" class="ml-3 block text-sm font-medium text-navy-800">Send payment reminders automatically</label>
+            </div>
+            <div class="mt-4">
+                <label for="rem-hour" class="block text-sm font-medium text-navy-700 mb-1">Time they go out</label>
+                <select id="rem-hour" class="cu-select sm:max-w-xs min-h-[44px]">
+                    {% for h in send_hours %}
+                    <option value="{{ h }}" {% if h == policy.send_hour %}selected{% endif %}>{{ '%02d:00'|format(h) }}</option>
+                    {% endfor %}
+                </select>
+                <p class="mt-1 text-xs text-navy-500">School time{% if school_timezone %} ({{ school_timezone }}){% endif %}.</p>
+            </div>
+        </section>
+
+        <section class="cu-card p-6" aria-labelledby="rem-steps-h">
+            <h2 id="rem-steps-h" class="text-lg font-medium text-navy-900 mb-1">When to remind</h2>
+            <p class="text-sm text-navy-500 mb-4">
+                Days are counted from the invoice's due date. Reminders before or on the due date use your
+                &ldquo;Friendly reminder&rdquo; wording; reminders after it use &ldquo;Overdue reminder&rdquo;
+                (edit both on the <a href="/settings/fee-messages" class="underline">Fee messages</a> tab).
+                WhatsApp uses the wording WhatsApp has approved.
+            </p>
+            <ul id="rem-steps" class="divide-y divide-navy-50 border-y border-navy-50">
+                {% for s in steps %}
+                {% set o = s.offset_days %}
+                <li class="rem-step py-3 flex flex-col lg:flex-row lg:items-center gap-3">
+                    <div class="flex items-center gap-2 flex-wrap">
+                        <label class="sr-only" for="rem-days-{{ loop.index }}">Days</label>
+                        <input id="rem-days-{{ loop.index }}" type="number" min="1" max="{{ max_offset }}" inputmode="numeric"
+                               value="{{ o|abs if o != 0 else 1 }}" class="rem-days cu-input w-20 min-h-[44px] {% if o == 0 %}hidden{% endif %}">
+                        <label class="sr-only" for="rem-when-{{ loop.index }}">Before or after the due date</label>
+                        <select id="rem-when-{{ loop.index }}" class="rem-when cu-select w-auto min-h-[44px]">
+                            <option value="before" {% if o < 0 %}selected{% endif %}>days before the due date</option>
+                            <option value="on" {% if o == 0 %}selected{% endif %}>On the due date</option>
+                            <option value="after" {% if o > 0 %}selected{% endif %}>days after the due date</option>
+                        </select>
+                    </div>
+                    <fieldset class="flex flex-wrap gap-x-4 lg:ml-auto">
+                        <legend class="sr-only">Send by</legend>
+                        {% for ch, label in channel_labels.items() %}
+                        <label class="inline-flex items-center gap-2 min-h-[44px] text-sm text-navy-700">
+                            <input type="checkbox" class="rem-ch h-5 w-5 rounded border-navy-200" value="{{ ch }}" {% if ch in s.channels %}checked{% endif %}>
+                            {{ label }}
+                        </label>
+                        {% endfor %}
+                    </fieldset>
+                    <button type="button" class="rem-remove cu-btn-soft !px-3 !text-xs !text-rose-700 min-h-[44px]">Remove</button>
+                </li>
+                {% endfor %}
+            </ul>
+            <p id="rem-empty" class="py-3 text-sm text-navy-500 {% if steps %}hidden{% endif %}">No reminders yet. Add one below.</p>
+            <div class="mt-4">
+                <button type="button" id="rem-add" class="cu-btn-soft min-h-[44px]">Add a reminder</button>
+            </div>
+        </section>
+
+        <div id="rem-error" role="alert" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+
+        <div class="flex justify-end">
+            <button type="submit" id="rem-save" class="cu-btn-primary min-h-[44px]">Save reminders</button>
+        </div>
+    </form>
+
+    <section class="cu-card p-6" aria-labelledby="rem-pause-h">
+        <h2 id="rem-pause-h" class="text-lg font-medium text-navy-900 mb-1">Pausing reminders for a family</h2>
+        <p class="text-sm text-navy-500">
+            When a {{ term('parent') }} has agreed when they will pay, pause their reminders from the {{ term('student') }}'s fees page
+            ({{ term('school_fees') }} &rsaquo; Fees &rsaquo; the {{ term('student') }}): &ldquo;Pause reminders until&hellip;&rdquo;, with the reason.
+            Every message sent about an invoice is listed on the invoice under &ldquo;Messages sent&rdquo;.
+        </p>
+    </section>
+</div>
+
+<template id="rem-step-template">
+    <li class="rem-step py-3 flex flex-col lg:flex-row lg:items-center gap-3">
+        <div class="flex items-center gap-2 flex-wrap">
+            <input type="number" min="1" max="{{ max_offset }}" inputmode="numeric" value="3" aria-label="Days" class="rem-days cu-input w-20 min-h-[44px]">
+            <select class="rem-when cu-select w-auto min-h-[44px]" aria-label="Before or after the due date">
+                <option value="before">days before the due date</option>
+                <option value="on">On the due date</option>
+                <option value="after" selected>days after the due date</option>
+            </select>
+        </div>
+        <fieldset class="flex flex-wrap gap-x-4 lg:ml-auto">
+            <legend class="sr-only">Send by</legend>
+            {% for ch, label in channel_labels.items() %}
+            <label class="inline-flex items-center gap-2 min-h-[44px] text-sm text-navy-700">
+                <input type="checkbox" class="rem-ch h-5 w-5 rounded border-navy-200" value="{{ ch }}" {% if ch != 'WHATSAPP' %}checked{% endif %}>
+                {{ label }}
+            </label>
+            {% endfor %}
+        </fieldset>
+        <button type="button" class="rem-remove cu-btn-soft !px-3 !text-xs !text-rose-700 min-h-[44px]">Remove</button>
+    </li>
+</template>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+(() => {
+    const MAX_STEPS = {{ max_steps }};
+    const list = document.getElementById('rem-steps');
+    const empty = document.getElementById('rem-empty');
+    const errorBox = document.getElementById('rem-error');
+
+    const refresh = () => {
+        const rows = list.querySelectorAll('.rem-step');
+        empty.classList.toggle('hidden', rows.length > 0);
+        document.getElementById('rem-add').disabled = rows.length >= MAX_STEPS;
+        rows.forEach((row) => {
+            row.querySelector('.rem-days').classList.toggle('hidden', row.querySelector('.rem-when').value === 'on');
+        });
+    };
+
+    list.addEventListener('change', (e) => { if (e.target.classList.contains('rem-when')) refresh(); });
+    list.addEventListener('click', (e) => {
+        if (e.target.classList.contains('rem-remove')) { e.target.closest('.rem-step').remove(); refresh(); }
+    });
+    document.getElementById('rem-add').addEventListener('click', () => {
+        list.appendChild(document.getElementById('rem-step-template').content.cloneNode(true));
+        refresh();
+    });
+
+    document.getElementById('reminder-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errorBox.classList.add('hidden');
+        const steps = [...list.querySelectorAll('.rem-step')].map((row) => {
+            const when = row.querySelector('.rem-when').value;
+            const days = parseInt(row.querySelector('.rem-days').value, 10) || 0;
+            return {
+                offset_days: when === 'on' ? 0 : (when === 'before' ? -days : days),
+                channels: [...row.querySelectorAll('.rem-ch:checked')].map((c) => c.value),
+            };
+        });
+        const body = {
+            enabled: document.getElementById('rem-enabled').checked,
+            send_hour: parseInt(document.getElementById('rem-hour').value, 10),
+            steps,
+        };
+        const btn = document.getElementById('rem-save');
+        btn.disabled = true;
+        let data = {};
+        let res;
+        try {
+            res = await fetch('/api/v1/billing/reminder-policy', {
+                method: 'PUT', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            try { data = await res.json(); } catch (err) { /* empty */ }
+        } finally {
+            btn.disabled = false;
+        }
+        if (!res || !res.ok) {
+            errorBox.textContent = data.message || data.detail || data.errors?.[0]?.message || 'Could not save. Please try again.';
+            errorBox.classList.remove('hidden');
+            return;
+        }
+        ClassUp.toast(data.message || 'Saved', 'success');
+        window.location.reload();
+    });
+
+    refresh();
+})();
+</script>
+{% endblock %}

@@ -25,7 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import BillingInvoice, DailyReport, ParentStudent, Student
+from app.models import BillingInvoice, DailyReport, ParentStudent, Student, Tenant
 from app.models.message import Message
 from app.models.notification import Notification, is_quiet_type
 from app.services.email_service import EmailService
@@ -261,8 +261,8 @@ class TestOtherWriters:
     async def test_invoice_sent(self, db, w):
         from app.services.billing_service import BillingService
 
-        invoice = await db.get(BillingInvoice, w["inv_leo"].id)
-        await BillingService()._notify_parents_invoice(db, invoice)
+        invoice = (await db.execute(select(BillingInvoice).where(BillingInvoice.id == w["inv_leo"].id).options(selectinload(BillingInvoice.items), selectinload(BillingInvoice.student)))).scalar_one()
+        await BillingService()._queue_generated_invoice_notices(db, [invoice], await db.get(Tenant, invoice.tenant_id))
         rows = await _rows(db, w["parent"].id, "INVOICE_SENT")
         assert len(rows) == 1 and rows[0].student_id == w["leo"].id
         assert rows[0].reference_url == f"/billing/invoices/{invoice.id}"

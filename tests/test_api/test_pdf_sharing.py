@@ -347,15 +347,10 @@ class TestEmailAttachments:
     async def test_payment_email_attaches_receipt(self, db, world, broken):
         """A receipt that can't be built must not stop the email."""
         from app.services import document_pdf
-        from app.services.billing_service import get_billing_service
         email = MagicMock(send_payment_confirmation=AsyncMock(), notify_admins=AsyncMock())
         builder = AsyncMock(side_effect=RuntimeError if broken else document_pdf.receipt_document)
-        with viewing_as(world["admin"]), \
-                patch("app.services.email_service.get_email_service", return_value=email), \
-                patch("app.services.parent_notifier.notify_payment_received", AsyncMock()), \
-                patch("app.services.document_pdf.receipt_document", builder):
-            await get_billing_service()._notify_parents_payment(
-                db, world["payment"], world["invoice"], [world["parent"].id])
+        with patch("app.services.document_pdf.receipt_document", builder):
+            await send_fee_emails(db, world, email, invoice=False, reminder=False)
         attachments = email.send_payment_confirmation.await_args.kwargs["attachments"]
         if broken:
             assert attachments is None
@@ -409,6 +404,37 @@ async def set_invoice(db, w, **values):
     for k, v in values.items():
         setattr(w["invoice"], k, v)
     await db.flush()
+
+
+async def send_fee_emails(db, w, email, *, invoice=True, reminder=True, payment=True):
+    """Queue the fee emails the way the app does (invoice sent, an overdue
+    reminder from the reminder run, the payment receipt) and let the
+    notification outbox send them with ``email`` as the email service."""
+    from datetime import time as _time
+
+    from app.services import billing_reminder_service as reminders
+    from app.services import notification_outbox_service as outbox
+    from app.services.billing_service import _statement_tz, get_billing_service
+
+    tz = _statement_tz(w["tenant"])
+    today = datetime.now(tz).date()
+    if reminder:
+        w["tenant"].settings = {**w["tenant"].settings, "billing_overdue_reminders_enabled": True}
+        await set_invoice(db, w, status="OVERDUE", due_date=today - timedelta(days=1))
+    await db.commit()
+    with viewing_as(w["admin"]), patch("app.services.email_service.get_email_service", return_value=email):
+        svc = get_billing_service()
+        if invoice:
+            await svc._queue_generated_invoice_notices(db, [w["invoice"]], w["tenant"],
+                                                       version=f"test:{uuid.uuid4()}")
+        if payment:
+            await svc._notify_parents_payment(db, w["payment"], w["invoice"],
+                                              await svc._get_parent_ids_for_student(db, w["kid"].id))
+        if reminder:
+            await reminders.run_due_reminders(db, w["tenant"].id,
+                                              now=datetime.combine(today, _time(10), tz))
+        await db.commit()
+        await outbox.dispatch_until_idle(w["tenant"].id, "EMAIL")
 
 
 class TestServiceWorker:
@@ -593,14 +619,9 @@ class TestUploadedDocument:
 
 class TestOverdueReminder:
     async def test_attaches_the_invoice(self, db, world):
-        from app.services.billing_service import get_billing_service
-        world["tenant"].settings = {**world["tenant"].settings, "billing_overdue_reminders_enabled": True}
-        await set_invoice(db, world, status="OVERDUE")
-        email = MagicMock(send_overdue_reminder=AsyncMock())
-        with viewing_as(world["admin"]), \
-                patch("app.services.email_service.get_email_service", return_value=email), \
-                patch("app.services.parent_notifier.notify_invoice_overdue", AsyncMock()):
-            assert await get_billing_service().send_overdue_reminders(db) == 1
+        email = MagicMock(send_overdue_reminder=AsyncMock(), notify_admins=AsyncMock())
+        await send_fee_emails(db, world, email, invoice=False, payment=False)
+        assert email.send_overdue_reminder.await_count == 1
         sent = email.send_overdue_reminder.await_args.kwargs
         [att] = sent["attachments"]
         assert att["filename"] == f"{world['invoice'].invoice_number}.pdf"
@@ -629,7 +650,6 @@ class TestOneCurrency:
         ("ZW", "ZAR", "ZAR", "R"), ("ZW", "R", "ZAR", "R"), ("KE", None, "KES", "KSh"),
     ])
     async def test_screens_pdfs_emails_and_whatsapp_agree(self, db, world, country, setting, code, symbol):
-        from app.services.billing_service import get_billing_service
         from app.services.parent_dashboard_service import build_parent_dashboard
         from app.services.whatsapp_bot_tools import get_child_balance
         from app.web.billing import statement_page
@@ -649,19 +669,15 @@ class TestOneCurrency:
         assert (await get_child_balance(db, world["parent"].id, world["kid"].id)).currency == code
         email = MagicMock(send_overdue_reminder=AsyncMock(), send_invoice_notification=AsyncMock(),
                           send_payment_confirmation=AsyncMock(), notify_admins=AsyncMock())
-        svc = get_billing_service()
-        with viewing_as(world["admin"]), \
-                patch("app.services.email_service.get_email_service", return_value=email), \
-                patch("app.services.parent_notifier.notify_invoice_overdue", AsyncMock()), \
-                patch("app.services.parent_notifier.notify_invoice_sent", AsyncMock()), \
-                patch("app.services.parent_notifier.notify_payment_received", AsyncMock()) as wa:
-            await svc.send_overdue_reminders(db)
-            await svc._email_parents_invoice(db, world["invoice"])
-            await svc._notify_parents_payment(db, world["payment"], world["invoice"], [world["parent"].id])
+        await send_fee_emails(db, world, email)
         assert email.send_overdue_reminder.await_args.kwargs["outstanding_balance"] == f"{symbol}700.00"
         assert email.send_invoice_notification.await_args.kwargs["currency"] == symbol
         assert email.send_payment_confirmation.await_args.kwargs["payment_amount"] == f"{symbol}400.00"
-        assert wa.await_args.kwargs["currency"] == symbol
+        # WhatsApp reads the same outbox payloads.
+        from app.models import NotificationOutbox
+        payloads = (await db.execute(select(NotificationOutbox.payload).where(
+            NotificationOutbox.tenant_id == world["tenant"].id))).scalars().all()
+        assert {p.get("currency") for p in payloads} == {symbol}
         assert (world["invoice"].balance, world["invoice"].total_amount) == before
 
     async def test_platform_default_is_last(self, db):
@@ -687,21 +703,16 @@ class TestStatementCredit:
 
 class TestLapsedLeaverEmails:
     async def send_all(self, db, w):
-        from app.services.billing_service import get_billing_service
         from app.services.report_service import get_report_service
         email = MagicMock(send_report_ready=AsyncMock(), send_payment_confirmation=AsyncMock(),
                           send_invoice_notification=AsyncMock(), notify_admins=AsyncMock())
-        svc = get_billing_service()
         with viewing_as(w["admin"]), \
                 patch("app.services.email_service.get_email_service", return_value=email), \
-                patch("app.services.parent_notifier.notify_report_ready", AsyncMock()), \
-                patch("app.services.parent_notifier.notify_invoice_sent", AsyncMock()), \
-                patch("app.services.parent_notifier.notify_payment_received", AsyncMock()):
+                patch("app.services.parent_notifier.notify_report_ready", AsyncMock()):
             report = await get_report_service().get_report(db, w["report"].id)
             await get_report_service()._notify_parents_report_ready(db, report)
-            await svc._email_parents_invoice(db, w["invoice"])
-            await svc._notify_parents_payment(
-                db, w["payment"], w["invoice"], await svc._get_parent_ids_for_student(db, w["kid"].id))
+        # Invoice and receipt go through the notification outbox.
+        await send_fee_emails(db, w, email, reminder=False)
         return [email.send_report_ready.await_count, email.send_invoice_notification.await_count,
                 email.send_payment_confirmation.await_count]
 
@@ -734,13 +745,15 @@ class TestFinalPayment:
         await set_invoice(db, world, status="OVERDUE", balance=Decimal("700"))
         svc = get_billing_service()
         email = MagicMock(send_payment_confirmation=AsyncMock(), notify_admins=AsyncMock())
+        from app.services import notification_outbox_service as outbox
         with viewing_as(world["admin"]), \
-                patch("app.services.email_service.get_email_service", return_value=email), \
-                patch("app.services.parent_notifier.notify_payment_received", AsyncMock()):
+                patch("app.services.email_service.get_email_service", return_value=email):
             await svc.record_payment(db, PaymentCreate(
                 invoice_id=world["invoice"].id, amount=Decimal("700"), payment_method="CASH",
                 payment_date=date.today()))
             assert await svc._get_parent_ids_for_student(db, world["kid"].id) == []  # now lapsed
+            await db.commit()
+            await outbox.dispatch_until_idle(world["tenant"].id, "EMAIL")
         [att] = email.send_payment_confirmation.await_args.kwargs["attachments"]
         assert "$700.00" in _text(att["content"])
 
@@ -884,30 +897,28 @@ class TestUploadedPdfBytes:
 class TestEmailedPdfAudit:
     async def send(self, db, w, message_id="id-1", pdf_ok=True):
         from app.services import document_pdf, report_pdf
-        from app.services.billing_service import get_billing_service
         from app.services.report_service import get_report_service
-        w["tenant"].settings = {**w["tenant"].settings, "billing_overdue_reminders_enabled": True}
-        await set_invoice(db, w, status="OVERDUE")
         sent = AsyncMock(return_value=message_id)
         email = MagicMock(send_report_ready=sent, send_payment_confirmation=sent, send_invoice_notification=sent,
                           send_overdue_reminder=sent, notify_admins=AsyncMock())
-        svc, broken = get_billing_service(), AsyncMock(side_effect=RuntimeError)
+        broken = AsyncMock(side_effect=RuntimeError)
         with viewing_as(w["admin"]), \
                 patch("app.services.email_service.get_email_service", return_value=email), \
                 patch.object(document_pdf, "invoice_document", document_pdf.invoice_document if pdf_ok else broken), \
                 patch.object(document_pdf, "receipt_document", document_pdf.receipt_document if pdf_ok else broken), \
                 patch.object(report_pdf, "render_report_pdf", report_pdf.render_report_pdf if pdf_ok else broken), \
-                patch("app.services.parent_notifier.notify_report_ready", AsyncMock()), \
-                patch("app.services.parent_notifier.notify_invoice_sent", AsyncMock()), \
-                patch("app.services.parent_notifier.notify_invoice_overdue", AsyncMock()), \
-                patch("app.services.parent_notifier.notify_payment_received", AsyncMock()):
+                patch("app.services.parent_notifier.notify_report_ready", AsyncMock()):
             report = await get_report_service().get_report(db, w["report"].id)
             await get_report_service()._notify_parents_report_ready(db, report)
-            await svc._email_parents_invoice(db, w["invoice"])
-            await svc.send_overdue_reminders(db)
-            await svc._notify_parents_payment(db, w["payment"], w["invoice"], [w["parent"].id])
+            # Invoice, overdue reminder and receipt go through the outbox.
+            await send_fee_emails(db, w, email)
         assert sent.await_count == 4
-        return [r for r in await rows_by(db, w["admin"]) if r.action == "pdf.email"]
+        # The reminder is sent by the job, so its row has no acting user.
+        mine = [r for r in await rows_by(db, w["admin"]) if r.action == "pdf.email"]
+        system = (await db.execute(select(AuditLog).where(
+            AuditLog.tenant_id == w["tenant"].id, AuditLog.user_id.is_(None),
+            AuditLog.action == "pdf.email"))).scalars().all()
+        return mine + list(system)
 
     async def test_one_row_per_emailed_document(self, db, world):
         rows = await self.send(db, world)

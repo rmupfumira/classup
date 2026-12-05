@@ -47,8 +47,7 @@ async def _noop(*_args, **_kwargs):
 
 
 def silence_notifications(monkeypatch) -> None:
-    for name in ("_email_parents_invoice", "_notify_parents_invoice",
-                 "_notify_parents_payment", "_notify_parents_overdue"):
+    for name in ("_notify_parents_payment", "_notify_parents_overdue"):
         monkeypatch.setattr(BillingService, name, _noop)
 
 

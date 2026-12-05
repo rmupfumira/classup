@@ -375,9 +375,16 @@ async def send_invoice(
     db: AsyncSession = Depends(get_db),
 ):
     """Send invoice to parents."""
+    from app.services import notification_outbox_service as outbox
+
     service = get_billing_service()
     invoice = await service.send_invoice(db, invoice_id)
-    return APIResponse(data=_build_invoice_response(invoice), message="Invoice sent")
+    # Email / WhatsApp are outbox rows written with the change: commit,
+    # then queue the send.
+    response = _build_invoice_response(invoice)
+    await db.commit()
+    await outbox.kick_pending(db)
+    return APIResponse(data=response, message="Invoice sent")
 
 
 @router.post("/invoices/{invoice_id}/cancel", response_model=APIResponse[InvoiceResponse])
@@ -426,8 +433,14 @@ async def record_payment(
     db: AsyncSession = Depends(get_db),
 ):
     """Record a payment against an invoice."""
+    from app.services import notification_outbox_service as outbox
+
     service = get_billing_service()
     payment = await service.record_payment(db, data)
+    response = _build_payment_response(payment)
+    # The receipt email / WhatsApp are outbox rows: commit, then send.
+    await db.commit()
+    await outbox.kick_pending(db)
 
     # Surface whether the income was auto-posted so the school admin gets
     # explicit feedback — no surprises later when they go to Accounting.
@@ -438,7 +451,7 @@ async def record_payment(
         message = "Payment recorded. Income posted to Accounting (Tuition Fees)."
     else:
         message = "Payment recorded."
-    return APIResponse(data=_build_payment_response(payment), message=message)
+    return APIResponse(data=response, message=message)
 
 
 @router.delete("/payments/{payment_id}", response_model=APIResponse)
@@ -554,6 +567,9 @@ async def bulk_payments_import(
 
     result = await get_billing_service().bulk_import_payments(db, rows)
     await db.commit()
+    from app.services import notification_outbox_service as outbox
+
+    await outbox.kick_pending(db)
     msg = (
         f"Imported {result['success']} of {result['total']} rows"
         + (f" — {result['failed']} failed" if result["failed"] else "")
@@ -732,3 +748,75 @@ async def update_fee_adjustment(
 async def delete_fee_adjustment(adjustment_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     await fee_setup.delete_adjustment(db, adjustment_id)
     return APIResponse(message="Removed. Invoices already issued keep their discount.")
+
+
+# =========================================================================
+# Payment reminders (school-finance phase 4)
+# =========================================================================
+
+from app.schemas.billing_reminders import (  # noqa: E402
+    InvoiceMessage,
+    ReminderHoldCreate,
+    ReminderHoldResponse,
+    ReminderPolicy,
+)
+from app.services import billing_reminder_service as reminders  # noqa: E402
+
+
+@router.get("/reminder-policy", response_model=APIResponse[ReminderPolicy])
+@require_role(Role.SCHOOL_ADMIN)
+async def get_reminder_policy(db: AsyncSession = Depends(get_db)):
+    from app.models import Tenant
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    return APIResponse(data=ReminderPolicy(**reminders.get_policy(tenant)))
+
+
+@router.put("/reminder-policy", response_model=APIResponse[ReminderPolicy])
+@require_role(Role.SCHOOL_ADMIN)
+async def save_reminder_policy(data: ReminderPolicy, db: AsyncSession = Depends(get_db)):
+    policy = await reminders.save_policy(db, data.model_dump())
+    message = "Payment reminders saved." if policy["enabled"] else "Payment reminders are off."
+    return APIResponse(data=ReminderPolicy(**policy), message=message)
+
+
+@router.get("/students/{student_id}/reminder-holds",
+            response_model=APIResponse[list[ReminderHoldResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_reminder_holds(student_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    rows = await reminders.list_holds(db, student_id)
+    return APIResponse(data=[ReminderHoldResponse.model_validate(r) for r in rows])
+
+
+@router.post("/students/{student_id}/reminder-holds",
+             response_model=APIResponse[list[ReminderHoldResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def create_reminder_hold(
+    student_id: uuid.UUID, data: ReminderHoldCreate, db: AsyncSession = Depends(get_db),
+):
+    rows = await reminders.create_hold(db, student_id, data.until_date, data.reason,
+                                       include_siblings=data.include_siblings)
+    until = data.until_date.strftime("%d %b %Y")
+    others = len(rows) - 1
+    message = f"Reminders paused until {until}" + (
+        f" for this family ({len(rows)} children)." if others else ".")
+    return APIResponse(data=[ReminderHoldResponse.model_validate(r) for r in rows], message=message)
+
+
+@router.delete("/reminder-holds/{hold_id}", response_model=APIResponse[None])
+@require_role(Role.SCHOOL_ADMIN)
+async def end_reminder_hold(hold_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    await reminders.end_hold(db, hold_id)
+    return APIResponse(message="Reminders resumed.")
+
+
+@router.get("/invoices/{invoice_id}/messages", response_model=APIResponse[list[InvoiceMessage]])
+@require_role(Role.SCHOOL_ADMIN)
+async def invoice_messages(invoice_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """What was sent to the family about this invoice: when, how, and
+    whether it went out."""
+    invoice = await get_billing_service().get_invoice(db, invoice_id)
+    entries = await reminders.invoice_timeline(db, invoice)
+    return APIResponse(data=[InvoiceMessage(when=e.when, what=e.what, channel=e.channel,
+                                            recipient=e.recipient, status=e.status, tone=e.tone,
+                                            detail=e.detail) for e in entries])
