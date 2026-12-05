@@ -27,6 +27,7 @@ from app.web._parent_context import (
     remember_child,
     require_login,
 )
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/attendance")
 
@@ -175,10 +176,9 @@ async def attendance_daily(
         )
 
     # Default to the school's today (tenant timezone, N-12).
-    from app.models import Tenant
     from app.utils.tenant_context import get_tenant_id
     from app.utils.tenant_dates import tenant_today
-    tenant = await db.get(Tenant, get_tenant_id())
+    tenant = await current_tenant(request, db)
     school_today = tenant_today(tenant)
     if not target_date:
         target_date = school_today
@@ -430,11 +430,9 @@ async def student_attendance_history(
         context.update(child_ctx)
         # The shared absence modal (N-04) needs today + timedelta; "today"
         # is the school's date (N-12). P-ATT-03: the "Reported by you" card.
-        from app.models import Tenant
         from app.services.absence_service import get_absence_service
-        from app.utils.tenant_context import get_tenant_id
         from app.utils.tenant_dates import tenant_today
-        tenant = await db.get(Tenant, get_tenant_id())
+        tenant = await current_tenant(request, db)
         school_today = tenant_today(tenant)
         absence_reports = await get_absence_service().parent_page_reports(
             db, tenant, student_id, user.id, school_today,
@@ -487,7 +485,6 @@ async def student_attendance_pdf(
     shown_from = date_from or (date.today() - timedelta(days=30))
     label = period_label or "Last 30 days"
 
-    from app.models import Tenant
     from app.models.absence_report import reason_label
     from app.services.document_pdf import (
         AttendanceDay,
@@ -496,9 +493,8 @@ async def student_attendance_pdf(
         school_info,
     )
     from app.services.pdf_share import audit_pdf, pdf_response, safe_pdf_filename
-    from app.utils.tenant_context import get_tenant_id
 
-    tenant = await db.get(Tenant, get_tenant_id())
+    tenant = await current_tenant(request, db)
     days = [
         AttendanceDay(
             date=r.date.strftime("%d %b %Y"),

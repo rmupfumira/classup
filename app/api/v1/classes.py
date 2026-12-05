@@ -169,6 +169,11 @@ async def list_classes(
         search=search,
         page=page,
         page_size=page_size,
+        # The list response reads student_count (attached), grade level
+        # and the teachers' names: no students are loaded.
+        light=True,
+        with_grade_level=True,
+        with_teachers=True,
     )
 
     total_pages = (total + page_size - 1) // page_size

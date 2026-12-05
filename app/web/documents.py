@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import lazyload
 
 from app.database import get_db
 from app.exceptions import ClassUpException, NotFoundException
@@ -77,14 +78,14 @@ async def documents_list(
 
     # Get classes for filter dropdown
     if user.role == Role.TEACHER.value:
-        classes = await class_service.get_my_classes(db)
+        classes = await class_service.get_my_classes(db, light=True)
     elif user.role in (Role.SUPER_ADMIN.value, Role.SCHOOL_ADMIN.value):
-        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
     elif user.role == Role.PARENT.value:
         parent_class_ids = await document_service._get_parent_class_ids(db, user.id)
         if parent_class_ids:
             result = await db.execute(
-                select(SchoolClass).where(
+                select(SchoolClass).options(lazyload("*")).where(  # id / name only
                     SchoolClass.id.in_(parent_class_ids),
                     SchoolClass.tenant_id == get_tenant_id(),
                     SchoolClass.deleted_at.is_(None),
@@ -230,9 +231,9 @@ async def documents_upload(
 
     # Get classes for dropdown
     if user.role == Role.TEACHER.value:
-        classes = await class_service.get_my_classes(db)
+        classes = await class_service.get_my_classes(db, light=True)
     else:
-        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+        classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
     context = {
         "request": request,

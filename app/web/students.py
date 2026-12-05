@@ -28,6 +28,7 @@ from app.utils.tenant_context import (
     get_tenant_id,
 )
 from app.web.helpers import get_teacher_class_context
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/students")
 
@@ -229,13 +230,14 @@ async def student_create_form(
         raise ForbiddenException("You don't have permission to create students")
 
     class_service = get_class_service()
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    classes, _ = await class_service.get_classes(
+        db, is_active=True, page_size=100, light=True, with_grade_level=True,
+    )
 
     # Expose the tenant so the create form can conditionally render
     # the residence picker on MIXED schools. Pure DAY/BOARDING tenants
     # hide it (residence is derived from tenant.school_type instead).
-    from app.models import Tenant
-    tenant = await db.get(Tenant, get_tenant_id())
+    tenant = await current_tenant(request, db)
 
     # "+ Add student" on a class page passes ?class_id= so the form opens
     # with that class chosen. Only honoured if it's a class this user may
@@ -466,9 +468,8 @@ async def student_detail(
     # — only loaded for staff since parents don't manage overrides
     # from this page. Combined-curriculum tenants show the override UI;
     # single-pack tenants just see the subject list for context.
-    from app.models import Tenant
     from app.services.academic_service import get_academic_service
-    tenant = await db.get(Tenant, get_tenant_id())
+    tenant = await current_tenant(request, db)
 
     # subject_rows is a list of (class_subject_id, effective_subject)
     # pairs — the template needs the class_subject_id to call the

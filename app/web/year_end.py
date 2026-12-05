@@ -7,7 +7,6 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.models.tenant import Tenant
 from app.models.user import Role
 from app.services.auth_service import get_auth_service
 from app.templates_config import templates
@@ -17,6 +16,7 @@ from app.utils.tenant_context import (
     get_current_user_id_or_none,
     get_tenant_id_or_none,
 )
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/year-end")
 
@@ -35,7 +35,7 @@ async def _render(request: Request, db: AsyncSession, by_role: dict[str, str]):
     return templates.TemplateResponse(by_role[user.role], {
         "request": request,
         "user": user,
-        "tenant": await db.get(Tenant, tenant_id),
+        "tenant": await current_tenant(request, db),
         "permissions": PermissionChecker(user.role),
         "current_language": get_current_language(),
     })

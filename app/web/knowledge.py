@@ -28,7 +28,6 @@ from app.models.knowledge import (
     StaleReason,
     VersionStatus,
 )
-from app.models.tenant import Tenant
 from app.models.user import Role, User
 from app.services.auth_service import get_auth_service
 from app.services.knowledge_ingest import STUCK_AFTER
@@ -52,6 +51,7 @@ from app.utils.tenant_context import (
 )
 from app.utils.tenant_dates import tenant_today, tenant_tz
 from app.web import knowledge_labels as kl
+from app.utils.current_tenant import current_tenant
 
 router = APIRouter(prefix="/settings/knowledge", tags=["knowledge"])
 
@@ -92,7 +92,7 @@ def upload_limit_bytes() -> int:
 
 async def _context(request: Request, db: AsyncSession, active: str) -> dict:
     user = await get_auth_service().get_current_user(db, get_current_user_id_or_none())
-    tenant = await db.get(Tenant, get_tenant_id())
+    tenant = await current_tenant(request, db)
     tz = tenant_tz(tenant)
 
     def local(d):

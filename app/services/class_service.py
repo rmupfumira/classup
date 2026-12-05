@@ -34,13 +34,16 @@ class ClassService:
         page_size: int = 20,
         light: bool = False,
         with_grade_level: bool = False,
+        with_teachers: bool = False,
     ) -> tuple[list[SchoolClass], int]:
         """Get list of classes with optional filters.
 
         ``light=True`` is for pick-lists that only read the class's own
         columns (id, name, ...): it skips loading every student and
         teacher of every class (and their eager graphs). ``student_count``
-        is still attached.
+        is still attached. With ``light``, ``with_grade_level`` adds
+        ``grade_level_rel`` and ``with_teachers`` adds ``teacher_classes``
+        with each ``teacher`` (nothing below them).
         """
         tenant_id = get_tenant_id()
         role = get_current_user_role()
@@ -55,6 +58,12 @@ class ClassService:
             if with_grade_level:
                 query = query.options(
                     selectinload(SchoolClass.grade_level_rel).lazyload("*"),
+                )
+            if with_teachers:
+                query = query.options(
+                    selectinload(SchoolClass.teacher_classes).lazyload("*"),
+                    selectinload(SchoolClass.teacher_classes)
+                    .selectinload(TeacherClass.teacher).lazyload("*"),
                 )
         else:
             query = query.options(

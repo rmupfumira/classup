@@ -197,6 +197,10 @@ async def get_parent_child_context(
     parent_id = get_current_user_id_or_none()
     if parent_id is None:
         return {}
+    # Parent pages read the tenant (term dates, features) after this:
+    # attach the middleware's copy so those reads need no query.
+    from app.utils.current_tenant import current_tenant
+    await current_tenant(request, db)
     children = await load_parent_children(db, parent_id)
     selected = pick_child(
         children,

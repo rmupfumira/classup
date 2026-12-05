@@ -146,7 +146,7 @@ async def timetable_new(
         raise ForbiddenException("Access denied")
 
     class_service = get_class_service()
-    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100)
+    classes, _ = await class_service.get_classes(db, is_active=True, page_size=100, light=True)
 
     context = {
         "request": request,

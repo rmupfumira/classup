@@ -68,11 +68,16 @@ async def classes_list(
         raise ForbiddenException("You don't have permission to view classes")
 
     class_service = get_class_service()
+    # The list shows each class's own columns, grade level, student count
+    # and teacher count: no students and nothing below the teachers.
     classes, total = await class_service.get_classes(
         db,
         search=search,
         page=page,
         page_size=20,
+        light=True,
+        with_grade_level=True,
+        with_teachers=True,
     )
 
     total_pages = (total + 19) // 20
