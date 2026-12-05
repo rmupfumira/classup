@@ -445,13 +445,15 @@ def _schedule_context(tenant, error: str | None = None, form: dict | None = None
     from app.services import billing_schedule
 
     last = billing_schedule.get_last_run(tenant)
-    last_month = None
+    # "March 2027", or "March 2027 and April 2027" when one run billed two.
+    last_months = None
     if last and last.get("period"):
-        try:
-            y, m = (int(x) for x in str(last["period"]).split("-"))
-            last_month = date(y, m, 1)
-        except ValueError:
-            last_month = None
+        labels = []
+        for period in last.get("months") or [last["period"]]:
+            ym = billing_schedule._parse_period(period)
+            if ym:
+                labels.append(date(ym[0], ym[1], 1).strftime("%B %Y"))
+        last_months = " and ".join(labels) or None
     last_ran = None
     if last and last.get("ran_at"):
         try:
@@ -462,7 +464,7 @@ def _schedule_context(tenant, error: str | None = None, form: dict | None = None
     return {
         "schedule": {**billing_schedule.get_schedule(tenant), **(form or {})},
         "schedule_last_run": last,
-        "schedule_last_month": last_month,
+        "schedule_last_months": last_months,
         "schedule_last_ran": last_ran,
         "schedule_error": error,
     }
@@ -476,6 +478,7 @@ async def settings_billing_schedule_save(
     schedule_send_hour: str = Form("7"),
     schedule_action: str = Form("draft"),
     schedule_due_in_days: str = Form("7"),
+    schedule_bill_for: str = Form("this_month"),
     db: AsyncSession = Depends(get_db),
 ):
     """Save the automatic invoicing schedule (its own form and card)."""
@@ -495,12 +498,12 @@ async def settings_billing_schedule_save(
         cleaned = billing_schedule.clean_schedule(
             enabled=schedule_enabled is not None, day_of_month=schedule_day_of_month,
             send_hour=schedule_send_hour, action=schedule_action,
-            due_in_days=schedule_due_in_days,
+            due_in_days=schedule_due_in_days, bill_for=schedule_bill_for,
         )
     except ValidationException as exc:
         form = {"enabled": schedule_enabled is not None, "day_of_month": schedule_day_of_month,
                 "send_hour": schedule_send_hour, "action": schedule_action,
-                "due_in_days": schedule_due_in_days}
+                "due_in_days": schedule_due_in_days, "bill_for": schedule_bill_for}
         return await _billing_page(request, db, schedule_error=exc.errors[0]["message"],
                                    schedule_form=form)
     billing_schedule.save_schedule(tenant, cleaned, user_id)

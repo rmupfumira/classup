@@ -142,7 +142,8 @@
             <p class="text-sm text-navy-500">
                 Once a month, on the day and at the time you choose (school time), ClassUp creates the
                 {{ term('school_fees') }} invoices for every {{ term('student') }}.
-                Monthly and yearly fees are invoiced for that month; {{ term('term') }} fees once, in the first month of each {{ term('term') }}.
+                Monthly and yearly fees are invoiced for that month (or the coming month, if you choose next month); {{ term('term') }} fees once, in the first month of each {{ term('term') }}.
+                A month that has been invoiced is never invoiced again, even if you switch between this month and next month.
                 Weekly and once-off fees still go through Create invoices.
                 A {{ term('student') }} is never invoiced twice for the same fee and period, even if you also create invoices by hand.
                 {{ term('students', cap=True) }} added later in the month are invoiced within the hour.
@@ -185,6 +186,23 @@
         </div>
 
         <fieldset>
+            <legend class="block text-sm font-medium text-navy-700">Which month's fees</legend>
+            <p class="text-xs text-navy-500 mb-1">Choose next month if you send invoices on, say, the 25th for the coming month.</p>
+            <div class="flex items-center min-h-[44px]">
+                <input type="radio" name="schedule_bill_for" id="schedule_bill_for_this" value="this_month"
+                       {% if schedule.bill_for != 'next_month' %}checked{% endif %}
+                       class="h-4 w-4 border-navy-200 text-navy-600 focus:ring-navy-500">
+                <label for="schedule_bill_for_this" class="ml-2 text-sm text-navy-700">This month</label>
+            </div>
+            <div class="flex items-center min-h-[44px]">
+                <input type="radio" name="schedule_bill_for" id="schedule_bill_for_next" value="next_month"
+                       {% if schedule.bill_for == 'next_month' %}checked{% endif %}
+                       class="h-4 w-4 border-navy-200 text-navy-600 focus:ring-navy-500">
+                <label for="schedule_bill_for_next" class="ml-2 text-sm text-navy-700">Next month</label>
+            </div>
+        </fieldset>
+
+        <fieldset>
             <legend class="block text-sm font-medium text-navy-700 mb-1">When the invoices are created</legend>
             <div class="flex items-center min-h-[44px]">
                 <input type="radio" name="schedule_action" id="schedule_action_draft" value="draft"
@@ -207,7 +225,7 @@
             {% elif last.error %}
             Last run{% if schedule_last_ran %} on {{ schedule_last_ran.day }} {{ schedule_last_ran.strftime('%B') }}{% endif %} did not finish: no invoices were created. ClassUp will try again within the hour.
             {% else %}
-            Last run: {% if schedule_last_ran %}{{ schedule_last_ran.day }} {{ schedule_last_ran.strftime('%B') }}{% endif %}{% if schedule_last_month %} ({{ schedule_last_month.strftime('%B %Y') }} fees){% endif %},
+            Last run: {% if schedule_last_ran %}{{ schedule_last_ran.day }} {{ schedule_last_ran.strftime('%B') }}{% endif %}{% if schedule_last_months %} ({{ schedule_last_months }} fees){% endif %},
             {{ last.created }} invoice{{ '' if last.created == 1 else 's' }} {{ 'sent' if last.action == 'send' else 'created as drafts' }}{% if last.already_billed %}, {{ last.already_billed }} fee{{ '' if last.already_billed == 1 else 's' }} already invoiced (skipped){% endif %}{% if last.added_later %}, {{ last.added_later }} more for new {{ term('students') }} since{% endif %}.
             {% if last.without_parent %}{{ last.without_parent }} {{ term('student') if last.without_parent == 1 else term('students') }} with no {{ term('parent') }} registered: invite their {{ term('parents') }} so they receive their invoices.{% endif %}
             {% endif %}

@@ -15,11 +15,19 @@ One run per school per month bills every active learner through the same
 ``billing_service.generate_invoices`` the invoice wizard uses (same fee
 rules, pro rata, duplicate guard, parent messages via the outbox):
 
-* monthly and yearly fees for the calendar month;
+* monthly and yearly fees for the calendar month: the month the run day
+  is in, or the following month with ``bill_for: "next_month"`` (schools
+  that invoice on, say, the 25th for the coming month);
 * termly fees for each school term running during the month (the
   country calendar), so a term is billed once, in its first month;
 * weekly and once-off fees are left to the invoice wizard (a monthly run
   can't bill them correctly).
+
+Switching between this month and next month never bills a month twice:
+the run record names the latest month billed and any month at or before
+it is done. Switching to next month when this month hasn't been billed by
+the schedule bills this month and next month in that run (never skipped
+silently); switching back leaves an already-billed month alone.
 
 Idempotent three ways: the run record (``schedule_last_run``) stops a
 second run for the same month, the per-school advisory lock serialises a
@@ -54,12 +62,14 @@ from app.utils.tenant_context import get_tenant_id
 logger = logging.getLogger(__name__)
 
 ACTIONS = ("draft", "send")
+BILL_FOR = ("this_month", "next_month")
 DEFAULTS: dict = {
     "enabled": False,
     "day_of_month": 1,
     "send_hour": 7,
     "action": "draft",
     "due_in_days": 7,
+    "bill_for": "this_month",
 }
 # Frequencies the monthly run bills; the rest stay with the invoice wizard.
 MONTH_FREQUENCIES = ("MONTHLY", "ANNUALLY")
@@ -86,7 +96,8 @@ def get_last_run(tenant: Tenant | None) -> dict | None:
     return billing.get("schedule_last_run") or None
 
 
-def clean_schedule(*, enabled: bool, day_of_month, send_hour, action, due_in_days) -> dict:
+def clean_schedule(*, enabled: bool, day_of_month, send_hour, action, due_in_days,
+                   bill_for="this_month") -> dict:
     """Validate the settings form. Raises ValidationException in plain words."""
 
     def whole(value, label: str, low: int, high: int) -> int:
@@ -101,12 +112,16 @@ def clean_schedule(*, enabled: bool, day_of_month, send_hour, action, due_in_day
     action = str(action or "").strip().lower()
     if action not in ACTIONS:
         raise ValidationException("Choose whether to save invoices as drafts or send them")
+    bill_for = str(bill_for or "").strip().lower()
+    if bill_for not in BILL_FOR:
+        raise ValidationException("Choose which month's fees to invoice: this month or next month")
     return {
         "enabled": bool(enabled),
         "day_of_month": whole(day_of_month, "The day of the month", 1, 28),
         "send_hour": whole(send_hour, "The time", 0, 23),
         "action": action,
         "due_in_days": whole(due_in_days, "Days to pay", 0, 90),
+        "bill_for": bill_for,
     }
 
 
@@ -151,12 +166,36 @@ def run_moment(schedule: dict, year: int, month: int, tz) -> datetime:
                     tzinfo=tz)
 
 
+def next_month(year: int, month: int) -> tuple[int, int]:
+    return (year + 1, 1) if month == 12 else (year, month + 1)
+
+
+def _parse_period(period) -> tuple[int, int] | None:
+    try:
+        y, m = (int(x) for x in str(period).split("-"))
+        return (y, m) if 1 <= m <= 12 else None
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass(frozen=True)
 class Due:
     mode: str              # "run" (the month's run) or "catch_up" (learners added since)
-    year: int
+    year: int              # the month being billed (may be next month)
     month: int
     local_now: datetime
+    # A month billed before ``year``/``month`` in the same run: the current
+    # month, when the school switched from "this month" to "next month"
+    # and the schedule never billed it (never skipped silently).
+    gap: tuple[int, int] | None = None
+
+    def months(self) -> list["Due"]:
+        """One Due per billed month, oldest first."""
+        out = []
+        if self.gap:
+            out.append(Due(self.mode, self.gap[0], self.gap[1], self.local_now))
+        out.append(Due(self.mode, self.year, self.month, self.local_now))
+        return out
 
     @property
     def period(self) -> str:
@@ -178,13 +217,21 @@ def what_is_due(schedule: dict, last_run: dict | None, now: datetime, tz) -> Due
     local = now.astimezone(tz)
     if local < run_moment(schedule, local.year, local.month, tz):
         return None
-    period = period_label(local.year, local.month)
-    if not last_run or last_run.get("period") != period or last_run.get("error"):
-        return Due("run", local.year, local.month, local)
+    current = (local.year, local.month)
+    billed = next_month(*current) if schedule.get("bill_for") == "next_month" else current
+    last = _parse_period((last_run or {}).get("period"))
+    # The record names the latest month billed. A month at or before it is
+    # done (switching "next month" back to "this month" never bills it
+    # again); this month's run is due once the billed month is past it.
+    if last is None or last < billed or (last == billed and last_run.get("error")):
+        gap = None
+        if billed != current and last is not None and last < current:
+            gap = current  # switched to "next month": bill this month too
+        return Due("run", billed[0], billed[1], local, gap)
     # This month is done: pick up learners added since, in office hours only.
-    if local.hour < int(schedule["send_hour"]):
+    if local.hour < int(schedule["send_hour"]) or last != billed:
         return None
-    return Due("catch_up", local.year, local.month, local)
+    return Due("catch_up", billed[0], billed[1], local)
 
 
 # ---------------------------------------------------------------------------
@@ -217,8 +264,11 @@ async def run_for_school(db: AsyncSession, now: datetime | None = None) -> dict 
             from app.jobs import describe_error
 
             tenant = await db.get(Tenant, tenant_id)
+            # Keep the last month actually billed, so the retry bills the
+            # same months (including a switch gap) and nothing is skipped.
             _record_last_run(tenant, {
-                "period": due.period, "ran_at": now.isoformat(), "action": None,
+                "period": (get_last_run(tenant) or {}).get("period"),
+                "failed_period": due.period, "ran_at": now.isoformat(), "action": None,
                 "created": 0, "already_billed": 0, "without_parent": 0, "added_later": 0,
                 "error": describe_error(exc),
             })
@@ -273,12 +323,15 @@ async def _run(db: AsyncSession, tenant: Tenant, due: Due, now: datetime) -> dic
     svc = get_billing_service()
 
     created = already = without_parent = 0
-    if students and created_by is not None:
-        for start, end, fee_ids, is_month in await _billing_runs(db, tenant, due):
+    for month in due.months():
+        learners = students if month.period == due.period             else await _learners(db, tenant_id, month, since)
+        if not learners or created_by is None:
+            continue
+        for start, end, fee_ids, is_month in await _billing_runs(db, tenant, month):
             if not fee_ids:
                 continue
             out = await svc.generate_invoices(db, _request(
-                students, fee_ids, start, end, due_date, send), created_by=created_by)
+                learners, fee_ids, start, end, due_date, send), created_by=created_by)
             created += len(out)
             without_parent += out.students_without_parents
             # A term's fees are skipped in its later months by design; only
@@ -295,7 +348,9 @@ async def _run(db: AsyncSession, tenant: Tenant, due: Due, now: datetime) -> dic
             return None
     else:
         record = {
-            "period": due.period, "ran_at": now.isoformat(), "checked_at": now.isoformat(),
+            "period": due.period, "months": [m.period for m in due.months()],
+            "bill_for": schedule["bill_for"],
+            "ran_at": now.isoformat(), "checked_at": now.isoformat(),
             "action": schedule["action"], "created": created, "already_billed": already,
             "without_parent": without_parent, "added_later": 0, "error": None,
         }

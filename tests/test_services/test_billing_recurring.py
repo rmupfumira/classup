@@ -136,7 +136,7 @@ def test_clean_schedule_accepts_valid_values():
     out = billing_schedule.clean_schedule(enabled=True, day_of_month="25", send_hour="6",
                                           action="Send", due_in_days="10")
     assert out == {"enabled": True, "day_of_month": 25, "send_hour": 6, "action": "send",
-                   "due_in_days": 10}
+                   "due_in_days": 10, "bill_for": "this_month"}
 
 
 @pytest.mark.parametrize("field,value", [
@@ -450,3 +450,165 @@ def test_job_is_registered_hourly():
 
     job = get_job("billing_recurring")
     assert job.scheduled and job.hour is None and job.minute == {5}
+
+
+# ---------------------------------------------------------------------------
+# Bill next month (owner-approved option)
+# ---------------------------------------------------------------------------
+
+NEXT = {"enabled": True, "day_of_month": 25, "send_hour": 7, "bill_for": "next_month"}
+THIS_25 = {**NEXT, "bill_for": "this_month"}
+THIS_1 = {**NEXT, "day_of_month": 1, "bill_for": "this_month"}
+
+
+def test_clean_schedule_bill_for():
+    base = {"day_of_month": "25", "send_hour": "6", "action": "draft", "due_in_days": "7"}
+    assert billing_schedule.clean_schedule(enabled=True, bill_for="Next_Month", **base)[
+        "bill_for"] == "next_month"
+    with pytest.raises(ValidationException):
+        billing_schedule.clean_schedule(enabled=True, bill_for="last_month", **base)
+
+
+def test_next_month_is_due_on_the_run_day_for_the_following_month():
+    assert _due(NEXT, datetime(2027, 2, 24, 23, tzinfo=UTC)) is None
+    due = _due(NEXT, datetime(2027, 2, 25, 7, tzinfo=UTC))
+    assert due.mode == "run" and due.period == "2027-03" and due.gap is None
+    # Already billed March: later ticks only catch up learners for March.
+    assert _due(NEXT, datetime(2027, 2, 26, 9, tzinfo=UTC),
+                last={"period": "2027-03"}).mode == "catch_up"
+    # In March before the 25th: March is done, April not yet due.
+    assert _due(NEXT, datetime(2027, 3, 10, 9, tzinfo=UTC), last={"period": "2027-03"}) is None
+
+
+def test_next_month_year_boundary():
+    due = _due(NEXT, datetime(2027, 12, 25, 8, tzinfo=UTC), last={"period": "2027-12"})
+    assert due.mode == "run" and due.period == "2028-01" and due.gap is None
+
+
+def test_switching_this_to_next_never_bills_a_month_twice():
+    # March billed as "this month" on 1 March; switched to next month.
+    due = _due(NEXT, datetime(2027, 3, 25, 8, tzinfo=UTC), last={"period": "2027-03"})
+    assert [m.period for m in due.months()] == ["2027-04"]
+
+
+def test_switching_this_to_next_late_fills_the_gap_month():
+    # March billed as "this month"; switched to next month only in April:
+    # April would be skipped silently, so the 25 April run bills April + May.
+    due = _due(NEXT, datetime(2027, 4, 25, 8, tzinfo=UTC), last={"period": "2027-03"})
+    assert [m.period for m in due.months()] == ["2027-04", "2027-05"]
+
+
+def test_switching_next_back_to_this_never_rebills():
+    # April billed on 25 March ("next month"); switched back to this month.
+    assert _due(THIS_25, datetime(2027, 3, 26, 9, tzinfo=UTC), last={"period": "2027-04"}) is None
+    assert _due(THIS_1, datetime(2027, 4, 1, 9, tzinfo=UTC),
+                last={"period": "2027-04"}).mode == "catch_up"
+    due = _due(THIS_1, datetime(2027, 5, 1, 9, tzinfo=UTC), last={"period": "2027-04"})
+    assert due.mode == "run" and due.period == "2027-05" and due.gap is None
+
+
+def test_failed_run_keeps_the_billed_month_so_the_retry_repeats_it():
+    due = _due(NEXT, datetime(2027, 4, 25, 9, tzinfo=UTC),
+               last={"period": "2027-03", "failed_period": "2027-05", "error": "boom"})
+    assert [m.period for m in due.months()] == ["2027-04", "2027-05"]
+
+
+async def _periods(db, tenant_id) -> list[str]:
+    return sorted(line.period_key for line in await _fee_lines(db, tenant_id))
+
+
+async def test_next_month_run_bills_the_coming_month(db, test_tenant, test_admin, test_class):
+    _set(test_tenant, schedule=NEXT, prorate=True)
+    await db.commit()
+    full = await _learner(db, test_tenant, test_class, "Tendai", enrolled=date(2027, 1, 10))
+    joiner = await _learner(db, test_tenant, test_class, "Rudo", enrolled=date(2027, 3, 16))
+    later = await _learner(db, test_tenant, test_class, "Farai", enrolled=date(2027, 4, 2))
+    await _fee(db, test_tenant, amount="3100")
+    record = await billing_schedule.run_for_school(db, now=datetime(2027, 2, 25, 8, tzinfo=UTC))
+    assert record["period"] == "2027-03" and record["months"] == ["2027-03"]
+    by_student = {i.student_id: i for i in await _invoices(db, test_tenant.id)}
+    assert by_student[full.id].billing_period_start == date(2027, 3, 1)
+    assert by_student[full.id].billing_period_end == date(2027, 3, 31)
+    assert by_student[full.id].due_date == date(2027, 3, 4)  # 25 Feb + 7 days
+    assert by_student[full.id].total_amount == Decimal("3100.00")
+    assert by_student[joiner.id].total_amount == Decimal("1600.00")  # pro rata in March
+    assert later.id not in by_student
+    assert await _periods(db, test_tenant.id) == ["M2027-03", "M2027-03"]
+
+
+async def test_db_switch_this_to_next_same_month(db, test_tenant, test_admin, test_class):
+    _set(test_tenant, schedule=THIS_1)
+    await db.commit()
+    await _learner(db, test_tenant, test_class, "Tendai")
+    await _fee(db, test_tenant)
+    await billing_schedule.run_for_school(db, now=datetime(2027, 3, 1, 9, tzinfo=UTC))
+    _set(test_tenant, schedule=NEXT)
+    await db.commit()
+    record = await billing_schedule.run_for_school(db, now=datetime(2027, 3, 25, 9, tzinfo=UTC))
+    assert record["months"] == ["2027-04"] and record["created"] == 1
+    assert await _periods(db, test_tenant.id) == ["M2027-03", "M2027-04"]
+
+
+async def test_db_switch_this_to_next_late_bills_the_gap(db, test_tenant, test_admin,
+                                                       test_class):
+    _set(test_tenant, schedule=THIS_1)
+    await db.commit()
+    await _learner(db, test_tenant, test_class, "Tendai")
+    await _fee(db, test_tenant)
+    await billing_schedule.run_for_school(db, now=datetime(2027, 3, 1, 9, tzinfo=UTC))
+    _set(test_tenant, schedule=NEXT)
+    await db.commit()
+    record = await billing_schedule.run_for_school(db, now=datetime(2027, 4, 25, 9, tzinfo=UTC))
+    assert record["months"] == ["2027-04", "2027-05"] and record["created"] == 2
+    assert record["period"] == "2027-05"
+    assert await _periods(db, test_tenant.id) == ["M2027-03", "M2027-04", "M2027-05"]
+
+
+async def test_db_switch_next_back_to_this(db, test_tenant, test_admin, test_class):
+    _set(test_tenant, schedule=NEXT)
+    await db.commit()
+    await _learner(db, test_tenant, test_class, "Tendai")
+    await _fee(db, test_tenant)
+    await billing_schedule.run_for_school(db, now=datetime(2027, 3, 25, 9, tzinfo=UTC))
+    _set(test_tenant, schedule=THIS_1)
+    await db.commit()
+    assert await billing_schedule.run_for_school(
+        db, now=datetime(2027, 4, 1, 9, tzinfo=UTC)) is None
+    assert await _periods(db, test_tenant.id) == ["M2027-04"]
+    may = await billing_schedule.run_for_school(db, now=datetime(2027, 5, 1, 9, tzinfo=UTC))
+    assert may["months"] == ["2027-05"]
+    assert await _periods(db, test_tenant.id) == ["M2027-04", "M2027-05"]
+
+
+async def test_db_next_month_over_the_year_end(db, test_tenant, test_admin, test_class):
+    _set(test_tenant, schedule=NEXT)
+    await db.commit()
+    await _learner(db, test_tenant, test_class, "Tendai")
+    await _fee(db, test_tenant)
+    await _fee(db, test_tenant, "Annual levy", "1200", frequency="ANNUALLY")
+    record = await billing_schedule.run_for_school(db, now=datetime(2027, 12, 25, 9, tzinfo=UTC))
+    assert record["period"] == "2028-01"
+    assert await _periods(db, test_tenant.id) == ["M2028-01", "Y2028"]
+    [inv] = await _invoices(db, test_tenant.id)
+    assert inv.billing_period_start == date(2028, 1, 1)
+
+
+async def test_next_month_bills_a_term_starting_next_month(db, test_tenant, test_admin,
+                                                         test_class, monkeypatch):
+    from app.services import calendar_service
+
+    term2 = calendar_service.Term(number=2, name="Term 2", start=date(2027, 4, 13),
+                                  end=date(2027, 7, 2))
+    cal = calendar_service.Calendar(country_code="ZA", year=2027, terms=(term2,), holidays=())
+
+    async def fake_calendar(db_, cc, year):
+        return cal if year == 2027 else None
+
+    monkeypatch.setattr(calendar_service, "get_calendar", fake_calendar)
+    _set(test_tenant, schedule=NEXT)
+    await db.commit()
+    await _learner(db, test_tenant, test_class, "Tendai")
+    await _fee(db, test_tenant, "Term levy", "900", frequency="TERMLY")
+    record = await billing_schedule.run_for_school(db, now=datetime(2027, 3, 25, 9, tzinfo=UTC))
+    assert record["period"] == "2027-04" and record["created"] == 1
+    assert await _periods(db, test_tenant.id) == ["T2-2027"]
