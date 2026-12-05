@@ -13,7 +13,7 @@ is per school) until they answer.
 Nothing is backfilled.
 
 Revision ID: 20261206_000101
-Revises: 20261205_000301
+Revises: 20261205_000401
 Create Date: 2026-12-06
 """
 
@@ -24,7 +24,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
 revision = "20261206_000101"
-down_revision = "20261205_000301"
+down_revision = "20261205_000401"
 branch_labels = None
 depends_on = None
 
