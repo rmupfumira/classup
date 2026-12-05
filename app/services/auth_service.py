@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.utils.auth_cookies import refresh_lifetime
 from app.exceptions import (
     ConflictException,
     NotFoundException,
@@ -321,14 +322,17 @@ class AuthService:
             name=user.full_name,
             token_version=tv,
         )
+        lifetime = refresh_lifetime(user.role, remember)
         refresh_token = create_refresh_token(
-            user_id=user.id, token_version=tv, remember=remember,
+            user_id=user.id, token_version=tv, remember=remember or user.role == "PARENT",
+            expires_delta=lifetime,
         )
         return LoginResponse(
             access_token=access_token,
             refresh_token=refresh_token,
             token_type="bearer",
             expires_in=settings.jwt_access_token_expire_minutes * 60,
+            refresh_expires_in=int(lifetime.total_seconds()),
         )
 
     async def register_parent(

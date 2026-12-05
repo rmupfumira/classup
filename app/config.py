@@ -248,6 +248,9 @@ class Settings(BaseSettings):
     jwt_access_token_expire_minutes: int = 60
     jwt_access_token_max_minutes: int = 60
     jwt_refresh_token_expire_days: int = 30
+    # Parents stay signed in on their own phone: always "remembered", for
+    # this many days, sliding (each silent refresh starts the period again).
+    jwt_parent_refresh_token_expire_days: int = Field(90, ge=1, le=365)
     # Refresh token lifetime when "remember me" is NOT ticked (sliding).
     jwt_session_refresh_hours: int = 24
     # iss / aud claims on every token we issue. Tokens without them

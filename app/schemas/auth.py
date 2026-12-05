@@ -28,6 +28,8 @@ class LoginResponse(BaseModel):
     refresh_token: str
     token_type: str = "bearer"
     expires_in: int  # Seconds until token expires
+    # Seconds the refresh token (and its cookie) lasts.
+    refresh_expires_in: int | None = None
 
 
 class LoginMfaRequest(BaseModel):

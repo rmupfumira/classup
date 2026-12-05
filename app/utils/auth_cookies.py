@@ -3,8 +3,9 @@
 * ``access_token`` — short-lived JWT (60 min), HttpOnly.
 * ``refresh_token`` — rotated on every use, HttpOnly. AuthMiddleware uses
   it to mint a new access token transparently when the old one expired,
-  so the web app does not log people out every hour. Lifetime: 30 days
-  with "remember me", 24 hours (sliding) without.
+  so the web app does not log people out every hour. Lifetime: parents
+  90 days always; staff 30 days with "remember me", 24 hours without
+  (all sliding: rotation restarts the period).
 * ``mfa_challenge`` — the 5-minute MFA challenge while the web login waits
   for the 6-digit code; scoped to ``/login``.
 """
@@ -23,6 +24,20 @@ MFA_COOKIE_PATH = "/login"
 
 def _common() -> dict:
     return {"httponly": True, "secure": settings.is_production, "samesite": "lax"}
+
+
+def refresh_lifetime(role: str | None, remember: bool):
+    """How long a refresh token lasts. Parents are always remembered, for
+    ``jwt_parent_refresh_token_expire_days`` (they use ClassUp on their own
+    phone and shouldn't have to sign in again and again); staff get 30 days
+    with "remember me", 24 hours without. Sliding: rotation restarts it."""
+    from datetime import timedelta
+
+    if role == "PARENT":
+        return timedelta(days=settings.jwt_parent_refresh_token_expire_days)
+    if remember:
+        return timedelta(days=settings.jwt_refresh_token_expire_days)
+    return timedelta(hours=settings.jwt_session_refresh_hours)
 
 
 def refresh_max_age(remember: bool) -> int:
@@ -44,7 +59,7 @@ def set_auth_cookies(response: Response, tokens, remember: bool) -> None:
     response.set_cookie(
         key=REFRESH_COOKIE,
         value=tokens.refresh_token,
-        max_age=refresh_max_age(remember),
+        max_age=getattr(tokens, "refresh_expires_in", None) or refresh_max_age(remember),
         path="/",
         **_common(),
     )
