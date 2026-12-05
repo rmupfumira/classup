@@ -291,6 +291,16 @@ async def _unpaid_invoices(
     def _money(v) -> str:
         return f"{currency_symbol}{v:,.2f}"
 
+    def _fees_title(sid, amount) -> str:
+        # School language (docs/school-finance/terminology.md §2): what
+        # it is, for whom, and how much is still to pay.
+        child = names.get(sid)
+        who = f" for {child}" if child else ""
+        return f"School fees{who}: {_money(amount)} outstanding"
+
+    def _date(d) -> str:
+        return f"{d.day} {d.strftime('%b %Y')}"
+
     # P-DASH-01: when a child has more than one overdue invoice, show ONE
     # collapsed card for that child instead of a stack of red cards.
     overdue_by_child: dict[uuid.UUID, list[BillingInvoice]] = {}
@@ -308,9 +318,9 @@ async def _unpaid_invoices(
         periods = [_period_label(i) for i in invs]
         out.append(NeedsAttentionItem(
             kind="invoice",
-            title=f"{len(invs)} overdue invoices · {_money(total)} outstanding",
-            detail=f"Oldest due {oldest.strftime('%d %b %Y')} · overdue by {days} day{'s' if days != 1 else ''}",
-            primary_label="See fees",
+            title=_fees_title(sid, total),
+            detail=f"{len(invs)} overdue invoices · overdue since {_date(oldest)}",
+            primary_label="View school fees",
             primary_url=f"/billing/statement?child_id={sid}",
             ordering_key=-10 - min(days, 30),
             urgency=_URGENCY_CRITICAL,
@@ -328,37 +338,36 @@ async def _unpaid_invoices(
         items_text = ", ".join(dict.fromkeys(item_names)) or (
             inv.notes.strip() if inv.notes else None
         )
-        # P-DASH-03: lead with the period (what it's for) + the
-        # outstanding balance (how much). Items drop to a secondary line.
-        title = f"{_period_label(inv)} fees · {_money(inv.balance)} outstanding"
+        # P-DASH-03 + school language: lead with "School fees for {child}"
+        # and the outstanding balance; when it's due and the period
+        # follow on the detail line. Items drop to a secondary line.
+        title = _fees_title(inv.student_id, inv.balance)
+        about = f"{_period_label(inv)} · Invoice {inv.invoice_number}"
 
         overdue = inv.due_date is not None and inv.due_date < today
         if overdue:
             days = (today - inv.due_date).days
-            detail = f"Invoice {inv.invoice_number} · overdue by {days} day{'s' if days != 1 else ''}"
+            detail = f"Overdue since {_date(inv.due_date)} · {about}"
             badge = "OVERDUE"
             urgency = _URGENCY_CRITICAL
             order = -10 - min(days, 30)  # longer overdue sorts higher
         elif inv.due_date is not None:
             days = (inv.due_date - today).days
             if days == 0:
-                detail = f"Invoice {inv.invoice_number} · due today"
+                detail = f"Due today · {about}"
                 badge = "DUE TODAY"
                 urgency = _URGENCY_CRITICAL
             elif days == 1:
-                detail = f"Invoice {inv.invoice_number} · due tomorrow"
+                detail = f"Due tomorrow · {about}"
                 badge = "DUE SOON"
                 urgency = _URGENCY_WARNING
             else:
-                detail = (
-                    f"Invoice {inv.invoice_number} · "
-                    f"due {inv.due_date.strftime('%d %b')} ({days} days left)"
-                )
+                detail = f"Due {_date(inv.due_date)} ({days} days left) · {about}"
                 badge = "DUE SOON" if days <= 3 else None
                 urgency = _URGENCY_WARNING if days <= 3 else _URGENCY_INFO
             order = days
         else:
-            detail = f"Invoice {inv.invoice_number}"
+            detail = about
             badge = None
             urgency = _URGENCY_INFO
             order = 100

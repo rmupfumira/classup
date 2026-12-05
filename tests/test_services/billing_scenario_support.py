@@ -357,15 +357,15 @@ def assert_child_agrees(surf: Surfaces, child, *, balance: str, invoiced: str | 
     assert pdf.data["total_paid"] in pdf.text
     if expected > 0:
         assert pdf.data["balance"] == portal_money(expected, cur)
-        assert "BALANCE TO PAY" in pdf.text, pdf.text
+        assert "BALANCE DUE" in pdf.text, pdf.text
         assert pdf.data["balance"] in pdf.text, pdf.text
     elif expected < 0:
         assert pdf.data["credit"] == portal_money(-expected, cur)
         assert "IN CREDIT BY" in pdf.text, pdf.text
         assert f"In credit by {pdf.data['credit']}" in pdf.text, pdf.text
     else:
-        assert "Paid up" in pdf.text, pdf.text
-        assert "BALANCE TO PAY" not in pdf.text and "IN CREDIT BY" not in pdf.text
+        assert "Paid in full" in pdf.text, pdf.text
+        assert "BALANCE DUE" not in pdf.text and "IN CREDIT BY" not in pdf.text
     if not st.entries:
         assert "No invoices or payments yet." in pdf.text
     for row in pdf.data["rows"]:

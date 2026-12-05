@@ -677,7 +677,7 @@ class TestOneCurrency:
 
 
 class TestStatementCredit:
-    @pytest.mark.parametrize("total,phrase", [("300.00", "In credit by $100.00"), ("400.00", "Paid up")])
+    @pytest.mark.parametrize("total,phrase", [("300.00", "In credit by $100.00"), ("400.00", "Paid in full")])
     async def test_wording(self, db, world, total, phrase):
         await set_invoice(db, world, total_amount=Decimal(total))
         with viewing_as(world["parent"]):

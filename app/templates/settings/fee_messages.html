@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+
+{% block title %}Messages to parents - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+    <section class="cu-hero">
+        <div>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Configuration</span>
+            <h1 class="cu-page-title leading-tight text-white">Settings</h1>
+            <p class="mt-2 text-sm text-white/80">Messages to parents about {{ term('school_fees') }}, in your school's own words.</p>
+        </div>
+    </section>
+
+    {% if request.query_params.get('saved') %}
+    <div class="rounded-2xl bg-emerald-50 ring-1 ring-emerald-200 p-4 flex items-center gap-3" role="status">
+        <svg class="h-5 w-5 text-emerald-500" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"/></svg>
+        <p class="text-sm text-emerald-700 font-medium">Messages saved.</p>
+    </div>
+    {% endif %}
+    {% if errors %}
+    <div class="rounded-2xl bg-rose-50 ring-1 ring-rose-200 p-4" role="alert">
+        <p class="text-sm text-rose-700 font-medium">Nothing was saved. Please fix the messages marked below.</p>
+    </div>
+    {% endif %}
+
+    <!-- Tabs -->
+    <div class="border-b border-navy-100">
+        <nav class="-mb-px flex space-x-6 overflow-x-auto">
+            {% set inactive = 'border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold' %}
+            <a href="/settings/general" class="{{ inactive }}">General</a>
+            <a href="/settings/features" class="{{ inactive }}">Features</a>
+            <a href="/settings/grade-levels" class="{{ inactive }}">Grade Levels</a>
+            <a href="/settings/terminology" class="{{ inactive }}">Terminology</a>
+            <a href="/settings/billing" class="{{ inactive }}">Billing</a>
+            <a href="/settings/fee-messages" class="border-gold-500 text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold" aria-current="page">Fee messages</a>
+            <a href="/settings/year-end" class="{{ inactive }}">Year End</a>
+            <a href="/settings/messaging" class="{{ inactive }}">Messaging</a>
+            <a href="/settings/webhooks" class="{{ inactive }}">Webhooks</a>
+        </nav>
+    </div>
+
+    <div class="cu-card p-6 space-y-3">
+        <h2 class="text-lg font-bold text-navy-900">Messages to parents</h2>
+        <p class="text-sm text-navy-600">
+            These emails go to parents and guardians about {{ term('school_fees') }}. Write them the way your
+            school office would. Words in double curly brackets, like <code class="text-xs bg-navy-50 rounded px-1">{{ '{{student_name}}' }}</code>,
+            are filled in for each family when the email is sent.
+        </p>
+        <p class="text-sm text-navy-500">
+            WhatsApp messages use wording approved by Meta, so they can't be edited here; they are filled in with your school's details.
+        </p>
+    </div>
+
+    <div class="cu-card p-6">
+        <h2 class="text-base font-bold text-navy-900 mb-3">Words you can use</h2>
+        <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-sm">
+            {% for name, description in variables.items() %}
+            <div class="flex flex-wrap items-baseline gap-x-2">
+                <dt><code class="text-xs bg-navy-50 text-navy-800 rounded px-1">{{ '{{' ~ name ~ '}}' }}</code></dt>
+                <dd class="text-navy-600">{{ description }}</dd>
+            </div>
+            {% endfor %}
+        </dl>
+    </div>
+
+    <form method="POST" action="/settings/fee-messages" class="space-y-6" data-fee-messages>
+        {% for m in messages %}
+        <section class="cu-card p-6 space-y-4" aria-labelledby="fm-title-{{ m.key }}" data-message="{{ m.key }}">
+            <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                <div>
+                    <h3 id="fm-title-{{ m.key }}" class="text-base font-bold text-navy-900">{{ m.title }}</h3>
+                    <p class="text-sm text-navy-500">{{ m.when }}</p>
+                </div>
+                <button type="button" class="cu-btn-soft min-h-[44px] shrink-0" data-restore="{{ m.key }}">Restore default</button>
+            </div>
+
+            {% if errors.get(m.key) %}
+            <ul class="rounded-xl bg-rose-50 ring-1 ring-rose-200 p-3 text-sm text-rose-700 list-disc list-inside">
+                {% for e in errors[m.key] %}<li>{{ e }}</li>{% endfor %}
+            </ul>
+            {% endif %}
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div class="space-y-4">
+                    <div>
+                        <label for="subject_{{ m.key }}" class="block text-sm font-medium text-navy-700 mb-1">Subject</label>
+                        <input type="text" id="subject_{{ m.key }}" name="subject_{{ m.key }}" maxlength="{{ max_subject }}"
+                               value="{{ m.subject }}" class="cu-input" data-subject>
+                    </div>
+                    <div>
+                        <label for="body_{{ m.key }}" class="block text-sm font-medium text-navy-700 mb-1">Message</label>
+                        <textarea id="body_{{ m.key }}" name="body_{{ m.key }}" rows="10" maxlength="{{ max_body }}"
+                                  class="cu-textarea font-mono text-sm" data-body>{{ m.body }}</textarea>
+                        <p class="text-xs text-navy-400 mt-1">Up to {{ max_body }} characters. Leave a blank line between paragraphs.</p>
+                    </div>
+                    <p class="text-xs text-gold-800 {% if not m.unknown %}hidden{% endif %}" data-unknown>
+                        Not recognised (left as typed): <span data-unknown-list>{% for u in m.unknown %}{{ '{{' ~ u ~ '}}' }}{% if not loop.last %}, {% endif %}{% endfor %}</span>
+                    </p>
+                    <script type="application/json" data-default>{{ m.default | tojson }}</script>
+                </div>
+                <div>
+                    <p class="text-sm font-medium text-navy-700 mb-1">Preview <span class="font-normal text-navy-400">(sample family)</span></p>
+                    <div class="rounded-2xl border border-navy-100 bg-navy-50 p-4 space-y-3" aria-live="polite">
+                        <p class="text-sm font-bold text-navy-900" data-preview-subject>{{ m.preview_subject }}</p>
+                        <div class="text-sm text-navy-700 whitespace-pre-line" data-preview-body>{{ m.preview_body }}</div>
+                    </div>
+                </div>
+            </div>
+        </section>
+        {% endfor %}
+
+        <div class="flex justify-end">
+            <button type="submit" class="cu-btn-primary min-h-[44px]">Save messages</button>
+        </div>
+    </form>
+</div>
+
+<script type="application/json" id="fm-sample">{{ sample_values | tojson }}</script>
+<script nonce="{{ csp_nonce() }}">
+{% raw %}
+(() => {
+    const SAMPLE = JSON.parse(document.getElementById('fm-sample').textContent);
+    const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+
+    // Same rule as the server: known names are filled in, anything else
+    // stays as typed. textContent keeps it all as plain text.
+    const fill = (text) => text.replace(PLACEHOLDER, (whole, name) =>
+        Object.prototype.hasOwnProperty.call(SAMPLE, name) ? SAMPLE[name] : whole);
+    const unknown = (text) => [...new Set([...text.matchAll(PLACEHOLDER)]
+        .map(m => m[1]).filter(n => !Object.prototype.hasOwnProperty.call(SAMPLE, n)))];
+
+    function update(section) {
+        const subject = section.querySelector('[data-subject]').value;
+        const body = section.querySelector('[data-body]').value;
+        section.querySelector('[data-preview-subject]').textContent = fill(subject).split(/\s+/).join(' ').trim();
+        section.querySelector('[data-preview-body]').textContent = fill(body);
+        const missing = unknown(subject + ' ' + body);
+        const note = section.querySelector('[data-unknown]');
+        note.classList.toggle('hidden', missing.length === 0);
+        section.querySelector('[data-unknown-list]').textContent = missing.map(n => '{{' + n + '}}').join(', ');
+    }
+
+    const debounced = ClassUp.debounce ? ClassUp.debounce(update, 150) : update;
+    document.querySelectorAll('[data-message]').forEach(section => {
+        section.querySelectorAll('[data-subject], [data-body]').forEach(el =>
+            el.addEventListener('input', () => debounced(section)));
+    });
+
+    document.querySelectorAll('[data-restore]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const section = btn.closest('[data-message]');
+            const ok = await ClassUp.confirm('Put back the default wording for this message? Your changes will be replaced when you save.', { confirmText: 'Restore default' });
+            if (!ok) return;
+            const def = JSON.parse(section.querySelector('[data-default]').textContent);
+            section.querySelector('[data-subject]').value = def.subject;
+            section.querySelector('[data-body]').value = def.body;
+            update(section);
+            ClassUp.toast('Default wording restored. Save to keep it.', 'info');
+        });
+    });
+})();
+{% endraw %}
+</script>
+{% endblock %}

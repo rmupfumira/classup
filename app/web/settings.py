@@ -467,6 +467,122 @@ async def settings_billing_save(
     return RedirectResponse(url="/settings/billing?saved=1", status_code=302)
 
 
+# === Messages to parents (school-editable fee emails) ===
+
+
+def _one_newline(value) -> str:
+    """Form text, trimmed, with browser CRLF line ends made plain LF."""
+    return "\n".join(str(value or "").splitlines()).strip()
+
+
+def _fee_messages_context(tenant, values: dict[str, dict[str, str]] | None = None) -> dict:
+    """What the page shows: each message's current text (or what was just
+    posted), its default, and a preview with sample values."""
+    from app.services import fee_messages
+
+    sample = dict(fee_messages.SAMPLE_VALUES)
+    if tenant is not None and getattr(tenant, "name", None):
+        sample["school_name"] = tenant.name
+    items = []
+    for key, title, when in fee_messages.TEMPLATE_KEYS:
+        current = fee_messages.template_for(tenant, key)
+        if values and key in values:
+            current = {**current, **values[key]}
+        subject = fee_messages.fill(current["subject"], sample)
+        body = fee_messages.fill(current["body"], sample)
+        items.append({
+            "key": key, "title": title, "when": when,
+            "subject": current["subject"], "body": current["body"],
+            "default": fee_messages.DEFAULT_TEMPLATES[key],
+            "preview_subject": " ".join(subject.split()),
+            "preview_body": body,
+            "unknown": fee_messages.unknown_placeholders(current["subject"] + " " + current["body"]),
+        })
+    return {
+        "messages": items,
+        "variables": fee_messages.VARIABLES,
+        "sample_values": sample,
+        "max_subject": fee_messages.MAX_SUBJECT_LENGTH,
+        "max_body": fee_messages.MAX_BODY_LENGTH,
+        "active_tab": "fee_messages",
+    }
+
+
+@router.get("/fee-messages", response_class=HTMLResponse)
+async def settings_fee_messages(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Messages to parents: the school's wording for fee emails."""
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login?next=/settings/fee-messages", status_code=302)
+    if get_current_user_role() not in ("SUPER_ADMIN", "SCHOOL_ADMIN"):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    current_user = await get_auth_service().get_current_user(db, user_id)
+    tenant = await current_tenant(request, db)
+    return templates.TemplateResponse(
+        "settings/fee_messages.html",
+        {"request": request, "user": current_user, "tenant": tenant, "errors": {},
+         **_fee_messages_context(tenant)},
+    )
+
+
+@router.post("/fee-messages", response_class=HTMLResponse)
+async def settings_fee_messages_save(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Save the school's wording. Text equal to the default (or blank) is
+    not stored, so later improvements to the defaults reach the school."""
+    from app.services import fee_messages
+
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login?next=/settings/fee-messages", status_code=302)
+    if get_current_user_role() not in ("SUPER_ADMIN", "SCHOOL_ADMIN"):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    form = await request.form()
+    posted: dict[str, dict[str, str]] = {}
+    errors: dict[str, list[str]] = {}
+    for key, _title, _when in fee_messages.TEMPLATE_KEYS:
+        default = fee_messages.DEFAULT_TEMPLATES[key]
+        subject = _one_newline(form.get(f"subject_{key}"))
+        body = _one_newline(form.get(f"body_{key}"))
+        subject = subject or default["subject"]
+        body = body or default["body"]
+        posted[key] = {"subject": subject, "body": body}
+        problems = fee_messages.validate(subject, body)
+        if problems:
+            errors[key] = problems
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    if errors or tenant is None:
+        current_user = await get_auth_service().get_current_user(db, user_id)
+        return templates.TemplateResponse(
+            "settings/fee_messages.html",
+            {"request": request, "user": current_user, "tenant": tenant, "errors": errors,
+             **_fee_messages_context(tenant, posted)},
+            status_code=422,
+        )
+
+    saved: dict[str, dict[str, str]] = {}
+    for key, text in posted.items():
+        default = fee_messages.DEFAULT_TEMPLATES[key]
+        changed = {f: text[f] for f in ("subject", "body") if text[f] != default[f]}
+        if changed:
+            saved[key] = changed
+    settings = dict(tenant.settings or {})
+    billing = dict(settings.get("billing") or {})
+    billing["message_templates"] = saved
+    settings["billing"] = billing
+    tenant.settings = settings
+    await db.commit()
+    return RedirectResponse(url="/settings/fee-messages?saved=1", status_code=302)
+
+
 # === Grade Levels ===
 
 

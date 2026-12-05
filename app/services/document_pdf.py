@@ -34,6 +34,7 @@ from app.services.pdf_brand import (
     eyebrow,
     fit,
     info_card,
+    load_logo,
     safe,
 )
 from app.services.pdf_share import safe_pdf_filename
@@ -49,6 +50,8 @@ class SchoolInfo:
     address: str | None = None
     phone: str | None = None
     email: str | None = None
+    student_word: str = "Learner"     # the school's word (terminology), capitalised
+    logo_path: str | None = None      # the school's logo; ClassUp icon otherwise
 
     def header_lines(self) -> list[str]:
         address = " ".join(
@@ -70,6 +73,7 @@ def _new_pdf(school: SchoolInfo, title: str, subtitle: str) -> BrandedPDF:
         org_lines=school.header_lines(),
         doc_title=title,
         doc_subtitle=subtitle,
+        logo=load_logo(school.logo_path),
     )
     return pdf
 
@@ -81,7 +85,7 @@ def _bytes(pdf: BrandedPDF) -> bytes:
 
 
 def _who_block(pdf: BrandedPDF, label: str, name: str, lines: Sequence[str]) -> float:
-    """Left "Statement for / Received for" block. Returns its top y."""
+    """Left "For learner" block. Returns its top y."""
     content_w = pdf.w - pdf.l_margin - pdf.r_margin
     top = pdf.get_y()
     eyebrow(pdf, label, pdf.l_margin, top)
@@ -238,12 +242,12 @@ def generate_statement_pdf(
     """A child's fees statement — the same ledger as "Show full
     statement" on the Fees page, in the same order and wording.
     ``credit`` is the overpaid amount, when there is one."""
-    pdf = _new_pdf(school, "STATEMENT", f"As at {as_at}")
-    top = _who_block(pdf, "Statement for", student_name, [class_name or ""])
+    pdf = _new_pdf(school, "ACCOUNT STATEMENT", f"As at {as_at}")
+    top = _who_block(pdf, f"For {school.student_word}", student_name, [class_name or ""])
     _amount_card(
         pdf, top,
-        "Balance to pay" if balance_is_owed else "In credit by" if credit else "Balance",
-        balance if balance_is_owed else credit or "Paid up",
+        "Balance due" if balance_is_owed else "In credit by" if credit else "Balance",
+        balance if balance_is_owed else credit or "Paid in full",
         f"Charged {total_charged}  |  Paid {total_paid}",
         big_color=NAVY if balance_is_owed else _GREEN,
     )
@@ -252,7 +256,7 @@ def generate_statement_pdf(
         pdf,
         # Balance is wide enough for "R12,345.00 in credit": a truncated
         # "R1,500.00 i..." reads like money owed.
-        [("Date", 0.15, "L"), ("What", 0.31, "L"), ("Charged", 0.15, "R"),
+        [("Date", 0.15, "L"), ("Details", 0.31, "L"), ("Charged", 0.15, "R"),
          ("Paid", 0.15, "R"), ("Balance", 0.24, "R")],
         [(r.date, r.what, r.charged, r.paid, r.balance) for r in rows],
         row_colors=[(None, None, None, _GREEN if r.paid else None, None) for r in rows],
@@ -261,13 +265,13 @@ def generate_statement_pdf(
     _totals(pdf, [
         ("Charged", total_charged, False),
         ("Paid", total_paid, False),
-        ("Balance", balance if balance_is_owed else f"In credit by {credit}" if credit else "Paid up", True),
+        ("Balance", balance if balance_is_owed else f"In credit by {credit}" if credit else "Paid in full", True),
     ])
     if balance_is_owed:
         if banking_details and banking_details.strip():
-            info_card(pdf, "How to pay - banking details", banking_details)
+            info_card(pdf, "Banking details", banking_details)
         if payment_instructions and payment_instructions.strip():
-            info_card(pdf, "Payment instructions", payment_instructions)
+            info_card(pdf, "How to pay", payment_instructions)
     return _bytes(pdf)
 
 
@@ -293,8 +297,8 @@ def generate_receipt_pdf(
     receipt_no: str,
 ) -> bytes:
     """One payment, as recorded by the school (stored values only)."""
-    pdf = _new_pdf(school, "RECEIPT", f"Paid {payment_date}")
-    top = _who_block(pdf, "Received for", student_name, [class_name or ""])
+    pdf = _new_pdf(school, "PAYMENT RECEIPT", f"Paid {payment_date}")
+    top = _who_block(pdf, f"For {school.student_word}", student_name, [class_name or ""])
     _amount_card(
         pdf, top, "Amount received", amount,
         "This invoice was cancelled" if invoice_cancelled
@@ -321,8 +325,8 @@ def generate_receipt_pdf(
     ])
     info_card(
         pdf, "About this receipt",
-        f"This receipt confirms a payment of {amount} recorded by {school.name}. "
-        "Keep it for your records.",
+        f"This receipt confirms a school fee payment of {amount} received by {school.name}. "
+        "Please keep it for your records.",
     )
     return _bytes(pdf)
 
@@ -339,9 +343,40 @@ def payment_method_label(raw: str | None) -> str:
 
 
 def school_info(tenant) -> SchoolInfo:
+    from app.services.terminology import term_for
+
     if tenant is None:
         return SchoolInfo(name="School")
-    return SchoolInfo(name=tenant.name, address=tenant.address, phone=tenant.phone, email=tenant.email)
+    return SchoolInfo(name=tenant.name, address=tenant.address, phone=tenant.phone, email=tenant.email,
+                      student_word=term_for(tenant, "student", cap=True),
+                      logo_path=getattr(tenant, "logo_path", None))
+
+
+async def guardian_name(db, student_id) -> str | None:
+    """The child's primary parent or guardian (else the first linked one),
+    for the "For learner" block. None when there is none or on any error."""
+    from sqlalchemy import select
+
+    from app.models.parent_access import link_is_live
+    from app.models.student import ParentStudent
+    from app.models.user import User
+
+    if student_id is None:
+        return None
+    try:
+        row = (await db.execute(
+            select(User.first_name, User.last_name)
+            .join(ParentStudent, ParentStudent.parent_id == User.id)
+            .where(ParentStudent.student_id == student_id, link_is_live(),
+                   User.deleted_at.is_(None), User.is_active.is_(True))
+            .order_by(ParentStudent.is_primary.desc(), User.first_name)
+            .limit(1)
+        )).first()
+    except Exception:
+        return None
+    if not row:
+        return None
+    return " ".join(p for p in (row[0], row[1]) if p) or None
 
 
 async def invoice_document(db, invoice, tenant) -> tuple[str, bytes]:
@@ -370,6 +405,9 @@ async def invoice_document(db, invoice, tenant) -> tuple[str, bytes]:
         amount_paid=invoice.amount_paid,
         balance_due=invoice.balance,
         cancelled=invoice.status == "CANCELLED",
+        student_label=school.student_word,
+        guardian_name=await guardian_name(db, invoice.student_id),
+        logo_path=school.logo_path,
     )
     pdf = await asyncio.to_thread(invoice_pdf.generate_invoice_pdf, **data)
     return safe_pdf_filename(invoice.invoice_number, default="invoice"), pdf

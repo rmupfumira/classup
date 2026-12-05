@@ -833,14 +833,35 @@ class EmailService:
         payment_instructions: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
         raise_errors: bool = False,
+        tenant: Any | None = None,
+        billing_period: str | None = None,
+        outstanding_amount: str | None = None,
     ) -> str | None:
         """Send an invoice notification to a parent. ``raise_errors``: see
-        ``send`` (the notification outbox passes True)."""
+        ``send`` (the notification outbox passes True). Subject and message
+        come from the school's ``invoice_issued`` template (fee_messages)."""
+        from app.services import fee_messages
+
+        invoice_amount = f"{currency} {total_amount}".strip()
+        subject, message_html = fee_messages.render_html(tenant, "invoice_issued", {
+            **fee_messages.school_variables(tenant, tenant_name),
+            "school_phone": getattr(tenant, "phone", None) or tenant_phone or "",
+            "school_email": getattr(tenant, "email", None) or tenant_email or "",
+            "guardian_name": parent_name,
+            "student_name": student_name,
+            "invoice_number": invoice_number,
+            "invoice_amount": invoice_amount,
+            "outstanding_amount": outstanding_amount or invoice_amount,
+            "due_date": due_date,
+            "billing_period": billing_period or "the current period",
+            "payment_link": view_url,
+        })
         return await self.send(
             to=to,
-            subject=f"Invoice {invoice_number} for {student_name}",
+            subject=subject,
             template_name="invoice_sent.html",
             context={
+                "message_html": message_html,
                 "parent_name": parent_name,
                 "student_name": student_name,
                 "invoice_number": invoice_number,
@@ -874,13 +895,27 @@ class EmailService:
         view_url: str,
         tenant_name: str,
         attachments: list[dict[str, Any]] | None = None,
+        tenant: Any | None = None,
     ) -> str | None:
-        """Send a payment confirmation to a parent."""
+        """Send a payment confirmation to a parent. Subject and message come
+        from the school's ``payment_received`` template (fee_messages)."""
+        from app.services import fee_messages
+
+        subject, message_html = fee_messages.render_html(tenant, "payment_received", {
+            **fee_messages.school_variables(tenant, tenant_name),
+            "guardian_name": parent_name,
+            "student_name": student_name,
+            "invoice_number": invoice_number,
+            "amount_paid": payment_amount,
+            "outstanding_amount": remaining_balance,
+            "payment_link": view_url,
+        })
         return await self.send(
             to=to,
-            subject=f"Payment Received - {invoice_number}",
+            subject=subject,
             template_name="payment_received.html",
             context={
+                "message_html": message_html,
                 "parent_name": parent_name,
                 "student_name": student_name,
                 "invoice_number": invoice_number,
@@ -908,6 +943,9 @@ class EmailService:
         banking_details: str | None = None,
         payment_instructions: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        tenant: Any | None = None,
+        invoice_amount: str | None = None,
+        billing_period: str | None = None,
     ) -> str | None:
         """Send an overdue invoice reminder to a parent.
 
@@ -915,12 +953,29 @@ class EmailService:
         can pay without first opening the portal (2026-11-18 audit —
         the overdue reminder used to send parents to the portal to find
         the bank account, which defeated the nudge).
+
+        Subject and message come from the school's ``overdue_reminder``
+        template (fee_messages).
         """
+        from app.services import fee_messages
+
+        subject, message_html = fee_messages.render_html(tenant, "overdue_reminder", {
+            **fee_messages.school_variables(tenant, tenant_name),
+            "guardian_name": parent_name,
+            "student_name": student_name,
+            "invoice_number": invoice_number,
+            "invoice_amount": invoice_amount or "",
+            "outstanding_amount": outstanding_balance,
+            "due_date": due_date,
+            "billing_period": billing_period or "",
+            "payment_link": view_url,
+        })
         return await self.send(
             to=to,
-            subject=f"Overdue: Invoice {invoice_number} for {student_name}",
+            subject=subject,
             template_name="invoice_overdue.html",
             context={
+                "message_html": message_html,
                 "parent_name": parent_name,
                 "student_name": student_name,
                 "invoice_number": invoice_number,
