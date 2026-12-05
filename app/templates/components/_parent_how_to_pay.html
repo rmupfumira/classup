@@ -62,6 +62,9 @@
         {% if _htp.get('school_email') %}<a href="mailto:{{ _htp.school_email }}{% if _ref %}?subject={{ ('Fees: ' ~ _ref)|urlencode }}{% endif %}" class="cu-btn-soft !py-2 !text-xs max-w-full"><span class="truncate">Email {{ _htp.school_email }}</span></a>{% endif %}
     </div>
     {% endif %}
+    {% if wa_assistant is defined and wa_assistant %}
+    <div class="mt-3">{% with wa_variant='compact' %}{% include "components/_wa_assistant.html" %}{% endwith %}</div>
+    {% endif %}
 </section>
 <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 (function () {

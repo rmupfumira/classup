@@ -33,7 +33,7 @@
  * phones pick up the new worker and drop the old caches.
  */
 
-const CACHE_VERSION = 'v10';
+const CACHE_VERSION = 'v11';
 const PRECACHE = `classup-precache-${CACHE_VERSION}`;
 const RUNTIME = `classup-runtime-${CACHE_VERSION}`;
 const RUNTIME_PREFIX = 'classup-runtime-';

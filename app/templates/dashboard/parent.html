@@ -44,36 +44,6 @@
         </div>
     </section>
 
-    {# ------ Connect WhatsApp prompt (F-02). Shown once per browser until
-         dismissed; hidden until the script confirms it wasn't. ------ #}
-    {% if wa_connect_prompt %}
-    <section id="wa-connect-prompt" class="cu-card p-4 sm:p-5 hidden" aria-labelledby="wa-prompt-h">
-        <div class="flex items-start gap-3">
-            <div class="flex-1 min-w-0">
-                <h2 id="wa-prompt-h" class="text-sm font-semibold text-navy-900">Use ClassUp on WhatsApp</h2>
-                <p class="mt-1 text-sm text-navy-600">Connect your number to check attendance, fees and reports, and message the school, from WhatsApp.</p>
-                <div class="mt-3 flex flex-wrap gap-2">
-                    <a href="/profile#whatsapp-section" class="cu-btn-primary min-h-[44px]">Connect WhatsApp</a>
-                    <button type="button" id="wa-prompt-dismiss" class="cu-btn-soft min-h-[44px]">Not now</button>
-                </div>
-            </div>
-        </div>
-    </section>
-    <script nonce="{{ csp_nonce() }}">
-    (() => {
-        const KEY = 'classup.waPromptDismissed';
-        const card = document.getElementById('wa-connect-prompt');
-        let dismissed = false;
-        try { dismissed = localStorage.getItem(KEY) === '1'; } catch (e) { dismissed = false; }
-        if (!dismissed) card.classList.remove('hidden');
-        document.getElementById('wa-prompt-dismiss').addEventListener('click', () => {
-            try { localStorage.setItem(KEY, '1'); } catch (e) { /* private mode: hide for now */ }
-            card.classList.add('hidden');
-        });
-    })();
-    </script>
-    {% endif %}
-
     {% if not pd.children %}
     <div class="cu-card cu-empty">
         <div class="cu-empty-icon">
@@ -313,6 +283,15 @@
     {% endif %}
 
     {% endif %} {# /if pd.children #}
+
+    {# ------ Need help? WhatsApp assistant invite + school contact ------
+       The invite renders only when the school has WhatsApp (see
+       app/services/parent_assistant.py); unconnected parents get the
+       dismissible "connect" prompt (#wa-connect-prompt, F-02). #}
+    {% if wa_assistant is defined and wa_assistant %}
+    <h2 class="text-lg font-bold text-navy-900">Need help?</h2>
+    {% with wa_variant='card', wa_dismissible=true %}{% include "components/_wa_assistant.html" %}{% endwith %}
+    {% endif %}
 
     {# ------ School contact ------ #}
     {% if tenant %}

@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+
+{% block title %}{{ t('parent_app.messages_title', current_language) }} - {{ app_name }}{% endblock %}
+
+{#-
+    Parent inbox (docs/parent-portal-mobile-redesign.md §3).
+    Staff use messages/inbox.html; this template is only rendered for
+    PARENT (app/web/messages.py). Rows come from
+    message_service.get_conversations, decorated by
+    app/web/_parent_messages.decorate_conversations.
+-#}
+
+{% block content %}
+{% set _names = parent_children|map(attribute='first_name')|join(' and ') if parent_children is defined and parent_children else '' %}
+{% set _unread_total = conversations|sum(attribute='unread_count') if conversations else 0 %}
+<div class="space-y-5 pb-20 md:pb-0">
+    <header class="cu-app-head">
+        <div class="min-w-0">
+            <h1 class="cu-app-title">{{ t('parent_app.messages_title', current_language) }}</h1>
+            <p class="cu-app-subtitle">
+                {% if _unread_total %}<span class="font-semibold text-navy-800">{{ _unread_total }} unread</span> &middot; {% endif %}
+                {% if _names %}{{ t('parent_app.messages_subtitle', current_language, names=_names) }}{% else %}{{ t('parent_app.messages_subtitle_plain', current_language) }}{% endif %}
+            </p>
+        </div>
+        <a href="/messages/compose" class="cu-btn-gold min-h-[44px] hidden md:inline-flex flex-shrink-0">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
+            {{ t('parent_app.new_message', current_language) }}
+        </a>
+    </header>
+
+    {% if conversations %}
+    <ul class="cu-thread-list" role="list" aria-label="Conversations">
+        {% for conv in conversations %}
+        {% set _unread = conv.unread_count > 0 %}
+        {% set _mine = conv.last_message_sender_id and conv.last_message_sender_id|string == user.id|string %}
+        <li>
+            <a href="/messages/thread/{{ conv.thread_id }}" class="cu-thread-row{% if _unread %} is-unread{% endif %}"
+               data-unread="{{ 'true' if _unread else 'false' }}">
+                <span class="cu-thread-avatar{% if conv.is_office %} is-office{% endif %}" aria-hidden="true">
+                    {% if conv.is_office %}
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="M12 21v-8.25M15.75 21v-8.25M8.25 21v-8.25M3 9l9-6 9 6m-1.5 12V10.332A48.36 48.36 0 0012 9.75c-2.551 0-5.056.2-7.5.582V21M3 21h18M12 6.75h.008v.008H12V6.75z"/></svg>
+                    {% else %}{{ conv.initials }}{% endif %}
+                </span>
+                <span class="flex-1 min-w-0">
+                    <span class="flex items-baseline justify-between gap-2">
+                        <span class="cu-thread-name truncate">{{ conv.other_user_name }}</span>
+                        <span class="cu-thread-when">{{ conv.when }}</span>
+                    </span>
+                    <span class="flex items-center gap-1.5 mt-0.5 min-w-0">
+                        <span class="cu-thread-child">{{ 'Family' if conv.contact and conv.contact.is_family else conv.student_name.split(' ')[0] }}</span>
+                        <span class="cu-thread-topic truncate">{% if conv.contact %}{{ conv.contact.topic_label }}{% elif conv.subject %}{{ conv.subject }}{% elif conv.other_user_role %}{{ 'Teacher' if conv.other_user_role == 'TEACHER' else 'School' }}{% endif %}</span>
+                    </span>
+                    <span class="flex items-center gap-2 mt-1">
+                        <span class="cu-thread-preview flex-1 min-w-0 truncate">{% if _mine %}{{ t('parent_app.you', current_language) }}: {% endif %}{{ conv.last_message_body }}</span>
+                        {% if _unread %}<span class="cu-thread-badge" aria-label="{{ conv.unread_count }} unread">{{ conv.unread_count if conv.unread_count < 10 else '9+' }}</span>{% endif %}
+                    </span>
+                </span>
+            </a>
+        </li>
+        {% endfor %}
+    </ul>
+
+    {% if total_pages > 1 %}
+    <nav class="flex items-center justify-center gap-2" aria-label="Pages">
+        {% if page > 1 %}<a href="/messages?page={{ page - 1 }}" class="cu-btn-soft min-h-[44px] !px-4 !text-xs">Newer</a>{% endif %}
+        <span class="px-3 py-2 text-sm text-navy-500">Page {{ page }} of {{ total_pages }}</span>
+        {% if page < total_pages %}<a href="/messages?page={{ page + 1 }}" class="cu-btn-soft min-h-[44px] !px-4 !text-xs">Older</a>{% endif %}
+    </nav>
+    {% endif %}
+
+    {% with wa_variant='card' %}{% include "components/_wa_assistant.html" %}{% endwith %}
+
+    {% else %}
+    <div class="cu-card cu-empty">
+        <div class="cu-empty-icon">
+            <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"/></svg>
+        </div>
+        <p class="cu-empty-title">{{ t('parent_app.no_messages_title', current_language) }}</p>
+        <p class="cu-empty-text">{{ t('parent_app.no_messages_text', current_language) }}</p>
+        <div class="mt-5">
+            <a href="/messages/compose" class="cu-btn-gold min-h-[44px]">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
+                {{ t('parent_app.message_the_school', current_language) }}
+            </a>
+        </div>
+    </div>
+    {% with wa_variant='card' %}{% include "components/_wa_assistant.html" %}{% endwith %}
+    {% endif %}
+</div>
+
+{# Compose: floating button above the tab bar on phones. #}
+<a href="/messages/compose" class="cu-fab md:hidden" aria-label="{{ t('parent_app.new_message', current_language) }}">
+    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931zm0 0L19.5 7.125M18 14v4.75A2.25 2.25 0 0115.75 21H5.25A2.25 2.25 0 013 18.75V8.25A2.25 2.25 0 015.25 6H10"/></svg>
+</a>
+{% endblock %}
