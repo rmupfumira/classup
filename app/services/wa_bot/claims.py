@@ -583,6 +583,15 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
                         claim.inbound_id, claim.claim_id,
                     )
                     return False
+                # Effects first: the parts' gate snapshot must describe the
+                # recipient AFTER this plan's STOP / START / LINK, or the
+                # STOP confirmation (planned while still opted in) would be
+                # cancelled as OPTED_OUT at send time.
+                if plan.effects is not None and not plan.effects.empty:
+                    await _apply_effects(s, claim, plan)
+                    # Write them before the gates re-read the user
+                    # (populate_existing would discard unflushed changes).
+                    await s.flush()
                 if plan.parts:
                     window = await _outbound_window().window_closes_at(s, plan.to_phone)
                     await _outbound_parts().insert_planned_parts(
@@ -592,8 +601,6 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
                                      user_id=plan.user_id,
                                      delivery_summary=plan.delivery_summary)
                 s.add(turn_row)
-                if plan.effects is not None and not plan.effects.empty:
-                    await _apply_effects(s, claim, plan)
                 if plan.conversation is not None:
                     # Raises StateConflictError on a stale version: the
                     # whole plan rolls back and the turn is re-run.

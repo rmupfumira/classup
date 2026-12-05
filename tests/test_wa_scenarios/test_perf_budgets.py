@@ -443,8 +443,10 @@ async def test_stop_takes_effect_on_the_next_turn(world, v2):
     assert [p.state for p in await parts_for(first)] == ["ACCEPTED"]
     [stop_part] = await parts_for(stop)
     assert stop_part.body_text == OPT_OUT_TEXT
-    # (Its delivery is not asserted here: the STOP confirmation's gate
-    # snapshot is taken before the STOP effect in the same plan commit.)
+    # The STOP confirmation is delivered (its gate snapshot is taken after
+    # the STOP effect), and it is the message before the opted-out reply.
+    assert (stop_part.state, stop_part.failure_reason) == ("ACCEPTED", None)
+    assert OPT_OUT_TEXT in texts
 
 
 async def test_stop_cancels_a_part_planned_before_it(world, v2):
