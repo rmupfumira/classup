@@ -34,6 +34,7 @@ def test_worker_schedules_every_registered_job():
         "year_end": ({2}, {0}),
         "event_reminders": (None, {0, 15, 30, 45}),
         "billing_overdue": ({4}, {0}),
+        "billing_recurring": (None, {5}),
         "notifications_archive": ({3}, {30}),
         "whatsapp_retention": ({3}, {15}),
         "knowledge_lifecycle": ({1}, {45}),

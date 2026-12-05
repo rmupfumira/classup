@@ -134,5 +134,88 @@
             </button>
         </div>
     </form>
+
+    {# Automatic invoicing (app/services/billing_schedule.py): its own form. #}
+    <form method="POST" action="/settings/billing/schedule" id="invoice-schedule" class="cu-card p-6 space-y-4">
+        <div>
+            <h3 class="text-lg font-medium text-navy-900 mb-1">Send invoices automatically</h3>
+            <p class="text-sm text-navy-500">
+                Once a month, on the day and at the time you choose (school time), ClassUp creates the
+                {{ term('school_fees') }} invoices for every {{ term('student') }}.
+                Monthly and yearly fees are invoiced for that month; {{ term('term') }} fees once, in the first month of each {{ term('term') }}.
+                Weekly and once-off fees still go through Create invoices.
+                A {{ term('student') }} is never invoiced twice for the same fee and period, even if you also create invoices by hand.
+                {{ term('students', cap=True) }} added later in the month are invoiced within the hour.
+            </p>
+        </div>
+
+        {% if schedule_error %}
+        <div class="rounded-xl bg-red-50 ring-1 ring-red-200 p-3 text-sm text-red-700" role="alert">{{ schedule_error }}</div>
+        {% endif %}
+
+        <div class="flex items-center min-h-[44px]">
+            <input type="checkbox" name="schedule_enabled" id="schedule_enabled" value="on"
+                   {% if schedule.enabled %}checked{% endif %}
+                   class="h-4 w-4 rounded border-navy-200 text-navy-600 focus:ring-navy-500">
+            <label for="schedule_enabled" class="ml-2 block text-sm text-navy-700">Create invoices automatically each month</label>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-3">
+            <div>
+                <label for="schedule_day_of_month" class="block text-sm font-medium text-navy-700 mb-1">Day of the month</label>
+                <select name="schedule_day_of_month" id="schedule_day_of_month" class="cu-select">
+                    {% for d in range(1, 29) %}
+                    <option value="{{ d }}" {% if schedule.day_of_month|string == d|string %}selected{% endif %}>{{ d }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label for="schedule_send_hour" class="block text-sm font-medium text-navy-700 mb-1">Time</label>
+                <select name="schedule_send_hour" id="schedule_send_hour" class="cu-select">
+                    {% for h in range(0, 24) %}
+                    <option value="{{ h }}" {% if schedule.send_hour|string == h|string %}selected{% endif %}>{{ '%02d:00'|format(h) }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label for="schedule_due_in_days" class="block text-sm font-medium text-navy-700 mb-1">Payment due after (days)</label>
+                <input type="number" name="schedule_due_in_days" id="schedule_due_in_days" min="0" max="90"
+                       value="{{ schedule.due_in_days }}" class="cu-input w-24">
+            </div>
+        </div>
+
+        <fieldset>
+            <legend class="block text-sm font-medium text-navy-700 mb-1">When the invoices are created</legend>
+            <div class="flex items-center min-h-[44px]">
+                <input type="radio" name="schedule_action" id="schedule_action_draft" value="draft"
+                       {% if schedule.action != 'send' %}checked{% endif %}
+                       class="h-4 w-4 border-navy-200 text-navy-600 focus:ring-navy-500">
+                <label for="schedule_action_draft" class="ml-2 text-sm text-navy-700">Keep them as drafts for me to check and send</label>
+            </div>
+            <div class="flex items-center min-h-[44px]">
+                <input type="radio" name="schedule_action" id="schedule_action_send" value="send"
+                       {% if schedule.action == 'send' %}checked{% endif %}
+                       class="h-4 w-4 border-navy-200 text-navy-600 focus:ring-navy-500">
+                <label for="schedule_action_send" class="ml-2 text-sm text-navy-700">Send them to {{ term('parents') }} straight away</label>
+            </div>
+        </fieldset>
+
+        <p class="text-sm text-navy-600" data-testid="schedule-last-run">
+            {% set last = schedule_last_run %}
+            {% if not last %}
+            Last run: not run yet.
+            {% elif last.error %}
+            Last run{% if schedule_last_ran %} on {{ schedule_last_ran.day }} {{ schedule_last_ran.strftime('%B') }}{% endif %} did not finish: no invoices were created. ClassUp will try again within the hour.
+            {% else %}
+            Last run: {% if schedule_last_ran %}{{ schedule_last_ran.day }} {{ schedule_last_ran.strftime('%B') }}{% endif %}{% if schedule_last_month %} ({{ schedule_last_month.strftime('%B %Y') }} fees){% endif %},
+            {{ last.created }} invoice{{ '' if last.created == 1 else 's' }} {{ 'sent' if last.action == 'send' else 'created as drafts' }}{% if last.already_billed %}, {{ last.already_billed }} fee{{ '' if last.already_billed == 1 else 's' }} already invoiced (skipped){% endif %}{% if last.added_later %}, {{ last.added_later }} more for new {{ term('students') }} since{% endif %}.
+            {% if last.without_parent %}{{ last.without_parent }} {{ term('student') if last.without_parent == 1 else term('students') }} with no {{ term('parent') }} registered: invite their {{ term('parents') }} so they receive their invoices.{% endif %}
+            {% endif %}
+        </p>
+
+        <div class="flex justify-end">
+            <button type="submit" class="cu-btn-primary">Save schedule</button>
+        </div>
+    </form>
 </div>
 {% endblock %}

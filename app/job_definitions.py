@@ -54,6 +54,20 @@ async def billing_overdue(ctx) -> dict:
     return await for_each_tenant("billing_overdue", one, feature="billing")
 
 
+@scheduled("billing_recurring", minute={5},
+           description="Create each school's monthly invoices on its chosen day and hour")
+async def billing_recurring(ctx) -> dict:
+    # Hourly, so each school runs at its own local hour (settings.timezone).
+    # Idempotent: a run record per month, the per-school invoice lock and
+    # the one-charge-per-period index (see app/services/billing_schedule.py).
+    from app.services.billing_schedule import run_for_school
+
+    async def one(db: AsyncSession, tenant_id: uuid.UUID):
+        return await run_for_school(db)
+
+    return await for_each_tenant("billing_recurring", one, feature="billing")
+
+
 @scheduled("notifications_archive", hour={3}, minute={30},
            description="Archive in-app notifications older than 12 months")
 async def notifications_archive(ctx) -> dict:

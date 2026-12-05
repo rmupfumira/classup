@@ -62,7 +62,12 @@ from app.services.fee_messages import billing_period_text
 from app.services.jurisdiction_service import billing_currency_symbol
 from app.services.pdf_share import audit_emailed_pdf
 from app.utils.access_scope import parent_student_ids
-from app.utils.tenant_context import get_current_user_id, get_current_user_role, get_tenant_id
+from app.utils.tenant_context import (
+    get_current_user_id,
+    get_current_user_id_or_none,
+    get_current_user_role,
+    get_tenant_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -786,7 +791,8 @@ class BillingService:
     # =========================================================================
 
     async def generate_invoices(
-        self, db: AsyncSession, data: GenerateInvoicesRequest
+        self, db: AsyncSession, data: GenerateInvoicesRequest,
+        *, created_by: uuid.UUID | None = None,
     ) -> "GeneratedInvoices":
         """Invoice the chosen learners for the chosen fees and period.
 
@@ -795,12 +801,13 @@ class BillingService:
         bursaries, pro rata for new learners) live in ``fee_engine``. A
         learner already charged a fee for the same period is skipped, so a
         repeated run never bills twice. ``data.send`` = False keeps the
-        invoices as drafts (no parent messages).
+        invoices as drafts (no parent messages). ``created_by`` is for the
+        automatic run (``billing_schedule``), which has no signed-in user.
         """
         from app.services import fee_engine
 
         tenant_id = get_tenant_id()
-        user_id = get_current_user_id()
+        user_id = created_by or get_current_user_id()
         # One invoice run per school at a time (held until commit): a second
         # run started meanwhile then sees the first run's invoices and skips
         # those learners instead of hitting the period unique index.
@@ -2315,7 +2322,7 @@ class BillingService:
         tenant_settings = (tenant.settings if tenant else None) or {}
         currency = await billing_currency_symbol(db, tenant) if tenant else None
         view_url = f"{get_settings().app_base_url}/billing"
-        actor_id = get_current_user_id()
+        actor_id = get_current_user_id_or_none()  # None for the automatic run
         actor_role = get_current_user_role()
 
         notifications: list[Notification] = []

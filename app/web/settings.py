@@ -1,6 +1,7 @@
 """Settings web routes."""
 
 import uuid
+from datetime import date, datetime
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -398,6 +399,12 @@ async def settings_billing(
     db: AsyncSession = Depends(get_db),
 ):
     """Billing settings page."""
+    return await _billing_page(request, db)
+
+
+async def _billing_page(request: Request, db: AsyncSession,
+                        schedule_error: str | None = None,
+                        schedule_form: dict | None = None):
     user_id = get_current_user_id_or_none()
     if not user_id:
         return RedirectResponse(url="/login", status_code=302)
@@ -427,8 +434,78 @@ async def settings_billing(
             "currencies": currencies,
             "billing_currency": await jurisdiction_service.billing_currency_code(db, tenant),
             "active_tab": "billing",
+            **_schedule_context(tenant, schedule_error, schedule_form),
         },
+        status_code=422 if schedule_error else 200,
     )
+
+
+def _schedule_context(tenant, error: str | None = None, form: dict | None = None) -> dict:
+    """The "Send invoices automatically" card (billing_schedule)."""
+    from app.services import billing_schedule
+
+    last = billing_schedule.get_last_run(tenant)
+    last_month = None
+    if last and last.get("period"):
+        try:
+            y, m = (int(x) for x in str(last["period"]).split("-"))
+            last_month = date(y, m, 1)
+        except ValueError:
+            last_month = None
+    last_ran = None
+    if last and last.get("ran_at"):
+        try:
+            last_ran = datetime.fromisoformat(last["ran_at"]).astimezone(
+                billing_schedule.school_tz(tenant))
+        except ValueError:
+            last_ran = None
+    return {
+        "schedule": {**billing_schedule.get_schedule(tenant), **(form or {})},
+        "schedule_last_run": last,
+        "schedule_last_month": last_month,
+        "schedule_last_ran": last_ran,
+        "schedule_error": error,
+    }
+
+
+@router.post("/billing/schedule", response_class=HTMLResponse)
+async def settings_billing_schedule_save(
+    request: Request,
+    schedule_enabled: str | None = Form(None),
+    schedule_day_of_month: str = Form("1"),
+    schedule_send_hour: str = Form("7"),
+    schedule_action: str = Form("draft"),
+    schedule_due_in_days: str = Form("7"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Save the automatic invoicing schedule (its own form and card)."""
+    from app.exceptions import ValidationException
+    from app.services import billing_schedule
+
+    user_id = get_current_user_id_or_none()
+    if not user_id:
+        return RedirectResponse(url="/login", status_code=302)
+    if get_current_user_role() not in ("SUPER_ADMIN", "SCHOOL_ADMIN"):
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    if tenant is None:
+        return RedirectResponse(url="/settings/billing", status_code=302)
+    try:
+        cleaned = billing_schedule.clean_schedule(
+            enabled=schedule_enabled is not None, day_of_month=schedule_day_of_month,
+            send_hour=schedule_send_hour, action=schedule_action,
+            due_in_days=schedule_due_in_days,
+        )
+    except ValidationException as exc:
+        form = {"enabled": schedule_enabled is not None, "day_of_month": schedule_day_of_month,
+                "send_hour": schedule_send_hour, "action": schedule_action,
+                "due_in_days": schedule_due_in_days}
+        return await _billing_page(request, db, schedule_error=exc.errors[0]["message"],
+                                   schedule_form=form)
+    billing_schedule.save_schedule(tenant, cleaned, user_id)
+    await db.commit()
+    return RedirectResponse(url="/settings/billing?saved=1#invoice-schedule", status_code=302)
 
 
 @router.post("/billing", response_class=HTMLResponse)
