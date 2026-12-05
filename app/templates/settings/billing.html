@@ -31,6 +31,7 @@
             <a href="/settings/grade-levels" class="{{ inactive }}">Grade Levels</a>
             <a href="/settings/terminology" class="{{ inactive }}">Terminology</a>
             <a href="/settings/billing" class="{{ active }}">Billing</a>
+            <a href="/settings/fee-messages" class="{{ inactive }}">Fee messages</a>
             <a href="/settings/year-end" class="border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold">Year End</a>
             <a href="/settings/messaging" class="border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold">Messaging</a>
             <a href="/settings/webhooks" class="{{ inactive }}">Webhooks</a>
@@ -94,6 +95,20 @@
                            class="cu-input w-24">
                     <p class="mt-1 text-xs text-navy-500">How often to re-send reminders for each overdue invoice (1–90 days).</p>
                 </div>
+            </div>
+        </div>
+
+        <div class="cu-card p-6">
+            <h3 class="text-lg font-medium text-navy-900 mb-1">New {{ term('students') }} joining mid-way</h3>
+            <p class="text-sm text-navy-500 mb-4">
+                When switched on, a {{ term('student') }} who starts part-way through a week, month or {{ term('term') }}
+                pays only for the days from their start date. The invoice line says when they started.
+            </p>
+            <div class="flex items-center min-h-[44px]">
+                <input type="checkbox" name="billing_prorate_new_enrolments" id="billing_prorate_new_enrolments" value="on"
+                       {% if ((tenant.settings or {}).get('billing') or {}).get('prorate_new_enrolments', false) %}checked{% endif %}
+                       class="h-4 w-4 rounded border-navy-200 text-navy-600 focus:ring-navy-500">
+                <label for="billing_prorate_new_enrolments" class="ml-2 block text-sm text-navy-700">Charge new {{ term('students') }} only from their start date</label>
             </div>
         </div>
 

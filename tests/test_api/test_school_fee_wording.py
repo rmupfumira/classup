@@ -323,3 +323,18 @@ class TestTeacherView:
         })
         await db.refresh(school["tenant"])
         assert school["tenant"].settings["billing"]["teacher_fee_status"] is False
+
+
+async def test_prorate_switch_and_fee_messages_tab(school, db):
+    """Settings → Billing links to Fee messages and saves the pro-rata
+    switch the invoice runs read."""
+    admin = school["admin"]
+    page = (await _get(admin, "/settings/billing")).text
+    assert 'href="/settings/fee-messages"' in page
+    assert 'name="billing_prorate_new_enrolments"' in page
+    await _post(admin, "/settings/billing", {
+        "billing_currency": "USD", "billing_overdue_reminder_interval_days": "7",
+        "billing_prorate_new_enrolments": "on",
+    })
+    await db.refresh(school["tenant"])
+    assert school["tenant"].settings["billing"]["prorate_new_enrolments"] is True

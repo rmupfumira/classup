@@ -440,6 +440,7 @@ async def settings_billing_save(
     billing_overdue_reminders_enabled: str | None = Form(None),
     billing_overdue_reminder_interval_days: int = Form(7),
     billing_teacher_fee_status: str | None = Form(None),
+    billing_prorate_new_enrolments: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
     """Save billing settings."""
@@ -465,6 +466,8 @@ async def settings_billing_save(
         # amounts). Off unless the school switches it on.
         billing_opts = dict(settings.get("billing") or {})
         billing_opts["teacher_fee_status"] = billing_teacher_fee_status is not None
+        # New learners joining mid-month/term pay only from their start date.
+        billing_opts["prorate_new_enrolments"] = billing_prorate_new_enrolments is not None
         settings["billing"] = billing_opts
         tenant.settings = settings
 
