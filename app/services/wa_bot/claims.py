@@ -396,13 +396,24 @@ def _conversation_module():
 # Terminal and retry transitions
 # ---------------------------------------------------------------------------
 
+# The plan owner check (the user, if any, belongs to the plan's school) is
+# a CTE of the same statement: the fenced DONE update runs only when it
+# holds, and the result says which of the two failed.
 _DONE_SQL = f"""
-UPDATE whatsapp_inbound_messages
-   SET status = 'DONE', processed_at = now(),
-       tenant_id = COALESCE(CAST(:tenant_id AS uuid), tenant_id),
-       matched_user_id = COALESCE(CAST(:user_id AS uuid), matched_user_id)
- WHERE {_FENCE}
-RETURNING id
+WITH owner AS (
+    SELECT CAST(:user_id AS uuid) IS NULL
+           OR EXISTS (SELECT 1 FROM users u
+                       WHERE u.id = CAST(:user_id AS uuid)
+                         AND u.tenant_id IS NOT DISTINCT FROM CAST(:tenant_id AS uuid)) AS ok
+), done AS (
+    UPDATE whatsapp_inbound_messages
+       SET status = 'DONE', processed_at = now(),
+           tenant_id = COALESCE(CAST(:tenant_id AS uuid), tenant_id),
+           matched_user_id = COALESCE(CAST(:user_id AS uuid), matched_user_id)
+     WHERE {_FENCE} AND (SELECT ok FROM owner)
+    RETURNING id
+)
+SELECT (SELECT ok FROM owner) AS owner_ok, (SELECT id FROM done) AS id
 """
 
 
@@ -554,22 +565,19 @@ async def commit_plan(claim: Claim, plan: Plan) -> bool:
     with _platform():
         async with _session() as s:
             async with s.begin():
-                if plan.user_id is not None:
-                    owner = (await s.execute(text(
-                        "SELECT tenant_id FROM users WHERE id = CAST(:uid AS uuid)"
-                    ), {"uid": str(plan.user_id)})).first()
-                    if owner is None or (
-                        str(owner[0]) if owner[0] is not None else None
-                    ) != (str(plan.tenant_id) if plan.tenant_id is not None else None):
-                        raise PlanRoutingError(
-                            f"plan for inbound {claim.inbound_id} names a user outside its school"
-                        )
-                done =(await s.execute(text(_DONE_SQL), {
+                # One statement: the owner check, then the fenced DONE update
+                # (only when the owner check held). Nothing is written when
+                # either fails.
+                done = (await s.execute(text(_DONE_SQL), {
                     **_fence_params(claim),
                     "tenant_id": plan.tenant_id,
                     "user_id": plan.user_id,
-                })).first()
-                if done is None:
+                })).one()
+                if not done.owner_ok:
+                    raise PlanRoutingError(
+                        f"plan for inbound {claim.inbound_id} names a user outside its school"
+                    )
+                if done.id is None:
                     logger.warning(
                         "WhatsApp inbound %s: plan commit fenced out (claim %s lost)",
                         claim.inbound_id, claim.claim_id,

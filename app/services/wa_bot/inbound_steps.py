@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -294,6 +295,30 @@ async def onboarding_planned_recently(db: AsyncSession, from_phone: str, now: da
     return bool((await db.execute(q)).scalar())
 
 
+# The display number this process last saw stored (perf C4): every inbound
+# carries it, and it almost never changes, so the check (a savepoint and a
+# settings read) runs at most once per BUSINESS_NUMBER_RECHECK_S per worker.
+BUSINESS_NUMBER_RECHECK_S = 300.0
+_known_business_number: tuple[str, float] | None = None
+
+
+def _business_number_known(number: str) -> bool:
+    known = _known_business_number
+    return (known is not None and known[0] == number
+            and time.monotonic() - known[1] < BUSINESS_NUMBER_RECHECK_S)
+
+
+def _remember_business_number(number: str) -> None:
+    global _known_business_number
+    _known_business_number = (number, time.monotonic())
+
+
+def forget_business_number() -> None:
+    """Drop the memo (tests; a settings change that must be re-checked)."""
+    global _known_business_number
+    _known_business_number = None
+
+
 async def remember_business_number(db: AsyncSession, display: str | None) -> None:
     """Store Meta's display number for the business line the first time
     we see it (or when it changes). Best-effort: a failure is logged.
@@ -306,13 +331,21 @@ async def remember_business_number(db: AsyncSession, display: str | None) -> Non
     would be left aborted (25P02) and every later statement would fail."""
     if not display or not digits(display):
         return
+    if _business_number_known(digits(display)):
+        return
     from app.services.whatsapp_service import get_config, save_config
 
     try:
         async with db.begin_nested():
             cfg = await get_config(db)
-            if digits(cfg.display_phone_number) != digits(display):
+            stored = digits(cfg.display_phone_number) == digits(display)
+            if not stored:
                 await save_config(db, {"display_phone_number": display})
+        if stored:
+            # Remembered only when already stored (committed by someone):
+            # a write made here may still roll back with the turn, so the
+            # next turn checks again.
+            _remember_business_number(digits(display))
     except Exception as exc:
         # The savepoint is rolled back (begin_nested's exit); the next
         # message stores the number again.

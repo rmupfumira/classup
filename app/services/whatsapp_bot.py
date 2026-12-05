@@ -118,25 +118,22 @@ async def _load_plan_features(
     if tenant_id is None:
         return None
     try:
-        from app.services.subscription_service import (
-            get_subscription_service,
-            subscription_block_reason,
-        )
+        from app.services.wa_bot import tenant_gate
 
-        sub = await get_subscription_service().get_tenant_subscription(db, tenant_id)
+        # Subscription + plan from the school's gate snapshot: one
+        # statement, kept up to tenant_gate.TTL_S for a school being served.
+        snap = await tenant_gate.get(db, tenant_id)
     except Exception:
         logger.exception("Failed to load subscription for tenant %s", tenant_id)
         return None
-    reason = subscription_block_reason(sub)
+    reason = snap.subscription_block_reason()
     if reason:
         logger.info(
             "whatsapp bot gate: tenant %s %s — no bot service",
             tenant_id, reason,
         )
         return None
-    if sub and sub.plan and sub.plan.features:
-        return sub.plan.features
-    return None
+    return snap.plan_features_dict()
 
 
 import re  # noqa: E402

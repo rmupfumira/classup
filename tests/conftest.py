@@ -47,7 +47,18 @@ def _isolate_auth_rate_state():
 
     limiter.reset()
     store.reset()
+    _reset_wa_process_caches()
     yield
+
+
+def _reset_wa_process_caches() -> None:
+    """The WhatsApp worker's per-process caches (school gate snapshots,
+    the remembered business number) start empty in every test: tests
+    change subscriptions and settings directly in the database."""
+    from app.services.wa_bot import inbound_steps, tenant_gate
+
+    tenant_gate.clear()
+    inbound_steps.forget_business_number()
 
 
 def _fixture_session_factory():

@@ -201,15 +201,18 @@ def _terminology(tenant: Tenant | None) -> tuple[tuple[str, str], ...]:
 async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
                         tenant: Tenant | None, mode, plan_features,
                         window: WindowState,
-                        conversation: ConversationState | None = None) -> TurnContext:
+                        conversation: ConversationState | None = None,
+                        child_rows: list | None = None) -> TurnContext:
     """The frozen context. Children are rebuilt from live parent links
-    (``parent_dashboard_service.load_children``), in portal order. The
+    (``parent_dashboard_service.load_children``), in portal order, or
+    taken from ``child_rows`` when the turn already loaded them. The
     conversation snapshot supplies the active child (else the only
     child), the pending state, the last intents and the locale."""
     from app.services.parent_dashboard_service import load_children
     from app.services.whatsapp_ai_bot import _escape_name
 
-    rows = await load_children(session, user.id, user.tenant_id, live_only=True)
+    rows = child_rows if child_rows is not None else await load_children(
+        session, user.id, user.tenant_id, live_only=True)
     children = tuple(
         ChildRef(handle=child_handle(i), student_id=r.id, tenant_id=user.tenant_id,
                  first_name=_escape_name(r.first_name),
@@ -226,8 +229,9 @@ async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
         last_intents = conversation.last_intents
         locale = conversation.locale
     # Afrikaans only for South African schools; everyone else gets English.
-    from app.services.jurisdiction_service import restrict_language, tenant_languages
-    languages = await tenant_languages(session, tenant)
+    from app.services.jurisdiction_service import restrict_language
+    from app.services.wa_bot import tenant_gate
+    languages = await tenant_gate.languages(session, tenant)
     locale = restrict_language(locale, languages)
     return TurnContext(
         inbound_id=claim.inbound_id, claim_id=claim.claim_id,
@@ -475,8 +479,12 @@ def _lost(turn: _Turn) -> Plan:
 
 async def _run(session: AsyncSession, turn: _Turn, *, llm, now: datetime) -> Plan:
     claim = turn.claim
-    record = await session.get(WhatsAppInboundMessage, claim.inbound_id)
-    if record is None or not (await session.execute(select(exists().where(_fence(claim))))).scalar():
+    # The row, read only while this claim holds it (one statement).
+    record = (await session.execute(
+        select(WhatsAppInboundMessage).where(_fence(claim))
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if record is None:
         logger.warning("v2 turn: inbound %s missing or no longer claimed", claim.inbound_id)
         return _lost(turn)
     turn.to_phone = record.from_phone
@@ -632,11 +640,17 @@ async def _bot_turn(session: AsyncSession, turn: _Turn, *, user: User, tenant: T
                     match: steps.SenderMatch, text: str, interactive_id: str | None,
                     media: dict | None, window: WindowState, llm, now: datetime) -> Plan:
     from app.services import whatsapp_contact_flow as contact_flow
+    from app.services.parent_dashboard_service import load_children
     from app.services.whatsapp_bot import BotMode
 
+    # Live links, read once: the conversation's linked children and the
+    # context's child handles come from the same rows.
+    child_rows = await load_children(session, user.id, user.tenant_id, live_only=True)
+    state = await conv_state.load(session, user.tenant_id, user.id, now=now,
+                                  linked_student_ids=[r.id for r in child_rows],
+                                  user=user, tenant=tenant)
     # Durable conversation state (design §11): Postgres, not Redis. The
     # contact flow reads and writes it through the draft for this turn.
-    state = await conv_state.load(session, user.tenant_id, user.id, now=now)
     draft = ConversationDraft(state)
     with contact_flow.use_session_store(draft.flow_store()):
         gate = await guards.run_gates(session, tenant, user, turn.to_phone, text, interactive_id,
@@ -666,7 +680,7 @@ async def _bot_turn(session: AsyncSession, turn: _Turn, *, user: User, tenant: T
         claim = turn.claim
         ctx = await build_context(session, claim=claim, user=user, tenant=tenant,
                                   mode=gate.mode, plan_features=gate.plan_features,
-                                  window=window, conversation=state)
+                                  window=window, conversation=state, child_rows=child_rows)
         ledger = TurnLedger()
         deadline = turn.started + timing.TURN_DEADLINE_S
         try:

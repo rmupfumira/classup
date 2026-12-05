@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import WhatsAppOutboundAttempt, WhatsAppOutboundMessage
@@ -188,11 +188,18 @@ async def insert_attempt(
     outcome: str = AttemptOutcome.PENDING.value,
     error_class: str | None = None,
     require_live_lease: bool = True,
+    lease_need_s: float | None = None,
+    renew_lease_s: float | None = None,
 ) -> WhatsAppOutboundAttempt | None:
     """Bump the part's attempt count and add an attempt row, **fenced** on
     the part claim (state SENDING, our claim id, and, for a call about to
     be made, a lease that has not expired). None when the claim was lost:
-    the caller must not call Meta."""
+    the caller must not call Meta.
+
+    With ``lease_need_s`` / ``renew_lease_s`` (the call path), the same
+    fenced UPDATE also renews the lease to ``now + renew_lease_s`` when
+    less than ``lease_need_s`` of it is left, so the call cannot outlive
+    the claim (what a separate lease check and renewal did before)."""
     conds = [
         WhatsAppOutboundMessage.id == part_id,
         WhatsAppOutboundMessage.claim_id == claim_id,
@@ -200,10 +207,17 @@ async def insert_attempt(
     ]
     if require_live_lease:
         conds.append(WhatsAppOutboundMessage.lease_until > now)
+    values: dict = {"attempts": WhatsAppOutboundMessage.attempts + 1, "updated_at": now}
+    if lease_need_s is not None and renew_lease_s is not None:
+        values["lease_until"] = case(
+            (WhatsAppOutboundMessage.lease_until < now + timedelta(seconds=lease_need_s),
+             now + timedelta(seconds=renew_lease_s)),
+            else_=WhatsAppOutboundMessage.lease_until,
+        )
     attempt_no = (await session.execute(
         update(WhatsAppOutboundMessage)
         .where(*conds)
-        .values(attempts=WhatsAppOutboundMessage.attempts + 1, updated_at=now)
+        .values(**values)
         .returning(WhatsAppOutboundMessage.attempts)
     )).scalar_one_or_none()
     if attempt_no is None:
@@ -276,6 +290,32 @@ async def record_outcome(
     return attempt
 
 
+async def record_accepted(
+    session: AsyncSession, part_id: uuid.UUID, attempt_id: uuid.UUID,
+    outcome: SendOutcome, *, now: datetime,
+) -> None:
+    """``record_outcome`` for an accepted call, as one UPDATE (no read).
+    The caller has just moved the part under its claim in the same
+    transaction (and holds the part's row lock), so this write follows
+    the fenced one; ``attempt_id`` is unique to that claim's call."""
+    values: dict = {
+        "outcome": AttemptOutcome.ACCEPTED.value,
+        "finished_at": func.coalesce(WhatsAppOutboundAttempt.finished_at, now),
+        "http_status": outcome.http_status,
+        "error_code": outcome.error_code,
+        "error_class": outcome.error_class,
+    }
+    if outcome.meta_message_id:
+        values["meta_message_id"] = outcome.meta_message_id
+    await session.execute(
+        update(WhatsAppOutboundAttempt)
+        .where(WhatsAppOutboundAttempt.attempt_id == attempt_id,
+               WhatsAppOutboundAttempt.part_id == part_id)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def count_attempts(
     session: AsyncSession, part_id: uuid.UUID, *, outcome: str | None = None,
     error_class: str | None = None,
@@ -313,6 +353,7 @@ async def accept_from_evidence(
     wamid: str | None,
     *,
     now: datetime,
+    check_duplicates: bool | None = None,
 ) -> bool:
     """A receipt (or a late HTTP 200) proves ``attempt`` reached Meta.
 
@@ -321,7 +362,15 @@ async def accept_from_evidence(
     expired lease); a part whose live claim is mid-call is left to that
     call. Terminal parts stay terminal (the delivery status still records
     the receipt). Returns True when the part transitioned.
+
+    Duplicates are re-checked (``mark_duplicates``) only when the set of
+    accepted attempts can have changed: the attempt became ACCEPTED here.
+    Every write that makes an
+    attempt ACCEPTED runs the check in its own transaction, so an attempt
+    that was already ACCEPTED needs none. ``check_duplicates=True`` forces
+    it (a caller that set ACCEPTED itself just before).
     """
+    newly_accepted = attempt.outcome != AttemptOutcome.ACCEPTED.value
     if wamid and not attempt.meta_message_id:
         attempt.meta_message_id = wamid
     if attempt.outcome != AttemptOutcome.ACCEPTED.value:
@@ -347,7 +396,10 @@ async def accept_from_evidence(
         part.meta_message_id = wamid
         part.updated_at = now
     await session.flush()
-    await mark_duplicates(session, part.id)
+    if check_duplicates is None:
+        check_duplicates = newly_accepted
+    if check_duplicates:
+        await mark_duplicates(session, part.id)
     return moved
 
 

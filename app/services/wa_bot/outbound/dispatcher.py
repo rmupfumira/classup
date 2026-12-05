@@ -45,17 +45,19 @@ import logging
 import random
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import select, text, update
+from sqlalchemy import case, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models import WhatsAppOutboundAttempt, WhatsAppOutboundMessage
-from app.observability import log_context, set_log_fields
 from app.models.whatsapp_outbound import PART_OPEN_STATES, PartState
 from app.models.whatsapp_outbound_attempt import AttemptOutcome
+from app.observability import log_context, set_log_fields
 from app.services.wa_bot.errors import CapabilityError, ErrorCode
 from app.services.wa_bot.notify import WA_SEND, PgListener
 from app.services.wa_bot.outbound import attempts as att
@@ -108,6 +110,9 @@ class PartClaim:
     # Correlation only (log fields): the inbound the part answers, its school.
     inbound_id: uuid.UUID | None = None
     tenant_id: uuid.UUID | None = None
+    # The part's columns as returned by the claim UPDATE (what _prepare
+    # needs); None makes _prepare read them under the claim.
+    snapshot: dict[str, Any] | None = field(default=None, compare=False, hash=False)
 
 
 @dataclass(frozen=True)
@@ -547,45 +552,63 @@ class OutboundDispatcher:
         return claims
 
     async def _claim_one(self, part_id: uuid.UUID, to_phone: str, now: datetime) -> PartClaim | None:
+        """Claim ``part_id`` if it is still its recipient's head and
+        claimable: under the recipient's advisory lock, one UPDATE whose
+        WHERE re-checks the head (the subquery runs after the lock is
+        held, as the separate head read did) and whose RETURNING hands
+        back what the send needs, so the part is not read again."""
+        out = WhatsAppOutboundMessage
+        other = aliased(WhatsAppOutboundMessage)
+        head = (
+            select(other.id)
+            .where(other.to_phone == to_phone, other.state.in_(PART_OPEN_STATES))
+            .order_by(other.created_at, other.part_seq.asc().nulls_first(), other.id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        claim_id = uuid.uuid4()
+        media = sorted(MEDIA_KINDS)
         async with self._sessions() as s:
             await s.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
                 {"k": f"wa-out:{to_phone}"},
             )
-            head = (await s.execute(text("""
-                SELECT id FROM whatsapp_outbound_messages
-                 WHERE to_phone = :phone AND state = ANY(:open)
-                 ORDER BY created_at, part_seq NULLS FIRST, id
-                 LIMIT 1
-            """), {"phone": to_phone, "open": list(PART_OPEN_STATES)})).scalar_one_or_none()
-            if head != part_id:
-                await s.rollback()
-                return None
-            kind, inbound_id, tenant_id = (await s.execute(
-                select(WhatsAppOutboundMessage.kind, WhatsAppOutboundMessage.inbound_message_id,
-                       WhatsAppOutboundMessage.tenant_id)
-                .where(WhatsAppOutboundMessage.id == part_id)
-            )).one()
-            claim_id = uuid.uuid4()
-            lease_until = now + timedelta(seconds=part_lease_s(kind in MEDIA_KINDS))
-            claimed = (await s.execute(
-                update(WhatsAppOutboundMessage)
+            row = (await s.execute(
+                update(out)
                 .where(
-                    WhatsAppOutboundMessage.id == part_id,
-                    (WhatsAppOutboundMessage.state == PartState.PENDING.value)
-                    | ((WhatsAppOutboundMessage.state == PartState.RETRY_WAIT.value)
-                       & (WhatsAppOutboundMessage.next_attempt_at <= now)),
+                    out.id == part_id,
+                    out.id == head,
+                    (out.state == PartState.PENDING.value)
+                    | ((out.state == PartState.RETRY_WAIT.value) & (out.next_attempt_at <= now)),
                 )
-                .values(state=PartState.SENDING.value, claim_id=claim_id,
-                        lease_until=lease_until, next_attempt_at=None, updated_at=now)
-                .returning(WhatsAppOutboundMessage.id)
-            )).scalar_one_or_none()
-            if claimed is None:
+                .values(
+                    state=PartState.SENDING.value, claim_id=claim_id,
+                    lease_until=case(
+                        (out.kind.in_(media), now + timedelta(seconds=part_lease_s(True))),
+                        else_=now + timedelta(seconds=part_lease_s(False)),
+                    ),
+                    next_attempt_at=None, updated_at=now,
+                )
+                .returning(out.kind, out.inbound_message_id, out.tenant_id, out.lease_until,
+                           out.to_phone, out.body_text, out.payload, out.deliver_before,
+                           out.target_user_id, out.attempts)
+                .execution_options(synchronize_session=False)
+            )).first()
+            if row is None:
                 await s.rollback()
                 return None
             await s.commit()
-        return PartClaim(part_id, claim_id, to_phone, kind, lease_until,
-                         inbound_id=inbound_id, tenant_id=tenant_id)
+        # What _prepare needs, read under the claim (the claimed row is
+        # only changed by this claim's holder until its lease runs out).
+        snapshot = {
+            "id": part_id, "kind": row.kind, "to_phone": row.to_phone,
+            "body": row.body_text, "payload": dict(row.payload or {}),
+            "deliver_before": row.deliver_before, "user_id": row.target_user_id,
+            "tenant_id": row.tenant_id, "attempts": row.attempts,
+        }
+        return PartClaim(part_id, claim_id, to_phone, row.kind, row.lease_until,
+                         inbound_id=row.inbound_message_id, tenant_id=row.tenant_id,
+                         snapshot=snapshot)
 
     # ------------------------------------------------------------------
     # 5. Send one claimed part
@@ -749,15 +772,20 @@ class OutboundDispatcher:
         """Re-checks and the Meta payload (media rendered and uploaded).
         None when the part was finished here (cancelled, expired, failed,
         waiting for a retry)."""
-        async with self._sessions() as s:
-            part = await self._load_claimed(s, claim)
-            snapshot = {
-                "id": part.id, "kind": part.kind, "to_phone": part.to_phone,
-                "body": part.body_text, "payload": dict(part.payload or {}),
-                "deliver_before": part.deliver_before, "user_id": part.target_user_id,
-                "tenant_id": part.tenant_id, "attempts": part.attempts,
-            }
-            await s.commit()
+        if claim.snapshot is not None:
+            # Returned by the claim UPDATE; every later write is fenced on
+            # the claim, so a claim lost since then changes nothing.
+            snapshot = {**claim.snapshot, "payload": dict(claim.snapshot["payload"])}
+        else:
+            async with self._sessions() as s:
+                part = await self._load_claimed(s, claim)
+                snapshot = {
+                    "id": part.id, "kind": part.kind, "to_phone": part.to_phone,
+                    "body": part.body_text, "payload": dict(part.payload or {}),
+                    "deliver_before": part.deliver_before, "user_id": part.target_user_id,
+                    "tenant_id": part.tenant_id, "attempts": part.attempts,
+                }
+                await s.commit()
         now = self._clock()
         blocked = await self._recheck(snapshot, now)
         if blocked is not None:
@@ -785,13 +813,15 @@ class OutboundDispatcher:
         async with self._sessions() as s:
             svc = await self._service_factory(s)
 
-        # --- Pre-call lease check, then the attempt row, committed ---
+        # --- The attempt row, committed: one fenced UPDATE checks the lease
+        # is live, renews it if the call could outlive it, and counts the
+        # attempt (``_ensure_lease`` + ``insert_attempt`` in one) ---
         now = self._clock()
         async with self._sessions() as s:
-            if not await self._ensure_lease(s, claim, now):
-                raise _ClaimLostError()
             attempt = await att.insert_attempt(
                 s, claim.part_id, claim.claim_id, now=now, media_id=prep.media_id,
+                lease_need_s=SEND_HTTP_TIMEOUT_S + PRE_CALL_MARGIN_S,
+                renew_lease_s=part_lease_s(claim.kind in MEDIA_KINDS),
             )
             if attempt is None:
                 raise _ClaimLostError()
@@ -832,35 +862,6 @@ class OutboundDispatcher:
         if reason is not None:
             return att.Transition(PartState.CANCELLED.value, reason)
         return None
-
-    async def _ensure_lease(self, s: AsyncSession, claim: PartClaim, now: datetime) -> bool:
-        """Remaining lease ≥ call timeout + margin, else renew it while the
-        claim still holds. False when the claim is gone."""
-        need = timedelta(seconds=SEND_HTTP_TIMEOUT_S + PRE_CALL_MARGIN_S)
-        lease_until = (await s.execute(
-            select(WhatsAppOutboundMessage.lease_until).where(
-                WhatsAppOutboundMessage.id == claim.part_id,
-                WhatsAppOutboundMessage.claim_id == claim.claim_id,
-                WhatsAppOutboundMessage.state == PartState.SENDING.value,
-            )
-        )).scalar_one_or_none()
-        if lease_until is None or lease_until <= now:
-            return False
-        if lease_until - now >= need:
-            return True
-        renewed = (await s.execute(
-            update(WhatsAppOutboundMessage)
-            .where(
-                WhatsAppOutboundMessage.id == claim.part_id,
-                WhatsAppOutboundMessage.claim_id == claim.claim_id,
-                WhatsAppOutboundMessage.state == PartState.SENDING.value,
-                WhatsAppOutboundMessage.lease_until > now,
-            )
-            .values(lease_until=now + timedelta(seconds=part_lease_s(claim.kind in MEDIA_KINDS)),
-                    updated_at=now)
-            .returning(WhatsAppOutboundMessage.id)
-        )).scalar_one_or_none()
-        return renewed is not None
 
     @staticmethod
     def _message_payload(snap: dict[str, Any]) -> dict:
@@ -999,6 +1000,57 @@ class OutboundDispatcher:
                            attempt_error=att.ERROR_RENDER)
         return None
 
+    async def _record_accepted(
+        self, s: AsyncSession, claim: PartClaim, attempt_id: uuid.UUID, attempts_now: int,
+        outcome: SendOutcome, now: datetime,
+    ) -> bool:
+        """The common case of ``_record``: Meta accepted the call and the
+        claim still holds. The part moves to ACCEPTED in one UPDATE fenced
+        on the claim (id, claim_id, state SENDING) that RETURNS what the
+        rest needs, so neither the part nor the attempt is read first.
+        False (nothing written) when the claim is gone: the caller then
+        takes the general path, which still applies the evidence.
+
+        Same lock order as the general path and receipt matching: the
+        part row (this UPDATE), then the attempt row."""
+        out = WhatsAppOutboundMessage
+        values: dict[str, Any] = {
+            "state": PartState.ACCEPTED.value, "failure_reason": None,
+            "next_attempt_at": None, "reconcile_until": None,
+            "claim_id": None, "lease_until": None, "updated_at": now, "error": None,
+        }
+        if outcome.meta_message_id:
+            values["meta_message_id"] = outcome.meta_message_id
+        row = (await s.execute(
+            update(out)
+            .where(out.id == claim.part_id,
+                   out.claim_id == claim.claim_id,
+                   out.state == PartState.SENDING.value)
+            .values(**values)
+            .returning(out.inbound_message_id, out.kind, out.correction_of_part_id,
+                       out.delivery_status, out.status_conflict, out.to_phone)
+            .execution_options(synchronize_session=False)
+        )).first()
+        if row is None:
+            return False
+        await att.record_accepted(s, claim.part_id, attempt_id, outcome, now=now)
+        if attempts_now > 1:
+            # Only a part with an earlier attempt can have a second copy.
+            await att.mark_duplicates(s, claim.part_id)
+        if corrections.needs_correction(SimpleNamespace(
+            kind=row.kind, correction_of_part_id=row.correction_of_part_id,
+            state=PartState.ACCEPTED.value, delivery_status=row.delivery_status,
+            status_conflict=row.status_conflict,
+        )):
+            # Rare: a failed receipt was matched while the call was in
+            # flight. The correction needs the whole part row.
+            part = await s.get(out, claim.part_id, populate_existing=True)
+            await corrections.maybe_correct(s, part, now=now)
+        logger.info("wa-out: part %s to %s -> %s", claim.part_id, mask_phone(row.to_phone),
+                    PartState.ACCEPTED.value)
+        await refresh_turn_summary(s, row.inbound_message_id)
+        return True
+
     async def _record(
         self, claim: PartClaim, attempt_id: uuid.UUID, attempts_now: int,
         snap: dict[str, Any], outcome: SendOutcome,
@@ -1008,6 +1060,11 @@ class OutboundDispatcher:
         evidence applied: a 200 proves the attempt reached Meta."""
         now = self._clock()
         async with self._sessions() as s:
+            if outcome.accepted and await self._record_accepted(
+                s, claim, attempt_id, attempts_now, outcome, now,
+            ):
+                await s.commit()
+                return
             # Lock order: part, then attempt (as receipt matching does), so
             # a receipt matched while this outcome is recorded cannot
             # deadlock with it.
@@ -1039,7 +1096,10 @@ class OutboundDispatcher:
                 logger.info("wa-out: part %s to %s -> %s %s", part.id, mask_phone(part.to_phone),
                             tr.state, tr.failure_reason or "")
             elif outcome.accepted and attempt is not None:
-                await att.accept_from_evidence(s, part, attempt, outcome.meta_message_id, now=now)
+                # record_outcome just made the attempt ACCEPTED: check
+                # duplicates here (accept_from_evidence alone would not).
+                await att.accept_from_evidence(s, part, attempt, outcome.meta_message_id,
+                                               now=now, check_duplicates=True)
                 logger.warning("wa-out: part %s accepted after its claim was lost", part.id)
             else:
                 logger.warning("wa-out: part %s outcome %s arrived after its claim was lost",
