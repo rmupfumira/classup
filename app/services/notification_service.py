@@ -469,8 +469,14 @@ class NotificationService:
 
         await db.commit()
 
-        for notification in notifications:
-            await db.refresh(notification)
+        # Load server defaults (created_at / updated_at) for all rows in one
+        # read instead of one refresh per recipient.
+        if notifications:
+            await db.execute(
+                select(Notification)
+                .where(Notification.id.in_([n.id for n in notifications]))
+                .execution_options(populate_existing=True)
+            )
 
         return notifications
 

@@ -23,6 +23,17 @@ Each run, per school and channel:
 Email and WhatsApp are separate runs (``channel``), so a slow or broken
 provider never holds up the other, and each can get its own worker
 concurrency later.
+
+Kinds (``kind``) and what writes them:
+
+* ``attendance_alert`` / ``attendance_pickup``: the attendance engine
+* ``announcement``: URGENT / EMERGENCY announcements (announcement_service)
+* ``event_invite``: event create / update / cancel, email carries the .ics
+* ``invoice_sent``: invoices from bulk generation (billing_service)
+
+Writers build rows with ``outbox_row`` and insert them with ``queue`` in
+the same transaction as the change, then call ``kick_pending`` after the
+commit.
 """
 
 from __future__ import annotations
@@ -61,6 +72,19 @@ class SendOutcome:
     retry_after: float | None = None
     template: str | None = None   # WhatsApp: for the conversation log
     response: dict | None = None
+    preview: str | None = None    # WhatsApp: body preview for the conversation log
+
+
+# kind -> (email preference event or None, WhatsApp preference event).
+# None: the email went to every audience parent before the outbox (event
+# invitations, invoices), so no per-event email preference applies.
+KIND_PREFS: dict[str, tuple[str | None, str]] = {
+    "attendance_alert": ("attendance", "attendance"),
+    "attendance_pickup": ("attendance", "attendance"),
+    "announcement": ("announcements", "announcements"),
+    "event_invite": (None, "events"),
+    "invoice_sent": (None, "invoices"),
+}
 
 
 def backoff_seconds(attempt: int, rng: Callable[[], float] = random.random) -> float:
@@ -130,12 +154,16 @@ async def _prepare(row: NotificationOutbox, factory) -> tuple[Any, Any, SendOutc
         user = await db.get(User, row.recipient_user_id) if row.recipient_user_id else None
         if user is None or not user.is_active or user.deleted_at is not None:
             return None, None, SendOutcome(False, skipped=True, error="Parent account is gone")
+        email_event, wa_event = KIND_PREFS.get(row.kind, ("attendance", "attendance"))
         if row.channel == OutboxChannel.EMAIL.value:
-            if not parent_notifier.can_notify_email(user, event="attendance"):
+            if email_event is None:
+                if not user.email:
+                    return user, None, SendOutcome(False, skipped=True, error="Parent has no email")
+            elif not parent_notifier.can_notify_email(user, event=email_event):
                 return user, None, SendOutcome(False, skipped=True, error="Parent opted out of email")
             db.expunge(user)
             return user, None, None
-        if not await parent_notifier._can_notify_whatsapp(db, user, event="attendance"):
+        if not await parent_notifier._can_notify_whatsapp(db, user, event=wa_event):
             return user, None, SendOutcome(False, skipped=True, error="WhatsApp not enabled for this parent")
         from app.services.whatsapp_service import get_whatsapp_service_from_db
 
@@ -144,20 +172,40 @@ async def _prepare(row: NotificationOutbox, factory) -> tuple[Any, Any, SendOutc
         return user, svc, None
 
 
-async def _send_email(row: NotificationOutbox, user) -> SendOutcome:
+async def _send_email(row: NotificationOutbox, user, factory=None) -> SendOutcome:
     from app.services.email_service import get_email_service
 
     p = row.payload or {}
-    when = _pretty_date(p.get("date"))
+    if row.kind == "invoice_sent":
+        return await _send_invoice_email(row, user, _session_factory(factory))
     svc = get_email_service()
     try:
-        if row.kind == "attendance_pickup":
+        if row.kind == "announcement":
+            msg_id = await svc.send(
+                to=user.email, subject=p["subject"], template_name="announcement_alert.html",
+                context=p["context"], from_name=p.get("tenant_name") or None, raise_errors=True,
+            )
+        elif row.kind == "event_invite":
+            msg_id = await svc.send_event_invitation(
+                to=user.email, parent_name=user.first_name or "there",
+                tenant_name=p["tenant_name"], event_title=p["event_title"],
+                event_when=p["event_when"], event_location=p.get("event_location"),
+                event_description=p.get("event_description"),
+                event_type_label=p["event_type_label"], rsvp_required=bool(p.get("rsvp_required")),
+                rsvp_deadline=p.get("rsvp_deadline"), view_url=p["view_url"],
+                rsvp_yes_url=p.get("rsvp_yes_url"), rsvp_no_url=p.get("rsvp_no_url"),
+                rsvp_maybe_url=p.get("rsvp_maybe_url"), ics_bytes=p["ics"].encode("utf-8"),
+                ics_filename=p["ics_filename"], method=p["method"], raise_errors=True,
+            )
+        elif row.kind == "attendance_pickup":
+            when = _pretty_date(p.get("date"))
             msg_id = await svc.send_pickup_alert(
                 to=user.email, parent_name=user.first_name, student_name=p["student_name"],
                 checkout_time=p["checkout_time"], date=when, tenant_name=p.get("tenant_name") or "",
                 raise_errors=True,
             )
         else:
+            when = _pretty_date(p.get("date"))
             msg_id = await svc.send_attendance_alert(
                 to=user.email, parent_name=user.first_name, student_name=p["student_name"],
                 status=p["status"], date=when, tenant_name=p.get("tenant_name") or "",
@@ -168,35 +216,153 @@ async def _send_email(row: NotificationOutbox, user) -> SendOutcome:
     return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
 
 
-async def _send_whatsapp(row: NotificationOutbox, user, svc) -> SendOutcome:
+async def _send_invoice_email(row: NotificationOutbox, user, factory) -> SendOutcome:
+    """Invoice email with its PDF. The PDF is drawn here, in the worker,
+    from the stored invoice; the email text is the snapshot taken when the
+    invoice was generated. No PDF (drawing failed) -> sent without one,
+    as before."""
+    from app.services.email_service import get_email_service
+
     p = row.payload or {}
+    try:
+        attachments, gone = await _invoice_pdf(row, factory)
+    except Exception:
+        logger.exception("outbox %s: invoice PDF failed; sending without it", row.id)
+        attachments, gone = None, False
+    if gone:
+        return SendOutcome(False, skipped=True, error="Invoice was deleted before it was sent")
+    try:
+        msg_id = await get_email_service().send_invoice_notification(
+            to=user.email, parent_name=user.first_name, student_name=p["student_name"],
+            invoice_number=p["invoice_number"], total_amount=p["total_amount"],
+            due_date=p["due_date"], view_url=p["view_url"], tenant_name=p["tenant_name"],
+            line_items=p.get("line_items") or [], currency=p.get("currency") or "USD",
+            tenant_address=p.get("tenant_address"), tenant_phone=p.get("tenant_phone"),
+            tenant_email=p.get("tenant_email"), banking_details=p.get("banking_details"),
+            payment_instructions=p.get("payment_instructions"), attachments=attachments,
+            raise_errors=True,
+        )
+    except Exception as exc:
+        return classify_email_error(exc)
+    if attachments and msg_id is not None:
+        await _audit_invoice_pdf(row, user, attachments[0]["filename"], factory)
+    return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
+
+
+async def _invoice_pdf(row: NotificationOutbox, factory) -> tuple[list | None, bool]:
+    """([attachment] or None, invoice gone?) in a short session."""
+    from app.models import BillingInvoice, Tenant
+    from app.services import document_pdf
+    from app.utils.rls import tenant_scope
+
+    invoice_id = uuid.UUID(str((row.payload or {})["invoice_id"]))
+    with tenant_scope(row.tenant_id):
+        async with factory() as db:
+            invoice = (await db.execute(select(BillingInvoice).where(
+                BillingInvoice.id == invoice_id, BillingInvoice.tenant_id == row.tenant_id,
+            ))).scalar_one_or_none()
+            if invoice is None or invoice.deleted_at is not None:
+                return None, True
+            tenant = await db.get(Tenant, row.tenant_id)
+            filename, pdf = await document_pdf.invoice_document(db, invoice, tenant)
+    return [{"filename": filename, "content": pdf}], False
+
+
+async def _audit_invoice_pdf(row: NotificationOutbox, user, filename: str, factory) -> None:
+    """``pdf.email`` audit row, as the admin who generated the invoice
+    (the same actor the in-request send recorded)."""
+    from app.services.pdf_share import audit_emailed_pdf
+    from app.utils.rls import tenant_scope
+    from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
+
+    p = row.payload or {}
+    actor = p.get("actor_user_id")
+    tokens = (_tenant_id.set(row.tenant_id),
+              _current_user_id.set(uuid.UUID(actor) if actor else None),
+              _current_user_role.set(p.get("actor_role")))
+    try:
+        with tenant_scope(row.tenant_id):
+            async with factory() as db:
+                await audit_emailed_pdf(
+                    db, document_type="invoice", document_id=p["invoice_id"],
+                    student_id=p.get("student_id"), recipient_ids=[user.id], filename=filename,
+                )
+                await db.commit()
+    except Exception:  # the email went; never turn that into a retry
+        logger.warning("outbox %s: invoice PDF audit failed", row.id, exc_info=True)
+    finally:
+        _current_user_role.reset(tokens[2])
+        _current_user_id.reset(tokens[1])
+        _tenant_id.reset(tokens[0])
+
+
+def _whatsapp_attempts(row: NotificationOutbox, user, svc, language: str) -> list[tuple]:
+    """(template, call, preview) in order: a bespoke template first and,
+    where parent_notifier had one, the generic ``announcement`` fallback."""
+    from app.services.parent_notifier import _body_preview_from_args
+
+    p = row.payload or {}
+    phone = user.whatsapp_phone
+    tenant_name = p.get("tenant_name") or ""
+
+    def announcement(subject: str):
+        return ("announcement",
+                lambda: svc.send_announcement(phone, tenant_name, subject, language=language),
+                _body_preview_from_args((tenant_name, subject), {}))
+
+    if row.kind == "attendance_pickup":
+        subject = f"{p['student_name']} was checked out at {p['checkout_time']}."
+        return [("announcement",
+                 lambda: svc.send_announcement(phone, tenant_name, subject[:120], language=language),
+                 None)]
+    if row.kind == "announcement":
+        return [announcement(p["subject"])]
+    if row.kind == "event_invite":
+        kw = dict(event_title=p["event_title"], event_when=p["event_when"],
+                  event_location=p.get("event_location"), event_id=p["event_id"])
+        where = f" at {p['event_location']}" if p.get("event_location") else ""
+        subject = (f"Event: {p['event_title']} — {p['event_when']}{where}. "
+                   "Check email for details + calendar invite.")
+        return [("event_invited", lambda: svc.send_event_invited(phone, language=language, **kw),
+                 _body_preview_from_args((), kw)),
+                announcement(subject[:120])]
+    if row.kind == "invoice_sent":
+        kw = dict(parent_name=user.first_name or "there", invoice_number=p["invoice_number"],
+                  student_name=p["student_name"], formatted_amount=p["formatted_amount"],
+                  due_date=p["due_date"], invoice_id=p["invoice_id"])
+        subject = (f"Invoice {p['invoice_number']} for {p['student_name']}: "
+                   f"{p['formatted_amount']} due {p['due_date']}.")
+        return [("invoice_sent", lambda: svc.send_invoice_sent(phone, language=language, **kw),
+                 _body_preview_from_args((), kw)),
+                announcement(subject[:120])]
+    return [("attendance_alert",
+             lambda: svc.send_attendance_alert(phone, p["student_name"], p["status"], tenant_name,
+                                               language=language),
+             None)]
+
+
+async def _send_whatsapp(row: NotificationOutbox, user, svc) -> SendOutcome:
     if svc is None or not getattr(svc, "is_configured", False):
         return SendOutcome(False, skipped=True, error="WhatsApp is not configured")
     language = user.language or "en"
-    try:
-        if row.kind == "attendance_pickup":
-            subject = f"{p['student_name']} was checked out at {p['checkout_time']}."
-            result = await svc.send_announcement(
-                user.whatsapp_phone, p.get("tenant_name") or "", subject[:120], language=language,
-            )
-            template = "announcement"
-        else:
-            result = await svc.send_attendance_alert(
-                user.whatsapp_phone, p["student_name"], p["status"], p.get("tenant_name") or "",
-                language=language,
-            )
-            template = "attendance_alert"
-    except Exception as exc:
-        return SendOutcome(False, retryable=True, error=f"{type(exc).__name__}: {exc}"[:ERROR_CHARS])
-
-    if result is not None:
-        meta_id = ((result.get("messages") or [{}])[0] or {}).get("id") if isinstance(result, dict) else None
-
-        return SendOutcome(True, provider_id=meta_id, template=template,
-                           response=result if isinstance(result, dict) else None)
-    return SendOutcome(False, retryable=bool(getattr(svc, "last_send_retryable", False)),
-                       error=(getattr(svc, "last_send_error", None) or "WhatsApp send failed")[:ERROR_CHARS],
-                       template=template)
+    outcome = SendOutcome(False, retryable=True, error="WhatsApp send failed")
+    for template, call, preview in _whatsapp_attempts(row, user, svc, language):
+        try:
+            result = await call()
+        except Exception as exc:
+            outcome = SendOutcome(False, retryable=True, template=template, preview=preview,
+                                  error=f"{type(exc).__name__}: {exc}"[:ERROR_CHARS])
+            continue
+        if result is not None:
+            meta_id = (((result.get("messages") or [{}])[0] or {}).get("id")
+                       if isinstance(result, dict) else None)
+            return SendOutcome(True, provider_id=meta_id, template=template, preview=preview,
+                               response=result if isinstance(result, dict) else None)
+        outcome = SendOutcome(
+            False, retryable=bool(getattr(svc, "last_send_retryable", False)),
+            error=(getattr(svc, "last_send_error", None) or "WhatsApp send failed")[:ERROR_CHARS],
+            template=template, preview=preview)
+    return outcome
 
 
 def _pretty_date(iso: str | None) -> str:
@@ -290,8 +456,9 @@ async def _record(row: NotificationOutbox, outcome: SendOutcome, user, factory) 
                 await record_outbound(
                     db, to_phone=user.whatsapp_phone or "", message_type="template",
                     template_name=outcome.template,
-                    body_text=" · ".join(str(v) for k, v in (row.payload or {}).items()
-                                         if k in ("student_name", "status", "checkout_time")),
+                    body_text=outcome.preview if outcome.preview is not None else " · ".join(
+                        str(v) for k, v in (row.payload or {}).items()
+                        if k in ("student_name", "status", "checkout_time")),
                     tenant_id=row.tenant_id, target_user_id=user.id,
                     response=outcome.response,
                     error=None if outcome.ok else outcome.error,
@@ -316,7 +483,7 @@ async def _deliver(row: NotificationOutbox, factory) -> str:
         if early is not None:
             outcome = early
         elif row.channel == OutboxChannel.EMAIL.value:
-            outcome = await _send_email(row, user)
+            outcome = await _send_email(row, user, factory)
         else:
             outcome = await _send_whatsapp(row, user, svc)
     except Exception as exc:  # a bug or the DB: retry, bounded by MAX_ATTEMPTS
@@ -412,6 +579,48 @@ async def has_due(db: AsyncSession, tenant_id: uuid.UUID) -> list[str]:
         )
     )).scalars().all()
     return list(rows)
+
+
+# ---------------------------------------------------------------------------
+# Writing rows (callers: announcements, events, invoices; attendance writes
+# its own in the attendance engine)
+# ---------------------------------------------------------------------------
+
+QUEUE_CHUNK = 1000  # rows per INSERT (stays well under the bind-parameter limit)
+
+
+def outbox_row(*, tenant_id: uuid.UUID, channel: str, kind: str, recipient_user_id: uuid.UUID,
+               source_type: str, source_id: uuid.UUID, version: str = "", payload: dict) -> dict:
+    """One row. The dedupe key is one per source/version/channel/parent,
+    so writing the same thing twice (a retried request) queues it once."""
+    key = f"{source_type}:{source_id}:{version + ':' if version else ''}{channel}:{recipient_user_id}"
+    return {
+        "id": uuid.uuid4(), "tenant_id": tenant_id, "channel": channel, "kind": kind,
+        "recipient_user_id": recipient_user_id, "source_type": source_type,
+        "source_id": source_id, "dedupe_key": key[:200], "payload": payload,
+        "status": OutboxStatus.PENDING.value, "attempts": 0,
+    }
+
+
+async def queue(db: AsyncSession, rows: list[dict]) -> int:
+    """Insert rows in the caller's transaction (one statement per
+    QUEUE_CHUNK rows; duplicates ignored) and note them for
+    ``kick_pending``. Returns the number of rows offered."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    if not rows:
+        return 0
+    for i in range(0, len(rows), QUEUE_CHUNK):
+        await db.execute(
+            pg_insert(NotificationOutbox).values(rows[i:i + QUEUE_CHUNK])
+            .on_conflict_do_nothing(constraint="uq_notification_outbox_dedupe")
+        )
+    by_tenant: dict[uuid.UUID, set[str]] = {}
+    for r in rows:
+        by_tenant.setdefault(r["tenant_id"], set()).add(r["channel"])
+    for tenant_id, channels in by_tenant.items():
+        note_kick(db, tenant_id, channels)
+    return len(rows)
 
 
 # Session-level note of what to send once the caller has committed.

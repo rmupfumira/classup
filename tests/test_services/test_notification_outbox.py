@@ -331,9 +331,18 @@ async def test_sweep_finds_due_schools_and_next_retry(db, school, providers):
     assert (school["tenant_id"], "EMAIL") not in await outbox.schools_with_due()
 
 
-async def test_sweep_job_sends_everything_due(db, school, providers):
+async def test_sweep_job_sends_everything_due(db, school, providers, monkeypatch):
     from app.job_definitions import notification_outbox_sweep
 
+    # The sweep covers every school in the database; tests share one dev
+    # database, so keep it to this test's school (never send another
+    # test run's rows with these fakes).
+    real = outbox.schools_with_due
+
+    async def only_ours(session_factory=None):
+        return [p for p in await real(session_factory) if p[0] == school["tenant_id"]]
+
+    monkeypatch.setattr(outbox, "schools_with_due", only_ours)
     await _absent(school)
     result = await notification_outbox_sweep({})
     assert result[f"{school['tenant_id']}:EMAIL"]["SENT"] == 1

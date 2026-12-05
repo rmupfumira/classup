@@ -4,9 +4,9 @@ Covers:
   - (attendance: email / WhatsApp only for ABSENT / LATE / EXCUSED now lives in
     the attendance engine; see tests/test_services/test_attendance_events.py
     and test_notification_writers.py)
-  - announcement_service._send_notifications only emails/WhatsApps for
-    URGENT / EMERGENCY severities (or when the tenant opts in to
-    low-severity external channels).
+  - announcement_service._send_notifications only queues email/WhatsApp
+    (notification outbox) for URGENT / EMERGENCY severities (or when the
+    tenant opts in to low-severity external channels).
   - parent_notifier.notify_parent_invite respects tenant WhatsApp
     feature when tenant_id is supplied.
 
@@ -61,8 +61,11 @@ async def test_announcement_info_skips_external_channels():
 
 @pytest.mark.asyncio
 async def test_announcement_urgent_fires_external_channels():
-    """URGENT must still fire email. The severity gate must not starve
-    the exceptional severities."""
+    """URGENT must still go out by email and WhatsApp. The severity gate
+    must not starve the exceptional severities. Since Wave B both are
+    queued as notification outbox rows (sent after commit by the outbox
+    job), not sent inside the request."""
+    from app.services import notification_outbox_service as outbox
     from app.services.announcement_service import AnnouncementService
 
     announcement = SimpleNamespace(
@@ -76,6 +79,7 @@ async def test_announcement_urgent_fires_external_channels():
     parent = SimpleNamespace(
         id=uuid.uuid4(), is_active=True, email="p@example.com",
         email_opted_in=True, first_name="Ada", deleted_at=None,
+        whatsapp_phone="+263770000001", whatsapp_opted_in=True,
     )
 
     async def _exec(_stmt):
@@ -83,9 +87,16 @@ async def test_announcement_urgent_fires_external_channels():
         result.scalars.return_value.all.return_value = [parent]
         return result
 
+    queued: list[dict] = []
+
+    async def fake_queue(db, rows):
+        queued.extend(rows)
+        return len(rows)
+
     with patch.object(svc, "_get_recipient_user_ids", new_callable=AsyncMock) as get_ids, \
          patch("app.services.notification_service.get_notification_service") as get_notif, \
          patch("app.services.email_service.get_email_service") as get_email, \
+         patch.object(outbox, "queue", fake_queue), \
          patch("app.services.parent_notifier.notify_announcement", new_callable=AsyncMock) as notify_wa:
         get_ids.return_value = [parent.id]
         notif_mock = MagicMock()
@@ -101,8 +112,15 @@ async def test_announcement_urgent_fires_external_channels():
 
         await svc._send_notifications(db, announcement)
 
-        email_mock.send.assert_called_once()
-        notify_wa.assert_called_once()
+        # Nothing is sent in the request...
+        email_mock.send.assert_not_called()
+        notify_wa.assert_not_called()
+        # ...one email and one WhatsApp row are queued for the parent.
+        assert sorted((r["channel"], r["kind"], r["recipient_user_id"]) for r in queued) == [
+            ("EMAIL", "announcement", parent.id), ("WHATSAPP", "announcement", parent.id)]
+        email_row = next(r for r in queued if r["channel"] == "EMAIL")
+        assert email_row["payload"]["subject"] == "[URGENT] Water outage"
+        assert email_row["payload"]["context"]["tenant_name"] == "Demo"
 
 
 def test_can_notify_email_respects_event_pref():

@@ -281,8 +281,14 @@ async def generate_invoices(
     email or in-app notification (there's no recipient to send to). The
     response message surfaces the count so the admin knows.
     """
+    from app.services import notification_outbox_service as outbox
+
     service = get_billing_service()
     invoices = await service.generate_invoices(db, data)
+    # Parent emails / WhatsApps are outbox rows written with the invoices:
+    # commit, then queue the send.
+    await db.commit()
+    await outbox.kick_pending(db)
 
     # Read the transient counter the service stashed on the first invoice
     no_parent = getattr(invoices[0], "_students_without_parents", 0) if invoices else 0
