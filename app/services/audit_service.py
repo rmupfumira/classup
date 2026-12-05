@@ -23,6 +23,16 @@ DEFAULT_CONFIG = {
 }
 
 
+def _normalise_level(level: str | None) -> str:
+    """Reads are never audited any more (owner decision 2026-12-05), so the
+    old VERBOSE level ("+ every GET") means the same as STANDARD. A stored
+    or submitted VERBOSE reads back as STANDARD."""
+    lv = str(level or AuditLevel.STANDARD.value).upper()
+    if lv == AuditLevel.VERBOSE.value:
+        return AuditLevel.STANDARD.value
+    return lv
+
+
 # In-process cache of the audit config for the request middleware, which
 # would otherwise read system_settings on every request.
 CONFIG_CACHE_TTL_SECONDS = 60.0
@@ -80,6 +90,7 @@ class AuditService:
             return dict(DEFAULT_CONFIG)
         merged = dict(DEFAULT_CONFIG)
         merged.update(row.value or {})
+        merged["level"] = _normalise_level(merged.get("level"))
         return merged
 
     async def update_config(
@@ -97,7 +108,7 @@ class AuditService:
             lv = level.strip().upper()
             if lv not in {AuditLevel.MINIMAL.value, AuditLevel.STANDARD.value, AuditLevel.VERBOSE.value}:
                 raise ValueError(f"Invalid level: {level}")
-            current["level"] = lv
+            current["level"] = _normalise_level(lv)
         if retention_days is not None:
             days = int(retention_days)
             if days < 1 or days > 3650:

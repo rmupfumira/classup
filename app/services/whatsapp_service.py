@@ -308,7 +308,20 @@ async def get_config(db: AsyncSession) -> WhatsAppConfig:
     DB values take precedence; env vars fill in anything the admin hasn't
     set via the UI yet. Callers that just need to know "is WhatsApp on?"
     can check `.configured`.
+
+    Cached process-wide for 60 s (an immutable snapshot; see
+    ``app.services.config_cache``): saving the settings drops it at once in
+    this process and, through a Redis version key, in the others.
     """
+    from app.services.config_cache import system_settings_cache
+
+    return await system_settings_cache.get(
+        WHATSAPP_SETTINGS_KEY, lambda: _load_config(db), db=db,
+    )
+
+
+async def _load_config(db: AsyncSession) -> WhatsAppConfig:
+    """Read + decrypt the WhatsApp config row (uncached)."""
     result = await db.execute(
         select(SystemSettings).where(SystemSettings.key == WHATSAPP_SETTINGS_KEY)
     )
@@ -333,7 +346,7 @@ async def get_config(db: AsyncSession) -> WhatsAppConfig:
 async def save_config(db: AsyncSession, updates: dict[str, Any]) -> WhatsAppConfig:
     """Upsert the WhatsApp config. MASKED placeholders preserve existing
     secret values (email_settings + payment_gateway pattern)."""
-    existing = await get_config(db)
+    existing = await _load_config(db)
 
     allowed = {"phone_number_id", "business_account_id", "access_token",
                "verify_token", "app_secret", "display_phone_number"}
@@ -364,7 +377,7 @@ async def save_config(db: AsyncSession, updates: dict[str, Any]) -> WhatsAppConf
         f"WhatsApp config saved (phone_number_id set: {bool(merged.get('phone_number_id'))}, "
         f"access_token set: {bool(merged.get('access_token'))})"
     )
-    return await get_config(db)
+    return await _load_config(db)
 
 
 class WhatsAppService:

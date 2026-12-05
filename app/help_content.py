@@ -1240,15 +1240,14 @@ HELP_TOPICS: dict[str, dict[str, Any]] = {
             {
                 "title": "Configure aggressiveness",
                 "body": (
-                    "Three levels, saved under Audit Configuration on the same page:\n"
-                    "• MINIMAL — auth events (login/logout/failed-login/password change), permission denials "
-                    "(401/402/403), and super-admin write operations. Use for low-volume audit trails.\n"
-                    "• STANDARD (default) — all of the above PLUS every POST/PUT/DELETE across the platform. "
-                    "The 'who changed what' level. Good for most deployments.\n"
-                    "• VERBOSE — all of the above PLUS every GET request. View tracking — 'who saw what'. "
-                    "Very high volume; only use if you need strict compliance logging."
+                    "Two levels, saved under Audit Configuration on the same page. Only actions that "
+                    "change data are logged; viewing a page is never logged.\n"
+                    "• MINIMAL — auth events (login/logout/failed-login/password change), refused "
+                    "changes (401/402/403), and super-admin write operations. Use for low-volume audit trails.\n"
+                    "• STANDARD (default) — all of the above PLUS every POST/PUT/PATCH/DELETE across the "
+                    "platform. The 'who changed what' level. Good for most deployments."
                 ),
-                "tip": "Start at STANDARD and only escalate if you have a specific need. VERBOSE can generate millions of rows.",
+                "tip": "STANDARD suits almost every deployment.",
             },
             {
                 "title": "Configure retention",

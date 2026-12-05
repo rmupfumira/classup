@@ -206,7 +206,7 @@ async def whatsapp_available(db: AsyncSession, user: User) -> bool:
     if not ((tenant.settings or {}).get("features") or {}).get("whatsapp_enabled", False):
         return False
     try:
-        sub = await get_subscription_service().get_tenant_subscription(db, tenant.id)
+        sub = await get_subscription_service().get_access_snapshot(db, tenant.id)
     except Exception:
         logger.exception("wa-verify: failed to load subscription for tenant %s", tenant.id)
         return False

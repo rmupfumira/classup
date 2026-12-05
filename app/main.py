@@ -219,6 +219,9 @@ def create_app() -> FastAPI:
         logger.info(f"Shutting down {settings.app_name}")
         await stop_dev_dispatchers(dispatch_tasks)
         await close_db()
+        from app.redis import close_redis
+
+        await close_redis()
 
     app = FastAPI(
         title=settings.app_name,

@@ -152,7 +152,18 @@ async def get_calendar(
     db: AsyncSession, country_code: str, year: int
 ) -> Calendar | None:
     """Return the stored calendar, or None if the row is missing /
-    malformed."""
+    malformed. Cached process-wide for 60 s (the ``Calendar`` is an
+    immutable snapshot; see ``app.services.config_cache``)."""
+    from app.services.config_cache import system_settings_cache
+
+    return await system_settings_cache.get(
+        _key(country_code, year), lambda: _load_calendar(db, country_code, year), db=db,
+    )
+
+
+async def _load_calendar(
+    db: AsyncSession, country_code: str, year: int
+) -> Calendar | None:
     result = await db.execute(
         select(SystemSettings).where(SystemSettings.key == _key(country_code, year))
     )

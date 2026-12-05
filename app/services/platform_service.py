@@ -90,7 +90,16 @@ class PlatformDefaults:
 
 async def get_defaults(db: AsyncSession) -> PlatformDefaults:
     """Return platform defaults, falling back to BUILT_IN_DEFAULTS for any
-    key not yet set. Cheap — single row lookup."""
+    key not yet set. Cached process-wide for 60 s as an immutable snapshot
+    (``app.services.config_cache``); a save drops the cache."""
+    from app.services.config_cache import system_settings_cache
+
+    return await system_settings_cache.get(
+        PLATFORM_SETTINGS_KEY, lambda: _load_defaults(db), db=db,
+    )
+
+
+async def _load_defaults(db: AsyncSession) -> PlatformDefaults:
     result = await db.execute(
         select(SystemSettings).where(SystemSettings.key == PLATFORM_SETTINGS_KEY)
     )

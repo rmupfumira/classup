@@ -1,4 +1,5 @@
-"""Audit middleware — records user actions per the configured audit level.
+"""Audit middleware — records state-changing user actions per the
+configured audit level. Reads (GET / HEAD / OPTIONS) are never audited.
 
 Runs after the auth middleware so tenant_id / user_id / role context is
 already set. Writes an AuditLog row for each qualifying request, after the
@@ -62,6 +63,16 @@ AUTH_PATHS = {
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
+# Safe methods never change data, so they are never audited, at any level
+# (owner decision 2026-12-05: "only log actions that change the state of
+# the data"). That includes page views of the auth screens and reads
+# refused with 401/403.
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+# The one GET that changes state: signing out revokes the refresh token.
+# It stays audited, like the API's POST /auth/logout.
+STATE_CHANGING_GETS = {"/logout"}
+
 
 def is_prefetch_request(headers) -> bool:
     """True for browser speculative fetches (Speculation Rules / <link
@@ -118,11 +129,13 @@ class AuditMiddleware(BaseHTTPMiddleware):
         method = request.method
 
         # Pre-filter obvious no-ops before doing any DB work. Prefetches are
-        # speculative — the user hasn't navigated — so they are never audited.
+        # speculative — the user hasn't navigated — so they are never audited;
+        # nor are reads, which change nothing.
         if (
             path in NEVER_AUDIT_EXACT
             or any(path.startswith(p) for p in NEVER_AUDIT_PREFIXES)
             or is_prefetch_request(request.headers)
+            or (method in SAFE_METHODS and path not in STATE_CHANGING_GETS)
         ):
             return await call_next(request)
 
@@ -166,8 +179,20 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
     @staticmethod
     def should_log(config: dict, path: str, method: str, status_code: int) -> bool:
-        """Apply the configured audit level to one request."""
+        """Apply the configured audit level to one request.
+
+        Only state-changing requests are logged: GET / HEAD / OPTIONS are
+        skipped whatever the level (signing out is the one exception, see
+        ``STATE_CHANGING_GETS``). Levels:
+
+        * MINIMAL: auth actions, permission denials and admin writes.
+        * STANDARD: every write. The retired VERBOSE level used to add
+          reads; a stored VERBOSE now behaves as STANDARD.
+        """
         if not config.get("enabled", True):
+            return False
+
+        if method in SAFE_METHODS and path not in STATE_CHANGING_GETS:
             return False
 
         level = config.get("level", AuditLevel.STANDARD.value)
@@ -185,11 +210,6 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
         if level in (AuditLevel.STANDARD.value, AuditLevel.VERBOSE.value) and is_write:
             return True
-
-        if level == AuditLevel.VERBOSE.value:
-            # Reads — filter out API health/plans/public and static
-            if not path.startswith(("/api/v1/plans", "/api/v1/paystack")):
-                return True
 
         return False
 

@@ -141,6 +141,8 @@ class MessageRecipient(Base):
     __tablename__ = "message_recipients"
     __table_args__ = (
         Index("uq_message_recipient", "message_id", "user_id", unique=True),
+        # A user's inbox / unread badge (migration 20261205_000201).
+        Index("ix_message_recipients_user_message", "user_id", "message_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

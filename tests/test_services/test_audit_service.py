@@ -12,6 +12,29 @@ from app.services.audit_service import AUDIT_CONFIG_KEY, get_audit_service
 from app.utils.security import hash_password
 
 
+@pytest.fixture(autouse=True)
+async def _restore_audit_config():
+    """These tests rewrite the shared audit_config row: put it back."""
+    import copy
+    from sqlalchemy import delete, select
+    from app.database import get_db_context
+    from app.models import SystemSettings
+    from app.services.audit_service import invalidate_config_cache
+
+    async with get_db_context() as s:
+        row = (await s.execute(
+            select(SystemSettings).where(SystemSettings.key == AUDIT_CONFIG_KEY)
+        )).scalar_one_or_none()
+        saved = copy.deepcopy(row.value) if row else None
+    yield
+    async with get_db_context() as s:
+        await s.execute(delete(SystemSettings).where(SystemSettings.key == AUDIT_CONFIG_KEY))
+        if saved is not None:
+            s.add(SystemSettings(key=AUDIT_CONFIG_KEY, value=saved))
+        await s.commit()
+    invalidate_config_cache()
+
+
 class TestAuditConfig:
     async def test_default_config_returned_when_none_stored(self, db: AsyncSession):
         service = get_audit_service()
@@ -29,12 +52,32 @@ class TestAuditConfig:
 
     async def test_update_config_persists(self, db: AsyncSession):
         service = get_audit_service()
-        await service.update_config(db, level="VERBOSE", retention_days=30)
+        await service.update_config(db, level="MINIMAL", retention_days=30)
         await db.commit()
 
         fresh = await service.get_config(db)
-        assert fresh["level"] == "VERBOSE"
+        assert fresh["level"] == "MINIMAL"
         assert fresh["retention_days"] == 30
+
+    async def test_retired_verbose_level_reads_as_standard(self, db: AsyncSession):
+        """Reads are never audited now, so VERBOSE (old "+ every GET") is
+        accepted for old clients but saved and read back as STANDARD."""
+        from sqlalchemy import select
+        from app.models import SystemSettings
+
+        service = get_audit_service()
+        cfg = await service.update_config(db, level="VERBOSE")
+        assert cfg["level"] == "STANDARD"
+        await db.commit()
+        assert (await service.get_config(db))["level"] == "STANDARD"
+
+        # A row saved before the change still says VERBOSE: read as STANDARD.
+        row = (await db.execute(
+            select(SystemSettings).where(SystemSettings.key == AUDIT_CONFIG_KEY)
+        )).scalar_one()
+        row.value = {**row.value, "level": "VERBOSE"}
+        await db.commit()
+        assert (await service.get_config(db))["level"] == "STANDARD"
 
     async def test_invalid_level_rejected(self, db: AsyncSession):
         service = get_audit_service()

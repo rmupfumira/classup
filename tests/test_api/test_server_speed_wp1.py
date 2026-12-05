@@ -227,18 +227,68 @@ class TestAudit:
         assert counter.total > counter.at_response_start
 
     async def test_prefetch_is_never_audited(self, db: AsyncSession, active_sub, test_admin: User):
-        force_audit_config("VERBOSE")
-        resp = await request("GET", "/messages", user=test_admin, headers=PREFETCH)
-        assert resp.status_code == 200
-        assert await audit_rows(db, test_admin, "/messages") == []
+        force_audit_config("STANDARD")
+        # Signing out is the one GET that changes state, so it is audited —
+        # but not when the browser merely prefetches it.
+        resp = await request("GET", "/logout", user=test_admin, headers=PREFETCH)
+        assert await audit_rows(db, test_admin, "/logout") == []
 
-        # Same read without the prefetch header is audited at VERBOSE.
-        resp = await request("GET", "/messages", user=test_admin)
-        assert resp.status_code == 200
-        assert len(await audit_rows(db, test_admin, "/messages")) == 1
+        resp = await request("GET", "/logout", user=test_admin)
+        assert resp.status_code == 302
+        assert len(await audit_rows(db, test_admin, "/logout")) == 1
+
+    @pytest.mark.parametrize("level", ["MINIMAL", "STANDARD", "VERBOSE"])
+    async def test_reads_are_never_audited(
+        self, db: AsyncSession, active_sub, test_admin: User, level: str
+    ):
+        """Owner decision 2026-12-05: only state changes are logged. A GET
+        writes no audit row at any level, even a refused one or an auth
+        screen."""
+        force_audit_config(level)
+        for path in ("/messages", "/api/v1/messages/unread-count", "/login",
+                     "/admin/audit"):  # /admin/audit is refused (403) for a school admin
+            counter = CheckoutCounter()
+            resp = await request("GET", path, user=test_admin, counter=counter)
+            assert resp.status_code < 500, (path, resp.status_code)
+            assert await audit_rows(db, test_admin, path) == [], (level, path)
+            # Nothing at all runs after the response for a read.
+            assert counter.total == counter.at_response_start, (level, path)
+        resp = await request("HEAD", "/login")
+        resp = await request("OPTIONS", "/api/v1/classes", user=test_admin)
+        stmt = select(AuditLog).where(AuditLog.path.in_(["/login", "/api/v1/classes"]),
+                                      AuditLog.tenant_id == test_admin.tenant_id)
+        assert (await db.execute(stmt)).scalars().all() == []
+
+    @pytest.mark.parametrize("level", ["STANDARD", "VERBOSE"])
+    @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+    async def test_writes_are_still_audited(
+        self, db: AsyncSession, active_sub, test_admin: User, level: str, method: str
+    ):
+        force_audit_config(level)
+        path = f"/api/v1/classes/{uuid.uuid4()}"  # missing class: still an audited write
+        await request(method, path, user=test_admin, json={"name": "x"})
+        rows = await audit_rows(db, test_admin, path)
+        assert len(rows) == 1 and rows[0].method == method
+
+    def test_should_log_matrix(self):
+        from app.middleware.audit import AuditMiddleware
+
+        log = AuditMiddleware.should_log
+        for level in ("MINIMAL", "STANDARD", "VERBOSE"):
+            cfg = {"enabled": True, "level": level}
+            for method in ("GET", "HEAD", "OPTIONS"):
+                for path, status in (("/students", 200), ("/login", 200),
+                                     ("/admin/tenants", 200), ("/students", 403)):
+                    assert not log(cfg, path, method, status), (level, method, path, status)
+            assert log(cfg, "/logout", "GET", 302)
+            assert log(cfg, "/api/v1/auth/login", "POST", 200)
+            assert log(cfg, "/api/v1/admin/tenants", "POST", 200)
+        assert not log({"level": "MINIMAL"}, "/api/v1/students", "POST", 201)
+        assert log({"level": "STANDARD"}, "/api/v1/students", "POST", 201)
+        assert not log({"enabled": False, "level": "STANDARD"}, "/api/v1/students", "POST", 201)
 
     async def test_config_change_clears_cache(self, db: AsyncSession):
-        force_audit_config("VERBOSE")
+        force_audit_config("STANDARD")
         service = audit_service.get_audit_service()
         before = await service.get_config(db)
         try:

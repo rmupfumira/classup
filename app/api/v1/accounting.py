@@ -47,18 +47,26 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+# Schools whose defaults this process has already backfilled. Seeding only
+# ever moves a school from "missing defaults" to "has them", so once it has
+# run and committed there is nothing left to do until code adds a new
+# default, which ships with a restart (and so an empty set).
+_seeded_tenants: set = set()
+
+
 async def _ensure_seeded(db: AsyncSession) -> None:
     """Backfill any missing default accounts (e.g. Equity accounts added
-    after the tenant was first seeded). The seed function is now idempotent
-    at the per-code level, so calling it every dashboard load is cheap —
-    only inserts what's missing, no-ops once fully seeded.
+    after the tenant was first seeded). Idempotent at the per-code level;
+    runs once per school per process (``_seeded_tenants``) instead of on
+    every dashboard load.
     """
     tenant_id = get_tenant_id()
-    if not tenant_id:
+    if not tenant_id or tenant_id in _seeded_tenants:
         return
     try:
         await get_accounting_service().seed_defaults_for_tenant(db, tenant_id)
         await db.commit()
+        _seeded_tenants.add(tenant_id)
     except Exception:
         logger.exception("Accounting backfill failed (non-fatal)")
         await db.rollback()
@@ -327,11 +335,8 @@ async def list_banks(
     service = get_accounting_service()
     banks = await service.list_bank_accounts(db, active_only=active_only)
     if with_balance:
-        out = []
-        for b in banks:
-            bal = await service.get_bank_balance(db, b.id)
-            out.append(_bank_dict(b, bal))
-        return APIResponse(data=out)
+        balances = await service.bank_balances(db, banks)
+        return APIResponse(data=[_bank_dict(b, balances[b.id]) for b in banks])
     return APIResponse(data=[_bank_dict(b) for b in banks])
 
 

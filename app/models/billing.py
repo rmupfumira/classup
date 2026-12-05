@@ -132,6 +132,13 @@ class BillingInvoice(TenantScopedModel):
             unique=True,
             postgresql_where=text("deleted_at IS NULL"),
         ),
+        # Newest-first invoice list (migration 20261205_000201).
+        Index(
+            "ix_billing_invoices_tenant_created",
+            "tenant_id",
+            text("created_at DESC"),
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
     )
 
     student_id: Mapped[uuid.UUID] = mapped_column(
@@ -230,6 +237,13 @@ class BillingPayment(TenantScopedModel):
             "idx_billing_payments_student",
             "tenant_id",
             "student_id",
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+        # Newest-first payment list (migration 20261205_000201).
+        Index(
+            "ix_billing_payments_tenant_created",
+            "tenant_id",
+            text("created_at DESC"),
             postgresql_where=text("deleted_at IS NULL"),
         ),
         # A retried / double-clicked submit carries the same client key and

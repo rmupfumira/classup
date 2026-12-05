@@ -24,7 +24,10 @@ class AuditConfigUpdate(BaseModel):
     enabled: bool | None = None
     level: str | None = Field(
         None,
-        description="One of MINIMAL, STANDARD, VERBOSE",
+        description=(
+            "MINIMAL or STANDARD. Reads are never audited; the retired "
+            "VERBOSE is accepted and saved as STANDARD."
+        ),
     )
     retention_days: int | None = Field(None, ge=1, le=3650)
 
