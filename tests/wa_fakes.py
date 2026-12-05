@@ -603,12 +603,17 @@ class _FailingPipeline:
 
 def reset_redis_caches() -> None:
     """Forget every lazily created Redis client in the app."""
+    from app import redis as shared_redis
     from app.services import (
         bot_session_store,
         notification_rate_limit,
         whatsapp_contact_flow,
         whatsapp_identity,
     )
+
+    # The shared per-process client (app/redis.py) would otherwise keep
+    # the previous backend after use_redis() switches it.
+    shared_redis.reset_redis_clients()
 
     bot_session_store._store = None
     whatsapp_contact_flow._store = None

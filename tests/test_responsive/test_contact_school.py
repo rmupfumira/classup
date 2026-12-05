@@ -66,6 +66,12 @@ def test_parent_compose_school_office_375(open_page):
     tabbar = page.locator("nav.cu-tabbar")
     if tabbar.count() and tabbar.is_visible():
         assert box["y"] + box["height"] <= tabbar.bounding_box()["y"] + 1
+    # Scrolled to the end, the Send bar sits below "Add a photo or PDF",
+    # never on top of it (the card used to clip, pinning the bar 72px up).
+    page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+    attach = page.locator("#attach-block").bounding_box()
+    bar = page.locator("#send-btn").locator("xpath=..").bounding_box()
+    assert attach["y"] + attach["height"] <= bar["y"] + 1, (attach, bar)
     _shot(page, "contact-compose-375.png")
     # Back to the teacher option when the child has one: regression path.
     if page.locator("#to-teacher").is_visible():

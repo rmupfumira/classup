@@ -38,8 +38,10 @@
     </div>
     {% endif %}
 
-    <!-- Compose Form -->
-    <div class="cu-card p-4 sm:p-6">
+    <!-- Compose Form. overflow-visible: .cu-card clips (overflow:hidden), which
+         makes the card the sticky Send bar's scroll box, so the bar sat 72px
+         above the card's bottom and covered "Add a photo or PDF". -->
+    <div class="cu-card !overflow-visible p-4 sm:p-6">
         <form id="compose-form" class="space-y-4" novalidate>
             <!-- Student / child selector — label depends on role -->
             <div>
