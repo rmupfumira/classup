@@ -296,6 +296,18 @@ class StudentBalance:
         return cls(student_id, zero, zero, zero, 0, 0, 0)
 
 
+class GeneratedInvoices(list):
+    """The invoices a generation run created, plus what it skipped."""
+
+    skipped_duplicates: int = 0
+    students_without_parents: int = 0
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.skipped_duplicates = 0
+        self.students_without_parents = 0
+
+
 class _SkipEmail(Exception):
     """The parent turned invoice emails off."""
 
@@ -360,24 +372,66 @@ class BillingService:
             raise NotFoundException("Fee item not found")
         return item
 
+    async def _check_fee_fields(self, db: AsyncSession, values: dict,
+                                fee_id: uuid.UUID | None = None) -> None:
+        """Scope needs its target; references must be this school's; dates
+        in order; a fee can't override itself or a fee that overrides it."""
+        from app.models.billing import BillingFeeCategory
+        from app.models.grade_level import GradeLevel
+        from app.models.school_class import SchoolClass
+
+        tenant_id = get_tenant_id()
+        scope = values.get("applies_to")
+        if scope == "CLASS" and not values.get("class_id"):
+            raise ValidationException("Choose the class this fee is for")
+        if scope == "GRADE" and not values.get("grade_level_id"):
+            raise ValidationException("Choose the grade this fee is for")
+        start, end = values.get("effective_from"), values.get("effective_to")
+        if start and end and end < start:
+            raise ValidationException("The end date must be after the start date")
+        for model, key, label in (
+            (SchoolClass, "class_id", "Class"),
+            (GradeLevel, "grade_level_id", "Grade"),
+            (BillingFeeCategory, "category_id", "Fee category"),
+            (BillingFeeItem, "overrides_fee_item_id", "Fee"),
+        ):
+            ref = values.get(key)
+            if ref is None:
+                continue
+            found = (await db.execute(
+                select(model.id).where(
+                    model.id == ref, model.tenant_id == tenant_id,
+                    model.deleted_at.is_(None),
+                )
+            )).first()
+            if found is None:
+                raise ValidationException(f"{label} not found")
+        over = values.get("overrides_fee_item_id")
+        if over is not None and fee_id is not None:
+            # Walk up from the overridden fee: we must not meet ourselves.
+            seen, current = set(), over
+            while current is not None and current not in seen:
+                if current == fee_id:
+                    raise ValidationException("A fee can't replace itself")
+                seen.add(current)
+                current = (await db.execute(
+                    select(BillingFeeItem.overrides_fee_item_id).where(
+                        BillingFeeItem.id == current, BillingFeeItem.tenant_id == tenant_id,
+                    )
+                )).scalar()
+
     async def create_fee_item(
         self, db: AsyncSession, data: FeeItemCreate
     ) -> BillingFeeItem:
-        """Create a new fee item."""
+        """Create a new fee."""
         tenant_id = get_tenant_id()
+        values = data.model_dump()
+        values["frequency"] = data.frequency.value
+        values["applies_to"] = data.applies_to.value
+        values["is_optional"] = bool(values.get("is_optional"))
+        await self._check_fee_fields(db, values)
 
-        item = BillingFeeItem(
-            tenant_id=tenant_id,
-            name=data.name,
-            description=data.description,
-            amount=data.amount,
-            frequency=data.frequency.value,
-            applies_to=data.applies_to.value,
-            class_id=data.class_id,
-            is_active=data.is_active,
-            display_order=data.display_order,
-            applies_to_term=data.applies_to_term,
-        )
+        item = BillingFeeItem(tenant_id=tenant_id, **values)
         db.add(item)
         await db.flush()
         await db.refresh(item)
@@ -386,7 +440,9 @@ class BillingService:
     async def update_fee_item(
         self, db: AsyncSession, fee_item_id: uuid.UUID, data: FeeItemUpdate
     ) -> BillingFeeItem:
-        """Update a fee item."""
+        """Update a fee. Invoices already issued keep the amount they were
+        issued with; to change a fee from a date, end this fee
+        (effective_to) and add the new amount with effective_from."""
         item = await self.get_fee_item(db, fee_item_id)
 
         update_data = data.model_dump(exclude_unset=True)
@@ -394,6 +450,15 @@ class BillingService:
             update_data["frequency"] = update_data["frequency"].value
         if "applies_to" in update_data and update_data["applies_to"] is not None:
             update_data["applies_to"] = update_data["applies_to"].value
+        if update_data.get("is_optional") is None:
+            update_data.pop("is_optional", None)
+
+        merged = {c: getattr(item, c) for c in (
+            "applies_to", "class_id", "grade_level_id", "category_id",
+            "effective_from", "effective_to", "overrides_fee_item_id",
+        )}
+        merged.update(update_data)
+        await self._check_fee_fields(db, merged, fee_id=item.id)
 
         for key, value in update_data.items():
             setattr(item, key, value)
@@ -701,6 +766,16 @@ class BillingService:
             raise ValidationException("Invoice is already cancelled")
 
         invoice.status = InvoiceStatus.CANCELLED.value
+        # A cancelled invoice no longer holds its billing periods: the
+        # learner can be invoiced for them again.
+        await db.execute(
+            update(BillingInvoiceItem)
+            .where(
+                BillingInvoiceItem.invoice_id == invoice.id,
+                BillingInvoiceItem.tenant_id == invoice.tenant_id,
+            )
+            .values(period_key=None)
+        )
         await db.flush()
         await db.refresh(invoice)
         return invoice
@@ -711,157 +786,114 @@ class BillingService:
 
     async def generate_invoices(
         self, db: AsyncSession, data: GenerateInvoicesRequest
-    ) -> list[BillingInvoice]:
-        """Generate invoices for multiple students from selected fee items."""
+    ) -> "GeneratedInvoices":
+        """Invoice the chosen learners for the chosen fees and period.
+
+        The fee rules (scope, grade/class versions of a fee, learner
+        arrangements, optional fees, effective dates, discounts and
+        bursaries, pro rata for new learners) live in ``fee_engine``. A
+        learner already charged a fee for the same period is skipped, so a
+        repeated run never bills twice. ``data.send`` = False keeps the
+        invoices as drafts (no parent messages).
+        """
+        from app.services import fee_engine
+
         tenant_id = get_tenant_id()
         user_id = get_current_user_id()
-
-        # Load fee items
-        fee_items_query = select(BillingFeeItem).where(
-            BillingFeeItem.id.in_(data.fee_item_ids),
-            BillingFeeItem.tenant_id == tenant_id,
-            BillingFeeItem.deleted_at.is_(None),
-            BillingFeeItem.is_active.is_(True),
-        )
-        fee_items = list((await db.execute(fee_items_query)).scalars().all())
-        if not fee_items:
-            raise ValidationException("No valid fee items selected")
-
-        # Invoice numbers are reserved in one block from the per-tenant
-        # counter once we know how many invoices this run creates (below).
-
-        # Pre-load the students + tenant so we can honour residence-
-        # targeted fee items (applies_to = DAY_SCHOLARS or BOARDERS).
-        # A boarding levy charged to day scholars by mistake is the
-        # kind of billing bug schools hate — filter deterministically
-        # at generation rather than relying on the admin to pick the
-        # right student list manually.
-        from app.models import Tenant, Student
         tenant = await db.get(Tenant, tenant_id)
         school_type = tenant.school_type if tenant else None
+        billing_settings = ((tenant.settings if tenant else None) or {}).get("billing") or {}
+        prorate = bool(billing_settings.get("prorate_new_enrolments", False))
 
-        # Resolve the invoice period's term from the jurisdiction
-        # calendar. Used for (a) filtering term-pinned fee items and
-        # (b) labelling TERMLY invoice lines with "Term N YYYY".
-        # Silent-fail: no calendar for the country/year → no filter
-        # and no label, which is how billing worked before this change.
-        from app.services import calendar_service
-        country_code = str(
-            ((tenant.settings if tenant else None) or {}).get("country") or "ZA"
-        ).upper()
-        term_resolve_date = (
-            data.billing_period_start or data.billing_period_end or data.due_date
-        )
-        resolved_term = None
-        try:
-            if term_resolve_date:
-                resolved_term = await calendar_service.get_term_for_date(
-                    db, country_code, term_resolve_date,
-                )
-        except Exception:
-            logger.exception(
-                "Could not resolve term for %s on %s — term filter disabled",
-                country_code, term_resolve_date,
+        selected_ids = set(data.fee_item_ids)
+        all_fees = list((await db.execute(
+            select(BillingFeeItem).where(
+                BillingFeeItem.tenant_id == tenant_id,
+                BillingFeeItem.deleted_at.is_(None),
+                BillingFeeItem.is_active.is_(True),
+            ).options(lazyload("*"))
+        )).scalars().all())
+        by_id = {f.id: f for f in all_fees}
+        # The chosen fees plus their grade/class versions (which replace
+        # them for the learners they match).
+        selected_roots = {fee_engine._root(by_id[i], by_id) for i in selected_ids if i in by_id}
+        fees = [f for f in all_fees if fee_engine._root(f, by_id) in selected_roots]
+        if not fees:
+            raise ValidationException("No valid fee items selected")
+
+        period = await self._billing_period(db, tenant, data)
+
+        students = list((await db.execute(
+            select(Student).where(
+                Student.id.in_(data.student_ids),
+                Student.tenant_id == tenant_id,
+                # Leavers keep old balances but get no new invoices.
+                Student.is_active.is_(True),
+                Student.deleted_at.is_(None),
+            ).options(lazyload("*"), selectinload(Student.school_class).lazyload("*"))
+        )).scalars().all())
+        students_by_id = {s.id: s for s in students}
+        ordered = [students_by_id[i] for i in data.student_ids if i in students_by_id]
+
+        assignments = await self._assignments_for(db, [s.id for s in ordered])
+        adjustments = await self._active_adjustments(db)
+        positions = await self._sibling_positions(db, [s.id for s in ordered]) \
+            if any(a.kind == "SIBLING" for a in adjustments) else {}
+        already = await self._billed_periods(db, [s.id for s in ordered])
+
+        status = InvoiceStatus.SENT.value if data.send else InvoiceStatus.DRAFT.value
+        now = datetime.now(timezone.utc)
+        invoices = GeneratedInvoices()
+        for student in ordered:
+            learner = fee_engine.Learner(
+                id=student.id,
+                class_id=student.class_id,
+                grade_level_id=student.school_class.grade_level_id if student.school_class else None,
+                residence=student.effective_residence(school_type),
+                enrollment_date=student.enrollment_date,
+                sibling_position=positions.get(student.id, 1),
             )
-            resolved_term = None
-
-        students_by_id: dict = {}
-        if data.student_ids:
-            rows = (await db.execute(
-                select(Student).where(
-                    Student.id.in_(data.student_ids),
-                    Student.tenant_id == tenant_id,
-                    # Leavers keep old balances but get no new invoices.
-                    Student.is_active.is_(True),
-                    Student.deleted_at.is_(None),
-                )
-            )).scalars().all()
-            students_by_id = {s.id: s for s in rows}
-
-        def _fee_matches(fi: BillingFeeItem, student, residence: str) -> bool:
-            # A class fee is only for learners in that class.
-            if fi.applies_to == "CLASS":
-                return fi.class_id is not None and student.class_id == fi.class_id
-            if fi.applies_to == "DAY_SCHOLARS":
-                return residence == "DAY"
-            if fi.applies_to == "BOARDERS":
-                return residence in ("FULL_BOARDER", "WEEKLY_BOARDER")
-            return True
-
-        def _fee_matches_term(fi: BillingFeeItem) -> bool:
-            # applies_to_term pins a fee to a specific term number.
-            # NULL means it applies every term, so always qualify.
-            # If the admin pinned it but we couldn't resolve a term
-            # for the period, don't silently include it — a "Term 2
-            # Tuition" that fires in a month we can't place is more
-            # surprising than one that quietly skips.
-            if fi.applies_to_term is None:
-                return True
-            if resolved_term is None:
-                return False
-            return resolved_term.number == fi.applies_to_term
-
-        def _line_description(fi: BillingFeeItem) -> str:
-            # TERMLY items get an auto-appended term label so the
-            # parent sees "Monthly Tuition — Term 2 2026" on the
-            # invoice. MONTHLY/ANNUALLY/ONCE_OFF stay plain.
-            if fi.frequency == "TERMLY" and resolved_term is not None:
-                return f"{fi.name} — {resolved_term.name} {resolved_term.start.year}"
-            return fi.name
-
-        invoices = []
-        for student_id in data.student_ids:
-            student = students_by_id.get(student_id)
-            if student is None:
-                continue
-            residence = student.effective_residence(school_type)
-
-            subtotal = Decimal("0.00")
-            line_items = []
-            for fi in fee_items:
-                if not _fee_matches(fi, student, residence):
-                    continue  # Boarder levy on a day scholar — skip.
-                if not _fee_matches_term(fi):
-                    continue  # Term-pinned fee outside this period — skip.
-                line_total = fi.amount * 1  # qty=1
-                subtotal += line_total
-                line_items.append(
-                    BillingInvoiceItem(
-                        fee_item_id=fi.id,
-                        description=_line_description(fi),
-                        quantity=1,
-                        unit_amount=fi.amount,
-                        total_amount=line_total,
-                    )
-                )
-
-            # Skip students who end up with no applicable line items
-            # (e.g. only a boarders-only fee was selected but this
-            # student is a day scholar) — generating an invoice with
-            # $0 and no items would just confuse the parent.
-            if not line_items:
-                continue
-
-            invoice = BillingInvoice(
+            charges = fee_engine.charges_for(
+                learner, fees, period,
+                assignments=assignments.get(student.id, {}),
+                adjustments=adjustments, prorate=prorate,
+            )
+            lines: list[BillingInvoiceItem] = []
+            for charge in charges:
+                if (student.id, charge.fee_item_id, charge.period_key) in already:
+                    invoices.skipped_duplicates += 1
+                    continue
+                for c in (charge, *charge.adjustments):
+                    lines.append(BillingInvoiceItem(
+                        tenant_id=tenant_id, student_id=student.id,
+                        fee_item_id=c.fee_item_id, description=c.description,
+                        quantity=1, unit_amount=c.amount, total_amount=c.amount,
+                        line_type=c.line_type,
+                        period_key=c.period_key if c.line_type == "FEE" else None,
+                        adjustment_id=c.adjustment_id,
+                    ))
+            if not any(line.line_type == "FEE" for line in lines):
+                continue  # nothing new to charge this learner
+            total = sum((line.total_amount for line in lines), Decimal("0.00"))
+            invoices.append(BillingInvoice(
                 tenant_id=tenant_id,
-                student_id=student_id,
+                student_id=student.id,
                 invoice_number="",  # assigned from the counter below
                 billing_period_start=data.billing_period_start,
                 billing_period_end=data.billing_period_end,
                 due_date=data.due_date,
-                subtotal=subtotal,
-                total_amount=subtotal,
+                subtotal=total,
+                total_amount=total,
                 amount_paid=Decimal("0.00"),
-                balance=subtotal,
-                status=InvoiceStatus.SENT.value,
-                sent_at=datetime.now(timezone.utc),
+                balance=total,
+                status=status,
+                sent_at=now if data.send else None,
                 created_by=user_id,
-                items=line_items,
+                items=lines,
                 # Already loaded: lets callers read invoice.student without
                 # a per-invoice reload after the flush.
                 student=student,
-            )
-            invoices.append(invoice)
+            ))
 
         # Reserve the numbers before the invoices join the session, so the
         # counter query's autoflush can't flush blank-numbered rows.
@@ -869,8 +901,10 @@ class BillingService:
         for inv, number in zip(invoices, numbers):
             inv.invoice_number = number
         db.add_all(invoices)
-
         await db.flush()
+
+        if not data.send:
+            return invoices
 
         # Tell parents: in-app rows in one insert, email + WhatsApp as
         # notification outbox rows sent after commit (the caller commits,
@@ -880,7 +914,7 @@ class BillingService:
         try:
             async with db.begin_nested():
                 students_without_parents = await self._queue_generated_invoice_notices(
-                    db, invoices, tenant,
+                    db, list(invoices), tenant,
                 )
         except Exception:
             logger.exception("Invoices generated but parent notifications were not queued")
@@ -889,11 +923,169 @@ class BillingService:
             outbox.forget_pending(db)
             students_without_parents = 0
 
-        # Stash on the first invoice so the API layer can read it back —
-        # lists themselves can't hold transient attrs, but ORM objects can.
+        invoices.students_without_parents = students_without_parents
+        # Older callers read the count off the first invoice.
         if invoices and students_without_parents:
             invoices[0]._students_without_parents = students_without_parents  # type: ignore[attr-defined]
         return invoices
+
+    async def preview_charges(self, db: AsyncSession, student_id: uuid.UUID, on: date) -> list:
+        """What this learner would be charged for a period starting ``on``,
+        from every fee in use, with the same rules as invoice generation.
+        Read-only: nothing is saved."""
+        from types import SimpleNamespace
+
+        from app.services import fee_engine
+
+        tenant_id = get_tenant_id()
+        tenant = await db.get(Tenant, tenant_id)
+        student = (await db.execute(
+            select(Student).where(
+                Student.id == student_id, Student.tenant_id == tenant_id,
+                Student.deleted_at.is_(None),
+            ).options(lazyload("*"), selectinload(Student.school_class).lazyload("*"))
+        )).scalar_one_or_none()
+        if student is None:
+            raise NotFoundException("Student not found")
+        fees = list((await db.execute(
+            select(BillingFeeItem).where(
+                BillingFeeItem.tenant_id == tenant_id,
+                BillingFeeItem.deleted_at.is_(None),
+                BillingFeeItem.is_active.is_(True),
+            ).options(lazyload("*"))
+        )).scalars().all())
+        adjustments = await self._active_adjustments(db)
+        positions = await self._sibling_positions(db, [student.id])             if any(a.kind == "SIBLING" for a in adjustments) else {}
+        period = await self._billing_period(
+            db, tenant, SimpleNamespace(billing_period_start=on, billing_period_end=None, due_date=on),
+        )
+        learner = fee_engine.Learner(
+            id=student.id,
+            class_id=student.class_id,
+            grade_level_id=student.school_class.grade_level_id if student.school_class else None,
+            residence=student.effective_residence(tenant.school_type if tenant else None),
+            enrollment_date=student.enrollment_date,
+            sibling_position=positions.get(student.id, 1),
+        )
+        assignments = await self._assignments_for(db, [student.id])
+        return fee_engine.charges_for(
+            learner, fees, period, assignments=assignments.get(student.id, {}),
+            adjustments=adjustments,
+        )
+
+    async def _billing_period(self, db: AsyncSession, tenant, data) -> "fee_engine.Period":
+        """The period being billed, with its school term (country calendar)
+        for term-pinned fees and "Term N YYYY" labels."""
+        from app.services import calendar_service, fee_engine
+
+        start = data.billing_period_start or data.billing_period_end or data.due_date
+        country_code = str(
+            ((tenant.settings if tenant else None) or {}).get("country") or "ZA"
+        ).upper()
+        term = None
+        try:
+            term = await calendar_service.get_term_for_date(db, country_code, start)
+        except Exception:
+            logger.exception("Could not resolve term for %s on %s", country_code, start)
+        return fee_engine.Period(
+            start=start,
+            end=data.billing_period_end,
+            term_number=term.number if term else None,
+            term_label=f"{term.name} {term.start.year}" if term else None,
+            term_year=term.start.year if term else None,
+        )
+
+    async def _assignments_for(self, db: AsyncSession, student_ids) -> dict:
+        """{student_id: {fee_item_id: assignment}} for live assignments."""
+        from app.models.billing import BillingFeeAssignment
+
+        if not student_ids:
+            return {}
+        rows = (await db.execute(
+            select(BillingFeeAssignment).where(
+                BillingFeeAssignment.tenant_id == get_tenant_id(),
+                BillingFeeAssignment.student_id.in_(student_ids),
+                BillingFeeAssignment.deleted_at.is_(None),
+            )
+        )).scalars().all()
+        out: dict = {}
+        for a in rows:
+            out.setdefault(a.student_id, {})[a.fee_item_id] = a
+        return out
+
+    async def _active_adjustments(self, db: AsyncSession) -> list:
+        from app.models.billing import BillingFeeAdjustment
+
+        return list((await db.execute(
+            select(BillingFeeAdjustment).where(
+                BillingFeeAdjustment.tenant_id == get_tenant_id(),
+                BillingFeeAdjustment.deleted_at.is_(None),
+                BillingFeeAdjustment.is_active.is_(True),
+            )
+        )).scalars().all())
+
+    async def _billed_periods(self, db: AsyncSession, student_ids) -> set:
+        """(student, fee, period) already charged on a live invoice."""
+        if not student_ids:
+            return set()
+        rows = (await db.execute(
+            select(
+                BillingInvoiceItem.student_id,
+                BillingInvoiceItem.fee_item_id,
+                BillingInvoiceItem.period_key,
+            ).where(
+                BillingInvoiceItem.tenant_id == get_tenant_id(),
+                BillingInvoiceItem.student_id.in_(student_ids),
+                BillingInvoiceItem.period_key.is_not(None),
+                BillingInvoiceItem.line_type == "FEE",
+            )
+        )).all()
+        return {(r.student_id, r.fee_item_id, r.period_key) for r in rows}
+
+    async def _sibling_positions(self, db: AsyncSession, student_ids) -> dict:
+        """Birth order of each learner among the active children who share a
+        parent with them at this school (oldest = 1)."""
+        from app.services import fee_engine
+
+        tenant_id = get_tenant_id()
+        links = (await db.execute(
+            select(ParentStudent.parent_id, ParentStudent.student_id)
+            .join(Student, Student.id == ParentStudent.student_id)
+            .where(
+                Student.tenant_id == tenant_id,
+                Student.is_active.is_(True),
+                Student.deleted_at.is_(None),
+            )
+        )).all()
+        # Families = connected groups of children through shared parents.
+        parent_children: dict = {}
+        for parent_id, sid in links:
+            parent_children.setdefault(parent_id, set()).add(sid)
+        group: dict = {}
+        for kids in parent_children.values():
+            merged = set(kids)
+            for k in kids:
+                merged |= group.get(k, set())
+            for k in merged:
+                group[k] = merged
+        wanted = set()
+        for sid in student_ids:
+            wanted |= group.get(sid, {sid})
+        rows = (await db.execute(
+            select(Student).where(Student.id.in_(wanted), Student.tenant_id == tenant_id)
+            .options(lazyload("*"))
+        )).scalars().all()
+        by_id = {s.id: s for s in rows}
+        families = []
+        seen = set()
+        for sid in student_ids:
+            fam = group.get(sid, {sid})
+            key = frozenset(fam)
+            if key in seen:
+                continue
+            seen.add(key)
+            families.append([by_id[i] for i in fam if i in by_id])
+        return fee_engine.sibling_positions(families)
 
     # =========================================================================
     # Payments

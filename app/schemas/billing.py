@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 # --- Enums ---
 
 class FeeFrequency(str, Enum):
+    WEEKLY = "WEEKLY"
     MONTHLY = "MONTHLY"
     TERMLY = "TERMLY"
     ANNUALLY = "ANNUALLY"
@@ -26,6 +27,7 @@ class FeeAppliesTo(str, Enum):
     """
 
     ALL = "ALL"
+    GRADE = "GRADE"
     CLASS = "CLASS"
     DAY_SCHOLARS = "DAY_SCHOLARS"
     BOARDERS = "BOARDERS"
@@ -61,6 +63,12 @@ class FeeItemCreate(BaseModel):
     is_active: bool = True
     display_order: int = 0
     applies_to_term: int | None = Field(None, ge=1, le=4)
+    category_id: uuid.UUID | None = None
+    grade_level_id: uuid.UUID | None = None
+    effective_from: date | None = None
+    effective_to: date | None = None
+    is_optional: bool | None = None
+    overrides_fee_item_id: uuid.UUID | None = None
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -75,6 +83,12 @@ class FeeItemUpdate(BaseModel):
     is_active: bool | None = None
     display_order: int | None = None
     applies_to_term: int | None = Field(None, ge=1, le=4)
+    category_id: uuid.UUID | None = None
+    grade_level_id: uuid.UUID | None = None
+    effective_from: date | None = None
+    effective_to: date | None = None
+    is_optional: bool | None = None
+    overrides_fee_item_id: uuid.UUID | None = None
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -92,6 +106,13 @@ class FeeItemResponse(BaseModel):
     is_active: bool
     display_order: int
     applies_to_term: int | None = None
+    category_id: uuid.UUID | None = None
+    category_name: str | None = None
+    grade_level_id: uuid.UUID | None = None
+    effective_from: date | None = None
+    effective_to: date | None = None
+    is_optional: bool = False
+    overrides_fee_item_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -176,6 +197,8 @@ class GenerateInvoicesRequest(BaseModel):
     billing_period_start: date | None = None
     billing_period_end: date | None = None
     due_date: date
+    # False = create drafts to check before sending (no parent messages).
+    send: bool = True
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -183,6 +206,7 @@ class GenerateInvoicesRequest(BaseModel):
 class GenerateInvoicesResponse(BaseModel):
     invoices_created: int
     invoice_ids: list[uuid.UUID]
+    already_billed: int = 0
 
 
 # --- Payments ---
@@ -277,3 +301,149 @@ class FamilyBalance(BaseModel):
     owing_children: int
     overdue_count: int
     has_activity: bool
+
+
+# --- Fee setup: categories, learner arrangements, discounts ---
+
+class FeeCategoryCreate(BaseModel):
+    name: str = Field(..., max_length=100)
+    description: str | None = Field(None, max_length=2000)
+    income_account_id: uuid.UUID | None = None
+    display_order: int | None = 0
+    is_active: bool | None = True
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class FeeCategoryUpdate(BaseModel):
+    name: str | None = Field(None, max_length=100)
+    description: str | None = Field(None, max_length=2000)
+    income_account_id: uuid.UUID | None = None
+    display_order: int | None = None
+    is_active: bool | None = None
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class FeeCategoryResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    description: str | None = None
+    income_account_id: uuid.UUID | None = None
+    display_order: int = 0
+    is_active: bool = True
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class FeeArrangementKind(str, Enum):
+    OVERRIDE = "OVERRIDE"
+    EXEMPT = "EXEMPT"
+    OPT_IN = "OPT_IN"
+
+
+class FeeArrangementSet(BaseModel):
+    fee_item_id: uuid.UUID
+    kind: FeeArrangementKind
+    amount: Decimal | None = Field(None, ge=0)
+    effective_from: date | None = None
+    effective_to: date | None = None
+    reason: str | None = Field(None, max_length=1000)
+
+
+class FeeArrangementResponse(BaseModel):
+    id: uuid.UUID
+    student_id: uuid.UUID
+    fee_item_id: uuid.UUID
+    kind: str
+    amount: Decimal | None = None
+    effective_from: date | None = None
+    effective_to: date | None = None
+    reason: str | None = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AdjustmentKindIn(str, Enum):
+    SIBLING = "SIBLING"
+    STAFF = "STAFF"
+    BURSARY = "BURSARY"
+    SCHOLARSHIP = "SCHOLARSHIP"
+    EXEMPTION = "EXEMPTION"
+    EARLY_PAYMENT = "EARLY_PAYMENT"
+    OTHER = "OTHER"
+
+
+class AdjustmentMethodIn(str, Enum):
+    PERCENT = "PERCENT"
+    FIXED = "FIXED"
+
+
+class AdjustmentScopeIn(str, Enum):
+    ALL = "ALL"
+    GRADE = "GRADE"
+    CLASS = "CLASS"
+    STUDENT = "STUDENT"
+
+
+class FeeAdjustmentCreate(BaseModel):
+    name: str = Field(..., max_length=255)
+    kind: AdjustmentKindIn
+    method: AdjustmentMethodIn
+    value: Decimal = Field(..., gt=0)
+    scope: AdjustmentScopeIn = AdjustmentScopeIn.ALL
+    grade_level_id: uuid.UUID | None = None
+    class_id: uuid.UUID | None = None
+    student_id: uuid.UUID | None = None
+    fee_item_id: uuid.UUID | None = None
+    category_id: uuid.UUID | None = None
+    sibling_position: int | None = Field(None, ge=2, le=10)
+    effective_from: date | None = None
+    effective_to: date | None = None
+    is_active: bool = True
+    notes: str | None = Field(None, max_length=2000)
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class FeeAdjustmentUpdate(BaseModel):
+    name: str | None = Field(None, max_length=255)
+    kind: AdjustmentKindIn | None = None
+    method: AdjustmentMethodIn | None = None
+    value: Decimal | None = Field(None, gt=0)
+    scope: AdjustmentScopeIn | None = None
+    grade_level_id: uuid.UUID | None = None
+    class_id: uuid.UUID | None = None
+    student_id: uuid.UUID | None = None
+    fee_item_id: uuid.UUID | None = None
+    category_id: uuid.UUID | None = None
+    sibling_position: int | None = Field(None, ge=2, le=10)
+    effective_from: date | None = None
+    effective_to: date | None = None
+    is_active: bool | None = None
+    notes: str | None = Field(None, max_length=2000)
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class FeeAdjustmentResponse(BaseModel):
+    id: uuid.UUID
+    name: str
+    kind: str
+    method: str
+    value: Decimal
+    scope: str
+    grade_level_id: uuid.UUID | None = None
+    class_id: uuid.UUID | None = None
+    student_id: uuid.UUID | None = None
+    fee_item_id: uuid.UUID | None = None
+    category_id: uuid.UUID | None = None
+    sibling_position: int | None = None
+    effective_from: date | None = None
+    effective_to: date | None = None
+    is_active: bool
+    notes: str | None = None
+    summary: str | None = None
+
+    model_config = ConfigDict(from_attributes=True)

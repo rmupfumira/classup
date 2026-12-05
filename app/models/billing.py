@@ -26,6 +26,7 @@ from app.models.base import Base, BaseModel, TenantScopedModel, TimestampMixin
 class FeeFrequency(str, Enum):
     """How often a fee is charged."""
 
+    WEEKLY = "WEEKLY"
     MONTHLY = "MONTHLY"
     TERMLY = "TERMLY"
     ANNUALLY = "ANNUALLY"
@@ -44,6 +45,7 @@ class FeeAppliesTo(str, Enum):
     """
 
     ALL = "ALL"
+    GRADE = "GRADE"
     CLASS = "CLASS"
     DAY_SCHOLARS = "DAY_SCHOLARS"
     BOARDERS = "BOARDERS"
@@ -69,6 +71,69 @@ class PaymentMethod(str, Enum):
     CARD = "CARD"
     CHEQUE = "CHEQUE"
     OTHER = "OTHER"
+
+
+class FeeAssignmentKind(str, Enum):
+    """What a per-learner fee assignment does (precedence in
+    app/services/fee_engine.py)."""
+
+    OVERRIDE = "OVERRIDE"   # charge this learner a different amount
+    EXEMPT = "EXEMPT"       # don't charge this learner the fee
+    OPT_IN = "OPT_IN"       # learner takes an optional fee (aftercare, transport)
+
+
+class AdjustmentKind(str, Enum):
+    SIBLING = "SIBLING"
+    STAFF = "STAFF"
+    BURSARY = "BURSARY"
+    SCHOLARSHIP = "SCHOLARSHIP"
+    EXEMPTION = "EXEMPTION"
+    EARLY_PAYMENT = "EARLY_PAYMENT"
+    OTHER = "OTHER"
+
+
+class AdjustmentMethod(str, Enum):
+    PERCENT = "PERCENT"
+    FIXED = "FIXED"
+
+
+class AdjustmentScope(str, Enum):
+    ALL = "ALL"
+    GRADE = "GRADE"
+    CLASS = "CLASS"
+    STUDENT = "STUDENT"
+
+
+class InvoiceLineType(str, Enum):
+    FEE = "FEE"
+    ADJUSTMENT = "ADJUSTMENT"   # discount / bursary line (negative)
+
+
+class BillingFeeCategory(TenantScopedModel):
+    """A school's own grouping of fees (Tuition, Aftercare, Transport...).
+    ``income_account_id`` (optional) picks the accounting income category
+    that payments for these fees post to."""
+
+    __tablename__ = "billing_fee_categories"
+    __table_args__ = (
+        Index(
+            "uq_billing_fee_categories_name",
+            "tenant_id",
+            text("lower(name)"),
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+    )
+
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    income_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("chart_accounts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    display_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
 class BillingFeeItem(TenantScopedModel):
@@ -103,9 +168,37 @@ class BillingFeeItem(TenantScopedModel):
     # every term the admin generates invoices for. The invoice generator
     # skips the item when the billing period lands in a different term.
     applies_to_term: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    category_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("billing_fee_categories.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # applies_to = GRADE: every class in this grade.
+    grade_level_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("grade_levels.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # A fee change takes effect from a date: the old fee row gets an
+    # effective_to, the new one an effective_from. NULL = open-ended.
+    effective_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # Optional fees (aftercare, transport) are only charged to learners
+    # with an OPT_IN assignment.
+    is_optional: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"),
+    )
+    # A grade / class / residence version of a wider fee: learners it
+    # matches pay this instead of the fee it overrides (never both).
+    overrides_fee_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("billing_fee_items.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     # Relationships
     school_class = relationship("SchoolClass", lazy="selectin")
+    category = relationship("BillingFeeCategory", lazy="selectin")
 
 
 class BillingInvoice(TenantScopedModel):
@@ -198,10 +291,115 @@ class BillingInvoice(TenantScopedModel):
     )
 
 
+class BillingFeeAssignment(TenantScopedModel):
+    """One learner's arrangement for one fee: a different amount, an
+    exemption, or taking an optional fee."""
+
+    __tablename__ = "billing_fee_assignments"
+    __table_args__ = (
+        Index(
+            "uq_billing_fee_assignments_student_fee",
+            "tenant_id", "student_id", "fee_item_id",
+            unique=True,
+            postgresql_where=text("deleted_at IS NULL"),
+        ),
+    )
+
+    student_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("students.id", ondelete="NO ACTION"),
+        nullable=False, index=True,
+    )
+    fee_item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_fee_items.id", ondelete="NO ACTION"),
+        nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    effective_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+
+
+class BillingFeeAdjustment(TenantScopedModel):
+    """A discount, bursary, scholarship or exemption rule. Applied when an
+    invoice is generated, as a visible negative line under the fee."""
+
+    __tablename__ = "billing_fee_adjustments"
+    __table_args__ = (
+        Index(
+            "ix_billing_fee_adjustments_tenant_active",
+            "tenant_id",
+            postgresql_where=text("deleted_at IS NULL AND is_active"),
+        ),
+    )
+
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    kind: Mapped[str] = mapped_column(String(20), nullable=False)
+    method: Mapped[str] = mapped_column(String(10), nullable=False)
+    value: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    scope: Mapped[str] = mapped_column(String(10), nullable=False, default="ALL")
+    grade_level_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("grade_levels.id", ondelete="SET NULL"), nullable=True,
+    )
+    class_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("school_classes.id", ondelete="SET NULL"), nullable=True,
+    )
+    student_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("students.id", ondelete="NO ACTION"), nullable=True,
+    )
+    # Limit to one fee or one category; both NULL = every fee.
+    fee_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_fee_items.id", ondelete="SET NULL"), nullable=True,
+    )
+    category_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_fee_categories.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # SIBLING: applies to the Nth child in the family (oldest = 1) and later.
+    sibling_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    effective_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class BillingInvoiceItem(BaseModel):
-    """A line item on an invoice."""
+    """A line item on an invoice: a fee, or an adjustment (discount /
+    bursary, negative) that follows its fee."""
 
     __tablename__ = "billing_invoice_items"
+    __table_args__ = (
+        # One charge per learner per fee per billing period (the
+        # duplicate-invoice guard). Released (NULL) when the invoice is
+        # cancelled so the period can be billed again.
+        Index(
+            "uq_billing_invoice_items_period",
+            "tenant_id", "student_id", "fee_item_id", "period_key",
+            unique=True,
+            postgresql_where=text("period_key IS NOT NULL AND line_type = 'FEE'"),
+        ),
+    )
+
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=True, index=True,
+    )
+    student_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True,
+    )
+    line_type: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=InvoiceLineType.FEE.value,
+        server_default=text("'FEE'"),
+    )
+    period_key: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    adjustment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("billing_fee_adjustments.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     invoice_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -327,3 +525,18 @@ class BillingInvoiceCounter(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=text("now()")
     )
+
+
+from sqlalchemy import event  # noqa: E402
+
+
+@event.listens_for(BillingInvoiceItem, "before_insert")
+def _item_inherits_invoice(mapper, connection, target):  # pragma: no cover - trivial
+    """Lines carry their invoice's school and learner (tenant isolation +
+    the duplicate guard), whoever builds them."""
+    inv = target.invoice
+    if inv is not None:
+        if target.tenant_id is None:
+            target.tenant_id = inv.tenant_id
+        if target.student_id is None:
+            target.student_id = inv.student_id

@@ -52,6 +52,13 @@ def _build_fee_item_response(item) -> FeeItemResponse:
         is_active=item.is_active,
         display_order=item.display_order,
         applies_to_term=item.applies_to_term,
+        category_id=item.category_id,
+        category_name=item.category.name if item.category else None,
+        grade_level_id=item.grade_level_id,
+        effective_from=item.effective_from,
+        effective_to=item.effective_to,
+        is_optional=bool(item.is_optional),
+        overrides_fee_item_id=item.overrides_fee_item_id,
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -290,21 +297,26 @@ async def generate_invoices(
     await db.commit()
     await outbox.kick_pending(db)
 
-    # Read the transient counter the service stashed on the first invoice
-    no_parent = getattr(invoices[0], "_students_without_parents", 0) if invoices else 0
-    if no_parent:
-        message = (
-            f"{len(invoices)} invoice(s) generated. {no_parent} student(s) "
-            f"have no parent registered — invoices exist but no email/notification sent. "
-            f"Invite their parents to enable notifications on future invoices."
+    no_parent = getattr(invoices, "students_without_parents", 0)
+    skipped = getattr(invoices, "skipped_duplicates", 0)
+    action = "generated" if data.send else "saved as drafts"
+    parts = [f"{len(invoices)} invoice(s) {action}."]
+    if skipped:
+        parts.append(
+            f"{skipped} fee(s) were already invoiced for this period and were not charged again."
         )
-    else:
-        message = f"{len(invoices)} invoice(s) generated."
+    if no_parent:
+        parts.append(
+            f"{no_parent} learner(s) have no parent registered yet, so no message was sent "
+            f"for them. Invite their parents to send future invoices."
+        )
+    message = " ".join(parts)
 
     return APIResponse(
         data=GenerateInvoicesResponse(
             invoices_created=len(invoices),
             invoice_ids=[i.id for i in invoices],
+            already_billed=skipped,
         ),
         message=message,
     )
@@ -603,3 +615,120 @@ async def get_billing_summary(
     service = get_billing_service()
     summary = await service.get_billing_summary(db)
     return APIResponse(data=summary)
+
+
+# =========================================================================
+# Fee setup: categories, learner fee arrangements, discounts and bursaries
+# =========================================================================
+
+from app.schemas.billing import (  # noqa: E402
+    FeeAdjustmentCreate,
+    FeeAdjustmentResponse,
+    FeeAdjustmentUpdate,
+    FeeArrangementResponse,
+    FeeArrangementSet,
+    FeeCategoryCreate,
+    FeeCategoryResponse,
+    FeeCategoryUpdate,
+)
+from app.services import fee_setup_service as fee_setup  # noqa: E402
+
+
+@router.get("/fee-categories", response_model=APIResponse[list[FeeCategoryResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_fee_categories(
+    include_inactive: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+):
+    rows = await fee_setup.list_categories(db, include_inactive=include_inactive)
+    return APIResponse(data=[FeeCategoryResponse.model_validate(r) for r in rows])
+
+
+@router.post("/fee-categories", response_model=APIResponse[FeeCategoryResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def create_fee_category(data: FeeCategoryCreate, db: AsyncSession = Depends(get_db)):
+    row = await fee_setup.create_category(db, data)
+    return APIResponse(data=FeeCategoryResponse.model_validate(row), message="Fee category added")
+
+
+@router.put("/fee-categories/{category_id}", response_model=APIResponse[FeeCategoryResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def update_fee_category(
+    category_id: uuid.UUID, data: FeeCategoryUpdate, db: AsyncSession = Depends(get_db),
+):
+    row = await fee_setup.update_category(db, category_id, data)
+    return APIResponse(data=FeeCategoryResponse.model_validate(row), message="Fee category saved")
+
+
+@router.delete("/fee-categories/{category_id}", response_model=APIResponse[None])
+@require_role(Role.SCHOOL_ADMIN)
+async def delete_fee_category(category_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    await fee_setup.delete_category(db, category_id)
+    return APIResponse(message="Fee category removed. Its fees keep working.")
+
+
+@router.get("/students/{student_id}/fee-arrangements",
+            response_model=APIResponse[list[FeeArrangementResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_fee_arrangements(student_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    rows = await fee_setup.list_arrangements(db, student_id)
+    return APIResponse(data=[FeeArrangementResponse.model_validate(r) for r in rows])
+
+
+@router.post("/students/{student_id}/fee-arrangements",
+             response_model=APIResponse[FeeArrangementResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def set_fee_arrangement(
+    student_id: uuid.UUID, data: FeeArrangementSet, db: AsyncSession = Depends(get_db),
+):
+    row = await fee_setup.set_arrangement(db, student_id, data)
+    return APIResponse(data=FeeArrangementResponse.model_validate(row),
+                       message="Fee arrangement saved. It applies to invoices from now on.")
+
+
+@router.delete("/students/{student_id}/fee-arrangements/{arrangement_id}",
+               response_model=APIResponse[None])
+@require_role(Role.SCHOOL_ADMIN)
+async def remove_fee_arrangement(
+    student_id: uuid.UUID, arrangement_id: uuid.UUID, db: AsyncSession = Depends(get_db),
+):
+    await fee_setup.remove_arrangement(db, student_id, arrangement_id)
+    return APIResponse(message="Fee arrangement removed")
+
+
+def _adjustment_response(row, currency: str = "") -> FeeAdjustmentResponse:
+    out = FeeAdjustmentResponse.model_validate(row)
+    out.summary = fee_setup.describe_adjustment(row, currency)
+    return out
+
+
+@router.get("/fee-adjustments", response_model=APIResponse[list[FeeAdjustmentResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_fee_adjustments(db: AsyncSession = Depends(get_db)):
+    rows = await fee_setup.list_adjustments(db)
+    return APIResponse(data=[_adjustment_response(r) for r in rows])
+
+
+@router.post("/fee-adjustments", response_model=APIResponse[FeeAdjustmentResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def create_fee_adjustment(data: FeeAdjustmentCreate, db: AsyncSession = Depends(get_db)):
+    row = await fee_setup.create_adjustment(db, data)
+    return APIResponse(data=_adjustment_response(row),
+                       message="Saved. It applies to invoices generated from now on.")
+
+
+@router.put("/fee-adjustments/{adjustment_id}", response_model=APIResponse[FeeAdjustmentResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def update_fee_adjustment(
+    adjustment_id: uuid.UUID, data: FeeAdjustmentUpdate, db: AsyncSession = Depends(get_db),
+):
+    row = await fee_setup.update_adjustment(db, adjustment_id, data)
+    return APIResponse(data=_adjustment_response(row),
+                       message="Saved. Invoices already issued keep their discount.")
+
+
+@router.delete("/fee-adjustments/{adjustment_id}", response_model=APIResponse[None])
+@require_role(Role.SCHOOL_ADMIN)
+async def delete_fee_adjustment(adjustment_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    await fee_setup.delete_adjustment(db, adjustment_id)
+    return APIResponse(message="Removed. Invoices already issued keep their discount.")

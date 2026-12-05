@@ -1,104 +1,107 @@
 {% extends "base.html" %}
 
-{% block title %}Fee Items - {{ app_name }}{% endblock %}
+{% block title %}Fees - {{ app_name }}{% endblock %}
+
+{% set FREQ = {'WEEKLY': 'Weekly', 'MONTHLY': 'Monthly', 'TERMLY': 'Every term', 'ANNUALLY': 'Once a year', 'ONCE_OFF': 'Once-off'} %}
+{% set KIND = {'SIBLING': 'Sibling discount', 'STAFF': 'Staff discount', 'BURSARY': 'Bursary', 'SCHOLARSHIP': 'Scholarship', 'EXEMPTION': 'Fee exemption', 'EARLY_PAYMENT': 'Early-payment discount', 'OTHER': 'Other discount'} %}
+
+{% macro who_pays(item) -%}
+    {%- if item.is_optional -%}Only {{ term('students') }} who take it
+    {%- elif item.applies_to == 'GRADE' -%}{{ grade_names.get(item.grade_level_id, 'One grade') }}
+    {%- elif item.applies_to == 'CLASS' -%}{{ item.school_class.name if item.school_class else 'One ' ~ term('class') }}
+    {%- elif item.applies_to == 'DAY_SCHOLARS' -%}Day scholars
+    {%- elif item.applies_to == 'BOARDERS' -%}Boarders
+    {%- else -%}Every {{ term('student') }}
+    {%- endif -%}
+{%- endmacro %}
+
+{% macro when(item) -%}
+    {%- if item.effective_from and item.effective_to -%}{{ item.effective_from.strftime('%d %b %Y') }} – {{ item.effective_to.strftime('%d %b %Y') }}
+    {%- elif item.effective_from -%}From {{ item.effective_from.strftime('%d %b %Y') }}
+    {%- elif item.effective_to -%}Until {{ item.effective_to.strftime('%d %b %Y') }}
+    {%- endif -%}
+{%- endmacro %}
 
 {% block content %}
 <div class="space-y-6">
 
-    {# ------ Hero ------ #}
     <section class="cu-hero">
         <div class="relative flex flex-col md:flex-row md:items-end md:justify-between gap-6">
             <div class="max-w-xl">
-                <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Finance</span>
-                <h1 class="cu-page-title leading-tight text-white">Fee Items</h1>
+                <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">{{ term('school_fees', cap=True) }}</span>
+                <h1 class="cu-page-title leading-tight text-white">Fees</h1>
                 <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
-                    Manage the fee items that can be added to student invoices.
+                    What the school charges, who pays it, and from when. Invoices are built from these fees.
                 </p>
             </div>
             <div class="flex flex-col sm:flex-row gap-3 shrink-0">
-                <button type="button" data-onclick="openAddModal()" class="cu-btn-gold">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/>
-                    </svg>
-                    Add Fee Item
+                <button type="button" data-onclick="openFeeModal()" class="cu-btn-gold">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
+                    Add a fee
                 </button>
+                <a href="#discounts" class="cu-btn-soft !bg-white/10 !text-white !border-white/20">Discounts and bursaries</a>
             </div>
         </div>
     </section>
 
-    {# ------ Fee Items table ------ #}
-    {% if fee_items %}
-    <div class="cu-table-wrap">
-        {# Desktop table #}
+    <div class="cu-card p-4 text-sm text-navy-600 leading-relaxed">
+        <p><strong class="text-navy-800">How fees work.</strong>
+        A fee for every {{ term('student') }} can have a different amount for one grade or {{ term('class') }}:
+        add the grade's version and choose the fee it replaces, and those {{ term('students') }} pay only that version.
+        Optional fees (aftercare, transport) are charged only to {{ term('students') }} who take them, set on each
+        {{ term('student') }}'s fee arrangements. To change an amount from a date, end the old fee and add the new one
+        with a start date; invoices already sent never change.</p>
+    </div>
+
+    {% if fee_groups %}
+    {% for category, items in fee_groups %}
+    <section class="cu-table-wrap" aria-labelledby="cat-{{ loop.index }}">
+        <div class="px-4 md:px-6 pt-4 pb-2 flex items-center justify-between">
+            <h2 id="cat-{{ loop.index }}" class="text-base font-bold text-navy-800">{{ category.name if category else 'Other fees' }}</h2>
+            <span class="text-xs text-navy-500">{{ items|length }} fee{{ '' if items|length == 1 else 's' }}</span>
+        </div>
         <div class="hidden md:block overflow-x-auto">
             <table class="cu-table">
                 <thead>
                     <tr>
-                        <th>Name</th>
-                        <th>Amount</th>
-                        <th>Frequency</th>
-                        <th>Applies To</th>
+                        <th>Fee</th>
+                        <th style="text-align:right">Amount</th>
+                        <th>How often</th>
+                        <th>Who pays</th>
+                        <th>Dates</th>
                         <th>Status</th>
-                        <th style="text-align:right">Actions</th>
+                        <th style="text-align:right"><span class="sr-only">Actions</span></th>
                     </tr>
                 </thead>
                 <tbody>
-                    {% for item in fee_items %}
+                    {% for item in items %}
                     <tr id="row-{{ item.id }}">
                         <td>
                             <div class="font-semibold text-navy-800">{{ item.name }}</div>
-                            {% if item.description %}
+                            {% if item.overrides_fee_item_id %}
+                            <div class="text-xs text-navy-500">Replaces “{{ fee_names.get(item.overrides_fee_item_id, 'another fee') }}” for these {{ term('students') }}</div>
+                            {% elif item.description %}
                             <div class="text-xs text-navy-500 truncate max-w-xs">{{ item.description }}</div>
                             {% endif %}
                         </td>
-                        <td class="font-semibold text-navy-800 whitespace-nowrap">
-                            {{ currency }} {{ "{:,.2f}".format(item.amount) }}
+                        <td class="font-semibold text-navy-800 whitespace-nowrap" style="text-align:right">{{ currency }} {{ "{:,.2f}".format(item.amount) }}</td>
+                        <td class="text-navy-600 whitespace-nowrap">
+                            {{ FREQ.get(item.frequency, item.frequency) }}
+                            {% if item.applies_to_term %}<span class="ml-1 cu-chip-navy">{{ term('term', cap=True) }} {{ item.applies_to_term }} only</span>{% endif %}
                         </td>
-                        <td class="text-navy-600">
-                            {% if item.frequency == 'MONTHLY' %}Monthly
-                            {% elif item.frequency == 'TERMLY' %}Termly
-                            {% elif item.frequency == 'QUARTERLY' %}Quarterly
-                            {% elif item.frequency == 'ANNUALLY' %}Annually
-                            {% elif item.frequency == 'ONCE_OFF' %}Once-Off
-                            {% elif item.frequency == 'WEEKLY' %}Weekly
-                            {% else %}{{ item.frequency }}
-                            {% endif %}
-                            {% if item.applies_to_term %}
-                            <span class="ml-1 cu-chip-navy">Term {{ item.applies_to_term }}</span>
-                            {% endif %}
-                        </td>
-                        <td class="text-navy-600">
-                            {% if item.applies_to == 'ALL' or not item.class_id %}
-                                All Students
-                            {% elif item.school_class %}
-                                {{ item.school_class.name }}
-                            {% else %}
-                                Specific Class
-                            {% endif %}
-                        </td>
+                        <td class="text-navy-600">{{ who_pays(item) }}</td>
+                        <td class="text-navy-600 whitespace-nowrap">{{ when(item) or '—' }}</td>
                         <td>
                             {% if item.is_active %}
-                            <span class="cu-status cu-status-finalized">
-                                <span class="cu-status-dot"></span>
-                                Active
-                            </span>
+                            <span class="cu-status cu-status-finalized"><span class="cu-status-dot"></span>In use</span>
                             {% else %}
-                            <span class="cu-status cu-status-draft">
-                                <span class="cu-status-dot"></span>
-                                Inactive
-                            </span>
+                            <span class="cu-status cu-status-draft"><span class="cu-status-dot"></span>Not in use</span>
                             {% endif %}
                         </td>
                         <td style="text-align:right">
-                            <div class="flex items-center justify-end gap-3">
-                                <button type="button" data-onclick="openEditModal('{{ item.id }}')"
-                                        class="text-xs text-navy-600 hover:text-navy-800 font-semibold">
-                                    Edit
-                                </button>
-                                <button type="button" data-onclick="deleteFeeItem('{{ item.id }}', '{{ item.name }}')"
-                                        class="text-xs text-rose-600 hover:text-rose-700 font-semibold">
-                                    Delete
-                                </button>
+                            <div class="flex items-center justify-end gap-1">
+                                <button type="button" data-onclick="openFeeModal('{{ item.id }}')" class="cu-btn-soft !px-3 !text-xs min-h-[44px]">Edit</button>
+                                <button type="button" data-onclick="deleteFee('{{ item.id }}')" data-name="{{ item.name }}" class="cu-btn-soft !px-3 !text-xs !text-rose-700 min-h-[44px]">Remove</button>
                             </div>
                         </td>
                     </tr>
@@ -106,394 +109,472 @@
                 </tbody>
             </table>
         </div>
-
-        {# Mobile cards #}
         <div class="md:hidden border-t border-navy-50">
-            {% for item in fee_items %}
+            {% for item in items %}
             <div class="p-4 border-b border-navy-50 last:border-b-0" id="card-{{ item.id }}">
                 <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                         <p class="text-sm font-semibold text-navy-800">{{ item.name }}</p>
-                        <p class="text-sm font-bold text-navy-800 mt-0.5 whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(item.amount) }}</p>
+                        <p class="text-sm font-bold text-navy-800 mt-0.5 whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(item.amount) }} · <span class="font-medium text-navy-600">{{ FREQ.get(item.frequency, item.frequency) }}</span></p>
                     </div>
-                    <div class="flex items-center gap-2">
-                        {% if item.is_active %}
-                        <span class="cu-status cu-status-finalized">
-                            <span class="cu-status-dot"></span>
-                            Active
-                        </span>
-                        {% else %}
-                        <span class="cu-status cu-status-draft">
-                            <span class="cu-status-dot"></span>
-                            Inactive
-                        </span>
-                        {% endif %}
-                    </div>
+                    {% if not item.is_active %}<span class="cu-status cu-status-draft"><span class="cu-status-dot"></span>Not in use</span>{% endif %}
                 </div>
-                <div class="mt-1.5 text-xs text-navy-500">
-                    {% if item.frequency == 'MONTHLY' %}Monthly
-                    {% elif item.frequency == 'TERMLY' %}Termly
-                    {% elif item.frequency == 'QUARTERLY' %}Quarterly
-                    {% elif item.frequency == 'ANNUALLY' %}Annually
-                    {% elif item.frequency == 'ONCE_OFF' %}Once-Off
-                    {% elif item.frequency == 'WEEKLY' %}Weekly
-                    {% else %}{{ item.frequency }}
-                    {% endif %}
-                    ·
-                    {% if item.applies_to == 'ALL' or not item.class_id %}All Students
-                    {% elif item.school_class %}{{ item.school_class.name }}
-                    {% else %}Specific Class
-                    {% endif %}
-                </div>
-                {% if item.description %}
-                <p class="mt-1 text-xs text-navy-500">{{ item.description }}</p>
-                {% endif %}
+                <p class="mt-1.5 text-xs text-navy-500">{{ who_pays(item) }}{% if when(item) %} · {{ when(item) }}{% endif %}</p>
+                {% if item.overrides_fee_item_id %}<p class="mt-1 text-xs text-navy-500">Replaces “{{ fee_names.get(item.overrides_fee_item_id, 'another fee') }}”</p>{% endif %}
                 <div class="mt-3 flex gap-2">
-                    <button type="button" data-onclick="openEditModal('{{ item.id }}')"
-                            class="cu-btn-soft !px-4 !text-xs">
-                        Edit
-                    </button>
-                    <button type="button" data-onclick="deleteFeeItem('{{ item.id }}', '{{ item.name }}')"
-                            class="cu-btn-soft !px-4 !text-xs !text-rose-700">
-                        Delete
-                    </button>
+                    <button type="button" data-onclick="openFeeModal('{{ item.id }}')" class="cu-btn-soft !px-4 !text-xs min-h-[44px]">Edit</button>
+                    <button type="button" data-onclick="deleteFee('{{ item.id }}')" data-name="{{ item.name }}" class="cu-btn-soft !px-4 !text-xs !text-rose-700 min-h-[44px]">Remove</button>
                 </div>
             </div>
             {% endfor %}
         </div>
-    </div>
+    </section>
+    {% endfor %}
     {% else %}
     <div class="cu-card cu-empty">
-        <div class="cu-empty-icon">
-            <svg class="h-8 w-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
-                      d="M2.25 18.75a60.07 60.07 0 0115.797 2.101c.727.198 1.453-.342 1.453-1.096V18.75M3.75 4.5v.75A.75.75 0 013 6h-.75m0 0v-.375c0-.621.504-1.125 1.125-1.125H20.25M2.25 6v9m18-10.5v.75c0 .414.336.75.75.75h.75m-1.5-1.5h.375c.621 0 1.125.504 1.125 1.125v9.75c0 .621-.504 1.125-1.125 1.125h-.375m1.5-1.5H21a.75.75 0 00-.75.75v.75m0 0H3.75m0 0h-.375a1.125 1.125 0 01-1.125-1.125V15m1.5 1.5v-.75A.75.75 0 003 15h-.75M15 10.5a3 3 0 11-6 0 3 3 0 016 0zm3 0h.008v.008H18V10.5zm-12 0h.008v.008H6V10.5z"/>
-            </svg>
-        </div>
-        <p class="cu-empty-title">No fee items yet</p>
-        <p class="cu-empty-text">Create fee items to define tuition, registration fees, and other charges.</p>
-        <div class="mt-5">
-            <button type="button" data-onclick="openAddModal()" class="cu-btn-primary">
-                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
-                </svg>
-                Add Fee Item
-            </button>
-        </div>
+        <p class="cu-empty-title">No fees yet</p>
+        <p class="cu-empty-text">Add what the school charges: tuition, registration, aftercare, transport and so on.</p>
+        <div class="mt-5"><button type="button" data-onclick="openFeeModal()" class="cu-btn-primary">Add a fee</button></div>
     </div>
     {% endif %}
+
+    {# ------ Discounts and bursaries ------ #}
+    <section id="discounts" class="cu-table-wrap" aria-labelledby="discounts-title">
+        <div class="px-4 md:px-6 pt-4 pb-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+                <h2 id="discounts-title" class="text-base font-bold text-navy-800">Discounts and bursaries</h2>
+                <p class="text-xs text-navy-500 mt-0.5">Shown as their own line on each invoice, under the fee they reduce. Funding (bursaries, scholarships) is applied first, then discounts.</p>
+            </div>
+            <button type="button" data-onclick="openAdjModal()" class="cu-btn-primary shrink-0">Add a discount or bursary</button>
+        </div>
+        {% if adjustments %}
+        <ul class="divide-y divide-navy-50 border-t border-navy-50">
+            {% for a in adjustments %}
+            <li class="px-4 md:px-6 py-3 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+                <div class="min-w-0 flex-1">
+                    <p class="text-sm font-semibold text-navy-800">{{ a.name }} <span class="ml-1 cu-chip-navy">{{ KIND.get(a.kind, a.kind) }}</span>{% if not a.is_active %} <span class="cu-status cu-status-draft"><span class="cu-status-dot"></span>Paused</span>{% endif %}</p>
+                    <p class="text-xs text-navy-500 mt-0.5">{{ describe_adjustment(a, currency ~ ' ') }}{% if a.fee_item_id %} · on {{ fee_names.get(a.fee_item_id, 'one fee') }}{% endif %}</p>
+                </div>
+                <div class="flex gap-2">
+                    <button type="button" data-onclick="openAdjModal('{{ a.id }}')" class="cu-btn-soft !px-3 !text-xs min-h-[44px]">Edit</button>
+                    <button type="button" data-onclick="deleteAdj('{{ a.id }}')" data-name="{{ a.name }}" class="cu-btn-soft !px-3 !text-xs !text-rose-700 min-h-[44px]">Remove</button>
+                </div>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p class="px-4 md:px-6 pb-5 text-sm text-navy-500">None yet. Add a sibling discount, staff discount, bursary or scholarship.</p>
+        {% endif %}
+    </section>
 </div>
 
-<!-- Fee Item Modal -->
-<dialog id="fee-item-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-md backdrop:bg-black/50">
-    <div class="p-6">
-        <div class="flex items-center justify-between mb-4">
-            <h2 id="modal-title" class="text-lg font-bold text-navy-800">Add Fee Item</h2>
-            <button type="button" data-onclick="closeModal()"
-                    class="cu-icon-btn -mr-2" aria-label="Close">
-                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"/>
-                </svg>
+{# ------ Fee modal ------ #}
+<dialog id="fee-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-lg backdrop:bg-black/50" aria-labelledby="fee-modal-title">
+    <form id="fee-form" class="p-6 space-y-4">
+        <div class="flex items-center justify-between">
+            <h2 id="fee-modal-title" class="text-lg font-bold text-navy-800">Add a fee</h2>
+            <button type="button" data-onclick="closeDialog('fee-modal')" class="cu-icon-btn -mr-2" aria-label="Close">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"/></svg>
             </button>
         </div>
-        <form id="fee-item-form" class="space-y-4">
-            <input type="hidden" id="fi-id" value="">
-
+        <input type="hidden" id="f-id">
+        <div>
+            <label for="f-name" class="block text-sm font-medium text-navy-700 mb-1">Fee name parents will see</label>
+            <input id="f-name" required maxlength="255" class="cu-input" placeholder="e.g. Tuition, Aftercare, Transport (Northcliff route)">
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-                <label for="fi-name" class="block text-sm font-medium text-navy-700 mb-1">Name</label>
-                <input type="text" id="fi-name" name="name" required class="cu-input" placeholder="e.g. Monthly Tuition">
-            </div>
-
-            <div>
-                <label for="fi-description" class="block text-sm font-medium text-navy-700 mb-1">Description</label>
-                <textarea id="fi-description" name="description" rows="2" class="cu-textarea"
-                          placeholder="Optional description of this fee item"></textarea>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                    <label for="fi-amount" class="block text-sm font-medium text-navy-700 mb-1">Amount ({{ currency }})</label>
-                    <input type="number" id="fi-amount" name="amount" required min="0" step="0.01" inputmode="decimal" class="cu-input" placeholder="0.00">
-                </div>
-                <div>
-                    <label for="fi-frequency" class="block text-sm font-medium text-navy-700 mb-1">Frequency</label>
-                    <select id="fi-frequency" name="frequency" required class="cu-select" data-onchange="toggleTermSelect()">
-                        <option value="MONTHLY">Monthly</option>
-                        <option value="TERMLY">Termly</option>
-                        <option value="ANNUALLY">Annually</option>
-                        <option value="ONCE_OFF">Once-Off</option>
-                    </select>
-                </div>
-            </div>
-
-            <div id="fi-term-group" class="hidden">
-                <label for="fi-applies-to-term" class="block text-sm font-medium text-navy-700 mb-1">Applies to term</label>
-                <select id="fi-applies-to-term" name="applies_to_term" class="cu-select">
-                    <option value="">Any term (charge every term)</option>
-                    <option value="1">Term 1 only</option>
-                    <option value="2">Term 2 only</option>
-                    <option value="3">Term 3 only</option>
-                    <option value="4">Term 4 only</option>
+                <label for="f-category" class="block text-sm font-medium text-navy-700 mb-1">Category</label>
+                <select id="f-category" class="cu-select">
+                    <option value="">No category</option>
+                    {% for c in categories %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
                 </select>
-                <p class="mt-1 text-xs text-navy-500">
-                    The invoice line will auto-label the term + year from the school calendar.
-                </p>
             </div>
-
             <div>
-                <label for="fi-applies-to" class="block text-sm font-medium text-navy-700 mb-1">Applies To</label>
-                <select id="fi-applies-to" name="applies_to" class="cu-select" data-onchange="toggleClassSelect()">
-                    <option value="ALL">All Students</option>
-                    <option value="CLASS">Specific Class</option>
-                    {% if show_residence_scopes %}
-                    <option value="DAY_SCHOLARS">Day Scholars only</option>
-                    <option value="BOARDERS">Boarders only</option>
-                    {% endif %}
+                <label for="f-amount" class="block text-sm font-medium text-navy-700 mb-1">Amount ({{ currency }})</label>
+                <input id="f-amount" type="number" min="0" step="0.01" inputmode="decimal" required class="cu-input" placeholder="0.00">
+            </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+                <label for="f-frequency" class="block text-sm font-medium text-navy-700 mb-1">How often</label>
+                <select id="f-frequency" class="cu-select" data-onchange="feeFormToggles()">
+                    <option value="MONTHLY">Monthly</option>
+                    <option value="TERMLY">Every term</option>
+                    <option value="WEEKLY">Weekly</option>
+                    <option value="ANNUALLY">Once a year</option>
+                    <option value="ONCE_OFF">Once-off (e.g. registration)</option>
                 </select>
+            </div>
+            <div id="f-term-group" class="hidden">
+                <label for="f-term" class="block text-sm font-medium text-navy-700 mb-1">Which {{ term('term') }}</label>
+                <select id="f-term" class="cu-select">
+                    <option value="">Every {{ term('term') }}</option>
+                    <option value="1">{{ term('term', cap=True) }} 1 only</option>
+                    <option value="2">{{ term('term', cap=True) }} 2 only</option>
+                    <option value="3">{{ term('term', cap=True) }} 3 only</option>
+                    <option value="4">{{ term('term', cap=True) }} 4 only</option>
+                </select>
+            </div>
+        </div>
+        <div>
+            <label for="f-scope" class="block text-sm font-medium text-navy-700 mb-1">Who pays</label>
+            <select id="f-scope" class="cu-select" data-onchange="feeFormToggles()">
+                <option value="ALL">Every {{ term('student') }}</option>
+                <option value="GRADE">One grade</option>
+                <option value="CLASS">One {{ term('class') }}</option>
                 {% if show_residence_scopes %}
-                <p class="mt-1 text-xs text-navy-500">
-                    Day Scholars / Boarders target students by their effective residence.
-                </p>
+                <option value="DAY_SCHOLARS">Day scholars</option>
+                <option value="BOARDERS">Boarders</option>
                 {% endif %}
+            </select>
+        </div>
+        <div id="f-grade-group" class="hidden">
+            <label for="f-grade" class="block text-sm font-medium text-navy-700 mb-1">Grade</label>
+            <select id="f-grade" class="cu-select">
+                <option value="">Choose a grade…</option>
+                {% for g in grade_levels %}<option value="{{ g.id }}">{{ g.name }}</option>{% endfor %}
+            </select>
+        </div>
+        <div id="f-class-group" class="hidden">
+            <label for="f-class" class="block text-sm font-medium text-navy-700 mb-1">{{ term('class', cap=True) }}</label>
+            <select id="f-class" class="cu-select">
+                <option value="">Choose…</option>
+                {% for cls in classes %}<option value="{{ cls.id }}">{{ cls.name }}</option>{% endfor %}
+            </select>
+        </div>
+        <div id="f-override-group" class="hidden">
+            <label for="f-overrides" class="block text-sm font-medium text-navy-700 mb-1">Replaces a fee for these {{ term('students') }}</label>
+            <select id="f-overrides" class="cu-select">
+                <option value="">No, charge it as well as other fees</option>
+                {% for item in fee_items %}<option value="{{ item.id }}">{{ item.name }} ({{ currency }} {{ "{:,.2f}".format(item.amount) }})</option>{% endfor %}
+            </select>
+            <p class="mt-1 text-xs text-navy-500">Pick the school-wide fee this is a different amount of, so nobody is charged twice.</p>
+        </div>
+        <label class="flex items-start gap-2 min-h-[44px]">
+            <input type="checkbox" id="f-optional" class="mt-1 rounded border-navy-300 text-navy-600 focus:ring-navy-500">
+            <span class="text-sm text-navy-700"><span class="font-medium">Optional fee</span><br><span class="text-xs text-navy-500">Only charged to {{ term('students') }} who take it (set on each {{ term('student') }}'s fee arrangements).</span></span>
+        </label>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+                <label for="f-from" class="block text-sm font-medium text-navy-700 mb-1">Charged from <span class="text-navy-400 font-normal">(optional)</span></label>
+                <input id="f-from" type="date" class="cu-input">
             </div>
+            <div>
+                <label for="f-to" class="block text-sm font-medium text-navy-700 mb-1">Until <span class="text-navy-400 font-normal">(optional)</span></label>
+                <input id="f-to" type="date" class="cu-input">
+            </div>
+        </div>
+        <div>
+            <label for="f-description" class="block text-sm font-medium text-navy-700 mb-1">Note <span class="text-navy-400 font-normal">(optional)</span></label>
+            <textarea id="f-description" rows="2" class="cu-textarea"></textarea>
+        </div>
+        <label class="flex items-center gap-2 min-h-[44px]">
+            <input type="checkbox" id="f-active" checked class="rounded border-navy-300 text-navy-600 focus:ring-navy-500">
+            <span class="text-sm font-medium text-navy-700">In use (fees not in use are left off new invoices)</span>
+        </label>
+        <div id="f-error" role="alert" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+        <div class="flex justify-end gap-3 pt-2">
+            <button type="button" data-onclick="closeDialog('fee-modal')" class="cu-btn-soft">Cancel</button>
+            <button type="submit" id="f-submit" class="cu-btn-primary">Save fee</button>
+        </div>
+    </form>
+</dialog>
 
-            <div id="fi-class-group" class="hidden">
-                <label for="fi-class-id" class="block text-sm font-medium text-navy-700 mb-1">Class</label>
-                <select id="fi-class-id" name="class_id" class="cu-select">
-                    <option value="">Select a class...</option>
-                    {% for cls in classes %}
-                    <option value="{{ cls.id }}">{{ cls.name }}</option>
-                    {% endfor %}
+{# ------ Discount / bursary modal ------ #}
+<dialog id="adj-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-lg backdrop:bg-black/50" aria-labelledby="adj-modal-title">
+    <form id="adj-form" class="p-6 space-y-4">
+        <div class="flex items-center justify-between">
+            <h2 id="adj-modal-title" class="text-lg font-bold text-navy-800">Add a discount or bursary</h2>
+            <button type="button" data-onclick="closeDialog('adj-modal')" class="cu-icon-btn -mr-2" aria-label="Close">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M6 18L18 6M6 6l12 12"/></svg>
+            </button>
+        </div>
+        <input type="hidden" id="a-id">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+                <label for="a-kind" class="block text-sm font-medium text-navy-700 mb-1">Type</label>
+                <select id="a-kind" class="cu-select" data-onchange="adjFormToggles()">
+                    {% for k, label in KIND.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}
                 </select>
             </div>
-
             <div>
-                <label class="flex items-center gap-2 min-h-[44px]">
-                    <input type="checkbox" id="fi-active" name="is_active" checked
-                           class="rounded border-navy-300 text-navy-600 focus:ring-navy-500">
-                    <span class="text-sm font-medium text-navy-700">Active</span>
-                </label>
-                <p class="text-xs text-navy-500 mt-1 ml-6">Inactive fee items will not appear when creating invoices.</p>
+                <label for="a-name" class="block text-sm font-medium text-navy-700 mb-1">Name on the invoice</label>
+                <input id="a-name" required maxlength="255" class="cu-input" placeholder="e.g. Second-child discount">
             </div>
-
-            <div id="fi-error" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
-
-            <div class="flex justify-end gap-3 pt-2">
-                <button type="button" data-onclick="closeModal()" class="cu-btn-soft">
-                    Cancel
-                </button>
-                <button type="submit" id="fi-submit-btn" class="cu-btn-primary">
-                    Save Fee Item
-                </button>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+            <div>
+                <label for="a-method" class="block text-sm font-medium text-navy-700 mb-1">Discount as</label>
+                <select id="a-method" class="cu-select">
+                    <option value="PERCENT">A percentage</option>
+                    <option value="FIXED">An amount ({{ currency }})</option>
+                </select>
             </div>
-        </form>
-    </div>
+            <div>
+                <label for="a-value" class="block text-sm font-medium text-navy-700 mb-1">How much</label>
+                <input id="a-value" type="number" min="0.01" step="0.01" inputmode="decimal" required class="cu-input">
+            </div>
+        </div>
+        <div id="a-sibling-group" class="hidden">
+            <label for="a-sibling" class="block text-sm font-medium text-navy-700 mb-1">From which child</label>
+            <select id="a-sibling" class="cu-select">
+                <option value="2">2nd child and younger</option>
+                <option value="3">3rd child and younger</option>
+                <option value="4">4th child and younger</option>
+            </select>
+            <p class="mt-1 text-xs text-navy-500">Children who share a parent at the school, oldest first.</p>
+        </div>
+        <div>
+            <label for="a-scope" class="block text-sm font-medium text-navy-700 mb-1">For</label>
+            <select id="a-scope" class="cu-select" data-onchange="adjFormToggles()">
+                <option value="ALL">Every {{ term('student') }}</option>
+                <option value="GRADE">One grade</option>
+                <option value="CLASS">One {{ term('class') }}</option>
+                <option value="STUDENT">One {{ term('student') }}</option>
+            </select>
+        </div>
+        <div id="a-grade-group" class="hidden">
+            <label for="a-grade" class="block text-sm font-medium text-navy-700 mb-1">Grade</label>
+            <select id="a-grade" class="cu-select"><option value="">Choose a grade…</option>{% for g in grade_levels %}<option value="{{ g.id }}">{{ g.name }}</option>{% endfor %}</select>
+        </div>
+        <div id="a-class-group" class="hidden">
+            <label for="a-class" class="block text-sm font-medium text-navy-700 mb-1">{{ term('class', cap=True) }}</label>
+            <select id="a-class" class="cu-select"><option value="">Choose…</option>{% for cls in classes %}<option value="{{ cls.id }}">{{ cls.name }}</option>{% endfor %}</select>
+        </div>
+        <div id="a-student-group" class="hidden">
+            <label for="a-student-search" class="block text-sm font-medium text-navy-700 mb-1">{{ term('student', cap=True) }}</label>
+            <input id="a-student-search" class="cu-input" placeholder="Type a name…" autocomplete="off" aria-describedby="a-student-picked">
+            <input type="hidden" id="a-student">
+            <ul id="a-student-results" class="mt-1 border border-navy-100 rounded-xl divide-y divide-navy-50 hidden" role="listbox"></ul>
+            <p id="a-student-picked" class="mt-1 text-xs text-navy-500"></p>
+        </div>
+        <div>
+            <label for="a-fee" class="block text-sm font-medium text-navy-700 mb-1">On</label>
+            <select id="a-fee" class="cu-select">
+                <option value="">All fees</option>
+                {% for item in fee_items %}<option value="{{ item.id }}">{{ item.name }}</option>{% endfor %}
+            </select>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div><label for="a-from" class="block text-sm font-medium text-navy-700 mb-1">From <span class="text-navy-400 font-normal">(optional)</span></label><input id="a-from" type="date" class="cu-input"></div>
+            <div><label for="a-to" class="block text-sm font-medium text-navy-700 mb-1">Until <span class="text-navy-400 font-normal">(optional)</span></label><input id="a-to" type="date" class="cu-input"></div>
+        </div>
+        <label class="flex items-center gap-2 min-h-[44px]">
+            <input type="checkbox" id="a-active" checked class="rounded border-navy-300 text-navy-600 focus:ring-navy-500">
+            <span class="text-sm font-medium text-navy-700">In use</span>
+        </label>
+        <div id="a-error" role="alert" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+        <div class="flex justify-end gap-3 pt-2">
+            <button type="button" data-onclick="closeDialog('adj-modal')" class="cu-btn-soft">Cancel</button>
+            <button type="submit" id="a-submit" class="cu-btn-primary">Save</button>
+        </div>
+    </form>
 </dialog>
 {% endblock %}
 
 {% block scripts %}
 <script nonce="{{ csp_nonce() }}">
-const modal = document.getElementById('fee-item-modal');
-const form = document.getElementById('fee-item-form');
-const errorDiv = document.getElementById('fi-error');
-const submitBtn = document.getElementById('fi-submit-btn');
+const byId = (id) => document.getElementById(id);
+const show = (id, on) => byId(id).classList.toggle('hidden', !on);
+const errorOf = (r) => r.message || r.errors?.[0]?.message || 'Something went wrong. Please try again.';
 
-function toggleClassSelect() {
-    const appliesTo = document.getElementById('fi-applies-to').value;
-    const classGroup = document.getElementById('fi-class-group');
-    const classSelect = document.getElementById('fi-class-id');
+function closeDialog(id) { byId(id).close(); }
 
-    if (appliesTo === 'CLASS') {
-        classGroup.classList.remove('hidden');
-        classSelect.required = true;
-    } else {
-        classGroup.classList.add('hidden');
-        classSelect.required = false;
-        classSelect.value = '';
+async function api(url, method = 'GET', body) {
+    const res = await fetch(url, {
+        method, credentials: 'same-origin',
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* empty body */ }
+    return { ok: res.ok, data };
+}
+
+// ---------------- Fees ----------------
+function feeFormToggles() {
+    const scope = byId('f-scope').value;
+    show('f-term-group', byId('f-frequency').value === 'TERMLY');
+    show('f-grade-group', scope === 'GRADE');
+    show('f-class-group', scope === 'CLASS');
+    show('f-override-group', scope !== 'ALL');
+}
+
+async function openFeeModal(id) {
+    byId('fee-form').reset();
+    byId('f-id').value = '';
+    byId('f-active').checked = true;
+    show('f-error', false);
+    byId('fee-modal-title').textContent = id ? 'Edit fee' : 'Add a fee';
+    if (id) {
+        const { ok, data } = await api(`/api/v1/billing/fee-items/${id}`);
+        if (!ok) { ClassUp.toast(errorOf(data), 'error'); return; }
+        const f = data.data;
+        byId('f-id').value = f.id;
+        byId('f-name').value = f.name;
+        byId('f-description').value = f.description || '';
+        byId('f-amount').value = f.amount;
+        byId('f-frequency').value = f.frequency;
+        byId('f-term').value = f.applies_to_term || '';
+        byId('f-scope').value = f.applies_to;
+        byId('f-grade').value = f.grade_level_id || '';
+        byId('f-class').value = f.class_id || '';
+        byId('f-category').value = f.category_id || '';
+        byId('f-overrides').value = f.overrides_fee_item_id || '';
+        byId('f-optional').checked = !!f.is_optional;
+        byId('f-from').value = f.effective_from || '';
+        byId('f-to').value = f.effective_to || '';
+        byId('f-active').checked = f.is_active;
+        // A fee can't replace itself.
+        [...byId('f-overrides').options].forEach(o => { o.disabled = o.value === f.id; });
     }
+    feeFormToggles();
+    byId('fee-modal').showModal();
 }
 
-function toggleTermSelect() {
-    const frequency = document.getElementById('fi-frequency').value;
-    const termGroup = document.getElementById('fi-term-group');
-    const termSelect = document.getElementById('fi-applies-to-term');
-    if (frequency === 'TERMLY') {
-        termGroup.classList.remove('hidden');
-    } else {
-        termGroup.classList.add('hidden');
-        termSelect.value = '';
-    }
-}
-
-function resetForm() {
-    form.reset();
-    document.getElementById('fi-id').value = '';
-    document.getElementById('fi-active').checked = true;
-    document.getElementById('fi-class-group').classList.add('hidden');
-    document.getElementById('fi-class-id').required = false;
-    document.getElementById('fi-term-group').classList.add('hidden');
-    document.getElementById('fi-applies-to-term').value = '';
-    errorDiv.classList.add('hidden');
-}
-
-function openAddModal() {
-    resetForm();
-    document.getElementById('modal-title').textContent = 'Add Fee Item';
-    submitBtn.textContent = 'Save Fee Item';
-    modal.showModal();
-}
-
-async function openEditModal(id) {
-    resetForm();
-    document.getElementById('modal-title').textContent = 'Edit Fee Item';
-    submitBtn.textContent = 'Update Fee Item';
-
-    try {
-        const response = await fetch(`/api/v1/billing/fee-items/${id}`, {
-            method: 'GET',
-            credentials: 'same-origin',
-        });
-        const result = await response.json();
-
-        if (!response.ok) {
-            ClassUp.toast(result.message || result.errors?.[0]?.message || 'Failed to load fee item', 'error');
-            return;
-        }
-
-        const item = result.data;
-        document.getElementById('fi-id').value = item.id;
-        document.getElementById('fi-name').value = item.name;
-        document.getElementById('fi-description').value = item.description || '';
-        document.getElementById('fi-amount').value = item.amount;
-        document.getElementById('fi-frequency').value = item.frequency;
-        document.getElementById('fi-active').checked = item.is_active;
-        document.getElementById('fi-applies-to-term').value = item.applies_to_term || '';
-        toggleTermSelect();
-
-        if (item.class_id) {
-            document.getElementById('fi-applies-to').value = 'CLASS';
-            document.getElementById('fi-class-id').value = item.class_id;
-            toggleClassSelect();
-        } else {
-            document.getElementById('fi-applies-to').value = 'ALL';
-        }
-
-        modal.showModal();
-    } catch (error) {
-        console.error('Error:', error);
-        ClassUp.toast('An error occurred while loading the fee item', 'error');
-    }
-}
-
-function closeModal() {
-    modal.close();
-}
-
-async function saveFeeItem(e) {
+byId('fee-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    errorDiv.classList.add('hidden');
-
-    const id = document.getElementById('fi-id').value;
-    const name = document.getElementById('fi-name').value.trim();
-    const description = document.getElementById('fi-description').value.trim();
-    const amount = parseFloat(document.getElementById('fi-amount').value);
-    const frequency = document.getElementById('fi-frequency').value;
-    const appliesTo = document.getElementById('fi-applies-to').value;
-    const classId = document.getElementById('fi-class-id').value || null;
-    const isActive = document.getElementById('fi-active').checked;
-
-    if (!name) {
-        errorDiv.textContent = 'Name is required.';
-        errorDiv.classList.remove('hidden');
-        return;
-    }
-
-    if (isNaN(amount) || amount < 0) {
-        errorDiv.textContent = 'Please enter a valid amount.';
-        errorDiv.classList.remove('hidden');
-        return;
-    }
-
-    if (appliesTo === 'CLASS' && !classId) {
-        errorDiv.textContent = 'Please select a class.';
-        errorDiv.classList.remove('hidden');
-        return;
-    }
-
-    const appliesToTermRaw = document.getElementById('fi-applies-to-term').value;
-    const appliesToTerm = (frequency === 'TERMLY' && appliesToTermRaw)
-        ? parseInt(appliesToTermRaw, 10) : null;
-
-    const data = {
-        name,
-        description: description || null,
-        amount,
-        frequency,
-        applies_to: appliesTo,
-        class_id: appliesTo === 'CLASS' ? classId : null,
-        is_active: isActive,
-        applies_to_term: appliesToTerm,
+    show('f-error', false);
+    const id = byId('f-id').value;
+    const scope = byId('f-scope').value;
+    const body = {
+        name: byId('f-name').value.trim(),
+        description: byId('f-description').value.trim() || null,
+        amount: byId('f-amount').value,
+        frequency: byId('f-frequency').value,
+        applies_to_term: byId('f-frequency').value === 'TERMLY' && byId('f-term').value ? parseInt(byId('f-term').value, 10) : null,
+        applies_to: scope,
+        grade_level_id: scope === 'GRADE' ? (byId('f-grade').value || null) : null,
+        class_id: scope === 'CLASS' ? (byId('f-class').value || null) : null,
+        overrides_fee_item_id: scope !== 'ALL' ? (byId('f-overrides').value || null) : null,
+        category_id: byId('f-category').value || null,
+        is_optional: byId('f-optional').checked,
+        effective_from: byId('f-from').value || null,
+        effective_to: byId('f-to').value || null,
+        is_active: byId('f-active').checked,
     };
+    byId('f-submit').disabled = true;
+    const { ok, data } = await api(id ? `/api/v1/billing/fee-items/${id}` : '/api/v1/billing/fee-items', id ? 'PUT' : 'POST', body);
+    byId('f-submit').disabled = false;
+    if (!ok) { byId('f-error').textContent = errorOf(data); show('f-error', true); return; }
+    ClassUp.toast(id ? 'Fee saved' : 'Fee added', 'success');
+    byId('fee-modal').close();
+    window.location.reload();
+});
 
-    const isEdit = !!id;
-    const url = isEdit ? `/api/v1/billing/fee-items/${id}` : '/api/v1/billing/fee-items';
-    const method = isEdit ? 'PUT' : 'POST';
-
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Saving...';
-
-    try {
-        const response = await fetch(url, {
-            method,
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify(data),
-        });
-
-        const result = await response.json();
-
-        if (response.ok && (result.status === 'success' || response.status < 300)) {
-            ClassUp.toast(isEdit ? 'Fee item updated successfully' : 'Fee item created successfully', 'success');
-            modal.close();
-            setTimeout(() => window.location.reload(), 800);
-        } else {
-            errorDiv.textContent = result.message || result.errors?.[0]?.message || 'Failed to save fee item';
-            errorDiv.classList.remove('hidden');
-        }
-    } catch (error) {
-        console.error('Error:', error);
-        errorDiv.textContent = 'An error occurred. Please try again.';
-        errorDiv.classList.remove('hidden');
-    } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = isEdit ? 'Update Fee Item' : 'Save Fee Item';
-    }
+async function deleteFee(id) {
+    const name = document.querySelector(`[data-onclick="deleteFee('${id}')"]`)?.dataset.name || 'this fee';
+    if (!(await ClassUp.confirm(`Remove "${name}"? It won't be added to new invoices. Invoices already sent keep it.`, { danger: true, confirmText: 'Remove' }))) return;
+    const { ok, data } = await api(`/api/v1/billing/fee-items/${id}`, 'DELETE');
+    if (!ok) { ClassUp.toast(errorOf(data), 'error'); return; }
+    ClassUp.toast('Fee removed', 'success');
+    window.location.reload();
 }
 
-async function deleteFeeItem(id, name) {
-    if (!(await ClassUp.confirm(`Are you sure you want to delete "${name}"? This cannot be undone.`, { danger: true, confirmText: 'Delete' }))) {
-        return;
-    }
-
-    try {
-        const response = await fetch(`/api/v1/billing/fee-items/${id}`, {
-            method: 'DELETE',
-            credentials: 'same-origin',
-        });
-
-        if (response.ok) {
-            ClassUp.toast('Fee item deleted successfully', 'success');
-            window.location.reload();
-        } else {
-            const result = await response.json();
-            ClassUp.toast(result.message || result.errors?.[0]?.message || 'Failed to delete fee item', 'error');
-        }
-    } catch (error) {
-        console.error('Error:', error);
-        ClassUp.toast('An error occurred while deleting the fee item', 'error');
-    }
+// ---------------- Discounts and bursaries ----------------
+function adjFormToggles() {
+    const scope = byId('a-scope').value;
+    show('a-sibling-group', byId('a-kind').value === 'SIBLING');
+    show('a-grade-group', scope === 'GRADE');
+    show('a-class-group', scope === 'CLASS');
+    show('a-student-group', scope === 'STUDENT');
 }
 
-form.addEventListener('submit', saveFeeItem);
+async function openAdjModal(id) {
+    byId('adj-form').reset();
+    byId('a-id').value = '';
+    byId('a-student').value = '';
+    byId('a-student-picked').textContent = '';
+    byId('a-active').checked = true;
+    show('a-error', false);
+    byId('adj-modal-title').textContent = id ? 'Edit discount or bursary' : 'Add a discount or bursary';
+    if (id) {
+        const { ok, data } = await api('/api/v1/billing/fee-adjustments');
+        const a = ok ? data.data.find(x => x.id === id) : null;
+        if (!a) { ClassUp.toast('Could not load it. Please refresh.', 'error'); return; }
+        byId('a-id').value = a.id;
+        byId('a-kind').value = a.kind;
+        byId('a-name').value = a.name;
+        byId('a-method').value = a.method;
+        byId('a-value').value = a.value;
+        byId('a-scope').value = a.scope;
+        byId('a-grade').value = a.grade_level_id || '';
+        byId('a-class').value = a.class_id || '';
+        byId('a-student').value = a.student_id || '';
+        if (a.student_id) byId('a-student-picked').textContent = 'One learner chosen. Search to change.';
+        byId('a-fee').value = a.fee_item_id || '';
+        byId('a-sibling').value = a.sibling_position || 2;
+        byId('a-from').value = a.effective_from || '';
+        byId('a-to').value = a.effective_to || '';
+        byId('a-active').checked = a.is_active;
+    }
+    adjFormToggles();
+    byId('adj-modal').showModal();
+}
+
+const searchStudents = ClassUp.debounce(async () => {
+    const q = byId('a-student-search').value.trim();
+    const list = byId('a-student-results');
+    if (q.length < 2) { list.classList.add('hidden'); return; }
+    const { ok, data } = await api(`/api/v1/students?search=${encodeURIComponent(q)}&page_size=8`);
+    list.replaceChildren();
+    (ok ? data.data || [] : []).forEach(s => {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'w-full text-left px-3 py-2 min-h-[44px] text-sm hover:bg-navy-50';
+        btn.textContent = `${s.first_name} ${s.last_name}${s.class_name ? ' · ' + s.class_name : ''}`;
+        btn.addEventListener('click', () => {
+            byId('a-student').value = s.id;
+            byId('a-student-picked').textContent = `Chosen: ${btn.textContent}`;
+            byId('a-student-search').value = '';
+            list.classList.add('hidden');
+        });
+        li.appendChild(btn);
+        list.appendChild(li);
+    });
+    list.classList.toggle('hidden', !list.children.length);
+}, 250);
+byId('a-student-search').addEventListener('input', searchStudents);
+
+byId('adj-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    show('a-error', false);
+    const id = byId('a-id').value;
+    const scope = byId('a-scope').value;
+    const kind = byId('a-kind').value;
+    const body = {
+        name: byId('a-name').value.trim(),
+        kind,
+        method: byId('a-method').value,
+        value: byId('a-value').value,
+        scope,
+        grade_level_id: scope === 'GRADE' ? (byId('a-grade').value || null) : null,
+        class_id: scope === 'CLASS' ? (byId('a-class').value || null) : null,
+        student_id: scope === 'STUDENT' ? (byId('a-student').value || null) : null,
+        fee_item_id: byId('a-fee').value || null,
+        sibling_position: kind === 'SIBLING' ? parseInt(byId('a-sibling').value, 10) : null,
+        effective_from: byId('a-from').value || null,
+        effective_to: byId('a-to').value || null,
+        is_active: byId('a-active').checked,
+    };
+    byId('a-submit').disabled = true;
+    const { ok, data } = await api(id ? `/api/v1/billing/fee-adjustments/${id}` : '/api/v1/billing/fee-adjustments', id ? 'PUT' : 'POST', body);
+    byId('a-submit').disabled = false;
+    if (!ok) { byId('a-error').textContent = errorOf(data); show('a-error', true); return; }
+    ClassUp.toast(data.message || 'Saved', 'success');
+    byId('adj-modal').close();
+    window.location.reload();
+});
+
+async function deleteAdj(id) {
+    const name = document.querySelector(`[data-onclick="deleteAdj('${id}')"]`)?.dataset.name || 'this discount';
+    if (!(await ClassUp.confirm(`Remove "${name}"? New invoices won't include it. Invoices already sent keep it.`, { danger: true, confirmText: 'Remove' }))) return;
+    const { ok, data } = await api(`/api/v1/billing/fee-adjustments/${id}`, 'DELETE');
+    if (!ok) { ClassUp.toast(errorOf(data), 'error'); return; }
+    ClassUp.toast('Removed', 'success');
+    window.location.reload();
+}
 </script>
 {% endblock %}

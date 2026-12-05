@@ -64,6 +64,21 @@ async def make_school(db: AsyncSession, n: int) -> dict:
                   "timezone": "Africa/Harare", "billing_currency": "ZAR"},
     ))
     await db.flush()
+    # Its own plan with billing, rather than whichever plan another test
+    # left behind for trial auto-enrolment.
+    from app.models.subscription import SubscriptionPlan, TenantSubscription
+
+    plan = SubscriptionPlan(id=uuid.uuid4(), name=f"Fanout {tid.hex[:6]}",
+                            price_monthly=Decimal("100.00"), price_annually=Decimal("1000.00"),
+                            currency="ZAR", trial_days=14, is_active=False,
+                            features={"billing": True, "whatsapp_enabled": True})
+    db.add(plan)
+    await db.flush()
+    db.add(TenantSubscription(id=uuid.uuid4(), tenant_id=tid, plan_id=plan.id, status="ACTIVE",
+                              billing_frequency="MONTHLY",
+                              current_period_start=date.today() - timedelta(days=1),
+                              current_period_end=date.today() + timedelta(days=30)))
+    await db.flush()
 
     def user(role, first):
         return User(id=uuid.uuid4(), tenant_id=tid,

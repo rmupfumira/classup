@@ -115,3 +115,16 @@ in and out of the school's banks. New tables only where a concept doesn't exist.
 | 6 Payment arrangements | Plans + instalments, reminders by instalment, parent view | Plan doesn't change invoices |
 | 7 Principal and bursar reports | Fee overview (billed, collected, outstanding, overdue, collection rate, expected income), outstanding by age, registers, discounts/bursaries, credits/refunds, monthly summary, filters | Totals equal ledger totals |
 | 8 Assistant + audit | Parent WhatsApp: next payment due, arrangements, receipts; financial audit events with before/after | Scoped to own children; audit rows on every financial write |
+
+## 7. Progress log
+
+- **Phase 0 — done** (c7e7ffd). Bugs 1–14 fixed with regression tests (`tests/test_services/test_billing_phase0_fixes.py`).
+- **Phase 2 — done** (fee structures):
+  - Tables `billing_fee_categories`, `billing_fee_assignments`, `billing_fee_adjustments`; new columns on fee items (category, grade, effective dates, optional, replaces) and invoice items (tenant, learner, line type, period key, adjustment). Migration `20261205_000301` with RLS on all four tables.
+  - `app/services/fee_engine.py` holds the precedence rules (pure functions); `billing_service.generate_invoices` and `preview_charges` both use it.
+  - Duplicate guard: one fee per learner per billing period (unique index on `period_key`); cancelling an invoice frees the period.
+  - Generation can save drafts (`send=false`) instead of sending.
+  - Screens: **Fees** (`/billing/fee-items`, grouped by category, discounts and bursaries section), **What a learner pays** (`/billing/students/{id}/fees`, arrangements + next-month preview), invoice wizard draft-or-send choice.
+  - API: `/api/v1/billing/fee-categories`, `/students/{id}/fee-arrangements`, `/fee-adjustments` (school admin only).
+  - Tests: `test_fee_engine.py`, `test_fee_structures.py`, `tests/test_api/test_fee_setup_api.py`.
+  - Not yet: pro-rata switch in Settings (read from `tenant.settings.billing.prorate_new_enrolments`, default off), a link from the learner profile to the learner fees page (after the Phase 1 wording branch merges, to avoid conflicts).

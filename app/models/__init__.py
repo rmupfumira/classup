@@ -43,6 +43,9 @@ from app.models.academic import (
 )
 from app.models.system_settings import SystemSettings
 from app.models.billing import (
+    BillingFeeAdjustment,
+    BillingFeeAssignment,
+    BillingFeeCategory,
     BillingFeeItem,
     BillingInvoice,
     BillingInvoiceCounter,
@@ -206,6 +209,9 @@ __all__ = [
     # System Settings
     "SystemSettings",
     # Billing
+    "BillingFeeAdjustment",
+    "BillingFeeAssignment",
+    "BillingFeeCategory",
     "BillingFeeItem",
     "BillingInvoice",
     "BillingInvoiceCounter",

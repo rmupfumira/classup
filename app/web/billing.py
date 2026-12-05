@@ -236,10 +236,42 @@ async def fee_items_page(
     school_type = tenant.get_setting("school_type") if tenant else None
     show_residence_scopes = school_type == "MIXED"
 
+    from sqlalchemy import select as _select
+
+    from app.models.grade_level import GradeLevel
+    from app.services import fee_setup_service
+
+    categories = await fee_setup_service.list_categories(db)
+    grade_levels = list((await db.execute(
+        _select(GradeLevel).where(
+            GradeLevel.tenant_id == get_tenant_id(),
+            GradeLevel.deleted_at.is_(None),
+            GradeLevel.is_active.is_(True),
+        ).order_by(GradeLevel.display_order, GradeLevel.name)
+    )).scalars().all())
+    adjustments = await fee_setup_service.list_adjustments(db)
+    # Fees grouped under their category, in the category's order; a
+    # grade/class version sits under the fee it replaces.
+    by_category: dict = {}
+    for item in fee_items:
+        by_category.setdefault(item.category_id, []).append(item)
+    fee_groups = [(c, by_category.pop(c.id)) for c in categories if c.id in by_category]
+    leftovers = [i for items in by_category.values() for i in items]
+    if leftovers:
+        fee_groups.append((None, leftovers))
+    names = {i.id: i.name for i in fee_items}
+
     context = {
         "request": request,
         "user": user,
         "fee_items": fee_items,
+        "fee_groups": fee_groups,
+        "fee_names": names,
+        "categories": categories,
+        "grade_levels": grade_levels,
+        "grade_names": {g.id: g.name for g in grade_levels},
+        "adjustments": adjustments,
+        "describe_adjustment": fee_setup_service.describe_adjustment,
         "classes": classes,
         "currency": currency,
         "show_residence_scopes": show_residence_scopes,
@@ -247,6 +279,66 @@ async def fee_items_page(
         "permissions": PermissionChecker(user.role),
     }
     return templates.TemplateResponse("billing/fee_items.html", context)
+
+
+@router.get("/students/{student_id}/fees", response_class=HTMLResponse)
+async def learner_fees_page(
+    request: Request,
+    student_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """What one learner pays: their own fee arrangements (own amount, not
+    charged, takes an optional fee) and a preview of next month's charges."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+
+    user = await _get_current_user(db)
+    if not user:
+        return RedirectResponse(url="/login", status_code=302)
+
+    if get_current_user_role() not in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
+        raise ForbiddenException("Access denied")
+
+    from sqlalchemy import select as _select
+
+    from app.exceptions import NotFoundException
+    from app.models.student import Student
+    from app.services import fee_setup_service
+
+    student = (await db.execute(
+        _select(Student).where(
+            Student.id == student_id, Student.tenant_id == get_tenant_id(),
+            Student.deleted_at.is_(None),
+        )
+    )).scalar_one_or_none()
+    if student is None:
+        raise NotFoundException("Student not found")
+
+    billing_service = get_billing_service()
+    fee_items, _ = await billing_service.get_fee_items(db, is_active=True, page_size=100)
+    arrangements = await fee_setup_service.list_arrangements(db, student_id)
+    today = date.today()
+    next_month = date(today.year + (today.month == 12), today.month % 12 + 1, 1)
+    preview = await billing_service.preview_charges(db, student_id, next_month)
+
+    tenant = await _get_tenant(db, request)
+    currency = await billing_currency_code(db, tenant)
+    context = {
+        "request": request,
+        "user": user,
+        "student": student,
+        "fee_items": fee_items,
+        "fee_names": {f.id: f.name for f in fee_items},
+        "arrangements": arrangements,
+        "preview": preview,
+        "preview_month": next_month,
+        "preview_total": sum((c.amount + sum(a.amount for a in c.adjustments) for c in preview), 0),
+        "currency": currency,
+        "current_language": get_current_language(),
+        "permissions": PermissionChecker(user.role),
+    }
+    return templates.TemplateResponse("billing/learner_fees.html", context)
 
 
 @router.get("/arrears", response_class=HTMLResponse)
@@ -457,6 +549,7 @@ async def generate_invoices_page(
         "fee_items": fee_items,
         "classes": classes,
         "currency": currency,
+        "whatsapp_on": bool(tenant and tenant.get_setting("features.whatsapp_enabled")),
         "current_language": get_current_language(),
         "permissions": PermissionChecker(user.role),
     }

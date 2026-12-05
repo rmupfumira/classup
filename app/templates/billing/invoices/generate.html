@@ -245,6 +245,19 @@
                 </div>
             </div>
 
+            <fieldset class="mt-5">
+                <legend class="text-sm font-semibold text-navy-800 mb-2">When the invoices are ready</legend>
+                <label class="flex items-start gap-2 min-h-[44px]">
+                    <input type="radio" name="send_mode" value="send" checked class="mt-1 border-navy-300 text-navy-600 focus:ring-navy-500">
+                    <span class="text-sm text-navy-700"><span class="font-medium">Send them to parents now</span><br><span class="text-xs text-navy-500">Parents get the invoice by email{% if whatsapp_on %} and WhatsApp{% endif %}.</span></span>
+                </label>
+                <label class="flex items-start gap-2 min-h-[44px]">
+                    <input type="radio" name="send_mode" value="draft" class="mt-1 border-navy-300 text-navy-600 focus:ring-navy-500">
+                    <span class="text-sm text-navy-700"><span class="font-medium">Save as drafts to check first</span><br><span class="text-xs text-navy-500">Nothing is sent. Review them on the invoices page, then send.</span></span>
+                </label>
+                <p class="mt-2 text-xs text-navy-500">Fees already invoiced for this period are skipped, so nobody is charged twice. Discounts, bursaries and grade amounts are applied automatically.</p>
+            </fieldset>
+
             <div class="mt-6 flex items-center justify-between">
                 <button type="button" data-onclick="goToStep(2)" class="cu-btn-soft">
                     ← Back
@@ -253,7 +266,7 @@
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
                     </svg>
-                    Generate Invoices
+                    Create invoices
                 </button>
             </div>
         </div>
@@ -492,9 +505,12 @@ async function generateInvoices() {
         return;
     }
 
+    const send = document.querySelector('input[name="send_mode"]:checked')?.value !== 'draft';
     const confirmed = await ClassUp.confirm(
-        `Generate ${selectedStudents.length} invoice(s)? This will create invoices for the selected students with the chosen fee items.`,
-        { confirmText: 'Generate' }
+        send
+            ? `Create and send invoices for ${selectedStudents.length} {{ term('student') }}(s)? Parents will be notified.`
+            : `Create ${selectedStudents.length} draft invoice(s)? Nothing is sent to parents yet.`,
+        { confirmText: send ? 'Create and send' : 'Save drafts' }
     );
     if (!confirmed) return;
 
@@ -513,7 +529,8 @@ async function generateInvoices() {
             class_id: classId,
             student_ids: selectedStudents.map(s => s.id),
             fee_item_ids: selectedFeeItems.map(f => f.id),
-            due_date: dueDate
+            due_date: dueDate,
+            send
         };
         if (periodStart) payload.billing_period_start = periodStart;
         if (periodEnd) payload.billing_period_end = periodEnd;
@@ -523,9 +540,8 @@ async function generateInvoices() {
             body: payload
         });
 
-        const count = result.data ? result.data.count || selectedStudents.length : selectedStudents.length;
-        ClassUp.toast(`Successfully generated ${count} invoice(s).`, 'success');
-        window.location.href = '/billing/invoices';
+        ClassUp.toast(result.message || 'Invoices created.', 'success');
+        setTimeout(() => { window.location.href = send ? '/billing/invoices' : '/billing/invoices?status=DRAFT'; }, 1200);
     } catch (error) {
         console.error('Error generating invoices:', error);
         btn.disabled = false;
