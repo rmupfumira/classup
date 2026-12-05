@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.terminology import DEFAULT_TERMS, EDITABLE_TERMS, clean_terms
 from app.database import get_db
 from app.models import Tenant
 from app.services.auth_service import get_auth_service
@@ -282,6 +283,8 @@ async def settings_terminology(
             "user": current_user,
             "tenant": tenant,
             "terminology": terminology,
+            "editable_terms": EDITABLE_TERMS,
+            "defaults": DEFAULT_TERMS,
             "active_tab": "terminology",
         },
     )
@@ -290,17 +293,9 @@ async def settings_terminology(
 @router.post("/terminology", response_class=HTMLResponse)
 async def settings_terminology_save(
     request: Request,
-    student: str = Form("student"),
-    students: str = Form("students"),
-    teacher: str = Form("teacher"),
-    teachers: str = Form("teachers"),
-    class_term: str = Form("class"),
-    classes: str = Form("classes"),
-    parent: str = Form("parent"),
-    parents: str = Form("parents"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Save terminology settings."""
+    """Save the school's own words (blank = the default)."""
     user_id = get_current_user_id_or_none()
     if not user_id:
         return RedirectResponse(url="/login", status_code=302)
@@ -309,21 +304,16 @@ async def settings_terminology_save(
     if role not in ("SUPER_ADMIN", "SCHOOL_ADMIN"):
         return RedirectResponse(url="/dashboard", status_code=302)
 
-    tenant_id = get_tenant_id()
-    tenant = await db.get(Tenant, tenant_id)
+    form = await request.form()
+    # Old forms posted the class word as "class_term".
+    data = {k: str(v) for k, v in form.items()}
+    if "class_term" in data and "class" not in data:
+        data["class"] = data.pop("class_term")
 
+    tenant = await db.get(Tenant, get_tenant_id())
     if tenant:
-        settings = tenant.settings or {}
-        settings["terminology"] = {
-            "student": student,
-            "students": students,
-            "teacher": teacher,
-            "teachers": teachers,
-            "class": class_term,
-            "classes": classes,
-            "parent": parent,
-            "parents": parents,
-        }
+        settings = dict(tenant.settings or {})
+        settings["terminology"] = clean_terms(data)
         tenant.settings = settings
         await db.commit()
 

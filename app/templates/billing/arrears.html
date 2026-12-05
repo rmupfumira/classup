@@ -93,10 +93,11 @@
                         <th style="text-align:right">Total Due</th>
                         <th style="text-align:right">Paid</th>
                         <th style="text-align:right">Outstanding</th>
-                        <th style="text-align:right">Current</th>
-                        <th style="text-align:right">30 Days</th>
-                        <th style="text-align:right">60 Days</th>
-                        <th style="text-align:right">90+ Days</th>
+                        <th style="text-align:right">Not yet due</th>
+                        <th style="text-align:right">1&ndash;30 days</th>
+                        <th style="text-align:right">31&ndash;60 days</th>
+                        <th style="text-align:right">61&ndash;90 days</th>
+                        <th style="text-align:right">Over 90 days</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -123,6 +124,9 @@
                             {% if d.days_60 > 0 %}<span class="text-gold-800 font-semibold">{{ "{:,.2f}".format(d.days_60) }}</span>{% else %}—{% endif %}
                         </td>
                         <td style="text-align:right">
+                            {% if d.days_90 > 0 %}<span class="text-rose-600 font-semibold">{{ "{:,.2f}".format(d.days_90) }}</span>{% else %}—{% endif %}
+                        </td>
+                        <td style="text-align:right">
                             {% if d.days_90_plus > 0 %}<span class="text-rose-700 font-bold">{{ "{:,.2f}".format(d.days_90_plus) }}</span>{% else %}—{% endif %}
                         </td>
                     </tr>
@@ -138,6 +142,7 @@
                         <td style="text-align:right; padding: 0.875rem 1rem;" class="text-navy-700">{{ "{:,.2f}".format(totals.current) }}</td>
                         <td style="text-align:right; padding: 0.875rem 1rem;" class="text-gold-700">{{ "{:,.2f}".format(totals.days_30) }}</td>
                         <td style="text-align:right; padding: 0.875rem 1rem;" class="text-gold-800">{{ "{:,.2f}".format(totals.days_60) }}</td>
+                        <td style="text-align:right; padding: 0.875rem 1rem;" class="text-rose-600">{{ "{:,.2f}".format(totals.days_90) }}</td>
                         <td style="text-align:right; padding: 0.875rem 1rem;" class="text-rose-700">{{ "{:,.2f}".format(totals.days_90_plus) }}</td>
                     </tr>
                 </tfoot>

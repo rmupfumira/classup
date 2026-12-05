@@ -79,7 +79,7 @@
                             <span class="text-navy-400">—</span>
                             {% endif %}
                         </td>
-                        <td class="text-navy-600">{{ payment.reference or '—' }}</td>
+                        <td class="text-navy-600">{{ payment.reference_number or '—' }}</td>
                         <td class="text-navy-500">
                             {% if payment.recorded_by_user %}
                                 {{ payment.recorded_by_user.first_name }} {{ payment.recorded_by_user.last_name }}
@@ -135,8 +135,8 @@
                         {{ currency }} {{ "{:,.2f}".format(payment.amount) }}
                     </p>
                 </div>
-                {% if payment.reference %}
-                <p class="mt-1 text-xs text-navy-500">Ref: {{ payment.reference }}</p>
+                {% if payment.reference_number %}
+                <p class="mt-1 text-xs text-navy-500">Ref: {{ payment.reference_number }}</p>
                 {% endif %}
                 <div class="relative z-10 w-fit ml-auto">{{ pdf_actions('/billing/payments/' ~ payment.id ~ '/receipt/pdf', variant='link', title='Payment receipt', text='Payment receipt', label='this payment receipt', download_text='Receipt') }}</div>
             </div>

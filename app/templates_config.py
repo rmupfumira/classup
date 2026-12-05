@@ -57,3 +57,11 @@ def school_languages(tenant) -> tuple[str, ...]:
 
 
 templates.env.globals["school_languages"] = school_languages
+
+# School wording: {{ term('student') }} -> "learner" (or the school's own
+# word, Settings -> Terminology). See app/services/terminology.py.
+from jinja2 import pass_context  # noqa: E402
+
+from app.services.terminology import jinja_term  # noqa: E402
+
+templates.env.globals["term"] = pass_context(jinja_term)

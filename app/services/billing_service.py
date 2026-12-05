@@ -296,8 +296,17 @@ class StudentBalance:
         return cls(student_id, zero, zero, zero, 0, 0, 0)
 
 
+class _SkipEmail(Exception):
+    """The parent turned invoice emails off."""
+
+
 class BillingService:
     """Service for all billing operations."""
+
+    async def _school_today(self, db: AsyncSession) -> date:
+        """Today's date in the school's own timezone (not the server's)."""
+        tenant = await db.get(Tenant, get_tenant_id())
+        return datetime.now(_statement_tz(tenant)).date()
 
     # =========================================================================
     # Fee Items
@@ -539,6 +548,28 @@ class BillingService:
         """Create a single invoice with line items."""
         tenant_id = get_tenant_id()
         user_id = get_current_user_id()
+        # The learner and every referenced fee must belong to this school
+        # (foreign keys alone don't check the tenant).
+        student_ok = (await db.execute(
+            select(Student.id).where(
+                Student.id == data.student_id,
+                Student.tenant_id == tenant_id,
+                Student.deleted_at.is_(None),
+            )
+        )).first()
+        if student_ok is None:
+            raise NotFoundException("Student not found")
+        fee_ids = {i.fee_item_id for i in data.items if i.fee_item_id is not None}
+        if fee_ids:
+            found = set((await db.execute(
+                select(BillingFeeItem.id).where(
+                    BillingFeeItem.id.in_(fee_ids),
+                    BillingFeeItem.tenant_id == tenant_id,
+                    BillingFeeItem.deleted_at.is_(None),
+                )
+            )).scalars().all())
+            if found != fee_ids:
+                raise ValidationException("One or more fees were not found")
         invoice_number = await self._generate_invoice_number(db)
 
         subtotal = Decimal("0.00")
@@ -580,14 +611,39 @@ class BillingService:
     async def update_invoice(
         self, db: AsyncSession, invoice_id: uuid.UUID, data: InvoiceUpdate
     ) -> BillingInvoice:
-        """Update a draft invoice."""
+        """Update an invoice. Drafts can change freely; an issued invoice
+        that is still open can only have its due date and note changed
+        (amounts on an issued invoice change through payments and credits,
+        never by editing)."""
         invoice = await self.get_invoice(db, invoice_id)
-        if invoice.status != InvoiceStatus.DRAFT.value:
-            raise ValidationException("Only draft invoices can be edited")
-
         update_data = data.model_dump(exclude_unset=True)
+        if invoice.status != InvoiceStatus.DRAFT.value:
+            open_statuses = (
+                InvoiceStatus.SENT.value,
+                InvoiceStatus.PARTIALLY_PAID.value,
+                InvoiceStatus.OVERDUE.value,
+            )
+            if invoice.status not in open_statuses:
+                raise ValidationException("A paid or cancelled invoice can't be changed")
+            if set(update_data) - {"due_date", "notes"}:
+                raise ValidationException(
+                    "Only the due date and note can be changed once an invoice is issued"
+                )
+
         for key, value in update_data.items():
             setattr(invoice, key, value)
+
+        # A new due date in the future lifts the overdue status.
+        if (
+            invoice.status == InvoiceStatus.OVERDUE.value
+            and "due_date" in update_data
+            and invoice.due_date >= await self._school_today(db)
+        ):
+            invoice.status = (
+                InvoiceStatus.PARTIALLY_PAID.value
+                if invoice.amount_paid > Decimal("0.00")
+                else InvoiceStatus.SENT.value
+            )
 
         await db.flush()
         await db.refresh(invoice)
@@ -612,7 +668,10 @@ class BillingService:
             raise ValidationException("Invoice cannot be sent in its current status")
 
         invoice.status = InvoiceStatus.SENT.value
-        invoice.sent_at = datetime.now(timezone.utc)
+        # The issue date is the first send; a resend must not move the
+        # charge's date on the parent's statement.
+        if invoice.sent_at is None:
+            invoice.sent_at = datetime.now(timezone.utc)
         # A draft can already carry payments (they kept it a draft):
         # sending settles it as PARTIALLY_PAID / PAID from those payments.
         await self._recompute_invoice_totals(db, invoice)
@@ -662,6 +721,7 @@ class BillingService:
             BillingFeeItem.id.in_(data.fee_item_ids),
             BillingFeeItem.tenant_id == tenant_id,
             BillingFeeItem.deleted_at.is_(None),
+            BillingFeeItem.is_active.is_(True),
         )
         fee_items = list((await db.execute(fee_items_query)).scalars().all())
         if not fee_items:
@@ -718,9 +778,10 @@ class BillingService:
             )).scalars().all()
             students_by_id = {s.id: s for s in rows}
 
-        def _fee_matches(fi: BillingFeeItem, residence: str) -> bool:
-            # ALL / CLASS fees always qualify — residence targeting
-            # only applies to the two new scopes.
+        def _fee_matches(fi: BillingFeeItem, student, residence: str) -> bool:
+            # A class fee is only for learners in that class.
+            if fi.applies_to == "CLASS":
+                return fi.class_id is not None and student.class_id == fi.class_id
             if fi.applies_to == "DAY_SCHOLARS":
                 return residence == "DAY"
             if fi.applies_to == "BOARDERS":
@@ -758,7 +819,7 @@ class BillingService:
             subtotal = Decimal("0.00")
             line_items = []
             for fi in fee_items:
-                if not _fee_matches(fi, residence):
+                if not _fee_matches(fi, student, residence):
                     continue  # Boarder levy on a day scholar — skip.
                 if not _fee_matches_term(fi):
                     continue  # Term-pinned fee outside this period — skip.
@@ -975,7 +1036,10 @@ class BillingService:
         accounting_tx_created = False
         try:
             from app.services.accounting_service import get_accounting_service
-            tx = await get_accounting_service().link_billing_payment(db, payment)
+            # Savepoint: a database error in the posting must not poison the
+            # payment's own transaction.
+            async with db.begin_nested():
+                tx = await get_accounting_service().link_billing_payment(db, payment)
             accounting_tx_created = tx is not None
         except Exception:
             logger.exception("Failed to auto-link payment %s to accounting", payment.id)
@@ -1244,7 +1308,11 @@ class BillingService:
             invoice.status = InvoiceStatus.PAID.value
         elif paid > Decimal("0.00"):
             invoice.balance = balance
-            invoice.status = InvoiceStatus.PARTIALLY_PAID.value
+            # An overdue invoice stays overdue after a part-payment: flipping
+            # it to part-paid made the nightly check re-mark it overdue and
+            # send the parent the overdue notice again.
+            if invoice.status != InvoiceStatus.OVERDUE.value:
+                invoice.status = InvoiceStatus.PARTIALLY_PAID.value
         else:
             invoice.balance = balance
             if invoice.status in (InvoiceStatus.PAID.value, InvoiceStatus.PARTIALLY_PAID.value):
@@ -1274,6 +1342,7 @@ class BillingService:
         from app.models.accounting import AccountingTransaction
         linked = (await db.execute(
             select(AccountingTransaction.id).where(
+                AccountingTransaction.tenant_id == get_tenant_id(),
                 AccountingTransaction.billing_payment_id == original.id,
             )
         )).first() is not None
@@ -1524,7 +1593,11 @@ class BillingService:
         base_filter = and_(
             BillingInvoice.tenant_id == tenant_id,
             BillingInvoice.deleted_at.is_(None),
-            BillingInvoice.status != InvoiceStatus.CANCELLED.value,
+            # Billed = issued invoices: drafts aren't billed yet, cancelled
+            # ones are no longer owed.
+            BillingInvoice.status.notin_(
+                (InvoiceStatus.CANCELLED.value, InvoiceStatus.DRAFT.value)
+            ),
         )
 
         total_invoiced = Decimal(
@@ -1542,9 +1615,12 @@ class BillingService:
             str(
                 (
                     await db.execute(
-                        select(func.coalesce(func.sum(BillingPayment.amount), 0)).where(
+                        select(func.coalesce(func.sum(BillingPayment.amount), 0))
+                        .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
+                        .where(
                             BillingPayment.tenant_id == tenant_id,
                             BillingPayment.deleted_at.is_(None),
+                            base_filter,
                         )
                     )
                 ).scalar()
@@ -1593,10 +1669,12 @@ class BillingService:
         payment_count = (
             await db.execute(
                 select(func.count()).select_from(
-                    select(BillingPayment)
+                    select(BillingPayment.id)
+                    .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
                     .where(
                         BillingPayment.tenant_id == tenant_id,
                         BillingPayment.deleted_at.is_(None),
+                        base_filter,
                     )
                     .subquery()
                 )
@@ -1625,10 +1703,12 @@ class BillingService:
         """Get arrears/ageing report grouped by student.
 
         Returns per-student: total_due, total_paid, outstanding, and ageing
-        buckets (current, 30 days, 60 days, 90+ days).
+        buckets by days past the due date: current (not yet due), 1-30
+        (``days_30``), 31-60 (``days_60``), 61-90 (``days_90``) and over 90
+        (``days_90_plus``), all in the school's timezone.
         """
         tenant_id = get_tenant_id()
-        today = date.today()
+        today = await self._school_today(db)
 
         # Get all non-cancelled invoices with outstanding balance
         query = (
@@ -1666,6 +1746,7 @@ class BillingService:
                     "current": Decimal("0"),
                     "days_30": Decimal("0"),
                     "days_60": Decimal("0"),
+                    "days_90": Decimal("0"),
                     "days_90_plus": Decimal("0"),
                     "invoices": [],
                 }
@@ -1685,6 +1766,8 @@ class BillingService:
                     entry["days_30"] += balance
                 elif days_overdue <= 60:
                     entry["days_60"] += balance
+                elif days_overdue <= 90:
+                    entry["days_90"] += balance
                 else:
                     entry["days_90_plus"] += balance
             else:
@@ -1701,7 +1784,7 @@ class BillingService:
     async def check_overdue_invoices(self, db: AsyncSession) -> int:
         """Find and mark overdue invoices, notify parents. Returns count."""
         tenant_id = get_tenant_id()
-        today = date.today()
+        today = await self._school_today(db)
 
         query = select(BillingInvoice).where(
             BillingInvoice.tenant_id == tenant_id,
@@ -1711,7 +1794,7 @@ class BillingService:
                 InvoiceStatus.PARTIALLY_PAID.value,
             ]),
             BillingInvoice.due_date < today,
-        )
+        ).with_for_update(of=BillingInvoice, skip_locked=True)
         result = await db.execute(query)
         overdue_invoices = list(result.scalars().unique().all())
 
@@ -1759,7 +1842,7 @@ class BillingService:
                 BillingInvoice.last_reminder_sent_at.is_(None)
                 | (BillingInvoice.last_reminder_sent_at < cutoff)
             ),
-        )
+        ).with_for_update(of=BillingInvoice, skip_locked=True)
         result = await db.execute(query)
         invoices = list(result.scalars().unique().all())
 
@@ -1806,8 +1889,11 @@ class BillingService:
 
             # Send emails
             emailed: list[uuid.UUID] = []
+            from app.services import parent_notifier
             for parent in parents:
                 try:
+                    if not parent_notifier.can_notify_email(parent, event="invoices"):
+                        raise _SkipEmail
                     message_id = await email_service.send_overdue_reminder(
                         to=parent.email,
                         parent_name=parent.first_name,
@@ -1823,6 +1909,8 @@ class BillingService:
                     )
                     if attachments and message_id is not None:
                         emailed.append(parent.id)
+                except _SkipEmail:
+                    pass
                 except Exception:
                     logger.exception(
                         "Failed to send overdue reminder email to parent %s for invoice %s",
@@ -2128,7 +2216,11 @@ class BillingService:
             User.is_active == True,
             User.deleted_at.is_(None),
         )
-        parents = list((await db.execute(parents_q)).scalars().all())
+        from app.services import parent_notifier
+        parents = [
+            p for p in (await db.execute(parents_q)).scalars().all()
+            if parent_notifier.can_notify_email(p, event="invoices")
+        ]
         if not parents:
             return
 

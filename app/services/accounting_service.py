@@ -993,6 +993,7 @@ class AccountingService:
         # Already linked?
         existing = await db.execute(
             select(AccountingTransaction).where(
+                AccountingTransaction.tenant_id == billing_payment.tenant_id,
                 AccountingTransaction.billing_payment_id == billing_payment.id,
                 AccountingTransaction.deleted_at.is_(None),
             )

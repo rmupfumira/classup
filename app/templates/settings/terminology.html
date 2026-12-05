@@ -53,79 +53,39 @@
     </div>
 
     <div class="bg-white shadow-sm rounded-lg p-6 mb-6">
-        <p class="text-sm text-navy-600 mb-4">
-            Customize the terms used in your school. For example, a daycare might prefer "child" instead of "student", or "educator" instead of "teacher".
+        <p class="text-sm text-navy-600">
+            Use the words your school uses. They appear on every page, report, invoice and message
+            to parents. A daycare might say "child" and "educator"; another school might say
+            "headmaster", "finance office" or "tuition fees". Leave a box empty to use the default.
         </p>
     </div>
 
-    <!-- Form -->
     <form method="POST" action="/settings/terminology" class="space-y-6">
         <div class="cu-card p-6">
-            <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
+            <div class="grid grid-cols-1 gap-x-6 gap-y-5 sm:grid-cols-2">
+                {% for key, plural, label in editable_terms %}
                 <div>
-                    <label for="student" class="block text-sm font-medium text-navy-700 mb-1">Student (singular)</label>
-                    <input type="text" name="student" id="student"
-                           value="{{ terminology.get('student', 'student') }}"
-                           class="cu-input mt-1"
-                           placeholder="student">
+                    <label for="term-{{ key }}" class="block text-sm font-medium text-navy-700 mb-1">{{ label }}{% if plural %} (one){% endif %}</label>
+                    <input type="text" name="{{ key }}" id="term-{{ key }}" maxlength="40"
+                           value="{{ terminology.get(key, '') }}"
+                           class="cu-input mt-1" placeholder="{{ defaults[key] }}">
                 </div>
+                {% if plural %}
                 <div>
-                    <label for="students" class="block text-sm font-medium text-navy-700 mb-1">Students (plural)</label>
-                    <input type="text" name="students" id="students"
-                           value="{{ terminology.get('students', 'students') }}"
-                           class="cu-input mt-1"
-                           placeholder="students">
+                    <label for="term-{{ plural }}" class="block text-sm font-medium text-navy-700 mb-1">{{ label }} (more than one)</label>
+                    <input type="text" name="{{ plural }}" id="term-{{ plural }}" maxlength="40"
+                           value="{{ terminology.get(plural, '') }}"
+                           class="cu-input mt-1" placeholder="{{ defaults[plural] }}">
                 </div>
-                <div>
-                    <label for="teacher" class="block text-sm font-medium text-navy-700 mb-1">Teacher (singular)</label>
-                    <input type="text" name="teacher" id="teacher"
-                           value="{{ terminology.get('teacher', 'teacher') }}"
-                           class="cu-input mt-1"
-                           placeholder="teacher">
-                </div>
-                <div>
-                    <label for="teachers" class="block text-sm font-medium text-navy-700 mb-1">Teachers (plural)</label>
-                    <input type="text" name="teachers" id="teachers"
-                           value="{{ terminology.get('teachers', 'teachers') }}"
-                           class="cu-input mt-1"
-                           placeholder="teachers">
-                </div>
-                <div>
-                    <label for="class_term" class="block text-sm font-medium text-navy-700 mb-1">Class (singular)</label>
-                    <input type="text" name="class_term" id="class_term"
-                           value="{{ terminology.get('class', 'class') }}"
-                           class="cu-input mt-1"
-                           placeholder="class">
-                </div>
-                <div>
-                    <label for="classes" class="block text-sm font-medium text-navy-700 mb-1">Classes (plural)</label>
-                    <input type="text" name="classes" id="classes"
-                           value="{{ terminology.get('classes', 'classes') }}"
-                           class="cu-input mt-1"
-                           placeholder="classes">
-                </div>
-                <div>
-                    <label for="parent" class="block text-sm font-medium text-navy-700 mb-1">Parent (singular)</label>
-                    <input type="text" name="parent" id="parent"
-                           value="{{ terminology.get('parent', 'parent') }}"
-                           class="cu-input mt-1"
-                           placeholder="parent">
-                </div>
-                <div>
-                    <label for="parents" class="block text-sm font-medium text-navy-700 mb-1">Parents (plural)</label>
-                    <input type="text" name="parents" id="parents"
-                           value="{{ terminology.get('parents', 'parents') }}"
-                           class="cu-input mt-1"
-                           placeholder="parents">
-                </div>
+                {% else %}
+                <div class="hidden sm:block"></div>
+                {% endif %}
+                {% endfor %}
             </div>
         </div>
 
         <div class="flex justify-end">
-            <button type="submit"
-                    class="cu-btn-primary">
-                Save Changes
-            </button>
+            <button type="submit" class="cu-btn-primary">Save changes</button>
         </div>
     </form>
 </div>

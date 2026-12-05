@@ -1,6 +1,7 @@
 """Billing web routes for HTML pages."""
 
 import asyncio
+import logging
 import csv
 import io
 import uuid
@@ -45,6 +46,8 @@ from app.web._parent_context import (
     remember_child,
     requested_child_id,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/billing")
 
@@ -156,15 +159,21 @@ async def billing_dashboard(
 
     billing_service = get_billing_service()
 
-    # Check overdue invoices & send reminders in an isolated session
-    # so any failure doesn't poison the main dashboard query
+    # Safety net for when the nightly ``billing_overdue`` job isn't running
+    # (e.g. no worker): at most once every 6 hours per school, in its own
+    # session. Both steps lock the rows they change, so this can't race
+    # the job into duplicate reminders.
     from app.database import get_db_context
+    from app.services import notification_rate_limit
     try:
-        async with get_db_context() as side_db:
-            await billing_service.check_overdue_invoices(side_db)
-            await billing_service.send_overdue_reminders(side_db)
+        if not await notification_rate_limit.should_skip(
+            "billing_overdue_safety_net", get_tenant_id(), ttl_seconds=6 * 3600,
+        ):
+            async with get_db_context() as side_db:
+                await billing_service.check_overdue_invoices(side_db)
+                await billing_service.send_overdue_reminders(side_db)
     except Exception:
-        pass  # Non-critical background tasks, don't block dashboard
+        logger.exception("Billing overdue safety net failed")
 
     summary = await billing_service.get_billing_summary(db)
 
@@ -276,6 +285,7 @@ async def arrears_report(
         "current": sum((d["current"] for d in arrears_data), Decimal("0")),
         "days_30": sum((d["days_30"] for d in arrears_data), Decimal("0")),
         "days_60": sum((d["days_60"] for d in arrears_data), Decimal("0")),
+        "days_90": sum((d["days_90"] for d in arrears_data), Decimal("0")),
         "days_90_plus": sum((d["days_90_plus"] for d in arrears_data), Decimal("0")),
     }
 
@@ -319,7 +329,7 @@ async def arrears_export_csv(
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Student", "Class", "Total Due", "Total Paid", "Outstanding", "Current", "30 Days", "60 Days", "90+ Days"])
+    writer.writerow(["Student", "Class", "Total Due", "Total Paid", "Outstanding", "Not yet due", "1-30 days overdue", "31-60 days overdue", "61-90 days overdue", "Over 90 days overdue"])
     for d in arrears_data:
         s = d["student"]
         class_name = s.school_class.name if s and s.school_class else ""
@@ -332,6 +342,7 @@ async def arrears_export_csv(
             f"{d['current']:.2f}",
             f"{d['days_30']:.2f}",
             f"{d['days_60']:.2f}",
+            f"{d['days_90']:.2f}",
             f"{d['days_90_plus']:.2f}",
         ])
 
