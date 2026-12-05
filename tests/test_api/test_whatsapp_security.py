@@ -18,6 +18,7 @@ local settings are never touched.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -208,13 +209,29 @@ def _sub(status: str, *, trial_end=None, grace_period_end=None, **features):
     )
 
 
+@contextlib.contextmanager
 def _patch_sub(sub):
+    """The school's subscription as both the subscription service and the
+    bot's per-school gate snapshot (wa_bot.tenant_gate, which reads the
+    database directly) see it."""
+    from app.services.wa_bot import tenant_gate
+
     svc = SimpleNamespace(get_tenant_subscription=AsyncMock(return_value=sub),
                           get_access_snapshot=AsyncMock(return_value=sub))
-    return patch(
-        "app.services.subscription_service.get_subscription_service",
-        return_value=svc,
-    )
+
+    async def snapshot(_session, tenant_id):
+        return tenant_gate.TenantSnapshot(
+            tenant_id,
+            tenant_gate.TenantView(id=tenant_id, is_active=True, deleted_at=None,
+                                   settings={"features": {"whatsapp_enabled": True}}),
+            tenant_gate.SubscriptionView(sub.status, sub.trial_end, sub.grace_period_end),
+            dict(sub.plan.features),
+            loaded_at=0.0,
+        )
+
+    with patch("app.services.subscription_service.get_subscription_service",
+               return_value=svc),          patch("app.services.wa_bot.tenant_gate.get", side_effect=snapshot):
+        yield
 
 
 TODAY = date.today()
