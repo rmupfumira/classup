@@ -23,7 +23,12 @@ on each invoice that still owes money:
   finds the row and does nothing;
 * paid, cancelled and draft invoices are never reminded; learners with an
   active hold ("pause reminders until ...") are skipped until the day
-  after the hold ends.
+  after the hold ends;
+* invoices on an ACTIVE payment arrangement (phase 6) are not reminded:
+  the arrangement's unpaid instalments are, by the same steps counted from
+  each instalment's date, logged per instalment x step x channel and sent
+  as outbox kind ``instalment_reminder``. A broken or cancelled
+  arrangement hands its invoices back to the normal invoice reminders.
 
 Email and WhatsApp opt-outs are checked when the outbox sends (the same
 gates every parent message uses): an opted-out parent's row ends SKIPPED
@@ -321,10 +326,12 @@ async def _held_students(db: AsyncSession, tenant_id: uuid.UUID, today: date) ->
 
 
 async def _on_payment_plan(db: AsyncSession, invoice_ids: list[uuid.UUID]) -> set[uuid.UUID]:
-    """Invoices covered by a payment arrangement, which get instalment
-    reminders instead of these. Payment arrangements arrive in phase 6
-    (``billing_payment_plans``); until then nothing is covered."""
-    return set()
+    """Invoices covered by an ACTIVE payment arrangement: they get
+    reminders by instalment instead of these (phase 6). A broken,
+    cancelled or completed arrangement no longer covers them."""
+    from app.services import billing_plan_service as plans
+
+    return await plans.covered_invoice_ids(db, invoice_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -351,8 +358,16 @@ def _student_name(student) -> str:
 async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
                             now: datetime | None = None) -> dict | None:
     """One pass for one school (tenant context set by the caller). Returns
-    counts, or None when there was nothing to do. Idempotent."""
+    counts, or None when there was nothing to do. Idempotent.
+
+    Invoices on an ACTIVE payment arrangement get no invoice reminders;
+    the arrangement's instalments are reminded instead, with the same
+    steps counted from each instalment's date (``instalments`` in the
+    counts). Arrangements are marked broken / completed first, so an
+    arrangement broken today hands its invoices back to the invoice
+    reminders in this same run."""
     from app.config import get_settings
+    from app.services import billing_plan_service as plan_service
     from app.services import fee_messages
     from app.services import notification_outbox_service as outbox
     from app.services.invoice_pdf import money
@@ -371,6 +386,8 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
     steps = policy["steps"]
     earliest = min(s["offset_days"] for s in steps)
 
+    await plan_service.mark_plans(db, today=today)
+
     invoices = list((await db.execute(
         select(BillingInvoice).where(
             BillingInvoice.tenant_id == tenant_id,
@@ -381,7 +398,8 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
         ).order_by(BillingInvoice.due_date, BillingInvoice.id).limit(MAX_INVOICES_PER_RUN)
         .options(lazyload("*"))
     )).scalars())
-    if not invoices:
+    active_plans = await plan_service.active_views(db, today=today, tenant=tenant)
+    if not invoices and not active_plans:
         return None
 
     held = await _held_students(db, tenant_id, today)
@@ -396,21 +414,46 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
             skipped_held += 1
             continue
         todo.append((inv, step))
-    if not todo:
+
+    # Instalments still to pay on active arrangements, by the same steps.
+    inst_todo: list[tuple[Any, Any, dict]] = []   # (plan view, instalment view, step)
+    for pv in active_plans:
+        for inst in pv.instalments:
+            if inst.remaining <= 0:
+                continue
+            step = due_step(steps, inst.due_date, today)
+            if step is None:
+                continue
+            if pv.plan.student_id in held:
+                skipped_held += 1
+                continue
+            inst_todo.append((pv, inst, step))
+
+    logged: set = set()
+    if todo:
+        logged = set((await db.execute(select(
+            BillingReminderLog.invoice_id, BillingReminderLog.step_key, BillingReminderLog.channel,
+        ).where(
+            BillingReminderLog.tenant_id == tenant_id,
+            BillingReminderLog.invoice_id.in_([inv.id for inv, _ in todo]),
+        ))).all())
+        todo = [(inv, step) for inv, step in todo
+                if any((inv.id, step_key(step["offset_days"]), ch) not in logged for ch in step["channels"])]
+    inst_logged: set = set()
+    if inst_todo:
+        inst_logged = set((await db.execute(select(
+            BillingReminderLog.instalment_id, BillingReminderLog.step_key, BillingReminderLog.channel,
+        ).where(
+            BillingReminderLog.tenant_id == tenant_id,
+            BillingReminderLog.instalment_id.in_([i.id for _, i, _ in inst_todo]),
+        ))).all())
+        inst_todo = [(pv, i, step) for pv, i, step in inst_todo
+                     if any((i.id, step_key(step["offset_days"]), ch) not in inst_logged
+                            for ch in step["channels"])]
+    if not todo and not inst_todo:
         return {"held": skipped_held} if skipped_held else None
 
-    logged = set((await db.execute(select(
-        BillingReminderLog.invoice_id, BillingReminderLog.step_key, BillingReminderLog.channel,
-    ).where(
-        BillingReminderLog.tenant_id == tenant_id,
-        BillingReminderLog.invoice_id.in_([inv.id for inv, _ in todo]),
-    ))).all())
-    todo = [(inv, step) for inv, step in todo
-            if any((inv.id, step_key(step["offset_days"]), ch) not in logged for ch in step["channels"])]
-    if not todo:
-        return {"held": skipped_held} if skipped_held else None
-
-    student_ids = {inv.student_id for inv, _ in todo}
+    student_ids = {inv.student_id for inv, _ in todo} | {pv.plan.student_id for pv, _, _ in inst_todo}
     students = {s.id: s for s in (await db.execute(
         select(Student).where(Student.id.in_(student_ids), Student.tenant_id == tenant_id)
         .options(lazyload("*")))).scalars()}
@@ -426,10 +469,17 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
     settings = tenant.settings or {}
     currency = await billing_currency_symbol(db, tenant)
     view_base = get_settings().app_base_url.rstrip("/")
-    stats = {"invoices": 0, "in_app": 0, "email": 0, "whatsapp": 0, "held": skipped_held,
-             "no_parent": 0}
+    stats = {"invoices": 0, "instalments": 0, "in_app": 0, "email": 0, "whatsapp": 0,
+             "held": skipped_held, "no_parent": 0}
     notifications: list[Notification] = []
     outbox_rows: list[dict] = []
+
+    def targets_for(parents: list[User], channel: str) -> list[User]:
+        if channel == ReminderChannel.EMAIL:
+            return [p for p in parents if p.email]
+        if channel == ReminderChannel.WHATSAPP:
+            return [p for p in parents if p.whatsapp_phone]
+        return parents
 
     for inv, step in todo:
         parents = parents_by_student.get(inv.student_id) or []
@@ -447,12 +497,7 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
         for channel in step["channels"]:
             if (inv.id, key, channel) in logged:
                 continue
-            if channel == ReminderChannel.EMAIL:
-                targets = [p for p in parents if p.email]
-            elif channel == ReminderChannel.WHATSAPP:
-                targets = [p for p in parents if p.whatsapp_phone]
-            else:
-                targets = parents
+            targets = targets_for(parents, channel)
             log_id = uuid.uuid4()
             # The unique (invoice, step, channel) row is the "sent once"
             # guarantee: a parallel or repeated run loses this insert.
@@ -510,6 +555,91 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
                 BillingReminderLog.id == log_id).values(outbox_id=first))
         if acted:
             stats["invoices"] += 1
+
+    for pv, inst, step in inst_todo:
+        sid = pv.plan.student_id
+        parents = parents_by_student.get(sid) or []
+        if not parents:
+            stats["no_parent"] += 1
+            continue
+        offset = step["offset_days"]
+        key = step_key(offset)
+        overdue = offset > 0
+        template_key = "instalment_overdue" if overdue else "instalment_reminder"
+        student_name = _student_name(students.get(sid))
+        due_str = inst.due_date.strftime("%d %b %Y")
+        variables = {
+            **fee_messages.school_variables(tenant), "guardian_name": "",
+            "student_name": student_name,
+            "instalment_amount": money(currency, inst.amount),
+            "instalment_number": f"{inst.sequence} of {pv.count}",
+            "outstanding_amount": money(currency, inst.remaining),
+            "due_date": due_str,
+            "invoice_number": ", ".join(c.invoice_number for c in pv.covered),
+        }
+        acted = False
+        for channel in step["channels"]:
+            if (inst.id, key, channel) in inst_logged:
+                continue
+            targets = targets_for(parents, channel)
+            log_id = uuid.uuid4()
+            # Same "sent once" guarantee, keyed on the instalment.
+            won = (await db.execute(
+                pg_insert(BillingReminderLog).values(
+                    id=log_id, tenant_id=tenant_id, instalment_id=inst.id, student_id=sid,
+                    step_key=key, offset_days=offset, channel=channel, recipients=len(targets),
+                ).on_conflict_do_nothing(constraint="uq_billing_reminder_log_instalment_step_channel")
+                .returning(BillingReminderLog.id)
+            )).scalar_one_or_none()
+            if won is None or not targets:
+                continue
+            acted = True
+            if channel == ReminderChannel.IN_APP:
+                subject, _ = fee_messages.render(tenant, template_key, variables)
+                when = "was due" if overdue else "is due"
+                body = (f"Instalment {inst.sequence} of {pv.count} of the payment arrangement for "
+                        f"{student_name} {when} on {due_str}: {variables['outstanding_amount']} "
+                        f"still to pay.")
+                first_invoice = pv.covered[0].invoice_id if pv.covered else None
+                for p in targets:
+                    notifications.append(Notification(
+                        tenant_id=tenant_id, user_id=p.id, student_id=sid,
+                        title=subject[:255], body=body,
+                        notification_type="PAYMENT_PLAN_REMINDER",
+                        reference_type="invoice" if first_invoice else None,
+                        reference_id=first_invoice,
+                    ))
+                stats["in_app"] += len(targets)
+                continue
+            payload = {
+                "plan_id": str(pv.plan.id), "instalment_id": str(inst.id),
+                "student_id": str(sid), "student_name": student_name,
+                "template_key": template_key, "step_key": key, "offset_days": offset,
+                "overdue": overdue, "due_date": due_str,
+                "instalment_number": variables["instalment_number"],
+                "instalment_amount": variables["instalment_amount"],
+                "outstanding_amount": variables["outstanding_amount"],
+                "invoice_number": variables["invoice_number"],
+                "invoice_ids": [str(c.invoice_id) for c in pv.covered],
+                "currency": currency, "tenant_name": tenant.name,
+                "view_url": f"{view_base}/billing/statement?child_id={sid}",
+                "banking_details": settings.get("billing_banking_details") or None,
+                "payment_instructions": settings.get("billing_payment_instructions") or None,
+            }
+            first = None
+            for p in targets:
+                row = outbox.outbox_row(
+                    tenant_id=tenant_id, channel=channel, kind="instalment_reminder",
+                    recipient_user_id=p.id, source_type="billing_plan_instalment",
+                    source_id=inst.id, version=f"reminder:{key}", payload=payload,
+                )
+                first = first or row["id"]
+                outbox_rows.append(row)
+            stats["email" if channel == ReminderChannel.EMAIL else "whatsapp"] += len(targets)
+            await db.execute(BillingReminderLog.__table__.update().where(
+                BillingReminderLog.id == log_id).values(outbox_id=first))
+        if acted:
+            stats["instalments"] += 1
 
     if notifications:
         db.add_all(notifications)

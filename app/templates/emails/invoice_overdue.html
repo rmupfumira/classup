@@ -2,15 +2,15 @@
 
 {% block title %}School fees outstanding - {{ student_name }}{% endblock %}
 
-{% block preheader %}{% if friendly %}School fees for {{ student_name }} are due {{ due_date }}{% else %}School fees for {{ student_name }} are overdue{% endif %}. Outstanding: {{ outstanding_balance }}.{% endblock %}
+{% block preheader %}{% if instalment %}Instalment {{ instalment.instalment_number }} for {{ student_name }}: {{ outstanding_balance }} {% if friendly %}due {{ due_date }}{% else %}overdue{% endif %}.{% elif friendly %}School fees for {{ student_name }} are due {{ due_date }}{% else %}School fees for {{ student_name }} are overdue{% endif %}. Outstanding: {{ outstanding_balance }}.{% endblock %}
 
 {% block content %}
 <div style="font-size: 11px; font-weight: 800; color: #9f1239; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 12px 0; font-family: 'Inter', Arial, Helvetica, sans-serif;">
-    {% if friendly %}Friendly reminder{% else %}School fees overdue{% endif %}
+    {% if instalment %}Payment arrangement{% elif friendly %}Friendly reminder{% else %}School fees overdue{% endif %}
 </div>
 
 <h1 class="h1-mobile" style="margin: 0 0 16px 0; font-size: 26px; font-weight: 800; color: #0e1b34; line-height: 1.25; letter-spacing: -0.02em; font-family: 'Inter', Arial, Helvetica, sans-serif;">
-    {% if friendly %}School fees due {{ due_date }}.{% else %}School fees outstanding.{% endif %}
+    {% if instalment %}Instalment {{ instalment.instalment_number }} {% if friendly %}due {{ due_date }}{% else %}overdue{% endif %}.{% elif friendly %}School fees due {{ due_date }}.{% else %}School fees outstanding.{% endif %}
 </h1>
 
 {# Greeting, message and sign-off: the school's own text (Settings ->
@@ -26,13 +26,13 @@
             <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%">
                 <tr>
                     <td style="padding-bottom: 16px;">
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Invoice number</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">{% if instalment %}Covers invoice{% else %}Invoice number{% endif %}</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 18px; font-weight: 700; color: #0e1b34;">{{ invoice_number }}</p>
                     </td>
                 </tr>
                 <tr>
                     <td style="padding-bottom: 16px;">
-                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Outstanding amount</p>
+                        <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">{% if instalment %}Still to pay on this instalment{% else %}Outstanding amount{% endif %}</p>
                         <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 28px; font-weight: 800; color: #9f1239; letter-spacing: -0.01em;">{{ outstanding_balance }}</p>
                     </td>
                 </tr>
@@ -75,7 +75,7 @@
     <tr>
         <td class="cta-full" align="center" bgcolor="#C9962A" style="border-radius: 12px; background-color: #C9962A; background-image: linear-gradient(135deg, #dcae31 0%, #C9962A 60%, #a07420 100%); box-shadow: 0 10px 30px -10px rgba(201, 150, 42, 0.45);">
             <a href="{{ view_url }}" target="_blank" style="display: inline-block; padding: 14px 32px; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 16px; font-weight: 700; color: #0e1b34; text-decoration: none; line-height: 1;">
-                View invoice &rarr;
+                {% if instalment %}View your fees{% else %}View invoice{% endif %} &rarr;
             </a>
         </td>
     </tr>

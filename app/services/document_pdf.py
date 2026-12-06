@@ -238,10 +238,12 @@ def generate_statement_pdf(
     credit: str | None = None,
     banking_details: str | None = None,
     payment_instructions: str | None = None,
+    arrangement: str | None = None,
 ) -> bytes:
     """A child's fees statement — the same ledger as "Show full
     statement" on the Fees page, in the same order and wording.
-    ``credit`` is the overpaid amount, when there is one."""
+    ``credit`` is the overpaid amount, when there is one; ``arrangement``
+    describes a payment arrangement in progress, in plain words."""
     pdf = _new_pdf(school, "ACCOUNT STATEMENT", f"As at {as_at}")
     top = _who_block(pdf, f"For {school.student_word}", student_name, [class_name or ""])
     _amount_card(
@@ -267,6 +269,8 @@ def generate_statement_pdf(
         ("Paid", total_paid, False),
         ("Balance", balance if balance_is_owed else f"In credit by {credit}" if credit else "Paid in full", True),
     ])
+    if arrangement:
+        info_card(pdf, "Payment arrangement", arrangement)
     if balance_is_owed:
         if banking_details and banking_details.strip():
             info_card(pdf, "Banking details", banking_details)

@@ -99,6 +99,46 @@
 
     {% if sf %}
 
+    {# ------ Payment arrangement (phase 6), in plain words ------ #}
+    {% if sf.plan %}
+    {% set pl = sf.plan %}
+    {% set nxt = pl.next_instalment %}
+    <section id="payment-arrangement" class="cu-card p-4 scroll-mt-24 {{ 'border-l-4 border-rose-500' if pl.status == 'BROKEN' or pl.overdue else 'border-l-4 border-gold-400' }}" aria-labelledby="plan-h">
+        <h2 id="plan-h" class="text-base font-bold text-navy-900">Your payment arrangement &middot; {{ sf.child.first_name }}</h2>
+        {% if pl.status == 'BROKEN' %}
+        <p class="mt-1 text-sm text-rose-800">This arrangement has ended because an instalment was not paid. Please pay what is owed below, or contact the school office to agree a new arrangement.</p>
+        {% else %}
+        <p class="mt-1 text-sm text-navy-700">You agreed with the school to pay {{ pl.total|money(currency) }} in {{ pl.count }} instalment{{ 's' if pl.count != 1 else '' }}. You have paid {{ pl.paid|money(currency) }} so far.</p>
+        {% if pl.overdue %}
+        {% set late = pl.overdue[0] %}
+        <p class="mt-2 text-sm font-semibold text-rose-700">Instalment {{ late.sequence }} was due on {{ late.due_date.strftime('%d %b %Y') }}: {{ late.remaining|money(currency) }} still to pay. Please pay it as soon as you can so the arrangement stays in place.</p>
+        {% elif nxt %}
+        <div class="mt-3 rounded-2xl bg-navy-50 px-4 py-3">
+            <p class="text-xs font-semibold text-navy-600">Next instalment ({{ nxt.sequence }} of {{ pl.count }})</p>
+            <p class="text-2xl font-extrabold tracking-tight text-navy-900">{{ nxt.remaining|money(currency) }}</p>
+            <p class="text-sm text-navy-700">by {{ nxt.due_date.strftime('%A %d %B %Y') }}</p>
+        </div>
+        {% endif %}
+        {% endif %}
+        <details class="mt-3">
+            <summary class="text-sm font-semibold text-navy-700 cursor-pointer min-h-[44px] flex items-center">All instalments</summary>
+            <ul class="divide-y divide-navy-100">
+                {% for i in pl.instalments %}
+                <li class="py-2 flex items-center justify-between gap-3 text-sm">
+                    <span class="min-w-0">
+                        <span class="block text-navy-900">{{ i.due_date.strftime('%d %b %Y') }}</span>
+                        <span class="block text-xs {{ 'text-emerald-700' if i.state in ('PAID', 'SETTLED') else ('text-rose-700' if i.state == 'OVERDUE' else 'text-navy-500') }}">
+                            {% if i.state in ('PAID', 'SETTLED') %}Paid, thank you{% elif i.state == 'OVERDUE' %}Overdue{% if i.paid > 0 %}: {{ i.remaining|money(currency) }} still to pay{% endif %}{% elif i.state == 'PART_PAID' %}{{ i.remaining|money(currency) }} still to pay{% elif i.state == 'DUE_TODAY' %}Due today{% else %}Not due yet{% endif %}
+                        </span>
+                    </span>
+                    <span class="font-semibold text-navy-900 whitespace-nowrap">{{ i.amount|money(currency) }}</span>
+                </li>
+                {% endfor %}
+            </ul>
+        </details>
+    </section>
+    {% endif %}
+
     {# ------ To pay ------ #}
     <section class="space-y-3" aria-labelledby="to-pay-h">
         <h2 id="to-pay-h" class="text-lg font-bold text-navy-900">
@@ -119,7 +159,7 @@
                             </div>
                             <p class="mt-1 text-[0.95rem] font-semibold text-navy-900">{{ period_title(inv) }}</p>
                             <p class="text-xs text-navy-600 mt-0.5">
-                                {% if row.status_mod == 'overdue' %}Was due {{ inv.due_date.strftime('%d %b %Y') }}{% else %}Due {{ inv.due_date.strftime('%d %b %Y') }}{% endif %}
+                                {% if row.on_plan %}Paid by the instalments above{% elif row.status_mod == 'overdue' %}Was due {{ inv.due_date.strftime('%d %b %Y') }}{% else %}Due {{ inv.due_date.strftime('%d %b %Y') }}{% endif %}
                                 {% if inv.amount_paid and inv.amount_paid > 0 %}&middot; {{ inv.amount_paid|money(currency) }} paid of {{ inv.total_amount|money(currency) }}{% endif %}
                             </p>
                             {% if inv.items %}<p class="text-xs text-navy-500 mt-0.5 line-clamp-2">{{ inv.items|map(attribute='description')|join(', ') }}</p>{% endif %}
@@ -276,6 +316,9 @@
                 <span class="text-navy-600">Charged {{ sf.total_invoiced|money(currency) }}{% if sf.total_credited %} &middot; Credit notes {{ sf.total_credited|money(currency) }}{% endif %} &middot; Paid {{ sf.total_paid|money(currency) }}</span>
                 <span class="font-bold text-navy-900">Balance {{ sf.balance|balance_money(currency) }}</span>
             </div>
+            {% if sf.plan and sf.plan.status == 'ACTIVE' %}
+            <p class="px-4 pb-3 bg-navy-50 text-xs text-navy-600">Payment arrangement: {{ sf.plan.total|money(currency) }} in {{ sf.plan.count }} instalments; {{ sf.plan.paid|money(currency) }} paid so far.{% if sf.plan.next_instalment %} Next instalment {{ sf.plan.next_instalment.remaining|money(currency) }} by {{ sf.plan.next_instalment.due_date.strftime('%d %b %Y') }}.{% endif %}</p>
+            {% endif %}
         </div>
     </details>
     {% endif %}

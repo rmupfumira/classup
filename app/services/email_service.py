@@ -951,6 +951,7 @@ class EmailService:
         billing_period: str | None = None,
         template_key: str = "overdue_reminder",
         raise_errors: bool = False,
+        instalment: dict[str, str] | None = None,
     ) -> str | None:
         """Send a payment reminder to a parent: ``template_key``
         ``overdue_reminder`` (after the due date) or ``payment_reminder``
@@ -976,6 +977,9 @@ class EmailService:
             "due_date": due_date,
             "billing_period": billing_period or "",
             "payment_link": view_url,
+            # Payment arrangement reminders (instalment_reminder /
+            # instalment_overdue): instalment_number, instalment_amount.
+            **(instalment or {}),
         })
         return await self.send(
             to=to,
@@ -993,7 +997,8 @@ class EmailService:
                 "app_name": settings.app_name,
                 "banking_details": banking_details,
                 "payment_instructions": payment_instructions,
-                "friendly": template_key == "payment_reminder",
+                "friendly": template_key in ("payment_reminder", "instalment_reminder"),
+                "instalment": instalment,
             },
             from_name=tenant_name,
             attachments=attachments,

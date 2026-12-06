@@ -1,0 +1,11 @@
+{#- Fees overview: payment arrangements at a glance (phase 6). Needs plan_counts. -#}
+{% set _active = plan_counts.get('ACTIVE', 0) %}
+{% set _broken = plan_counts.get('BROKEN', 0) %}
+{% if _active or _broken %}
+<a href="/billing/payment-arrangements" class="cu-card p-4 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 border-l-4 {{ 'border-rose-500' if _broken else 'border-navy-200' }} hover:bg-navy-50 min-h-[44px]">
+    <span class="flex-1 text-sm text-navy-800"><strong>Payment arrangements:</strong>
+        {{ _active }} active{% if _broken %}, <span class="font-semibold text-rose-700">{{ _broken }} broken</span> (an instalment was missed; normal reminders apply again){% endif %}.
+    </span>
+    <span class="text-sm font-semibold text-navy-700 whitespace-nowrap">See them &rarr;</span>
+</a>
+{% endif %}

@@ -99,6 +99,8 @@
         {% endif %}
     </section>
 
+    {% include "billing/_payment_plan_card.html" %}
+
     <section class="cu-card p-4 md:p-6" aria-labelledby="preview-title">
         <h2 id="preview-title" class="text-base font-bold text-navy-800">If invoiced for {{ preview_month.strftime('%B %Y') }}</h2>
         <p class="text-xs text-navy-500 mt-0.5">A preview from the fees in use today, with discounts and bursaries. Nothing is charged from this page.</p>
@@ -480,6 +482,151 @@ el('refund-form').addEventListener('submit', async (e) => {
         showError('refund-error', err.message || 'Could not record the refund. Please try again.');
     } finally {
         el('refund-submit').disabled = false;
+    }
+});
+
+// ---- Payment arrangement: set up (equal or chosen instalments), cancel ----
+const PLAN_URL = `/api/v1/billing/students/${STUDENT_ID}/payment-plans`;
+const money2 = (n) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function planInvoices() { return [...document.querySelectorAll('.plan-inv')].filter((c) => c.checked); }
+function planOwed() { return planInvoices().reduce((t, c) => t + Math.round(Number(c.dataset.owed) * 100), 0) / 100; }
+function planTotal() {
+    el('plan-amount').value = planOwed().toFixed(2);
+    planSum();
+}
+function planIsCustom() { return document.querySelector('input[name="plan-mode"]:checked').value === 'custom'; }
+function planMode() {
+    const custom = planIsCustom();
+    el('plan-even').classList.toggle('hidden', custom);
+    el('plan-custom').classList.toggle('hidden', !custom);
+    el('plan-preview-btn').classList.toggle('hidden', custom);
+    el('plan-preview').classList.add('hidden');
+    if (custom && !el('plan-rows').children.length) { addPlanRow(); addPlanRow(); }
+    planSum();
+}
+function addPlanRow() {
+    const li = document.createElement('li');
+    li.className = 'grid grid-cols-[1fr_1fr_auto] gap-2 items-end';
+    const n = el('plan-rows').children.length + 1;
+    li.innerHTML = `<label class="block"><span class="block text-xs text-navy-600 mb-1">Instalment ${n} date</span><input type="date" min="{{ school_today.isoformat() }}" class="plan-row-date cu-input min-h-[44px]"></label>`
+        + `<label class="block"><span class="block text-xs text-navy-600 mb-1">Amount ({{ currency }})</span><input type="number" step="0.01" min="0.01" inputmode="decimal" class="plan-row-amount cu-input min-h-[44px]"></label>`
+        + `<button type="button" class="plan-row-remove cu-btn-soft min-h-[44px] !px-3" aria-label="Remove instalment ${n}">Remove</button>`;
+    li.querySelector('.plan-row-amount').addEventListener('input', planSum);
+    li.querySelector('.plan-row-remove').addEventListener('click', () => { li.remove(); planSum(); });
+    el('plan-rows').appendChild(li);
+}
+function planRows() {
+    return [...el('plan-rows').children].map((li) => ({
+        due_date: li.querySelector('.plan-row-date').value,
+        amount: li.querySelector('.plan-row-amount').value,
+    }));
+}
+function planSum() {
+    if (!planIsCustom()) return;
+    const sum = planRows().reduce((t, r) => t + Math.round(Number(r.amount || 0) * 100), 0) / 100;
+    const target = Number(el('plan-amount').value || 0);
+    const diff = Math.round((target - sum) * 100) / 100;
+    el('plan-sum').textContent = diff === 0
+        ? `The instalments add up to ${money2(sum)}.`
+        : `The instalments add up to ${money2(sum)}; they must add up to ${money2(target)} (${diff > 0 ? money2(diff) + ' still to place' : money2(-diff) + ' too much'}).`;
+}
+function planBody() {
+    const body = { invoice_ids: planInvoices().map((c) => c.value) };
+    const amount = el('plan-amount').value;
+    if (amount && Math.abs(Number(amount) - planOwed()) > 0.004) body.amount = amount;
+    if (planIsCustom()) {
+        body.instalments = planRows();
+    } else {
+        body.start_date = el('plan-start').value || null;
+        body.instalment_count = Number(el('plan-count').value || 0);
+        body.frequency = el('plan-freq').value;
+    }
+    const notes = el('plan-notes').value.trim();
+    if (notes) body.notes = notes;
+    return body;
+}
+function openPlanModal() {
+    el('plan-form').reset();
+    el('plan-rows').replaceChildren();
+    el('plan-error').classList.add('hidden');
+    el('plan-preview').classList.add('hidden');
+    planTotal();
+    planMode();
+    el('plan-modal').showModal();
+}
+async function previewPlan() {
+    const body = planBody();
+    if (!body.invoice_ids.length) { showError('plan-error', 'Choose at least one invoice.'); return; }
+    if (!body.start_date) { showError('plan-error', 'Choose the date of the first instalment.'); return; }
+    const q = new URLSearchParams();
+    body.invoice_ids.forEach((id) => q.append('invoice_ids', id));
+    if (body.amount) q.set('amount', body.amount);
+    q.set('start_date', body.start_date);
+    q.set('instalment_count', body.instalment_count);
+    q.set('frequency', body.frequency);
+    try {
+        const res = await ClassUp.fetch(`${PLAN_URL}/preview?${q}`);
+        const p = res.data;
+        el('plan-error').classList.add('hidden');
+        const box = el('plan-preview');
+        box.replaceChildren();
+        const head = document.createElement('p');
+        head.className = 'font-semibold';
+        head.textContent = `{{ currency }} ${money2(p.total_amount)} in ${p.instalments.length} instalment${p.instalments.length === 1 ? '' : 's'}:`;
+        const list = document.createElement('ul');
+        list.className = 'mt-1 space-y-0.5';
+        p.instalments.forEach((i) => {
+            const li = document.createElement('li');
+            li.textContent = `${i.sequence}. ${new Date(i.due_date + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}: {{ currency }} ${money2(i.amount)}`;
+            list.appendChild(li);
+        });
+        box.append(head, list);
+        box.classList.remove('hidden');
+    } catch (err) {
+        showError('plan-error', err.message || 'Could not work out the instalments.');
+    }
+}
+el('plan-form') && el('plan-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = planBody();
+    if (!body.invoice_ids.length) { showError('plan-error', 'Choose at least one invoice.'); return; }
+    if (!planIsCustom() && !body.start_date) { showError('plan-error', 'Choose the date of the first instalment.'); return; }
+    if (planIsCustom() && body.instalments.some((r) => !r.due_date || !r.amount)) {
+        showError('plan-error', 'Give every instalment a date and an amount.');
+        return;
+    }
+    el('plan-submit').disabled = true;
+    try {
+        const res = await ClassUp.fetch(PLAN_URL, { method: 'POST', body });
+        el('plan-modal').close();
+        ClassUp.toast((res && res.message) || 'Payment arrangement saved', 'success');
+        setTimeout(() => window.location.reload(), 700);
+    } catch (err) {
+        showError('plan-error', err.message || 'Could not save the arrangement. Please try again.');
+    } finally {
+        el('plan-submit').disabled = false;
+    }
+});
+function openCancelPlan(id) {
+    el('plan-cancel-form').reset();
+    el('plan-cancel-error').classList.add('hidden');
+    el('plan-cancel-id').value = id;
+    el('plan-cancel-modal').showModal();
+}
+el('plan-cancel-form') && el('plan-cancel-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const reason = el('plan-cancel-reason').value.trim();
+    if (reason.length < 3) { showError('plan-cancel-error', 'Say why the arrangement is cancelled.'); return; }
+    el('plan-cancel-submit').disabled = true;
+    try {
+        const res = await ClassUp.fetch(`/api/v1/billing/payment-plans/${el('plan-cancel-id').value}/cancel`, { method: 'POST', body: { reason } });
+        el('plan-cancel-modal').close();
+        ClassUp.toast((res && res.message) || 'Arrangement cancelled', 'success');
+        setTimeout(() => window.location.reload(), 700);
+    } catch (err) {
+        showError('plan-cancel-error', err.message || 'Could not cancel the arrangement.');
+    } finally {
+        el('plan-cancel-submit').disabled = false;
     }
 });
 

@@ -34,6 +34,10 @@ TEMPLATE_KEYS: tuple[tuple[str, str, str], ...] = (
      "Sent before or on the due date while fees are still outstanding."),
     ("overdue_reminder", "Overdue reminder", "Sent after the due date has passed."),
     ("payment_received", "Payment received", "Sent with the receipt when a payment is recorded."),
+    ("instalment_reminder", "Instalment reminder",
+     "Payment arrangements: sent before or on an instalment's date while it is still unpaid."),
+    ("instalment_overdue", "Instalment overdue",
+     "Payment arrangements: sent after an instalment's date has passed and it is still unpaid."),
 )
 
 # name -> what it is (shown on the settings page).
@@ -50,6 +54,8 @@ VARIABLES: dict[str, str] = {
     "payment_link": "Link to view the invoice and how to pay",
     "school_phone": "School office phone number",
     "school_email": "School office email address",
+    "instalment_number": "Which instalment, e.g. 2 of 4 (payment arrangements)",
+    "instalment_amount": "Amount of the instalment (payment arrangements)",
 }
 
 # Values used for the settings-page preview.
@@ -66,6 +72,8 @@ SAMPLE_VALUES: dict[str, str] = {
     "payment_link": "https://app.classup.co.za/billing",
     "school_phone": "011 555 0123",
     "school_email": "office@sunrise.example",
+    "instalment_number": "2 of 4",
+    "instalment_amount": "R 1,125.00",
 }
 
 DEFAULT_TEMPLATES: dict[str, dict[str, str]] = {
@@ -113,6 +121,31 @@ DEFAULT_TEMPLATES: dict[str, dict[str, str]] = {
             "is now {{outstanding_amount}}.\n\n"
             "Your receipt is attached for your records.\n\n"
             "Thank you for your continued support.\n"
+            "{{school_name}} Administration"
+        ),
+    },
+    "instalment_reminder": {
+        "subject": "Instalment {{instalment_number}} for {{student_name}} due {{due_date}}",
+        "body": (
+            "Dear {{guardian_name}},\n\n"
+            "This is a friendly reminder that instalment {{instalment_number}} of the payment "
+            "arrangement for {{student_name}} is due on {{due_date}}. The amount still to pay "
+            "on this instalment is {{outstanding_amount}}.\n\n"
+            "If you have already made payment, kindly disregard this reminder. Thank you for "
+            "keeping to the arrangement.\n"
+            "{{school_name}} Administration"
+        ),
+    },
+    "instalment_overdue": {
+        "subject": "Instalment {{instalment_number}} for {{student_name}} is overdue",
+        "body": (
+            "Dear {{guardian_name}},\n\n"
+            "Our records indicate that instalment {{instalment_number}} of the payment "
+            "arrangement for {{student_name}}, due on {{due_date}}, has not been paid in full. "
+            "The amount still to pay on this instalment is {{outstanding_amount}}.\n\n"
+            "We kindly request that you make this payment, or contact the school office if "
+            "your circumstances have changed so that we can discuss the arrangement.\n\n"
+            "Thank you for your attention.\n"
             "{{school_name}} Administration"
         ),
     },

@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import date
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
@@ -1092,3 +1093,164 @@ async def record_refund(student_id: uuid.UUID, data: RefundCreate,
     else:
         message = "Refund recorded." + (" Posted to Accounting (Fee refunds)." if linked else "")
     return APIResponse(data=response, message=message)
+
+
+# =========================================================================
+# Payment arrangements (school-finance phase 6)
+#
+# School admins write; parents read their own children's arrangements
+# (without the school's notes). Teachers get 403 from require_role.
+# An arrangement never changes an invoice.
+# =========================================================================
+
+from app.schemas.billing_plans import (  # noqa: E402
+    CoveredInvoiceResponse,
+    InstalmentResponse,
+    PaymentPlanCancel,
+    PaymentPlanCreate,
+    PaymentPlanPreview,
+    PaymentPlanResponse,
+    PaymentPlanSettings,
+)
+from app.services import billing_plan_service as plan_service  # noqa: E402
+
+
+def _instalment_response(i) -> InstalmentResponse:
+    return InstalmentResponse(id=i.id, sequence=i.sequence, due_date=i.due_date, amount=i.amount,
+                              paid=i.paid, remaining=i.remaining, state=i.state, words=i.words)
+
+
+def _plan_response(v, *, for_parent: bool = False) -> PaymentPlanResponse:
+    p = v.plan
+    nxt = v.next_instalment if v.is_open else None
+    return PaymentPlanResponse(
+        id=p.id, student_id=p.student_id, status=v.status, status_words=v.status_words,
+        total_amount=v.total, paid=v.paid, remaining=v.remaining, start_date=p.start_date,
+        frequency=p.frequency, notes=None if for_parent else p.notes, created_at=p.created_at,
+        completed_at=p.completed_at, broken_at=p.broken_at, cancelled_at=p.cancelled_at,
+        cancel_reason=None if for_parent else p.cancel_reason,
+        next_instalment=_instalment_response(nxt) if nxt else None,
+        instalments=[_instalment_response(i) for i in v.instalments],
+        invoices=[CoveredInvoiceResponse(**c.__dict__) for c in v.covered],
+    )
+
+
+@router.get("/payment-plan-settings", response_model=APIResponse[PaymentPlanSettings])
+@require_role(Role.SCHOOL_ADMIN)
+async def get_payment_plan_settings(db: AsyncSession = Depends(get_db)):
+    from app.models import Tenant
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    return APIResponse(data=PaymentPlanSettings(
+        broken_after_days=plan_service.broken_after_days(tenant)))
+
+
+@router.put("/payment-plan-settings", response_model=APIResponse[PaymentPlanSettings])
+@require_role(Role.SCHOOL_ADMIN)
+async def save_payment_plan_settings(data: PaymentPlanSettings, db: AsyncSession = Depends(get_db)):
+    saved = await plan_service.save_settings(db, data.broken_after_days)
+    await db.commit()
+    return APIResponse(data=PaymentPlanSettings(**saved), message=(
+        f"An arrangement counts as broken once an instalment is {saved['broken_after_days']} "
+        "days overdue."))
+
+
+@router.get("/payment-plans", response_model=APIResponse[list[PaymentPlanResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_payment_plans(
+    status: str | None = Query(None, pattern="^(ACTIVE|COMPLETED|CANCELLED|BROKEN)$"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Every arrangement at the school, newest first (optionally one status,
+    as stored; the response shows each one's status for today)."""
+    rows = await plan_service.list_plans(db, statuses=[status] if status else None)
+    return APIResponse(data=[_plan_response(v) for v in rows])
+
+
+@router.get("/students/{student_id}/payment-plans",
+            response_model=APIResponse[list[PaymentPlanResponse]])
+@require_role(Role.SCHOOL_ADMIN, Role.PARENT)
+async def student_payment_plans(student_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """A learner's arrangements, newest first. Parents: own children only."""
+    from app.services.billing_service import _ensure_parent_owns_student
+
+    await _student_or_404(db, student_id)
+    is_parent = await _ensure_parent_owns_student(db, student_id)
+    rows = await plan_service.list_for_student(db, student_id)
+    return APIResponse(data=[_plan_response(v, for_parent=is_parent) for v in rows])
+
+
+@router.get("/students/{student_id}/payment-plans/preview",
+            response_model=APIResponse[PaymentPlanPreview])
+@require_role(Role.SCHOOL_ADMIN)
+async def preview_payment_plan(
+    student_id: uuid.UUID,
+    invoice_ids: list[uuid.UUID] | None = Query(None),
+    amount: Decimal | None = Query(None, gt=0),
+    start_date: date | None = Query(None),
+    instalment_count: int | None = Query(None, ge=1, le=36),
+    frequency: str = Query("MONTHLY", pattern="^(MONTHLY|FORTNIGHTLY|WEEKLY)$"),
+    db: AsyncSession = Depends(get_db),
+):
+    """The instalments an arrangement would have, without saving anything."""
+    t = await plan_service.plan_terms(
+        db, student_id, invoice_ids=invoice_ids, amount=amount, start_date=start_date,
+        instalment_count=instalment_count, frequency=frequency)
+    from app.services import billing_credit_service as _credit
+
+    return APIResponse(data=PaymentPlanPreview(
+        total_amount=t["total"], owed_on_invoices=t["owed_total"], frequency=t["frequency"],
+        invoices=[CoveredInvoiceResponse(invoice_id=i.id, invoice_number=i.invoice_number,
+                                         status=i.status, balance=_credit.open_balance(i),
+                                         owed_at_start=_credit.open_balance(i))
+                  for i in t["invoices"]],
+        instalments=[InstalmentResponse(sequence=n, due_date=d, amount=a, remaining=a,
+                                        state="UPCOMING", words=f"Due {plan_service.fmt(d)}")
+                     for n, (d, a) in enumerate(t["instalments"], start=1)],
+    ))
+
+
+@router.post("/students/{student_id}/payment-plans", response_model=APIResponse[PaymentPlanResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def create_payment_plan(student_id: uuid.UUID, data: PaymentPlanCreate,
+                              db: AsyncSession = Depends(get_db)):
+    """Agree a payment arrangement. The invoices it covers don't change."""
+    plan = await plan_service.create_plan(
+        db, student_id, invoice_ids=data.invoice_ids, amount=data.amount,
+        start_date=data.start_date, instalment_count=data.instalment_count,
+        frequency=data.frequency,
+        instalments=[i.model_dump() for i in data.instalments] if data.instalments else None,
+        notes=data.notes,
+    )
+    view = await plan_service.get_view(db, plan.id)
+    response = _plan_response(view)
+    await db.commit()
+    return APIResponse(data=response, message=(
+        f"Payment arrangement saved: {view.count} instalment{'s' if view.count != 1 else ''} "
+        f"of {view.total:,.2f} in total."))
+
+
+@router.get("/payment-plans/{plan_id}", response_model=APIResponse[PaymentPlanResponse])
+@require_role(Role.SCHOOL_ADMIN, Role.PARENT)
+async def get_payment_plan(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    from app.exceptions import NotFoundException
+    from app.services.billing_service import _ensure_parent_owns_student
+
+    view = await plan_service.get_view(db, plan_id)
+    try:
+        is_parent = await _ensure_parent_owns_student(db, view.plan.student_id)
+    except NotFoundException:
+        raise NotFoundException("Payment arrangement not found")
+    return APIResponse(data=_plan_response(view, for_parent=is_parent))
+
+
+@router.post("/payment-plans/{plan_id}/cancel", response_model=APIResponse[PaymentPlanResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def cancel_payment_plan(plan_id: uuid.UUID, data: PaymentPlanCancel,
+                              db: AsyncSession = Depends(get_db)):
+    """Stop an arrangement. Its invoices get their normal reminders again."""
+    await plan_service.cancel_plan(db, plan_id, data.reason)
+    response = _plan_response(await plan_service.get_view(db, plan_id))
+    await db.commit()
+    return APIResponse(data=response, message=(
+        "Arrangement cancelled. The invoices are unchanged and get the normal reminders again."))

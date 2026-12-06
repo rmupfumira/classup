@@ -16,6 +16,7 @@ from app.database import get_db
 from app.exceptions import ForbiddenException
 from app.models.user import Role, User
 from app.services.auth_service import get_auth_service
+from app.services import billing_plan_service
 from app.services.billing_service import get_billing_service
 from app.services.class_service import get_class_service
 from app.services.document_pdf import (
@@ -145,17 +146,25 @@ def next_payment_due(children_fees: list[dict], today: date) -> dict | None:
     """The family's next payment: the open invoice with the earliest due date
     from today on, and the amount still owed on it (summed when several
     invoices fall due that day). None when nothing is due today or later."""
+    # (date, amount) candidates. An invoice on an active payment
+    # arrangement is paid by its instalments instead (phase 6), so the
+    # arrangement's next instalment counts and the invoice doesn't.
     upcoming = [
-        row["invoice"] for cf in children_fees for row in cf["to_pay"]
-        if row["status_mod"] == "due" and row["invoice"].due_date
+        (row["invoice"].due_date, row["invoice"].balance) for cf in children_fees for row in cf["to_pay"]
+        if row["status_mod"] == "due" and not row.get("on_plan") and row["invoice"].due_date
         and row["invoice"].due_date >= today and (row["invoice"].balance or 0) > 0
     ]
+    for cf in children_fees:
+        plan = cf.get("plan")
+        nxt = plan.next_instalment if plan is not None and plan.status == "ACTIVE" else None
+        if nxt is not None and nxt.due_date >= today:
+            upcoming.append((nxt.due_date, nxt.remaining))
     if not upcoming:
         return None
-    first = min(inv.due_date for inv in upcoming)
+    first = min(d for d, _ in upcoming)
     return {
         "date": first,
-        "amount": sum((inv.balance for inv in upcoming if inv.due_date == first), 0),
+        "amount": sum((amount for d, amount in upcoming if d == first), 0),
     }
 
 
@@ -202,6 +211,7 @@ async def billing_dashboard(
             from app.services import notification_outbox_service as outbox
             from app.services.billing_reminder_service import run_due_reminders
 
+
             async with get_db_context() as side_db:
                 await billing_service.check_overdue_invoices(side_db)
                 await run_due_reminders(side_db, get_tenant_id())
@@ -231,6 +241,8 @@ async def billing_dashboard(
         "user": user,
         "summary": summary,
         "collection_rate": fee_collection_rate(summary),
+        # Payment arrangements by status (phase 6), one query.
+        "plan_counts": await billing_plan_service.counts_by_status(db),
         "recent_invoices": recent_invoices,
         "recent_payments": recent_payments,
         "currency": currency,
@@ -385,11 +397,20 @@ async def learner_fees_page(
     from app.services import billing_credit_service as credit
 
     account = await billing_service.get_student_balance(db, student_id)
+
+    payment_plans = (await billing_plan_service.plans_for_students(
+        db, [student_id], today=school_today, tenant=tenant)).get(student_id, [])
+    open_plan = next((p for p in payment_plans if p.is_open), None)
     context = {
         "request": request,
         "user": user,
         "student": student,
         "account": account,
+        # Payment arrangements (phase 6): the open one (active or broken)
+        # on a card, earlier ones in a list.
+        "open_plan": open_plan,
+        "active_plan": open_plan if open_plan and open_plan.status == "ACTIVE" else None,
+        "past_plans": [p for p in payment_plans if p is not open_plan][:10],
         "account_credit": max(await credit.learner_credit(db, student_id), credit.ZERO),
         "owed_invoices": await credit.owed_invoices(db, student_id),
         "unmatched": await credit.unmatched_payments(db, student_id=student_id, with_relations=False),
@@ -412,6 +433,53 @@ async def learner_fees_page(
         "permissions": PermissionChecker(user.role),
     }
     return templates.TemplateResponse("billing/learner_fees.html", context)
+
+
+@router.get("/payment-arrangements", response_class=HTMLResponse)
+async def payment_arrangements_page(
+    request: Request,
+    show: str = "open",
+    db: AsyncSession = Depends(get_db),
+):
+    """Which families are paying in instalments, and whose arrangement
+    broke? Open (active + broken) by default, or every arrangement."""
+    redirect = _require_auth(request)
+    if redirect:
+        return redirect
+    user = await _get_current_user(db)
+    if not user:
+        return RedirectResponse(url="/login", status_code=302)
+    if get_current_user_role() not in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
+        raise ForbiddenException("Access denied")
+
+    from sqlalchemy import select as _select
+
+    from app.models.student import Student
+
+    tenant = await _get_tenant(db, request)
+    show = "all" if show == "all" else "open"
+    rows = await billing_plan_service.list_plans(
+        db, statuses=None if show == "all" else ["ACTIVE", "BROKEN"])
+    names = dict((await db.execute(
+        _select(Student.id, Student.first_name + " " + Student.last_name).where(
+            Student.tenant_id == get_tenant_id(),
+            Student.id.in_({v.plan.student_id for v in rows}),
+        )
+    )).all()) if rows else {}
+    order = {"BROKEN": 0, "ACTIVE": 1, "COMPLETED": 2, "CANCELLED": 3}
+    rows.sort(key=lambda v: (order.get(v.status, 9),
+                             v.next_instalment.due_date if v.next_instalment else date.max))
+    context = {
+        "request": request,
+        "user": user,
+        "rows": rows,
+        "names": names,
+        "show": show,
+        "currency": await billing_currency_code(db, tenant),
+        "current_language": get_current_language(),
+        "permissions": PermissionChecker(user.role),
+    }
+    return templates.TemplateResponse("billing/payment_arrangements.html", context)
 
 
 @router.get("/arrears", response_class=HTMLResponse)
@@ -671,7 +739,11 @@ async def invoice_detail(
     # several), and the credit notes that reduced it.
     matched = [r for r in await credit.allocations_for_invoice(db, invoice.id, with_relations=False)
                if r["payment"].reversed_at is None]
+
     context = {
+        # The payment arrangement this invoice is on, if any (phase 6).
+        "payment_plan": (await billing_plan_service.plan_for_invoice(db, invoice.id)
+                         if invoice.status != "DRAFT" else None),
         "request": request,
         "user": user,
         "invoice": invoice,
@@ -802,6 +874,21 @@ async def statement_pdf_document(db: AsyncSession, student_id: uuid.UUID):
         ))
     today = date.today()
     htp = _how_to_pay(tenant)
+    # A payment arrangement in progress (phase 6) is mentioned in plain words.
+    plans = (await billing_plan_service.plans_for_students(
+        db, [student_id], statuses=["ACTIVE", "BROKEN"], tenant=tenant)).get(student_id, [])
+    plan = next((v for v in plans if v.is_open), None)
+    arrangement = None
+    if plan is not None and plan.status == "ACTIVE":
+        nxt = plan.next_instalment
+        arrangement = (
+            f"Agreed with the school: {money(plan.total, currency)} in {plan.count} "
+            f"instalment{'s' if plan.count != 1 else ''}. Paid so far: {money(plan.paid, currency)}."
+            + (f" Next instalment: {money(nxt.remaining, currency)} by "
+               f"{nxt.due_date.strftime('%d %b %Y')}." if nxt else ""))
+    elif plan is not None:
+        arrangement = ("The payment arrangement ended because an instalment was not paid. "
+                       "Please pay what is owed, or contact the school office.")
     data = dict(
         school=school_info(tenant),
         student_name=f"{student.first_name} {student.last_name}".strip(),
@@ -817,6 +904,7 @@ async def statement_pdf_document(db: AsyncSession, student_id: uuid.UUID):
         credit=money(-statement.balance, currency) if statement.balance < 0 else None,
         banking_details=htp["banking_details"],
         payment_instructions=htp["payment_instructions"],
+        arrangement=arrangement,
     )
     pdf_bytes = await asyncio.to_thread(generate_statement_pdf, **data)
     filename = safe_pdf_filename(
@@ -1023,22 +1111,35 @@ async def statement_page(
         statements = await billing_service.get_student_statements(db, child_ids)
     except Exception:
         statements = {}
+    # Payment arrangements in progress (phase 6): one query when there are none.
+    plans_by_child = await billing_plan_service.plans_for_students(
+        db, child_ids, statuses=["ACTIVE", "BROKEN"], tenant=tenant)
 
     children_fees = []
     for child in children:
         invoices = invoices_by_child.get(child.id, [])
         statement = statements.get(child.id)
+        plan = next((v for v in plans_by_child.get(child.id, []) if v.is_open), None)
+        # While the arrangement is active its invoices are paid by
+        # instalment: shown as such, and only a missed instalment is overdue.
+        on_plan = ({c.invoice_id for c in plan.covered}
+                   if plan is not None and plan.status == "ACTIVE" else set())
         to_pay, paid = [], []
         overdue_amount = 0
         for inv in invoices:
             mod, text = _plain_invoice_status(inv, today)
             row = {"invoice": inv, "status_mod": mod, "status_text": text}
+            if mod != "paid" and mod != "info" and inv.id in on_plan:
+                row.update(status_mod="due", status_text="Paying in instalments", on_plan=True)
+                mod = "due"
             if mod == "paid":
                 paid.append(row)
             elif mod != "info":
                 to_pay.append(row)
                 if mod == "overdue":
                     overdue_amount += inv.balance or 0
+        if on_plan:
+            overdue_amount += sum((i.remaining for i in plan.overdue), 0)
         to_pay.sort(key=lambda r: (r["invoice"].due_date or today))
         payments = [
             e for e in (statement.entries if statement else []) if e.type == "PAYMENT"
@@ -1062,6 +1163,7 @@ async def statement_page(
             "reversed_ids": reversed_ids,
             "total_credited": bal.total_credited if bal else 0,
             "statement": statement,
+            "plan": plan,
         })
 
     # Which child to open: ?child_id → remembered child → the child with

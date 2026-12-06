@@ -40,15 +40,22 @@ async def event_reminders(ctx) -> dict:
 
 
 @scheduled("billing_overdue", hour={4}, minute={0},
-           description="Mark overdue invoices (reminders are billing_reminders)")
+           description="Mark overdue invoices and broken / completed payment arrangements "
+                       "(reminders are billing_reminders)")
 async def billing_overdue(ctx) -> dict:
+    from app.services import billing_plan_service
     from app.services.billing_service import get_billing_service
 
     svc = get_billing_service()
 
     async def one(db: AsyncSession, tenant_id: uuid.UUID):
         marked = await svc.check_overdue_invoices(db)
-        return {"marked": marked} if marked else None
+        # Payment arrangements: an instalment missed by the school's
+        # setting -> BROKEN; paid off -> COMPLETED. Idempotent.
+        plans = await billing_plan_service.mark_plans(db)
+        out = {"marked": marked} if marked else {}
+        out.update({f"plans_{k}": v for k, v in plans.items()})
+        return out or None
 
     return await for_each_tenant("billing_overdue", one, feature="billing")
 

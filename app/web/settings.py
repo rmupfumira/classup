@@ -441,6 +441,7 @@ async def _billing_page(request: Request, db: AsyncSession,
             "billing_currency": await jurisdiction_service.billing_currency_code(db, tenant),
             "reminders_on": _reminders_on(tenant),
             "allocation_policy": _allocation_policy(tenant),
+            "plan_broken_after_days": _plan_broken_after_days(tenant),
             "active_tab": "billing",
             **_schedule_context(tenant, schedule_error, schedule_form),
         },
@@ -525,6 +526,12 @@ async def settings_billing_schedule_save(
     return RedirectResponse(url="/settings/billing?saved=1#invoice-schedule", status_code=302)
 
 
+def _plan_broken_after_days(tenant) -> int:
+    """Days an instalment may be overdue before a payment arrangement is broken."""
+    from app.services import billing_plan_service
+    return billing_plan_service.broken_after_days(tenant)
+
+
 @router.post("/billing", response_class=HTMLResponse)
 async def settings_billing_save(
     request: Request,
@@ -534,6 +541,7 @@ async def settings_billing_save(
     billing_teacher_fee_status: str | None = Form(None),
     billing_prorate_new_enrolments: str | None = Form(None),
     billing_allocation_policy: str = Form("oldest_first"),
+    billing_plan_broken_after_days: str | None = Form(None),
     db: AsyncSession = Depends(get_db),
 ):
     """Save billing settings."""
@@ -564,6 +572,20 @@ async def settings_billing_save(
         billing_opts["allocation_policy"] = (
             billing_allocation_policy if billing_allocation_policy in ("oldest_first", "manual")
             else "oldest_first")
+        # Payment arrangements: days an instalment may be overdue before the
+        # arrangement counts as broken (1-60). Out of range keeps the old value.
+        if billing_plan_broken_after_days not in (None, ""):
+            from app.exceptions import ValidationException
+            from app.services import billing_plan_service
+            try:
+                days = billing_plan_service.validate_broken_after_days(
+                    billing_plan_broken_after_days)
+            except ValidationException:
+                days = None
+            if days is not None:
+                plans = dict(billing_opts.get("payment_plans") or {})
+                plans["broken_after_days"] = days
+                billing_opts["payment_plans"] = plans
         settings["billing"] = billing_opts
         tenant.settings = settings
 

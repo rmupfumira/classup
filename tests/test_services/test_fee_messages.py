@@ -33,6 +33,8 @@ ALL_VALUES = {
     "payment_link": "https://example.test/billing",
     "school_phone": "011 555 0123",
     "school_email": "office@sunrise.test",
+    "instalment_number": "2 of 4",
+    "instalment_amount": "R 1,125.00",
 }
 
 

@@ -1,0 +1,160 @@
+{#- Payment arrangement card for the bursar (learner fees page).
+    Needs: open_plan, past_plans, owed_invoices, student, currency,
+    school_today. An arrangement never changes the invoices it covers. -#}
+{% set PLAN_CHIP = {'ACTIVE': 'due', 'COMPLETED': 'paid', 'CANCELLED': 'info', 'BROKEN': 'overdue'} %}
+{% set INST_CHIP = {'PAID': 'paid', 'PART_PAID': 'due', 'OVERDUE': 'overdue', 'DUE_TODAY': 'due', 'UPCOMING': 'info', 'SETTLED': 'paid'} %}
+<section id="payment-arrangement" class="cu-card p-4 md:p-6 scroll-mt-24" aria-labelledby="plan-title">
+    <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+        <div>
+            <h2 id="plan-title" class="text-base font-bold text-navy-800">Payment arrangement</h2>
+            <p class="text-xs text-navy-500 mt-0.5">Agree with the family to pay what is owed in instalments. The invoices don't change; reminders follow the instalments while the arrangement is active.</p>
+        </div>
+        {% if not active_plan and owed_invoices %}
+        <button type="button" data-onclick="openPlanModal()" class="cu-btn-primary min-h-[44px] shrink-0">Set up a payment arrangement</button>
+        {% endif %}
+    </div>
+
+    {% if open_plan %}
+    {% set p = open_plan %}
+    <div class="mt-4 rounded-2xl border {{ 'border-rose-200 bg-rose-50/40' if p.status == 'BROKEN' else 'border-navy-100' }} p-4">
+        <div class="flex flex-col sm:flex-row sm:items-start gap-3">
+            <div class="flex-1 min-w-0">
+                <p class="flex flex-wrap items-center gap-2">
+                    <span class="cu-status cu-status--{{ PLAN_CHIP.get(p.status, 'info') }}">{{ p.status_words }}</span>
+                    <span class="text-xs text-navy-500">Agreed {{ p.plan.created_at.strftime('%d %b %Y') }}</span>
+                </p>
+                <p class="mt-2 text-sm text-navy-800">
+                    <strong>{{ currency }} {{ "{:,.2f}".format(p.total) }}</strong> in {{ p.count }} instalment{{ 's' if p.count != 1 else '' }}, {{ p.frequency_words }}.
+                    Covers {% for c in p.covered %}<a href="/billing/invoices/{{ c.invoice_id }}" class="underline">{{ c.invoice_number }}</a>{{ ', ' if not loop.last }}{% endfor %}.
+                </p>
+                {% if p.plan.notes %}<p class="mt-1 text-xs text-navy-600 break-words">Notes: {{ p.plan.notes }}</p>{% endif %}
+            </div>
+            {% if p.is_open %}
+            <button type="button" data-onclick="openCancelPlan('{{ p.plan.id }}')" class="cu-btn-soft min-h-[44px] shrink-0">Cancel the arrangement</button>
+            {% endif %}
+        </div>
+        {% if p.status == 'BROKEN' %}
+        <p class="mt-3 text-sm text-rose-800" role="status">An instalment was not paid within {{ p.broken_after_days }} days of its date, so this arrangement is broken. The invoices get the school's normal payment reminders again. Cancel it, and set up a new arrangement if the family asks.</p>
+        {% endif %}
+        <dl class="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
+            <div class="rounded-xl bg-navy-50 px-3 py-2"><dt class="text-xs text-navy-600">Paid towards it</dt><dd class="font-bold text-navy-800 whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(p.paid) }}</dd></div>
+            <div class="rounded-xl bg-navy-50 px-3 py-2"><dt class="text-xs text-navy-600">Still to pay</dt><dd class="font-bold text-navy-800 whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(p.remaining) }}</dd></div>
+            <div class="rounded-xl bg-navy-50 px-3 py-2"><dt class="text-xs text-navy-600">Next instalment</dt><dd class="font-bold text-navy-800">{% if p.next_instalment %}{{ p.next_instalment.due_date.strftime('%d %b') }}{% else %}&mdash;{% endif %}</dd></div>
+        </dl>
+        <div class="mt-3 overflow-x-auto">
+            <table class="cu-table text-sm min-w-full">
+                <thead><tr><th scope="col">Instalment</th><th scope="col">Due</th><th scope="col" style="text-align:right">Amount</th><th scope="col" style="text-align:right">Paid</th><th scope="col">Status</th></tr></thead>
+                <tbody>
+                    {% for i in p.instalments %}
+                    <tr>
+                        <td>Instalment {{ i.sequence }}</td>
+                        <td class="whitespace-nowrap">{{ i.due_date.strftime('%d %b %Y') }}</td>
+                        <td style="text-align:right" class="whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(i.amount) }}</td>
+                        <td style="text-align:right" class="whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(i.paid) }}</td>
+                        <td><span class="cu-status cu-status--{{ INST_CHIP.get(i.state, 'info') }}">{{ i.words }}</span></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <p class="mt-2 text-xs text-navy-500">Payments matched to these invoices since the arrangement was agreed pay the instalments in order, oldest first. Record payments as usual.</p>
+    </div>
+    {% elif not owed_invoices %}
+    <p class="mt-3 text-sm text-navy-500">Nothing is owed on {{ student.first_name }}'s invoices, so there is nothing to arrange.</p>
+    {% endif %}
+
+    {% if past_plans %}
+    <details class="mt-4">
+        <summary class="text-sm font-semibold text-navy-700 cursor-pointer min-h-[44px] flex items-center">Earlier arrangements</summary>
+        <ul class="mt-1 divide-y divide-navy-50">
+            {% for p in past_plans %}
+            <li class="py-2 text-sm flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3">
+                <span class="cu-status cu-status--{{ PLAN_CHIP.get(p.status, 'info') }} self-start">{{ p.status_words }}</span>
+                <span class="flex-1 text-navy-700">{{ currency }} {{ "{:,.2f}".format(p.total) }} in {{ p.count }} instalment{{ 's' if p.count != 1 else '' }} · agreed {{ p.plan.created_at.strftime('%d %b %Y') }}{% if p.plan.cancel_reason %} · cancelled: {{ p.plan.cancel_reason }}{% endif %}</span>
+                <span class="text-navy-600 whitespace-nowrap">Paid {{ currency }} {{ "{:,.2f}".format(p.paid) }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+    </details>
+    {% endif %}
+</section>
+
+<dialog id="plan-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-lg backdrop:bg-black/50" aria-labelledby="plan-modal-title">
+    <form id="plan-form" class="p-6 space-y-4">
+        <h2 id="plan-modal-title" class="text-lg font-bold text-navy-800">Set up a payment arrangement</h2>
+        <p class="text-sm text-navy-600">The invoices stay as they are. While the arrangement is active, {{ student.first_name }}'s {{ term('parents') }} get reminders for each instalment instead of the invoice reminders.</p>
+        <fieldset>
+            <legend class="block text-sm font-medium text-navy-700 mb-1">Invoices it covers</legend>
+            <ul class="space-y-1">
+                {% for inv in owed_invoices %}
+                {% set owed = inv.total_amount - (inv.amount_credited or 0) - inv.amount_paid %}
+                <li class="flex items-center min-h-[44px]">
+                    <input id="pi-{{ inv.id }}" type="checkbox" class="plan-inv h-5 w-5 rounded border-navy-200" value="{{ inv.id }}" data-owed="{{ owed }}" checked data-onchange="planTotal()">
+                    <label for="pi-{{ inv.id }}" class="ml-3 text-sm text-navy-700">{{ inv.invoice_number }} · due {{ inv.due_date.strftime('%d %b %Y') }} · <strong>{{ currency }} {{ "{:,.2f}".format(owed) }}</strong> owed</label>
+                </li>
+                {% endfor %}
+            </ul>
+        </fieldset>
+        <div>
+            <label for="plan-amount" class="block text-sm font-medium text-navy-700 mb-1">Amount to arrange ({{ currency }})</label>
+            <input id="plan-amount" type="number" step="0.01" min="0.01" inputmode="decimal" class="cu-input min-h-[44px]">
+            <p class="text-xs text-navy-500 mt-1">Everything owed on the chosen invoices, unless you agree a smaller amount.</p>
+        </div>
+        <fieldset>
+            <legend class="block text-sm font-medium text-navy-700 mb-1">Instalments</legend>
+            <label class="flex items-center gap-3 min-h-[44px]"><input type="radio" name="plan-mode" value="even" checked data-onchange="planMode()" class="h-4 w-4"> <span class="text-sm text-navy-700">Equal instalments</span></label>
+            <label class="flex items-center gap-3 min-h-[44px]"><input type="radio" name="plan-mode" value="custom" data-onchange="planMode()" class="h-4 w-4"> <span class="text-sm text-navy-700">Choose the dates and amounts</span></label>
+        </fieldset>
+        <div id="plan-even" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+                <label for="plan-start" class="block text-sm font-medium text-navy-700 mb-1">First instalment</label>
+                <input id="plan-start" type="date" min="{{ school_today.isoformat() }}" class="cu-input min-h-[44px]">
+            </div>
+            <div>
+                <label for="plan-count" class="block text-sm font-medium text-navy-700 mb-1">How many</label>
+                <input id="plan-count" type="number" min="1" max="36" step="1" value="3" class="cu-input min-h-[44px]">
+            </div>
+            <div>
+                <label for="plan-freq" class="block text-sm font-medium text-navy-700 mb-1">How often</label>
+                <select id="plan-freq" class="cu-select min-h-[44px]">
+                    <option value="MONTHLY">Monthly</option>
+                    <option value="FORTNIGHTLY">Every two weeks</option>
+                    <option value="WEEKLY">Weekly</option>
+                </select>
+            </div>
+        </div>
+        <div id="plan-custom" class="hidden space-y-2">
+            <ul id="plan-rows" class="space-y-2"></ul>
+            <button type="button" data-onclick="addPlanRow()" class="cu-btn-soft min-h-[44px]">Add an instalment</button>
+            <p id="plan-sum" class="text-xs text-navy-600" aria-live="polite"></p>
+        </div>
+        <div>
+            <label for="plan-notes" class="block text-sm font-medium text-navy-700 mb-1">Notes <span class="text-navy-400 font-normal">(for the school's records; {{ term('parents') }} don't see them)</span></label>
+            <textarea id="plan-notes" rows="2" maxlength="2000" class="cu-input" placeholder="e.g. Agreed with Mrs Moyo at the office on 6 Dec"></textarea>
+        </div>
+        <div id="plan-preview" class="hidden rounded-2xl bg-navy-50 p-3 text-sm text-navy-800" aria-live="polite"></div>
+        <div id="plan-error" role="alert" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+        <div class="flex flex-wrap justify-end gap-3 pt-2">
+            <button type="button" data-onclick="closeModal('plan-modal')" class="cu-btn-soft min-h-[44px]">Cancel</button>
+            <button type="button" id="plan-preview-btn" data-onclick="previewPlan()" class="cu-btn-soft min-h-[44px]">Show the instalments</button>
+            <button type="submit" id="plan-submit" class="cu-btn-primary min-h-[44px]">Save the arrangement</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog id="plan-cancel-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-lg backdrop:bg-black/50" aria-labelledby="plan-cancel-title">
+    <form id="plan-cancel-form" class="p-6 space-y-4">
+        <h2 id="plan-cancel-title" class="text-lg font-bold text-navy-800">Cancel the payment arrangement</h2>
+        <p class="text-sm text-navy-600">The invoices don't change. From the next reminder run, {{ student.first_name }}'s {{ term('parents') }} get the school's normal payment reminders for them again.</p>
+        <input type="hidden" id="plan-cancel-id">
+        <div>
+            <label for="plan-cancel-reason" class="block text-sm font-medium text-navy-700 mb-1">Reason</label>
+            <input id="plan-cancel-reason" required minlength="3" maxlength="500" class="cu-input min-h-[44px]" placeholder="e.g. Family asked to pay in full instead">
+        </div>
+        <div id="plan-cancel-error" role="alert" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+        <div class="flex justify-end gap-3 pt-2">
+            <button type="button" data-onclick="closeModal('plan-cancel-modal')" class="cu-btn-soft min-h-[44px]">Keep it</button>
+            <button type="submit" id="plan-cancel-submit" class="cu-btn-soft !text-rose-700 min-h-[44px]">Cancel the arrangement</button>
+        </div>
+    </form>
+</dialog>

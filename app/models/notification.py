@@ -66,6 +66,7 @@ class NotificationType(str, Enum):
     INVOICE_OVERDUE = "INVOICE_OVERDUE"
     INVOICE_REMINDER = "INVOICE_REMINDER"  # friendly reminder before / on the due date
     PAYMENT_RECEIVED = "PAYMENT_RECEIVED"
+    PAYMENT_PLAN_REMINDER = "PAYMENT_PLAN_REMINDER"  # payment arrangement instalment
 
     # System
     SETTINGS_CHANGED = "SETTINGS_CHANGED"

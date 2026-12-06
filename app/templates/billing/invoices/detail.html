@@ -61,6 +61,20 @@
         </dl>
     </section>
 
+    {% if payment_plan and payment_plan.is_open %}
+    {# Payment arrangement (phase 6): the invoice itself is unchanged. #}
+    <section class="cu-card p-4 border-l-4 {{ 'border-rose-500' if payment_plan.status == 'BROKEN' else 'border-gold-400' }}" aria-labelledby="inv-plan-h">
+        <h2 id="inv-plan-h" class="text-sm font-bold text-navy-900">This invoice is part of your payment arrangement</h2>
+        {% set _next = payment_plan.next_instalment %}
+        {% if payment_plan.status == 'BROKEN' %}
+        <p class="mt-1 text-sm text-rose-800">An instalment was missed, so the arrangement has ended. Please pay what is owed, or contact the school office to agree a new arrangement.</p>
+        {% elif _next %}
+        <p class="mt-1 text-sm text-navy-700">You pay in instalments instead of by the date above. Next: <strong>{{ _next.remaining|money(currency) }}</strong> by <strong>{{ _next.due_date.strftime('%d %b %Y') }}</strong> (instalment {{ _next.sequence }} of {{ payment_plan.count }}).</p>
+        {% endif %}
+        <a href="/billing/statement{% if _child %}?child_id={{ _child.id }}{% endif %}#payment-arrangement" class="mt-1 inline-flex items-center min-h-[44px] text-sm font-semibold text-navy-700 underline">See all instalments</a>
+    </section>
+    {% endif %}
+
     {% if invoice.balance > 0 and invoice.status != 'CANCELLED' %}{% include "components/_parent_how_to_pay.html" %}{% endif %}
 
     {# ------ What it's for ------ #}
@@ -182,6 +196,22 @@
             {% endif %}
         </div>
     </section>
+
+    {% if payment_plan %}
+    {# Payment arrangement (phase 6): the invoice itself is unchanged. #}
+    <a href="/billing/students/{{ invoice.student_id }}/fees#payment-arrangement" class="cu-card p-4 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 border-l-4 {{ 'border-rose-500' if payment_plan.status == 'BROKEN' else ('border-gold-400' if payment_plan.status == 'ACTIVE' else 'border-navy-200') }} hover:bg-navy-50 min-h-[44px]">
+        <span class="flex-1 text-sm text-navy-800">
+            {% if payment_plan.status == 'ACTIVE' %}
+            <strong>This invoice is covered by a payment arrangement</strong> ({{ payment_plan.count }} instalment{{ 's' if payment_plan.count != 1 else '' }}, {{ currency }} {{ "{:,.2f}".format(payment_plan.paid) }} of {{ currency }} {{ "{:,.2f}".format(payment_plan.total) }} paid). Its own reminders are paused; the family gets instalment reminders instead.
+            {% elif payment_plan.status == 'BROKEN' %}
+            <strong>This invoice was covered by a payment arrangement that is now broken</strong> (an instalment was missed). Normal reminders apply again.
+            {% else %}
+            This invoice was covered by a payment arrangement ({{ payment_plan.status_words|lower }}).
+            {% endif %}
+        </span>
+        <span class="text-sm font-semibold text-navy-700 whitespace-nowrap">See the arrangement &rarr;</span>
+    </a>
+    {% endif %}
 
     {# ------ Invoice info card ------ #}
     <div class="cu-card p-6">

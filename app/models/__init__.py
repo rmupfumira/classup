@@ -61,6 +61,13 @@ from app.models.billing import (
     PaymentMethod,
 )
 from app.models.billing_reminder import BillingReminderHold, BillingReminderLog
+from app.models.billing_plan import (
+    BillingPaymentPlan,
+    BillingPlanInstalment,
+    BillingPlanInvoice,
+    PlanFrequency,
+    PlanStatus,
+)
 from app.models.subscription import (
     SubscriptionPlan,
     TenantSubscription,
@@ -217,6 +224,11 @@ __all__ = [
     "BillingFeeAdjustment",
     "BillingReminderHold",
     "BillingReminderLog",
+    "BillingPaymentPlan",
+    "BillingPlanInstalment",
+    "BillingPlanInvoice",
+    "PlanFrequency",
+    "PlanStatus",
     "BillingFeeAssignment",
     "BillingFeeCategory",
     "BillingFeeItem",

@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+
+{% block title %}Payment arrangements - {{ app_name }}{% endblock %}
+
+{% set PLAN_CHIP = {'ACTIVE': 'due', 'COMPLETED': 'paid', 'CANCELLED': 'info', 'BROKEN': 'overdue'} %}
+{% block content %}
+<div class="space-y-6">
+    <nav aria-label="Breadcrumb" class="text-sm text-navy-500">
+        <a href="/billing" class="hover:underline">{{ term('school_fees', cap=True) }}</a> <span aria-hidden="true">›</span>
+        <span>Payment arrangements</span>
+    </nav>
+
+    <header class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+        <div>
+            <h1 class="cu-page-title">Which families are paying in instalments?</h1>
+            <p class="mt-1 text-sm text-navy-600">Payment arrangements agreed with {{ term('parents') }}. Broken ones (an instalment was missed) are listed first. Set one up from a {{ term('student') }}'s fees page.</p>
+        </div>
+        <div class="flex gap-2" role="group" aria-label="Which arrangements">
+            <a href="/billing/payment-arrangements" class="{{ 'cu-btn-primary' if show == 'open' else 'cu-btn-soft' }} min-h-[44px]" {% if show == 'open' %}aria-current="page"{% endif %}>Active and broken</a>
+            <a href="/billing/payment-arrangements?show=all" class="{{ 'cu-btn-primary' if show == 'all' else 'cu-btn-soft' }} min-h-[44px]" {% if show == 'all' %}aria-current="page"{% endif %}>All</a>
+        </div>
+    </header>
+
+    {% if rows %}
+    <ul class="space-y-3">
+        {% for v in rows %}
+        {% set nxt = v.next_instalment if v.is_open else none %}
+        <li>
+            <a href="/billing/students/{{ v.plan.student_id }}/fees#payment-arrangement" class="cu-card cu-card-hover block p-4 {{ 'border-l-4 border-rose-500' if v.status == 'BROKEN' else '' }}">
+                <div class="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+                    <div class="flex-1 min-w-0">
+                        <p class="flex flex-wrap items-center gap-2">
+                            <span class="text-sm font-semibold text-navy-900">{{ names.get(v.plan.student_id, 'A learner who has left') }}</span>
+                            <span class="cu-status cu-status--{{ PLAN_CHIP.get(v.status, 'info') }}">{{ v.status_words }}</span>
+                        </p>
+                        <p class="text-xs text-navy-600 mt-0.5">
+                            {{ currency }} {{ "{:,.2f}".format(v.total) }} in {{ v.count }} instalment{{ 's' if v.count != 1 else '' }}, {{ v.frequency_words }} · agreed {{ v.plan.created_at.strftime('%d %b %Y') }}
+                            {% if nxt %} · next {{ currency }} {{ "{:,.2f}".format(nxt.remaining) }} {{ 'was due' if nxt.state == 'OVERDUE' else 'due' }} {{ nxt.due_date.strftime('%d %b %Y') }}{% endif %}
+                        </p>
+                    </div>
+                    <div class="text-left sm:text-right shrink-0">
+                        <p class="text-sm font-bold text-navy-900 whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(v.paid) }} paid</p>
+                        <p class="text-xs text-navy-500 whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(v.remaining) }} still to pay</p>
+                    </div>
+                </div>
+            </a>
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <div class="cu-card cu-empty">
+        <p class="cu-empty-title">No payment arrangements{% if show == 'open' %} in progress{% endif %}</p>
+        <p class="cu-empty-text">When a family agrees to pay in instalments, set it up from the {{ term('student') }}'s fees page (Fees › a {{ term('student') }} › Payment arrangement).</p>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
