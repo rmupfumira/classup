@@ -195,6 +195,13 @@ class BillingFeeItem(TenantScopedModel):
         ForeignKey("billing_fee_items.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # The accounting income category payments for this fee post to.
+    # NULL = the fee category's account, else 4000 Tuition Fees (phase 5).
+    income_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("chart_accounts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     # Relationships
     school_class = relationship("SchoolClass", lazy="selectin")
@@ -251,6 +258,12 @@ class BillingInvoice(TenantScopedModel):
     )
     amount_paid: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), nullable=False, default=Decimal("0.00")
+    )
+    # Sum of the live credit notes on this invoice (phase 5):
+    # balance = total_amount - amount_credited - amount_paid.
+    amount_credited: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00"),
+        server_default=text("0"),
     )
     balance: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), nullable=False, default=Decimal("0.00")
@@ -423,7 +436,15 @@ class BillingInvoiceItem(BaseModel):
 
 
 class BillingPayment(TenantScopedModel):
-    """A payment recorded against an invoice."""
+    """Money a family paid the school.
+
+    Phase 5: a payment is split over invoices by
+    ``billing_payment_allocations``; whatever is not matched to an invoice
+    is the learner's account credit ("payments not yet matched").
+    ``invoice_id`` is kept for compatibility as the first invoice it paid
+    (NULL for a payment recorded without an invoice). A bounced cheque is
+    *reversed* (``reversed_at``), never deleted.
+    """
 
     __tablename__ = "billing_payments"
     __table_args__ = (
@@ -463,10 +484,10 @@ class BillingPayment(TenantScopedModel):
         ),
     )
 
-    invoice_id: Mapped[uuid.UUID] = mapped_column(
+    invoice_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("billing_invoices.id", ondelete="NO ACTION"),  # F-20: never cascade
-        nullable=False,
+        nullable=True,
     )
     student_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -474,6 +495,16 @@ class BillingPayment(TenantScopedModel):
         nullable=False,
     )
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    # Reversal (bounced cheque, payment recalled by the bank): the payment
+    # stays on record, its invoice matches are released and the books get
+    # a counter-entry dated the reversal.
+    reversed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reversal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reversed_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="NO ACTION"), nullable=True,
+    )
     payment_method: Mapped[str] = mapped_column(
         String(30), nullable=False, default=PaymentMethod.CASH.value
     )
@@ -502,7 +533,138 @@ class BillingPayment(TenantScopedModel):
         "BillingInvoice", back_populates="payments", lazy="selectin"
     )
     student = relationship("Student", lazy="selectin")
-    recorded_by_user = relationship("User", lazy="selectin")
+    recorded_by_user = relationship("User", lazy="selectin", foreign_keys=[recorded_by])
+
+    @property
+    def is_reversed(self) -> bool:
+        return self.reversed_at is not None
+
+
+class AllocationSource(str, Enum):
+    """How an allocation came about."""
+
+    PAYMENT = "PAYMENT"      # split when the payment was recorded
+    MATCH = "MATCH"          # the bursar matched account credit by hand
+    AUTO = "AUTO"            # account credit applied to a newly issued invoice
+    MIGRATION = "MIGRATION"  # existing payment: one row for its invoice
+
+
+class BillingPaymentAllocation(TenantScopedModel):
+    """Part (or all) of a payment applied to one invoice.
+
+    A released allocation (payment reversed or removed, invoice cancelled,
+    a credit note that left the invoice over-paid) keeps its row with
+    ``deleted_at`` + ``release_reason``: the money goes back to the
+    learner's account credit and the history stays.
+    """
+
+    __tablename__ = "billing_payment_allocations"
+    __table_args__ = (
+        Index("ix_billing_payment_allocations_payment", "tenant_id", "payment_id",
+              postgresql_where=text("deleted_at IS NULL")),
+        Index("ix_billing_payment_allocations_invoice", "tenant_id", "invoice_id",
+              postgresql_where=text("deleted_at IS NULL")),
+        Index("ix_billing_payment_allocations_student", "tenant_id", "student_id",
+              postgresql_where=text("deleted_at IS NULL")),
+    )
+
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_payments.id", ondelete="NO ACTION"),
+        nullable=False,
+    )
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_invoices.id", ondelete="NO ACTION"),
+        nullable=False,
+    )
+    student_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("students.id", ondelete="NO ACTION"), nullable=False,
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=AllocationSource.PAYMENT.value,
+    )
+    allocated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True,
+    )
+    release_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
+
+class BillingCreditNote(TenantScopedModel):
+    """A credit note: reduces what is owed on one invoice (fee reduced,
+    learner left mid-term, charged in error). Numbered CN-YYYY-NNNN per
+    school. No money moves, so nothing posts to the books (cash basis)."""
+
+    __tablename__ = "billing_credit_notes"
+    __table_args__ = (
+        Index("uq_billing_credit_notes_number", "tenant_id", "credit_note_number",
+              unique=True),
+        Index("ix_billing_credit_notes_invoice", "tenant_id", "invoice_id",
+              postgresql_where=text("deleted_at IS NULL")),
+        Index("ix_billing_credit_notes_student", "tenant_id", "student_id",
+              postgresql_where=text("deleted_at IS NULL")),
+    )
+
+    credit_note_number: Mapped[str] = mapped_column(String(30), nullable=False)
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_invoices.id", ondelete="NO ACTION"),
+        nullable=False,
+    )
+    student_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("students.id", ondelete="NO ACTION"), nullable=False,
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    issued_on: Mapped[date] = mapped_column(Date, nullable=False)
+    issued_by: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="NO ACTION"), nullable=False,
+    )
+
+
+class BillingRefund(TenantScopedModel):
+    """Money paid back to a family out of the learner's account credit
+    (never more than the credit). Posts money out of the default bank to
+    the system account 4950 Fee refunds."""
+
+    __tablename__ = "billing_refunds"
+    __table_args__ = (
+        Index("ix_billing_refunds_student", "tenant_id", "student_id",
+              postgresql_where=text("deleted_at IS NULL")),
+        Index("uq_billing_refunds_idempotency_key", "tenant_id", "idempotency_key",
+              unique=True, postgresql_where=text("idempotency_key IS NOT NULL")),
+    )
+
+    student_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("students.id", ondelete="NO ACTION"), nullable=False,
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    payment_method: Mapped[str] = mapped_column(
+        String(30), nullable=False, default=PaymentMethod.EFT.value,
+    )
+    reference_number: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    refund_date: Mapped[date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    refunded_by: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="NO ACTION"), nullable=False,
+    )
+    idempotency_key: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+
+
+class BillingNumberCounter(Base):
+    """Last number issued per school, document prefix and year
+    (CN-YYYY-NNNN for credit notes): the same atomic upsert as the invoice
+    counter."""
+
+    __tablename__ = "billing_number_counters"
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), primary_key=True,
+    )
+    prefix: Mapped[str] = mapped_column(String(10), primary_key=True)
+    year: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )
 
 
 class BillingInvoiceCounter(Base):

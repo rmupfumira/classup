@@ -440,11 +440,18 @@ async def _billing_page(request: Request, db: AsyncSession,
             "currencies": currencies,
             "billing_currency": await jurisdiction_service.billing_currency_code(db, tenant),
             "reminders_on": _reminders_on(tenant),
+            "allocation_policy": _allocation_policy(tenant),
             "active_tab": "billing",
             **_schedule_context(tenant, schedule_error, schedule_form),
         },
         status_code=422 if schedule_error else 200,
     )
+
+
+def _allocation_policy(tenant) -> str:
+    from app.services.billing_credit_service import allocation_policy
+
+    return allocation_policy(tenant)
 
 
 def _schedule_context(tenant, error: str | None = None, form: dict | None = None) -> dict:
@@ -526,6 +533,7 @@ async def settings_billing_save(
     billing_payment_instructions: str = Form(""),
     billing_teacher_fee_status: str | None = Form(None),
     billing_prorate_new_enrolments: str | None = Form(None),
+    billing_allocation_policy: str = Form("oldest_first"),
     db: AsyncSession = Depends(get_db),
 ):
     """Save billing settings."""
@@ -552,6 +560,10 @@ async def settings_billing_save(
         billing_opts["teacher_fee_status"] = billing_teacher_fee_status is not None
         # New learners joining mid-month/term pay only from their start date.
         billing_opts["prorate_new_enrolments"] = billing_prorate_new_enrolments is not None
+        # How a payment is matched to invoices (billing_credit_service).
+        billing_opts["allocation_policy"] = (
+            billing_allocation_policy if billing_allocation_policy in ("oldest_first", "manual")
+            else "oldest_first")
         settings["billing"] = billing_opts
         tenant.settings = settings
 

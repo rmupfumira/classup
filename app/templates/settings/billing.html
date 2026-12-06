@@ -88,6 +88,33 @@
             <a href="/settings/payment-reminders" class="cu-btn-soft min-h-[44px]">Set payment reminders</a>
         </div>
 
+        <fieldset class="cu-card p-6">
+            <legend class="sr-only">How payments are matched to invoices</legend>
+            <h3 class="text-lg font-medium text-navy-900 mb-1">How payments are matched to invoices</h3>
+            <p class="text-sm text-navy-500 mb-4">
+                When a payment is more than the invoice it was recorded against, or is recorded with no invoice,
+                the rest is held as account credit. Choose what happens to it.
+            </p>
+            <div class="space-y-2">
+                <label class="flex items-start gap-3 min-h-[44px] cursor-pointer">
+                    <input type="radio" name="billing_allocation_policy" value="oldest_first"
+                           {% if allocation_policy != 'manual' %}checked{% endif %}
+                           class="mt-1 h-4 w-4 border-navy-200 text-navy-600 focus:ring-navy-500">
+                    <span class="text-sm text-navy-700"><strong>Oldest invoice first</strong> (recommended).
+                        Money goes to the invoice it was recorded against, then to the oldest unpaid invoices.
+                        Account credit is used automatically when new invoices are sent.</span>
+                </label>
+                <label class="flex items-start gap-3 min-h-[44px] cursor-pointer">
+                    <input type="radio" name="billing_allocation_policy" value="manual"
+                           {% if allocation_policy == 'manual' %}checked{% endif %}
+                           class="mt-1 h-4 w-4 border-navy-200 text-navy-600 focus:ring-navy-500">
+                    <span class="text-sm text-navy-700"><strong>Only the invoice I choose.</strong>
+                        Anything left over stays as account credit, shown under Payments not yet matched,
+                        until you match it to an invoice or pay it back.</span>
+                </label>
+            </div>
+        </fieldset>
+
         <div class="cu-card p-6">
             <h3 class="text-lg font-medium text-navy-900 mb-1">New {{ term('students') }} joining mid-way</h3>
             <p class="text-sm text-navy-500 mb-4">

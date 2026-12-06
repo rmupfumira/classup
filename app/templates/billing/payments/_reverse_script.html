@@ -1,0 +1,39 @@
+<script nonce="{{ csp_nonce() }}">
+(function () {
+    const byId = (id) => document.getElementById(id);
+    let reverseId = null;
+    window.openReverse = function (id, amount) {
+        reverseId = id;
+        byId('reverse-form').reset();
+        byId('reverse-error').classList.add('hidden');
+        byId('reverse-amount').textContent = amount;
+        byId('reverse-modal').showModal();
+    };
+    window.closeReverse = function () { byId('reverse-modal').close(); };
+    const form = byId('reverse-form');
+    if (!form) return;
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const reason = byId('reverse-reason').value.trim();
+        if (reason.length < 3) {
+            byId('reverse-error').textContent = 'Say why the payment is reversed.';
+            byId('reverse-error').classList.remove('hidden');
+            return;
+        }
+        byId('reverse-submit').disabled = true;
+        try {
+            const res = await ClassUp.fetch(`/api/v1/billing/payments/${reverseId}/reverse`, {
+                method: 'POST', body: { reason },
+            });
+            byId('reverse-modal').close();
+            ClassUp.toast((res && res.message) || 'Payment reversed', 'success');
+            setTimeout(() => window.location.reload(), 600);
+        } catch (err) {
+            byId('reverse-error').textContent = err.message || 'Could not reverse the payment. Please try again.';
+            byId('reverse-error').classList.remove('hidden');
+        } finally {
+            byId('reverse-submit').disabled = false;
+        }
+    });
+})();
+</script>

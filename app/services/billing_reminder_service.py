@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload
@@ -522,11 +522,18 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
 # Single sends through the outbox: invoice issued, payment received
 # ---------------------------------------------------------------------------
 
-async def queue_payment_received(db: AsyncSession, payment: BillingPayment, invoice: BillingInvoice,
+async def queue_payment_received(db: AsyncSession, payment: BillingPayment,
+                                 invoice: BillingInvoice | None,
                                  parent_ids: list[uuid.UUID], tenant: Tenant | None) -> int:
     """Email (with the receipt, drawn by the worker) and WhatsApp for a
-    recorded payment, as outbox rows in the caller's transaction."""
+    recorded payment, as outbox rows in the caller's transaction (one
+    receipt per payment, deduped on the payment). ``invoice`` is the first
+    invoice the payment paid; None when all of it is account credit.
+    A payment spread over several invoices names them all and gives the
+    learner's total still owed."""
     from app.config import get_settings
+    from app.models.student import Student
+    from app.services import billing_credit_service as credit
     from app.services import notification_outbox_service as outbox
     from app.services.invoice_pdf import money
     from app.services.jurisdiction_service import billing_currency_symbol
@@ -539,22 +546,38 @@ async def queue_payment_received(db: AsyncSession, payment: BillingPayment, invo
     ).options(lazyload("*")))).scalars())
     currency = await billing_currency_symbol(db, tenant)
     actor = get_current_user_id_or_none()
+    base_url = get_settings().app_base_url.rstrip("/")
+    matches = await credit.allocations_for_payment(db, payment.id)
+    numbers = list(dict.fromkeys(m["invoice_number"] for m in matches))
+    student = invoice.student if invoice is not None else await db.get(Student, payment.student_id)
+    if invoice is not None and len(numbers) <= 1:
+        remaining = invoice.balance
+    else:
+        owed = (await db.execute(select(func.coalesce(func.sum(BillingInvoice.balance), 0)).where(
+            BillingInvoice.tenant_id == payment.tenant_id,
+            BillingInvoice.student_id == payment.student_id,
+            BillingInvoice.deleted_at.is_(None),
+            BillingInvoice.status.in_(credit.OPEN_STATUSES),
+        ))).scalar()
+        remaining = owed or 0
     payload = {
-        "invoice_id": str(invoice.id), "payment_id": str(payment.id),
-        "student_id": str(invoice.student_id),
-        "student_name": _student_name(invoice.student),
-        "invoice_number": invoice.invoice_number,
+        "invoice_id": str(invoice.id) if invoice is not None else None,
+        "payment_id": str(payment.id),
+        "student_id": str(payment.student_id),
+        "student_name": _student_name(student),
+        "invoice_number": ", ".join(numbers) if numbers else "(to be confirmed)",
         "payment_amount": money(currency, payment.amount),
-        "remaining_balance": money(currency, invoice.balance),
+        "remaining_balance": money(currency, remaining),
         "payment_method": (payment.payment_method or "").replace("_", " ").title(),
         "payment_date": payment.payment_date.strftime("%d %b %Y") if payment.payment_date else "today",
         "currency": currency, "tenant_name": tenant.name,
-        "view_url": f"{get_settings().app_base_url.rstrip('/')}/billing/invoices/{invoice.id}",
+        "view_url": (f"{base_url}/billing/invoices/{invoice.id}" if invoice is not None
+                     else f"{base_url}/billing/statement"),
         "actor_user_id": str(actor) if actor else None, "actor_role": get_current_user_role(),
     }
     rows = []
     for p in parents:
-        common = dict(tenant_id=invoice.tenant_id, kind="payment_received", recipient_user_id=p.id,
+        common = dict(tenant_id=payment.tenant_id, kind="payment_received", recipient_user_id=p.id,
                       source_type="billing_payment", source_id=payment.id, version="received",
                       payload=payload)
         if p.email:
@@ -620,9 +643,17 @@ async def invoice_timeline(db: AsyncSession, invoice: BillingInvoice, limit: int
 
     tenant_id = get_tenant_id()
     tz = _statement_tz(await db.get(Tenant, tenant_id))
-    payment_ids = list((await db.execute(select(BillingPayment.id).where(
-        BillingPayment.tenant_id == tenant_id, BillingPayment.invoice_id == invoice.id,
-    ))).scalars())
+    from app.models.billing import BillingPaymentAllocation
+
+    # Receipts for payments recorded against this invoice or matched to it.
+    payment_ids = list((await db.execute(
+        select(BillingPayment.id).where(
+            BillingPayment.tenant_id == tenant_id, BillingPayment.invoice_id == invoice.id,
+        ).union(select(BillingPaymentAllocation.payment_id).where(
+            BillingPaymentAllocation.tenant_id == tenant_id,
+            BillingPaymentAllocation.invoice_id == invoice.id,
+        ))
+    )).scalars())
     sources = [and_(NotificationOutbox.source_type == "billing_invoice",
                     NotificationOutbox.source_id == invoice.id)]
     if payment_ids:

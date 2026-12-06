@@ -69,6 +69,7 @@ class FeeItemCreate(BaseModel):
     effective_to: date | None = None
     is_optional: bool | None = None
     overrides_fee_item_id: uuid.UUID | None = None
+    income_account_id: uuid.UUID | None = None
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -89,6 +90,7 @@ class FeeItemUpdate(BaseModel):
     effective_to: date | None = None
     is_optional: bool | None = None
     overrides_fee_item_id: uuid.UUID | None = None
+    income_account_id: uuid.UUID | None = None
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -113,6 +115,7 @@ class FeeItemResponse(BaseModel):
     effective_to: date | None = None
     is_optional: bool = False
     overrides_fee_item_id: uuid.UUID | None = None
+    income_account_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -176,6 +179,7 @@ class InvoiceResponse(BaseModel):
     subtotal: Decimal
     total_amount: Decimal
     amount_paid: Decimal
+    amount_credited: Decimal = Decimal("0.00")
     balance: Decimal
     status: str
     notes: str | None
@@ -212,8 +216,14 @@ class GenerateInvoicesResponse(BaseModel):
 # --- Payments ---
 
 class PaymentCreate(BaseModel):
-    invoice_id: uuid.UUID
-    amount: Decimal = Field(..., gt=0)
+    """A payment against an invoice, or (``invoice_id`` empty, learner in
+    ``student_id``) a payment not matched to an invoice yet, such as a
+    bank deposit with an unclear reference. Whatever isn't owed on the
+    invoice(s) becomes the learner's account credit."""
+
+    invoice_id: uuid.UUID | None = None
+    student_id: uuid.UUID | None = None
+    amount: Decimal = Field(..., gt=0, max_digits=12, decimal_places=2)
     payment_method: PaymentMethod = PaymentMethod.CASH
     reference_number: str | None = Field(None, max_length=100)
     payment_date: date
@@ -225,10 +235,22 @@ class PaymentCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
 
+class PaymentAllocationResponse(BaseModel):
+    """Part of a payment matched to one invoice."""
+
+    id: uuid.UUID
+    payment_id: uuid.UUID
+    invoice_id: uuid.UUID
+    invoice_number: str | None = None
+    amount: Decimal
+    source: str
+    created_at: datetime
+
+
 class PaymentResponse(BaseModel):
     id: uuid.UUID
     tenant_id: uuid.UUID
-    invoice_id: uuid.UUID
+    invoice_id: uuid.UUID | None      # the first invoice it paid (None: not matched yet)
     student_id: uuid.UUID
     student_name: str | None = None
     invoice_number: str | None = None
@@ -239,8 +261,99 @@ class PaymentResponse(BaseModel):
     notes: str | None
     recorded_by: uuid.UUID
     recorded_by_name: str | None = None
+    reversed_at: datetime | None = None
+    reversal_reason: str | None = None
+    # Filled where the caller loaded them: what was matched to invoices and
+    # what is left as account credit.
+    allocations: list[PaymentAllocationResponse] = []
+    unmatched_amount: Decimal | None = None
     created_at: datetime
     updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PaymentReverse(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=500)
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class CreditMatch(BaseModel):
+    """Match account credit to an invoice: everything still owed on it
+    (no ``amount``) or part; optionally from one payment."""
+
+    invoice_id: uuid.UUID
+    amount: Decimal | None = Field(None, gt=0, max_digits=12, decimal_places=2)
+    payment_id: uuid.UUID | None = None
+
+
+class AllocationPolicyIn(BaseModel):
+    allocation_policy: str = Field(..., pattern="^(oldest_first|manual)$")
+
+
+class AllocationPolicyResponse(BaseModel):
+    allocation_policy: str
+
+
+class UnmatchedPaymentResponse(BaseModel):
+    payment: PaymentResponse
+    student_id: uuid.UUID
+    student_name: str
+    unmatched_amount: Decimal
+
+
+class AccountCreditResponse(BaseModel):
+    student_id: uuid.UUID
+    account_credit: Decimal
+    unmatched_payments: list[UnmatchedPaymentResponse] = []
+
+
+class CreditNoteCreate(BaseModel):
+    amount: Decimal = Field(..., gt=0, max_digits=12, decimal_places=2)
+    reason: str = Field(..., min_length=3, max_length=500)
+    issued_on: date | None = None
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class CreditNoteResponse(BaseModel):
+    id: uuid.UUID
+    credit_note_number: str
+    invoice_id: uuid.UUID
+    invoice_number: str | None = None
+    student_id: uuid.UUID
+    amount: Decimal
+    reason: str
+    issued_on: date
+    issued_by: uuid.UUID
+    moved_to_credit: Decimal = Decimal("0.00")
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class RefundCreate(BaseModel):
+    amount: Decimal = Field(..., gt=0, max_digits=12, decimal_places=2)
+    reason: str = Field(..., min_length=3, max_length=500)
+    refund_date: date
+    payment_method: PaymentMethod = PaymentMethod.EFT
+    reference_number: str | None = Field(None, max_length=100)
+    idempotency_key: uuid.UUID | None = None
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+
+class RefundResponse(BaseModel):
+    id: uuid.UUID
+    student_id: uuid.UUID
+    amount: Decimal
+    payment_method: str
+    reference_number: str | None
+    refund_date: date
+    reason: str
+    refunded_by: uuid.UUID
+    created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -249,9 +362,10 @@ class PaymentResponse(BaseModel):
 
 class StatementEntry(BaseModel):
     date: date
-    type: str  # "INVOICE" or "PAYMENT"
+    # INVOICE / PAYMENT / CREDIT_NOTE / REVERSAL / REFUND
+    type: str
     description: str
-    reference: str  # invoice_number or payment reference
+    reference: str  # invoice_number, payment reference or credit note number
     debit: Decimal = Decimal("0.00")
     credit: Decimal = Decimal("0.00")
     running_balance: Decimal = Decimal("0.00")
@@ -263,7 +377,9 @@ class StudentStatement(BaseModel):
     student_name: str
     entries: list[StatementEntry]
     total_invoiced: Decimal
+    # Payments less reversals and refunds: what the school kept.
     total_paid: Decimal
+    total_credited: Decimal = Decimal("0.00")   # credit notes
     balance: Decimal
 
 
@@ -277,6 +393,9 @@ class BillingSummary(BaseModel):
     invoice_count: int
     overdue_count: int
     payment_count: int
+    # Money received but not matched to an invoice (account credit).
+    total_unmatched: Decimal = Decimal("0.00")
+    total_credited: Decimal = Decimal("0.00")
 
 
 class ChildBalance(BaseModel):
@@ -285,6 +404,7 @@ class ChildBalance(BaseModel):
     total_invoiced: Decimal
     total_paid: Decimal
     balance: Decimal
+    total_credited: Decimal = Decimal("0.00")
     overdue_count: int
     invoice_count: int = 0      # charges on the ledger (0 and 0: no account activity)
     payment_count: int = 0

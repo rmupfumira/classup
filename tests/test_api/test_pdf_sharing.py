@@ -22,7 +22,7 @@ from starlette.requests import Request
 
 from app.exceptions import ForbiddenException, NotFoundException
 from app.models import (
-    AttendanceRecord, AuditLog, BillingInvoice, BillingPayment, DailyReport,
+    AttendanceRecord, AuditLog, BillingInvoice, BillingPayment, BillingPaymentAllocation, DailyReport,
     ParentStudent, SchoolClass, Student, Tenant, User,
 )
 from app.models.enrollment import StudentEnrollment
@@ -134,6 +134,12 @@ async def world(db, test_tenant, test_class, test_admin, test_teacher):
     db.add_all([w["payment"], w["draft_payment"], w["deleted_payment"], AttendanceRecord(
         id=uuid.uuid4(), tenant_id=tid, student_id=kid.id, class_id=kid.class_id, date=date.today(),
         status="LATE", recorded_by=test_admin.id)])
+    await db.flush()
+    # Each payment's match to its invoice, as recording (or the Phase 5
+    # data migration) leaves it.
+    db.add_all([BillingPaymentAllocation(
+        id=uuid.uuid4(), tenant_id=tid, payment_id=p.id, invoice_id=p.invoice_id, student_id=kid.id,
+        amount=p.amount, source="MIGRATION") for p in (w["payment"], w["draft_payment"])])
     await db.commit()
     db.expire_all()
     for obj in w.values():

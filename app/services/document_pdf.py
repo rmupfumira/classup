@@ -295,39 +295,63 @@ def generate_receipt_pdf(
     invoice_settled: bool,
     invoice_cancelled: bool = False,
     receipt_no: str,
+    paid_towards: Sequence[tuple[str, str]] | None = None,
+    account_credit: str | None = None,
+    reversed_note: str | None = None,
 ) -> bytes:
-    """One payment, as recorded by the school (stored values only)."""
+    """One payment, as recorded by the school (stored values only).
+
+    ``paid_towards`` lists (invoice number, amount) for each invoice the
+    payment was matched to; ``account_credit`` is the part held as credit
+    on the account (not matched to an invoice yet); ``reversed_note`` says
+    the payment was reversed (bounced cheque) and why. With no invoice the
+    invoice totals are left out."""
     pdf = _new_pdf(school, "PAYMENT RECEIPT", f"Paid {payment_date}")
     top = _who_block(pdf, f"For {school.student_word}", student_name, [class_name or ""])
-    _amount_card(
-        pdf, top, "Amount received", amount,
-        "This invoice was cancelled" if invoice_cancelled
-        else "Invoice paid in full" if invoice_settled else f"Still to pay on invoice: {invoice_balance}",
-        big_color=_GREEN,
-    )
+    has_invoice = bool(invoice_number)
+    if reversed_note:
+        small = reversed_note
+    elif not has_invoice:
+        small = "Held as credit on the fees account"
+    elif invoice_cancelled:
+        small = "This invoice was cancelled"
+    elif invoice_settled:
+        small = "Invoice paid in full"
+    else:
+        small = f"Still to pay on invoice: {invoice_balance}"
+    _amount_card(pdf, top, "Amount received", amount, small,
+                 big_color=_ROSE if reversed_note else _GREEN)
     pdf.set_xy(pdf.l_margin, top + 38)
-    _table(
-        pdf,
-        [("Detail", 0.4, "L"), ("", 0.6, "L")],
-        [
-            ("Date paid", payment_date),
-            ("How it was paid", method),
-            ("Payment reference", reference or "-"),
-            ("For invoice", invoice_number),
-            ("Receipt number", receipt_no),
-        ],
-    )
-    _totals(pdf, [
-        ("Original total" if invoice_cancelled else "Invoice total", invoice_total, False),
-        ("Paid so far", invoice_paid, False),
-        ("Invoice status", "CANCELLED", True) if invoice_cancelled
-        else ("Left to pay", "Paid in full" if invoice_settled else invoice_balance, True),
-    ])
-    info_card(
-        pdf, "About this receipt",
-        f"This receipt confirms a school fee payment of {amount} received by {school.name}. "
-        "Please keep it for your records.",
-    )
+    rows: list[tuple[str, str]] = [
+        ("Date paid", payment_date),
+        ("How it was paid", method),
+        ("Payment reference", reference or "-"),
+    ]
+    towards = list(paid_towards or [])
+    if len(towards) > 1:
+        rows += [(f"Paid towards {number}", value) for number, value in towards]
+    elif has_invoice:
+        rows.append(("For invoice", invoice_number))
+    if account_credit:
+        rows.append(("Held as account credit", account_credit))
+    rows.append(("Receipt number", receipt_no))
+    _table(pdf, [("Detail", 0.4, "L"), ("", 0.6, "L")], rows)
+    if has_invoice:
+        _totals(pdf, [
+            ("Original total" if invoice_cancelled else "Invoice total", invoice_total, False),
+            ("Paid so far", invoice_paid, False),
+            ("Invoice status", "CANCELLED", True) if invoice_cancelled
+            else ("Left to pay", "Paid in full" if invoice_settled else invoice_balance, True),
+        ])
+    about = (f"This receipt confirms a school fee payment of {amount} received by {school.name}. "
+             "Please keep it for your records.")
+    if account_credit:
+        about += (f" {account_credit} is held as credit on the fees account and will go "
+                  "towards the next school fee invoice.")
+    if reversed_note:
+        about = (f"This payment of {amount} was reversed: {reversed_note[0].lower()}"
+                 f"{reversed_note[1:]}. It no longer counts towards the school fees.")
+    info_card(pdf, "About this receipt", about)
     return _bytes(pdf)
 
 
@@ -416,10 +440,33 @@ async def invoice_document(db, invoice, tenant) -> tuple[str, bytes]:
 async def receipt_document(db, payment, invoice, tenant) -> tuple[str, bytes]:
     """(filename, PDF) for a recorded payment — used by the receipt
     route and the payment-received email so they can never differ."""
+    from decimal import Decimal
+
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.models.student import Student
+    from app.services import billing_credit_service as credit
+
     symbol = await billing_currency_symbol(db, tenant)
-    student = invoice.student
+    if invoice is not None:
+        student = invoice.student
+    else:
+        student = (await db.execute(
+            select(Student).where(Student.id == payment.student_id,
+                                  Student.tenant_id == payment.tenant_id)
+            .options(selectinload(Student.school_class))
+        )).scalar_one_or_none()
     first = student.first_name if student else None
     last = student.last_name if student else None
+    matches = await credit.allocations_for_payment(db, payment.id)
+    towards = [(m["invoice_number"], money(symbol, m["allocation"].amount)) for m in matches]
+    matched = sum((Decimal(m["allocation"].amount) for m in matches), Decimal("0"))
+    left = Decimal(payment.amount) - matched
+    reversed_note = None
+    if payment.reversed_at is not None:
+        reversed_note = "Reversed" + (f": {payment.reversal_reason}" if payment.reversal_reason else "")
+    number = invoice.invoice_number if invoice is not None else ""
     data = dict(
         school=school_info(tenant),
         student_name=f"{first} {last}".strip() if student else "Student",
@@ -428,13 +475,16 @@ async def receipt_document(db, payment, invoice, tenant) -> tuple[str, bytes]:
         payment_date=payment.payment_date.strftime("%d %b %Y"),
         method=payment_method_label(payment.payment_method),
         reference=payment.reference_number,
-        invoice_number=invoice.invoice_number,
-        invoice_total=money(symbol, invoice.total_amount),
-        invoice_paid=money(symbol, invoice.amount_paid),
-        invoice_balance=money(symbol, invoice.balance),
-        invoice_settled=(invoice.balance or 0) <= 0,
-        invoice_cancelled=invoice.status == "CANCELLED",
-        receipt_no=f"{invoice.invoice_number}-{str(payment.id)[-6:].upper()}",
+        invoice_number=number,
+        invoice_total=money(symbol, invoice.total_amount) if invoice is not None else "",
+        invoice_paid=money(symbol, invoice.amount_paid) if invoice is not None else "",
+        invoice_balance=money(symbol, invoice.balance) if invoice is not None else "",
+        invoice_settled=invoice is not None and (invoice.balance or 0) <= 0,
+        invoice_cancelled=invoice is not None and invoice.status == "CANCELLED",
+        receipt_no=f"{number or 'RCT'}-{str(payment.id)[-6:].upper()}",
+        paid_towards=towards,
+        account_credit=money(symbol, left) if left > 0 and reversed_note is None else None,
+        reversed_note=reversed_note,
     )
     filename = safe_pdf_filename(
         first, last, "Payment-Receipt", payment.payment_date.isoformat(),

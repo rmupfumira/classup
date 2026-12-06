@@ -5,6 +5,7 @@ import logging
 import csv
 import io
 import uuid
+from decimal import Decimal
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -133,7 +134,8 @@ def _plain_invoice_status(invoice, today: date) -> tuple[str, str]:
 def fee_collection_rate(summary) -> int | None:
     """Fee collection rate: fees collected ÷ fees billed, as a whole
     percentage (terminology.md §1). None when nothing has been billed yet."""
-    billed = summary.total_invoiced or 0
+    # Credit notes lower what was billed (they are not money collected).
+    billed = (summary.total_invoiced or 0) - (getattr(summary, "total_credited", 0) or 0)
     if billed <= 0:
         return None
     return int(round((summary.total_collected or 0) * 100 / billed))
@@ -295,9 +297,25 @@ async def fee_items_page(
         fee_groups.append((None, leftovers))
     names = {i.id: i.name for i in fee_items}
 
+    # Income categories in the books a fee can post to (Phase 5); the
+    # refunds account is money out, not a place to post fees.
+    from sqlalchemy import select as _select
+
+    from app.models.accounting import ChartAccount
+    from app.services.accounting_service import SYSTEM_REFUNDS_CODE
+
+    income_accounts = list((await db.execute(
+        _select(ChartAccount).where(
+            ChartAccount.tenant_id == get_tenant_id(), ChartAccount.deleted_at.is_(None),
+            ChartAccount.is_active.is_(True), ChartAccount.type == "INCOME",
+            ChartAccount.code != SYSTEM_REFUNDS_CODE,
+        ).order_by(ChartAccount.code)
+    )).scalars())
+
     context = {
         "request": request,
         "user": user,
+        "income_accounts": income_accounts,
         "fee_items": fee_items,
         "fee_groups": fee_groups,
         "fee_names": names,
@@ -363,10 +381,21 @@ async def learner_fees_page(
 
     school_today = await reminders.school_today(db)
     holds = await reminders.list_holds(db, student_id)
+
+    from app.services import billing_credit_service as credit
+
+    account = await billing_service.get_student_balance(db, student_id)
     context = {
         "request": request,
         "user": user,
         "student": student,
+        "account": account,
+        "account_credit": max(await credit.learner_credit(db, student_id), credit.ZERO),
+        "owed_invoices": await credit.owed_invoices(db, student_id),
+        "unmatched": await credit.unmatched_payments(db, student_id=student_id, with_relations=False),
+        "credit_notes": await credit.list_credit_notes(db, student_id=student_id, limit=10),
+        "refunds": await credit.list_refunds(db, student_id=student_id, limit=10),
+        "payment_method_labels": _PAYMENT_METHOD_LABELS,
         "reminder_hold": next((h for h in holds if h.deleted_at is None and h.until_date >= school_today), None),
         "past_holds": [h for h in holds if h.deleted_at is not None or h.until_date < school_today][:5],
         "sibling_count": len(await reminders.sibling_ids(db, student_id)),
@@ -631,15 +660,23 @@ async def invoice_detail(
         if not has_access:
             raise ForbiddenException("Access denied")
 
-    invoice = await billing_service.get_invoice(db, invoice_id, view=True)
+    invoice = await billing_service.get_invoice(db, invoice_id, view=True, with_payments=False)
 
     tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
 
+    from app.services import billing_credit_service as credit
+
+    # What was matched to this invoice (a payment can be split over
+    # several), and the credit notes that reduced it.
+    matched = [r for r in await credit.allocations_for_invoice(db, invoice.id, with_relations=False)
+               if r["payment"].reversed_at is None]
     context = {
         "request": request,
         "user": user,
         "invoice": invoice,
+        "matched": matched,
+        "credit_notes": await credit.credit_notes_for_invoice(db, invoice.id),
         "currency": currency,
         "is_admin": role in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value),
         "current_language": get_current_language(),
@@ -665,6 +702,8 @@ async def invoice_detail(
         from app.services.billing_reminder_service import invoice_timeline
 
         context["messages_sent"] = await invoice_timeline(db, invoice)
+        context["account_credit"] = max(await credit.learner_credit(db, invoice.student_id),
+                                        credit.ZERO)
     return templates.TemplateResponse("billing/invoices/detail.html", context)
 
 
@@ -750,8 +789,10 @@ async def statement_pdf_document(db: AsyncSession, student_id: uuid.UUID):
     for e in statement.entries:
         if e.type == "INVOICE":
             what = f"Invoice {e.reference}"
-        else:
+        elif e.type == "PAYMENT":
             what = f"Payment ({payment_method_label((e.description or '').replace('Payment - ', ''))})"
+        else:  # credit note, reversed payment, refund: already in school words
+            what = e.description
         rows.append(StatementRow(
             date=e.date.strftime("%d %b %Y") if e.date else "",
             what=what,
@@ -767,8 +808,10 @@ async def statement_pdf_document(db: AsyncSession, student_id: uuid.UUID):
         class_name=student.school_class.name if student.school_class else None,
         as_at=today.strftime("%d %b %Y"),
         rows=rows,
-        total_charged=money(statement.total_invoiced, currency),
-        total_paid=money(statement.total_paid, currency),
+        # Column totals: charges (with reversed payments and refunds) and
+        # money in (payments and credit notes), so the columns add up.
+        total_charged=money(sum((e.debit for e in statement.entries), Decimal("0")), currency),
+        total_paid=money(sum((e.credit for e in statement.entries), Decimal("0")), currency),
         balance=money(statement.balance, currency),
         balance_is_owed=statement.balance > 0,
         credit=money(-statement.balance, currency) if statement.balance < 0 else None,
@@ -817,16 +860,22 @@ async def payment_receipt_pdf(
     )).scalar_one_or_none()
     if payment is None:
         raise NotFoundException("Payment not found")
-    # Viewer-scoped: raises NotFound for another family's / a draft invoice.
-    invoice = await get_billing_service().get_invoice(db, payment.invoice_id)
-    if invoice.student_id != payment.student_id:
-        raise NotFoundException("Payment not found")
+    from app.services.billing_service import _ensure_parent_owns_student
+
+    # Parents: own children only (teachers: not found).
+    await _ensure_parent_owns_student(db, payment.student_id)
+    invoice = None
+    if payment.invoice_id is not None:
+        # Viewer-scoped: raises NotFound for another family's / a draft invoice.
+        invoice = await get_billing_service().get_invoice(db, payment.invoice_id)
+        if invoice.student_id != payment.student_id:
+            raise NotFoundException("Payment not found")
 
     filename, pdf_bytes = await receipt_document(db, payment, invoice, await _get_tenant(db, request))
     await audit_pdf(
         db, request, document_type="payment_receipt", document_id=payment.id,
         filename=filename, student_id=payment.student_id,
-        extra={"invoice_number": invoice.invoice_number},
+        extra={"invoice_number": invoice.invoice_number if invoice else None},
     )
     return pdf_response(pdf_bytes, filename)
 
@@ -849,17 +898,22 @@ async def payments_list(
     if get_current_user_role() not in (Role.SCHOOL_ADMIN.value, Role.SUPER_ADMIN.value):
         raise ForbiddenException("Access denied")
 
+    from app.services import billing_credit_service as credit
+
     billing_service = get_billing_service()
     payments, total = await billing_service.get_payments(db, page=page, page_size=20)
     total_pages = (total + 19) // 20
 
     tenant = await _get_tenant(db, request)
     currency = await billing_currency_code(db, tenant)
+    unmatched = await credit.unmatched_payments(db, with_relations=False) if page == 1 else []
 
     context = {
         "request": request,
         "user": user,
         "payments": payments,
+        "unmatched": unmatched,
+        "unmatched_total": sum((r["unmatched"] for r in unmatched), Decimal("0.00")),
         "page": page,
         "total_pages": total_pages,
         "total": total,
@@ -990,6 +1044,11 @@ async def statement_page(
             e for e in (statement.entries if statement else []) if e.type == "PAYMENT"
         ]
         payments.sort(key=lambda e: e.date, reverse=True)
+        # A reversed payment (bounced cheque) keeps its line and gets a
+        # "reversed" line of its own; the history marks it.
+        reversed_ids = {
+            e.entity_id for e in (statement.entries if statement else []) if e.type == "REVERSAL"
+        }
         bal = balances.get(child.id)
         children_fees.append({
             "child": child,
@@ -1000,6 +1059,8 @@ async def statement_page(
             "paid": paid,
             "overdue_amount": overdue_amount,
             "payments": payments,
+            "reversed_ids": reversed_ids,
+            "total_credited": bal.total_credited if bal else 0,
             "statement": statement,
         })
 

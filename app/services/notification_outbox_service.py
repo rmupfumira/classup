@@ -278,13 +278,18 @@ async def _source_gone(row: NotificationOutbox, factory) -> SendOutcome | None:
     with tenant_scope(row.tenant_id):
         async with factory() as db:
             if row.kind == "payment_received":
-                pay = (await db.execute(select(BillingPayment.deleted_at).where(
+                pay = (await db.execute(select(
+                    BillingPayment.deleted_at, BillingPayment.reversed_at,
+                ).where(
                     BillingPayment.id == uuid.UUID(str(p["payment_id"])),
                     BillingPayment.tenant_id == row.tenant_id,
                 ))).one_or_none()
                 if pay is None or pay[0] is not None:
                     return SendOutcome(False, skipped=True,
                                        error="The payment was removed before the receipt went out")
+                if pay[1] is not None:
+                    return SendOutcome(False, skipped=True,
+                                       error="The payment was reversed before the receipt went out")
                 return None
             inv = (await db.execute(select(
                 BillingInvoice.status, BillingInvoice.balance, BillingInvoice.deleted_at,
@@ -349,12 +354,15 @@ async def _send_receipt_email(row: NotificationOutbox, user, factory) -> SendOut
                     BillingPayment.id == uuid.UUID(str(p["payment_id"])),
                     BillingPayment.tenant_id == row.tenant_id,
                 ))).scalar_one_or_none()
-                invoice = (await db.execute(select(BillingInvoice).where(
-                    BillingInvoice.id == uuid.UUID(str(p["invoice_id"])),
-                    BillingInvoice.tenant_id == row.tenant_id,
-                ))).scalar_one_or_none()
+                invoice = None
+                if p.get("invoice_id"):
+                    invoice = (await db.execute(select(BillingInvoice).where(
+                        BillingInvoice.id == uuid.UUID(str(p["invoice_id"])),
+                        BillingInvoice.tenant_id == row.tenant_id,
+                    ))).scalar_one_or_none()
                 tenant = await db.get(Tenant, row.tenant_id)
-                if payment is not None and invoice is not None:
+                # A payment not matched to an invoice yet still gets its receipt.
+                if payment is not None and (invoice is not None or not p.get("invoice_id")):
                     filename, pdf = await document_pdf.receipt_document(db, payment, invoice, tenant)
                     attachments = [{"filename": filename, "content": pdf}]
     except Exception:
@@ -484,6 +492,12 @@ def _whatsapp_attempts(row: NotificationOutbox, user, svc, language: str) -> lis
         # template carries the friendly reminder.
         subject = (f"Friendly reminder: school fees for {p['student_name']} "
                    f"({balance}) are due {p['due_date']}.")
+        return [announcement(subject[:120])]
+    if row.kind == "payment_received" and not p.get("invoice_id"):
+        # Not matched to an invoice yet: the approved receipt template's
+        # button opens an invoice, so the announcement template carries it.
+        subject = (f"Payment of {p['payment_amount']} received for {p['student_name']}. "
+                   f"It is held as credit on the fees account.")
         return [announcement(subject[:120])]
     if row.kind == "payment_received":
         kw = dict(parent_name=user.first_name or "there", formatted_amount=p["payment_amount"],

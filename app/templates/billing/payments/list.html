@@ -19,6 +19,35 @@
         </div>
     </section>
 
+    {# ------ Payments not yet matched (account credit) ------ #}
+    {% if unmatched %}
+    <section class="cu-card overflow-hidden border-l-4 border-gold-400" aria-labelledby="unmatched-h">
+        <div class="px-4 md:px-6 py-4 border-b border-navy-100">
+            <h2 id="unmatched-h" class="text-base font-bold text-navy-800">Payments not yet matched</h2>
+            <p class="text-xs text-navy-500 mt-0.5">
+                {{ currency }} {{ "{:,.2f}".format(unmatched_total) }} received that isn't matched to an invoice yet.
+                It is held as account credit for the {{ term('student') }}. Open the {{ term('student') }}'s fees to match it to an invoice or pay it back.
+            </p>
+        </div>
+        <ul class="divide-y divide-navy-50">
+            {% for row in unmatched %}
+            {% set p = row.payment %}
+            <li class="px-4 md:px-6 py-3 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+                <div class="min-w-0 flex-1">
+                    <p class="text-sm font-semibold text-navy-800">{{ row.student_name }}</p>
+                    <p class="text-xs text-navy-500">
+                        Paid {{ p.payment_date.strftime('%d %b %Y') }} · {{ payment_method(p.payment_method) }}{% if p.reference_number %} · Ref {{ p.reference_number }}{% endif %}
+                        {% if row.unmatched != p.amount %} · {{ currency }} {{ "{:,.2f}".format(p.amount) }} received{% endif %}
+                    </p>
+                </div>
+                <p class="text-sm font-bold text-navy-800 whitespace-nowrap">{{ currency }} {{ "{:,.2f}".format(row.unmatched) }} <span class="font-normal text-xs text-navy-500">not matched</span></p>
+                <a href="/billing/students/{{ p.student_id }}/fees#account" class="cu-btn-soft min-h-[44px] shrink-0">Match or refund</a>
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+
     {% if payments %}
     <div class="cu-table-wrap">
         {# Desktop table #}
@@ -49,29 +78,30 @@
                                 {{ payment.invoice.invoice_number }}
                             </a>
                             {% else %}
-                            <span class="text-navy-400">—</span>
+                            <span class="cu-chip-gold" title="Recorded without an invoice. Any part not yet used or refunded shows under Payments not yet matched.">No invoice</span>
                             {% endif %}
                         </td>
                         <td>
                             <div class="flex items-center gap-2">
                                 <div class="cu-avatar cu-avatar-sm">
-                                    {% if payment.invoice and payment.invoice.student %}
-                                        {{ payment.invoice.student.first_name[0] }}{{ payment.invoice.student.last_name[0] }}
+                                    {% if payment.student %}
+                                        {{ payment.student.first_name[0] }}{{ payment.student.last_name[0] }}
                                     {% else %}
                                         ?
                                     {% endif %}
                                 </div>
                                 <span class="text-sm text-navy-800">
-                                    {% if payment.invoice and payment.invoice.student %}
-                                        {{ payment.invoice.student.first_name }} {{ payment.invoice.student.last_name }}
+                                    {% if payment.student %}
+                                        {{ payment.student.first_name }} {{ payment.student.last_name }}
                                     {% else %}
                                         <span class="text-navy-400">Unknown</span>
                                     {% endif %}
                                 </span>
                             </div>
                         </td>
-                        <td style="text-align:right" class="whitespace-nowrap font-semibold text-navy-800">
-                            {{ currency }} {{ "{:,.2f}".format(payment.amount) }}
+                        <td style="text-align:right" class="whitespace-nowrap font-semibold {{ 'text-navy-400' if payment.reversed_at else 'text-navy-800' }}">
+                            <span class="{{ 'line-through' if payment.reversed_at else '' }}">{{ currency }} {{ "{:,.2f}".format(payment.amount) }}</span>
+                            {% if payment.reversed_at %}<span class="block mt-1"><span class="cu-chip-rose" title="{{ payment.reversal_reason }}">Reversed</span></span>{% endif %}
                         </td>
                         <td>
                             {% if payment.payment_method %}
@@ -88,7 +118,15 @@
                                 —
                             {% endif %}
                         </td>
-                        <td>{{ pdf_actions('/billing/payments/' ~ payment.id ~ '/receipt/pdf', variant='link', title='Payment receipt', text='Payment receipt', label='this payment receipt', download_text='Receipt') }}</td>
+                        <td>
+                            <div class="flex items-center gap-2">
+                            {{ pdf_actions('/billing/payments/' ~ payment.id ~ '/receipt/pdf', variant='link', title='Payment receipt', text='Payment receipt', label='this payment receipt', download_text='Receipt') }}
+                            {% if not payment.reversed_at %}
+                            <button type="button" data-onclick="openReverse('{{ payment.id }}', '{{ currency }} {{ "{:,.2f}".format(payment.amount) }}')"
+                                    class="cu-tap inline-flex items-center justify-center min-h-[44px] text-xs font-semibold text-rose-600 hover:text-rose-700">Reverse</button>
+                            {% endif %}
+                            </div>
+                        </td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -110,20 +148,23 @@
                 <div class="flex items-center justify-between">
                     <div class="flex items-center gap-2 min-w-0">
                         <div class="cu-avatar cu-avatar-sm">
-                            {% if payment.invoice and payment.invoice.student %}
-                                {{ payment.invoice.student.first_name[0] }}{{ payment.invoice.student.last_name[0] }}
+                            {% if payment.student %}
+                                {{ payment.student.first_name[0] }}{{ payment.student.last_name[0] }}
                             {% else %}
                                 ?
                             {% endif %}
                         </div>
                         <div class="min-w-0">
                             <p class="text-sm font-semibold text-navy-800 truncate">
-                                {% if payment.invoice and payment.invoice.student %}
-                                    {{ payment.invoice.student.first_name }} {{ payment.invoice.student.last_name }}
+                                {% if payment.student %}
+                                    {{ payment.student.first_name }} {{ payment.student.last_name }}
                                 {% else %}
                                     Unknown
                                 {% endif %}
                             </p>
+                            {% if not payment.invoice %}
+                            <span class="cu-chip-gold" title="Recorded without an invoice. Any part not yet used or refunded shows under Payments not yet matched.">No invoice</span>
+                            {% endif %}
                             {% if payment.invoice %}
                             {# Stretched link: the whole card opens the invoice. #}
                             <a href="/billing/invoices/{{ payment.invoice.id }}" class="cu-stretched-link text-xs text-navy-600 hover:text-navy-800">
@@ -132,14 +173,23 @@
                             {% endif %}
                         </div>
                     </div>
-                    <p class="text-sm font-bold text-navy-800 flex-shrink-0 ml-3 whitespace-nowrap">
+                    <p class="text-sm font-bold flex-shrink-0 ml-3 whitespace-nowrap {{ 'text-navy-400 line-through' if payment.reversed_at else 'text-navy-800' }}">
                         {{ currency }} {{ "{:,.2f}".format(payment.amount) }}
                     </p>
                 </div>
                 {% if payment.reference_number %}
                 <p class="mt-1 text-xs text-navy-500">Ref: {{ payment.reference_number }}</p>
                 {% endif %}
-                <div class="relative z-10 w-fit ml-auto">{{ pdf_actions('/billing/payments/' ~ payment.id ~ '/receipt/pdf', variant='link', title='Payment receipt', text='Payment receipt', label='this payment receipt', download_text='Receipt') }}</div>
+                {% if payment.reversed_at %}
+                <p class="mt-1 text-xs text-rose-700"><span class="cu-chip-rose">Reversed</span> {{ payment.reversal_reason }}</p>
+                {% endif %}
+                <div class="relative z-10 w-fit ml-auto flex items-center gap-3">
+                    {{ pdf_actions('/billing/payments/' ~ payment.id ~ '/receipt/pdf', variant='link', title='Payment receipt', text='Payment receipt', label='this payment receipt', download_text='Receipt') }}
+                    {% if not payment.reversed_at %}
+                    <button type="button" data-onclick="openReverse('{{ payment.id }}', '{{ currency }} {{ "{:,.2f}".format(payment.amount) }}')"
+                            class="cu-tap inline-flex items-center justify-center min-h-[44px] min-w-[44px] text-xs font-semibold text-rose-600 hover:text-rose-700">Reverse</button>
+                    {% endif %}
+                </div>
             </div>
             {% endfor %}
         </div>
@@ -171,8 +221,13 @@
             </svg>
         </div>
         <p class="cu-empty-title">No payments recorded</p>
-        <p class="cu-empty-text">Payments show here once they're recorded against a school fee invoice.</p>
+        <p class="cu-empty-text">Payments show here once they're recorded, from an invoice or a {{ term('student') }}'s fees page.</p>
     </div>
     {% endif %}
 </div>
+{% include "billing/payments/_reverse_dialog.html" %}
+{% endblock %}
+
+{% block scripts %}
+{% include "billing/payments/_reverse_script.html" %}
 {% endblock %}

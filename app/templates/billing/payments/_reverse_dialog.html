@@ -1,0 +1,22 @@
+{#- Reverse a payment (bounced cheque, recalled EFT): asks why. Used by the
+    payments list and the invoice page with _reverse_script.html. -#}
+<dialog id="reverse-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-lg backdrop:bg-black/50" aria-labelledby="reverse-modal-title">
+    <form id="reverse-form" class="p-6 space-y-4">
+        <h2 id="reverse-modal-title" class="text-lg font-bold text-navy-800">Reverse this payment?</h2>
+        <p class="text-sm text-navy-600">
+            Use this when money didn't reach the school after all, for example a bounced cheque or a cancelled transfer.
+            The payment of <strong id="reverse-amount"></strong> stays on record, marked as reversed.
+            Whatever it paid is owed again, and the books are corrected.
+        </p>
+        <p class="text-xs text-navy-500">Typed the payment in by mistake? Remove it from the invoice page instead.</p>
+        <div>
+            <label for="reverse-reason" class="block text-sm font-medium text-navy-700 mb-1">Why is it reversed?</label>
+            <input id="reverse-reason" required minlength="3" maxlength="500" class="cu-input min-h-[44px]" placeholder="e.g. Cheque returned by the bank">
+        </div>
+        <div id="reverse-error" role="alert" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+        <div class="flex justify-end gap-3 pt-2">
+            <button type="button" data-onclick="closeReverse()" class="cu-btn-soft min-h-[44px]">Keep the payment</button>
+            <button type="submit" id="reverse-submit" class="cu-btn-primary min-h-[44px] !bg-rose-600 hover:!bg-rose-700">Reverse payment</button>
+        </div>
+    </form>
+</dialog>

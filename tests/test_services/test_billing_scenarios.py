@@ -180,19 +180,22 @@ async def test_f6_payment_on_draft_invisible_to_parent(fam):
                            open_invoices={sent.number: "1000", draft.number: "500"})
 
 
-async def test_f7_overpayment_refused_balances_unchanged(fam):
+async def test_f7_overpayment_becomes_account_credit(fam):
+    """Phase 5: paying more than is owed is no longer refused. The invoice
+    is settled and the rest is held as account credit, which every parent
+    surface shows as "in credit"."""
     zaria, _ = _kids(fam)
     inv = await bs.new_invoice(fam, zaria, "1000.00")
-    with pytest.raises(ValidationException):
-        await bs.pay(fam, inv, "1000.01")
     await bs.pay(fam, inv, "400.00")
-    with pytest.raises(ValidationException):
-        await bs.pay(fam, inv, "600.01")
-    assert await bs.invoice_status(fam, inv) == "PARTIALLY_PAID"
+    await bs.pay(fam, inv, "650.00")
+    assert await bs.invoice_status(fam, inv) == "PAID"
     surf = await bs.read_surfaces(fam)
-    bs.assert_child_agrees(surf, zaria, balance="600", invoiced="1000", paid="400",
-                           open_invoices={inv.number: "600"})
-    bs.assert_family_agrees(surf, net="600", to_pay="600")
+    bs.assert_child_agrees(surf, zaria, balance="-50", invoiced="1000", paid="1050",
+                           open_invoices={})
+    bs.assert_family_agrees(surf, net="-50", to_pay="0", in_credit="50")
+    # Paying a settled invoice is still refused (record it with no invoice).
+    with pytest.raises(ValidationException):
+        await bs.pay(fam, inv, "10.00")
 
 
 async def test_f8_deleted_payment_restores_balance_everywhere(fam):
@@ -219,23 +222,20 @@ async def test_f8_deleted_payment_restores_balance_everywhere(fam):
 async def test_f9_cancelled_partly_paid_invoice(fam):
     """A partly paid invoice is cancelled and re-issued.
 
-    Staff: the cancelled total leaves "invoiced", its payment still
-    counts, so the child is 400 better off (here: 500 owed; with nothing
-    else, 400 in credit). Parents: by the owner's rule (commit c3c1a18,
-    parent UX 5.5) payments on a cancelled invoice are left out of the
-    parent's ledger and balances, so every parent surface shows the
-    re-issued invoice in full (900). The three parent surfaces agree with
-    each other; they differ from the staff figure by the cancelled
-    invoice's payments. Recorded as an open decision in design 10.8.
+    Phase 5: cancelling releases the invoice's payments to account credit
+    (the money is still the family's), and with the default "oldest
+    invoice first" policy that credit goes to the re-issued invoice when
+    it is sent. Staff and parents now see the same figures.
     """
     zaria, thabo = _kids(fam)
     first = await bs.new_invoice(fam, zaria, "1000.00")
     await bs.pay(fam, first, "400.00")
     await bs.cancel(fam, first)
     reissued = await bs.new_invoice(fam, zaria, "900.00")
+    assert await bs.invoice_status(fam, reissued) == "PARTIALLY_PAID"
 
     # Thabo: only a cancelled invoice, with two payments; deleting one
-    # must not revive the cancelled invoice.
+    # must not revive the cancelled invoice. The other stays as credit.
     lone = await bs.new_invoice(fam, thabo, "600.00")
     await bs.pay(fam, lone, "100.00")
     second = await bs.pay(fam, lone, "150.00")
@@ -244,14 +244,13 @@ async def test_f9_cancelled_partly_paid_invoice(fam):
     assert await bs.invoice_status(fam, lone) == "CANCELLED"
 
     surf = await bs.read_surfaces(fam)
-    bs.assert_child_agrees(surf, zaria, balance="900", invoiced="900", paid="0",
-                           open_invoices={reissued.number: "900"})
-    bs.assert_child_agrees(surf, thabo, balance="0", invoiced="0", paid="0", activity=False,
+    bs.assert_child_agrees(surf, zaria, balance="500", invoiced="900", paid="400",
+                           open_invoices={reissued.number: "500"})
+    bs.assert_child_agrees(surf, thabo, balance="-100", invoiced="0", paid="100",
                            open_invoices={})
     assert first.number not in surf.wa[zaria.id].card
-    bs.assert_family_agrees(surf, net="900", to_pay="900")
+    bs.assert_family_agrees(surf, net="400", to_pay="500", in_credit="100")
 
-    # Staff figures: the cancelled invoices' payments still count.
     assert (await bs.staff_balance(fam, zaria))["balance"] == Decimal("500.00")
     assert (await bs.staff_balance(fam, thabo))["balance"] == Decimal("-100.00")
 
@@ -261,10 +260,9 @@ async def test_f9_cancelled_partly_paid_invoice(fam):
 # ---------------------------------------------------------------------------
 
 async def _legacy_prepayment(db, fam, child, total: str, paid: str):
-    """A parent-visible credit cannot be made through the service today
-    (overpayment is refused; payments on cancelled invoices are hidden
-    from parents). It exists in imported / legacy data: an invoice with a
-    larger payment against it, stored as the service would (PAID, 0)."""
+    """Legacy / imported data: an invoice with a larger payment against
+    it and no allocation rows, stored as the old service would (PAID, 0).
+    (Since Phase 5 the service makes credit itself; see F7.)"""
     from app.models import BillingInvoice, BillingPayment
 
     inv = BillingInvoice(

@@ -194,6 +194,16 @@
                 <input id="f-amount" type="number" min="0" step="0.01" inputmode="decimal" required class="cu-input" placeholder="0.00">
             </div>
         </div>
+        {% if income_accounts %}
+        <div>
+            <label for="f-income" class="block text-sm font-medium text-navy-700 mb-1">Income category in the books <span class="text-navy-400 font-normal">(optional)</span></label>
+            <select id="f-income" class="cu-select">
+                <option value="">The fee category's, else Tuition fees</option>
+                {% for a in income_accounts %}<option value="{{ a.id }}">{{ a.code }} {{ a.name }}</option>{% endfor %}
+            </select>
+            <p class="text-xs text-navy-500 mt-1">Where payments for this fee show in Accounting.</p>
+        </div>
+        {% endif %}
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
                 <label for="f-frequency" class="block text-sm font-medium text-navy-700 mb-1">How often</label>
@@ -420,6 +430,7 @@ async function openFeeModal(id) {
         byId('f-grade').value = f.grade_level_id || '';
         byId('f-class').value = f.class_id || '';
         byId('f-category').value = f.category_id || '';
+        if (byId('f-income')) byId('f-income').value = f.income_account_id || '';
         byId('f-overrides').value = f.overrides_fee_item_id || '';
         byId('f-optional').checked = !!f.is_optional;
         byId('f-from').value = f.effective_from || '';
@@ -453,6 +464,7 @@ byId('fee-form').addEventListener('submit', async (e) => {
         effective_to: byId('f-to').value || null,
         is_active: byId('f-active').checked,
     };
+    if (byId('f-income')) body.income_account_id = byId('f-income').value || null;
     byId('f-submit').disabled = true;
     const { ok, data } = await api(id ? `/api/v1/billing/fee-items/${id}` : '/api/v1/billing/fee-items', id ? 'PUT' : 'POST', body);
     byId('f-submit').disabled = false;

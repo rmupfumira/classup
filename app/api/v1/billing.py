@@ -21,11 +21,23 @@ from app.schemas.billing import (
     InvoiceCreate,
     InvoiceResponse,
     InvoiceUpdate,
+    AccountCreditResponse,
+    AllocationPolicyIn,
+    AllocationPolicyResponse,
+    CreditMatch,
+    CreditNoteCreate,
+    CreditNoteResponse,
+    PaymentAllocationResponse,
     PaymentCreate,
     PaymentResponse,
+    PaymentReverse,
+    RefundCreate,
+    RefundResponse,
     StudentStatement,
+    UnmatchedPaymentResponse,
 )
 from app.schemas.common import APIResponse, PaginationMeta
+from app.services import billing_credit_service as credit
 from app.services.billing_service import get_billing_service
 from app.services.payment_template_service import get_payment_template_service
 from app.utils.permissions import require_role
@@ -59,6 +71,7 @@ def _build_fee_item_response(item) -> FeeItemResponse:
         effective_to=item.effective_to,
         is_optional=bool(item.is_optional),
         overrides_fee_item_id=item.overrides_fee_item_id,
+        income_account_id=getattr(item, "income_account_id", None),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -86,6 +99,7 @@ def _build_invoice_response(invoice) -> InvoiceResponse:
         subtotal=invoice.subtotal,
         total_amount=invoice.total_amount,
         amount_paid=invoice.amount_paid,
+        amount_credited=invoice.amount_credited or 0,
         balance=invoice.balance,
         status=invoice.status,
         notes=invoice.notes,
@@ -118,6 +132,14 @@ def _build_invoice_response(invoice) -> InvoiceResponse:
     )
 
 
+def _allocation_response(a, invoice_number: str | None = None) -> PaymentAllocationResponse:
+    return PaymentAllocationResponse(
+        id=a.id, payment_id=a.payment_id, invoice_id=a.invoice_id,
+        invoice_number=invoice_number, amount=a.amount, source=a.source,
+        created_at=a.created_at,
+    )
+
+
 def _build_payment_response(payment) -> PaymentResponse:
     return PaymentResponse(
         id=payment.id,
@@ -143,6 +165,9 @@ def _build_payment_response(payment) -> PaymentResponse:
             if payment.recorded_by_user
             else None
         ),
+        reversed_at=payment.reversed_at,
+        reversal_reason=payment.reversal_reason,
+        unmatched_amount=getattr(payment, "unmatched_amount", None),
         created_at=payment.created_at,
         updated_at=payment.updated_at,
     )
@@ -340,7 +365,22 @@ async def get_invoice(
             raise HTTPException(status_code=403, detail="Access denied")
 
     invoice = await service.get_invoice(db, invoice_id, view=True)
-    return APIResponse(data=_build_invoice_response(invoice))
+    response = _build_invoice_response(invoice)
+    # A payment can be split over invoices: list what was matched here.
+    by_payment: dict = {}
+    for row in await credit.allocations_for_invoice(db, invoice_id):
+        pay, alloc = row["payment"], row["allocation"]
+        if pay.reversed_at is not None:
+            continue
+        by_payment.setdefault(pay.id, (pay, []))[1].append(alloc)
+    if by_payment:
+        payments = []
+        for pay, allocs in by_payment.values():
+            item = _build_payment_response(pay)
+            item.allocations = [_allocation_response(a, invoice.invoice_number) for a in allocs]
+            payments.append(item)
+        response.payments = payments
+    return APIResponse(data=response)
 
 
 @router.put("/invoices/{invoice_id}", response_model=APIResponse[InvoiceResponse])
@@ -445,12 +485,16 @@ async def record_payment(
     # Surface whether the income was auto-posted so the school admin gets
     # explicit feedback — no surprises later when they go to Accounting.
     linked = getattr(payment, "accounting_linked", False)
+    unmatched = getattr(payment, "unmatched_amount", None) or 0
     if getattr(payment, "replayed", False):
         message = "Payment already recorded."
-    elif linked:
-        message = "Payment recorded. Income posted to Accounting (Tuition Fees)."
     else:
         message = "Payment recorded."
+        if unmatched > 0:
+            message += (f" {unmatched:,.2f} is held as account credit"
+                        " (see Payments not yet matched).")
+        if linked:
+            message += " Income posted to Accounting."
     return APIResponse(data=response, message=message)
 
 
@@ -460,10 +504,20 @@ async def delete_payment(
     payment_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ):
-    """Delete a payment and recalculate invoice balance."""
+    """Remove a payment entered by mistake (wrong learner, typed twice).
+
+    DELETE vs reverse: DELETE is for an entry that should never have
+    existed. It soft-deletes the payment (kept in the database, gone from
+    every screen and total), releases its matches and removes its
+    accounting rows, as if it was never recorded. It is refused once the
+    payment has been reversed or its money refunded. Money that really
+    came in and then failed (bounced cheque, recalled EFT) is reversed
+    instead (POST /payments/{id}/reverse): the payment stays on record,
+    marked reversed with the reason, and the books get counter-entries.
+    """
     service = get_billing_service()
     await service.delete_payment(db, payment_id)
-    return APIResponse(message="Payment deleted")
+    return APIResponse(message="Payment removed")
 
 
 # =========================================================================
@@ -820,3 +874,221 @@ async def invoice_messages(invoice_id: uuid.UUID, db: AsyncSession = Depends(get
     return APIResponse(data=[InvoiceMessage(when=e.when, what=e.what, channel=e.channel,
                                             recipient=e.recipient, status=e.status, tone=e.tone,
                                             detail=e.detail) for e in entries])
+
+
+# =========================================================================
+# Payments, credits, refunds (school-finance phase 5)
+#
+# School admins only, except account credit, which a parent may read for
+# their own child. Teachers get 403 from require_role on every route.
+# =========================================================================
+
+async def _student_or_404(db: AsyncSession, student_id: uuid.UUID) -> None:
+    from app.exceptions import NotFoundException
+    from app.models import Student
+
+    found = (await db.execute(select(Student.id).where(
+        Student.id == student_id, Student.tenant_id == get_tenant_id(),
+        Student.deleted_at.is_(None),
+    ))).first()
+    if found is None:
+        raise NotFoundException("Student not found")
+
+
+async def _payment_or_404(db: AsyncSession, payment_id: uuid.UUID):
+    from app.exceptions import NotFoundException
+    from app.models import BillingPayment
+
+    payment = (await db.execute(
+        select(BillingPayment).where(
+            BillingPayment.id == payment_id, BillingPayment.tenant_id == get_tenant_id(),
+            BillingPayment.deleted_at.is_(None),
+        ).execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if payment is None:
+        raise NotFoundException("Payment not found")
+    return payment
+
+
+def _unmatched_response(row) -> UnmatchedPaymentResponse:
+    return UnmatchedPaymentResponse(
+        payment=_build_payment_response(row["payment"]),
+        student_id=row["payment"].student_id,
+        student_name=row["student_name"],
+        unmatched_amount=row["unmatched"],
+    )
+
+
+def _credit_note_response(note, invoice_number: str | None = None,
+                          moved=None) -> CreditNoteResponse:
+    out = CreditNoteResponse.model_validate(note)
+    out.invoice_number = invoice_number
+    if moved is not None:
+        out.moved_to_credit = moved
+    return out
+
+
+@router.get("/allocation-policy", response_model=APIResponse[AllocationPolicyResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def get_allocation_policy(db: AsyncSession = Depends(get_db)):
+    """How a payment is matched to invoices: oldest invoice first, or by hand."""
+    from app.models import Tenant
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    return APIResponse(data=AllocationPolicyResponse(
+        allocation_policy=credit.allocation_policy(tenant)))
+
+
+@router.put("/allocation-policy", response_model=APIResponse[AllocationPolicyResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def save_allocation_policy(data: AllocationPolicyIn, db: AsyncSession = Depends(get_db)):
+    policy = await credit.save_allocation_policy(db, data.allocation_policy)
+    message = ("Payments go to the oldest invoice first." if policy == "oldest_first"
+               else "Payments go only to the invoice you choose; the rest is held as credit.")
+    return APIResponse(data=AllocationPolicyResponse(allocation_policy=policy), message=message)
+
+
+@router.get("/unmatched-payments", response_model=APIResponse[list[UnmatchedPaymentResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_unmatched_payments(
+    student_id: uuid.UUID | None = Query(None), db: AsyncSession = Depends(get_db),
+):
+    """Payments not yet matched to an invoice (the account credit)."""
+    rows = await credit.unmatched_payments(db, student_id=student_id)
+    return APIResponse(data=[_unmatched_response(r) for r in rows])
+
+
+@router.get("/students/{student_id}/account-credit",
+            response_model=APIResponse[AccountCreditResponse])
+@require_role(Role.SCHOOL_ADMIN, Role.PARENT)
+async def get_account_credit(student_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """The learner's account credit. Parents: own children only, and
+    without the payment list (the bursar's working view)."""
+    from app.services.billing_service import _ensure_parent_owns_student
+
+    await _student_or_404(db, student_id)
+    is_parent = await _ensure_parent_owns_student(db, student_id)
+    amount = max(await credit.learner_credit(db, student_id), credit.ZERO)
+    rows = [] if is_parent else await credit.unmatched_payments(db, student_id=student_id)
+    return APIResponse(data=AccountCreditResponse(
+        student_id=student_id, account_credit=amount,
+        unmatched_payments=[_unmatched_response(r) for r in rows],
+    ))
+
+
+@router.post("/match", response_model=APIResponse[InvoiceResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def match_credit(data: CreditMatch, db: AsyncSession = Depends(get_db)):
+    """Match account credit to an invoice (everything owed, or part)."""
+    invoice, amount = await credit.match_credit(db, data.invoice_id, data.amount,
+                                                payment_id=data.payment_id)
+    invoice = await get_billing_service().get_invoice(db, data.invoice_id, view=True)
+    response = _build_invoice_response(invoice)
+    await db.commit()
+    return APIResponse(data=response,
+                       message=f"{amount:,.2f} matched to {response.invoice_number}.")
+
+
+@router.get("/payments/{payment_id}/allocations",
+            response_model=APIResponse[list[PaymentAllocationResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def payment_allocations(payment_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """Where one payment went: the invoices it paid."""
+    await _payment_or_404(db, payment_id)
+    rows = await credit.allocations_for_payment(db, payment_id)
+    return APIResponse(data=[_allocation_response(r["allocation"], r["invoice_number"])
+                             for r in rows])
+
+
+@router.get("/invoices/{invoice_id}/allocations",
+            response_model=APIResponse[list[PaymentAllocationResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def invoice_allocations(invoice_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """The payments matched to one invoice."""
+    invoice = await get_billing_service().get_invoice(db, invoice_id, view=True)
+    rows = await credit.allocations_for_invoice(db, invoice.id)
+    return APIResponse(data=[_allocation_response(r["allocation"], invoice.invoice_number)
+                             for r in rows])
+
+
+@router.post("/payments/{payment_id}/reverse", response_model=APIResponse[PaymentResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def reverse_payment(payment_id: uuid.UUID, data: PaymentReverse,
+                          db: AsyncSession = Depends(get_db)):
+    """A payment that didn't go through (bounced cheque, recalled EFT).
+    Kept on record as reversed; the invoices it paid are owed again."""
+    await credit.reverse_payment(db, payment_id, data.reason)
+    payments, _ = await get_billing_service().get_payments(db, page=1, page_size=1,
+                                                         payment_ids=[payment_id])
+    response = _build_payment_response(payments[0])
+    await db.commit()
+    return APIResponse(data=response,
+                       message="Payment reversed. The invoices it paid are owed again.")
+
+
+@router.get("/invoices/{invoice_id}/credit-notes",
+            response_model=APIResponse[list[CreditNoteResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def invoice_credit_notes(invoice_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    invoice = await get_billing_service().get_invoice(db, invoice_id, view=True)
+    notes = await credit.credit_notes_for_invoice(db, invoice.id)
+    return APIResponse(data=[_credit_note_response(n, invoice.invoice_number) for n in notes])
+
+
+@router.post("/invoices/{invoice_id}/credit-notes", response_model=APIResponse[CreditNoteResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def issue_credit_note(invoice_id: uuid.UUID, data: CreditNoteCreate,
+                            db: AsyncSession = Depends(get_db)):
+    """Reduce what is owed on an issued invoice."""
+    note, moved = await credit.issue_credit_note(db, invoice_id, data.amount, data.reason,
+                                                 issued_on=data.issued_on)
+    invoice = await get_billing_service().get_invoice(db, invoice_id, view=True)
+    response = _credit_note_response(note, invoice.invoice_number, moved)
+    await db.commit()
+    message = f"Credit note {response.credit_note_number} issued."
+    if moved > 0:
+        message += f" {moved:,.2f} already paid is now held as account credit."
+    return APIResponse(data=response, message=message)
+
+
+@router.get("/credit-notes", response_model=APIResponse[list[CreditNoteResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_credit_notes(student_id: uuid.UUID | None = Query(None),
+                            db: AsyncSession = Depends(get_db)):
+    from app.models import BillingInvoice
+
+    notes = await credit.list_credit_notes(db, student_id=student_id)
+    numbers = dict((await db.execute(select(BillingInvoice.id, BillingInvoice.invoice_number).where(
+        BillingInvoice.tenant_id == get_tenant_id(),
+        BillingInvoice.id.in_({n.invoice_id for n in notes}),
+    ))).all()) if notes else {}
+    return APIResponse(data=[_credit_note_response(n, numbers.get(n.invoice_id)) for n in notes])
+
+
+@router.get("/students/{student_id}/refunds", response_model=APIResponse[list[RefundResponse]])
+@require_role(Role.SCHOOL_ADMIN)
+async def list_refunds(student_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    await _student_or_404(db, student_id)
+    rows = await credit.list_refunds(db, student_id=student_id)
+    return APIResponse(data=[RefundResponse.model_validate(r) for r in rows])
+
+
+@router.post("/students/{student_id}/refunds", response_model=APIResponse[RefundResponse])
+@require_role(Role.SCHOOL_ADMIN)
+async def record_refund(student_id: uuid.UUID, data: RefundCreate,
+                        db: AsyncSession = Depends(get_db)):
+    """Pay account credit back to the family (never more than the credit)."""
+    refund = await credit.record_refund(
+        db, student_id, data.amount, reason=data.reason, refund_date=data.refund_date,
+        payment_method=data.payment_method.value, reference_number=data.reference_number,
+        idempotency_key=data.idempotency_key,
+    )
+    response = RefundResponse.model_validate(refund)
+    replayed = getattr(refund, "replayed", False)
+    linked = getattr(refund, "accounting_linked", False)
+    await db.commit()
+    if replayed:
+        message = "Refund already recorded."
+    else:
+        message = "Refund recorded." + (" Posted to Accounting (Fee refunds)." if linked else "")
+    return APIResponse(data=response, message=message)

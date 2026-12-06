@@ -167,6 +167,15 @@ class AccountingTransaction(TenantScopedModel):
     type EXPENSE, debits the bank_account.
     For a TRANSFER row: amount moves from `bank_account_id` to
     `transfer_to_bank_account_id`. Both must be set; chart account is null.
+
+    Contra-income: an EXPENSE row on an INCOME account (a school-fee
+    counter-entry, or a refund on 4950 Fee refunds) is money out that
+    lowers that income; reports show it as negative income.
+
+    School fees: ``billing_payment_id`` links the rows posted for one fee
+    payment (several: one per income category, plus counter-entries when
+    it is matched to another category or reversed; ``billing_event`` says
+    which). ``billing_refund_id`` (unique) links a refund's row.
     """
 
     __tablename__ = "accounting_transactions"
@@ -217,13 +226,28 @@ class AccountingTransaction(TenantScopedModel):
         ForeignKey("students.id", ondelete="SET NULL"),
         nullable=True,
     )
-    # Optional billing payment linkage (auto-created when a payment is recorded)
+    # Billing payment linkage (auto-created when a payment is recorded).
+    # Phase 5: a payment can have several rows — one per income category
+    # its invoices' fees post to, plus counter-entries when it is matched
+    # to a different category later or reversed. The rows for one payment
+    # always add up to what the payment currently means for the books
+    # (``AccountingService.sync_billing_payment``).
     billing_payment_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("billing_payments.id", ondelete="SET NULL"),
         nullable=True,
-        unique=True,  # one accounting transaction per billing payment
     )
+    # A fee refund paid out (money out to 4950 Fee refunds): one row per refund.
+    billing_refund_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("billing_refunds.id", ondelete="SET NULL"),
+        nullable=True,
+        unique=True,
+    )
+    # What the billing row records: PAYMENT (money in), MATCH (moved to
+    # another income category when matched to an invoice later), REVERSAL
+    # (bounced / recalled payment), REFUND. NULL for manual entries.
+    billing_event: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     description: Mapped[str | None] = mapped_column(String(500), nullable=True)
     reference: Mapped[str | None] = mapped_column(String(100), nullable=True)

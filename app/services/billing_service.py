@@ -113,21 +113,25 @@ def _payment_view_options():
     )
 
 
-def _invoice_view_options():
+def _invoice_view_options(with_payments: bool = True):
     """Everything the invoice serializer / detail page reads: student and
-    class, creator, line items and payments (with their names)."""
-    return (
+    class, creator, line items and (for the API serializer) payments with
+    their names. The detail page lists matched money from the allocations
+    instead, so it passes ``with_payments=False``."""
+    opts = [
         lazyload("*"),
         _student_with_class(BillingInvoice.student),
         selectinload(BillingInvoice.created_by_user).lazyload("*"),
         selectinload(BillingInvoice.items).lazyload("*"),
-        selectinload(BillingInvoice.payments).options(
+    ]
+    if with_payments:
+        opts.append(selectinload(BillingInvoice.payments).options(
             lazyload("*"),
             selectinload(BillingPayment.student).lazyload("*"),
             selectinload(BillingPayment.invoice).lazyload("*"),
             selectinload(BillingPayment.recorded_by_user).lazyload("*"),
-        ),
-    )
+        ))
+    return tuple(opts)
 
 
 DEFAULT_STATEMENT_TZ = "Africa/Johannesburg"
@@ -166,21 +170,74 @@ def _visible_to_parent(invoice_status_col):
     )
 
 
-def _parent_visible_payments(q):
-    """Restrict a payments query to payments on invoices the parent can
-    see (live, not draft, not cancelled) — so the parent's ledger and
-    balances never carry a credit with no matching charge."""
-    return q.join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id).where(
-        BillingInvoice.tenant_id == BillingPayment.tenant_id,
-        BillingInvoice.deleted_at.is_(None),
-        _visible_to_parent(BillingInvoice.status),
+def _hidden_from_parent_payment():
+    """A payment matched to an invoice a parent can't see (a draft, or a
+    cancelled / deleted invoice whose matches pre-date cancel releasing
+    them) stays out of the parent's ledger, so it never shows a credit
+    with no matching charge. Unmatched payments are visible (account
+    credit)."""
+    from app.models.billing import BillingPaymentAllocation
+
+    hidden_invoice = BillingInvoice.deleted_at.is_not(None) | ~_visible_to_parent(BillingInvoice.status)
+    matched_to_hidden = (
+        select(BillingPaymentAllocation.id)
+        .join(BillingInvoice, BillingInvoice.id == BillingPaymentAllocation.invoice_id)
+        .where(
+            BillingPaymentAllocation.payment_id == BillingPayment.id,
+            BillingPaymentAllocation.tenant_id == BillingPayment.tenant_id,
+            BillingPaymentAllocation.deleted_at.is_(None),
+            hidden_invoice,
+        )
+        .exists()
     )
+    # Rows written straight to the table (imports, legacy data) may have
+    # no allocation rows at all: judge those by their invoice, as before.
+    never_matched = ~(
+        select(BillingPaymentAllocation.id)
+        .where(
+            BillingPaymentAllocation.payment_id == BillingPayment.id,
+            BillingPaymentAllocation.tenant_id == BillingPayment.tenant_id,
+        )
+        .exists()
+    )
+    on_hidden_invoice = (
+        select(BillingInvoice.id)
+        .where(
+            BillingInvoice.id == BillingPayment.invoice_id,
+            BillingInvoice.tenant_id == BillingPayment.tenant_id,
+            hidden_invoice,
+        )
+        .exists()
+    )
+    return matched_to_hidden | (never_matched & on_hidden_invoice)
 
 
-def _statement_rows(invoices, payments, tz: ZoneInfo | None = None) -> list[StatementEntry]:
+def _parent_visible_payments(q):
+    """Restrict a payments query to payments a parent may see."""
+    return q.where(~_hidden_from_parent_payment())
+
+
+# Statement line kinds and their same-day order.
+_CHARGE = "INVOICE"
+_PAYMENT = "PAYMENT"
+_CREDIT_NOTE = "CREDIT_NOTE"
+_REVERSAL = "REVERSAL"
+_REFUND = "REFUND"
+_KIND_ORDER = {_CHARGE: 0, _PAYMENT: 1, _CREDIT_NOTE: 2, _REVERSAL: 3, _REFUND: 4}
+
+_METHOD_WORDS = {
+    "CASH": "cash", "BANK_TRANSFER": "bank transfer", "EFT": "EFT", "CARD": "card",
+    "CHEQUE": "cheque", "OTHER": "other",
+}
+
+
+def _statement_rows(invoices, payments, tz: ZoneInfo | None = None,
+                    others=()) -> list[StatementEntry]:
     """Statement entries with a running balance. Charges are dated by
-    issue date (tenant-local), payments by ``payment_date``; on the same
-    day a charge comes before a payment."""
+    issue date (tenant-local), payments by ``payment_date``; credit notes,
+    reversals and refunds (``others``: ready StatementEntry rows) by their
+    own dates. On the same day: charge, payment, credit note, reversal,
+    refund."""
     tz = tz or ZoneInfo(DEFAULT_STATEMENT_TZ)
     entries: list[StatementEntry] = []
     numbers = {inv.id: inv.invoice_number for inv in invoices}
@@ -208,7 +265,8 @@ def _statement_rows(invoices, payments, tz: ZoneInfo | None = None) -> list[Stat
                 entity_id=pmt.id,
             )
         )
-    entries.sort(key=lambda e: (e.date, 0 if e.type == "INVOICE" else 1))
+    entries.extend(others)
+    entries.sort(key=lambda e: (e.date, _KIND_ORDER.get(e.type, 9)))
     running = Decimal("0.00")
     for entry in entries:
         running += entry.debit - entry.credit
@@ -216,22 +274,25 @@ def _statement_rows(invoices, payments, tz: ZoneInfo | None = None) -> list[Stat
     return entries
 
 
-_CHARGE = "INVOICE"
-_PAYMENT = "PAYMENT"
-
-
 def _ledger_source(tenant_id: uuid.UUID, student_ids, hide_drafts: bool):
     """The ledger rows for ``student_ids``: the ONE rule set behind
     statements and balances (design 10.8).
 
-    - charges: live invoices that are not cancelled (a cancelled invoice
-      is not owed); for a parent (``hide_drafts``) not drafts either;
-    - payments: live payments; for a parent only those on invoices they
-      can see (``_parent_visible_payments``).
+    - INVOICE (charges): live invoices that are not cancelled (a cancelled
+      invoice is not owed); for a parent (``hide_drafts``) not drafts
+      either;
+    - PAYMENT: live payments, a reversed one too (it stays on record);
+      for a parent only those ``_parent_visible_payments`` allows;
+    - REVERSAL: a reversed payment's counter-line, dated the reversal;
+    - CREDIT_NOTE: live credit notes on a listed charge;
+    - REFUND: account credit paid back to the family.
 
+    Balance = INVOICE + REVERSAL + REFUND - PAYMENT - CREDIT_NOTE.
     A UNION ALL subquery, so a caller reads every row in one statement
     (one snapshot).
     """
+    from app.models.billing import BillingCreditNote, BillingRefund
+
     charges = select(
         literal_column(f"'{_CHARGE}'").label("kind"),
         BillingInvoice.id.label("entry_id"),
@@ -253,34 +314,123 @@ def _ledger_source(tenant_id: uuid.UUID, student_ids, hide_drafts: bool):
     )
     if hide_drafts:
         charges = charges.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
-    payments = select(
-        literal_column(f"'{_PAYMENT}'").label("kind"),
-        BillingPayment.id.label("entry_id"),
-        BillingPayment.student_id.label("student_id"),
-        BillingPayment.invoice_id.label("invoice_id"),
-        BillingPayment.amount.label("amount"),
-        cast(null(), String).label("status"),
+
+    def payment_rows(kind: str):
+        reversal = kind == _REVERSAL
+        q = select(
+            literal_column(f"'{kind}'").label("kind"),
+            BillingPayment.id.label("entry_id"),
+            BillingPayment.student_id.label("student_id"),
+            BillingPayment.invoice_id.label("invoice_id"),
+            BillingPayment.amount.label("amount"),
+            (cast(BillingPayment.reversal_reason, String) if reversal
+             else cast(null(), String)).label("status"),
+            cast(null(), String).label("number"),
+            (BillingPayment.reversed_at if reversal
+             else cast(null(), DateTime(timezone=True))).label("issued_at"),
+            cast(null(), Date).label("due_date"),
+            BillingPayment.payment_date.label("payment_date"),
+            cast(BillingPayment.payment_method, String).label("method"),
+            cast(BillingPayment.reference_number, String).label("reference"),
+        ).where(
+            BillingPayment.tenant_id == tenant_id,
+            BillingPayment.student_id.in_(student_ids),
+            BillingPayment.deleted_at.is_(None),
+        )
+        if reversal:
+            q = q.where(BillingPayment.reversed_at.is_not(None))
+        if hide_drafts:
+            q = _parent_visible_payments(q)
+        return q
+
+    notes = select(
+        literal_column(f"'{_CREDIT_NOTE}'").label("kind"),
+        BillingCreditNote.id.label("entry_id"),
+        BillingCreditNote.student_id.label("student_id"),
+        BillingCreditNote.invoice_id.label("invoice_id"),
+        BillingCreditNote.amount.label("amount"),
+        cast(BillingCreditNote.reason, String).label("status"),
+        cast(BillingCreditNote.credit_note_number, String).label("number"),
+        cast(null(), DateTime(timezone=True)).label("issued_at"),
+        cast(null(), Date).label("due_date"),
+        BillingCreditNote.issued_on.label("payment_date"),
+        cast(BillingInvoice.invoice_number, String).label("method"),
+        cast(null(), String).label("reference"),
+    ).join(BillingInvoice, BillingInvoice.id == BillingCreditNote.invoice_id).where(
+        BillingCreditNote.tenant_id == tenant_id,
+        BillingCreditNote.student_id.in_(student_ids),
+        BillingCreditNote.deleted_at.is_(None),
+        BillingInvoice.tenant_id == tenant_id,
+        BillingInvoice.deleted_at.is_(None),
+        BillingInvoice.status != InvoiceStatus.CANCELLED.value,
+    )
+    if hide_drafts:
+        notes = notes.where(BillingInvoice.status != InvoiceStatus.DRAFT.value)
+    refunds = select(
+        literal_column(f"'{_REFUND}'").label("kind"),
+        BillingRefund.id.label("entry_id"),
+        BillingRefund.student_id.label("student_id"),
+        cast(null(), BillingRefund.id.type).label("invoice_id"),
+        BillingRefund.amount.label("amount"),
+        cast(BillingRefund.reason, String).label("status"),
         cast(null(), String).label("number"),
         cast(null(), DateTime(timezone=True)).label("issued_at"),
         cast(null(), Date).label("due_date"),
-        BillingPayment.payment_date.label("payment_date"),
-        cast(BillingPayment.payment_method, String).label("method"),
-        cast(BillingPayment.reference_number, String).label("reference"),
+        BillingRefund.refund_date.label("payment_date"),
+        cast(BillingRefund.payment_method, String).label("method"),
+        cast(BillingRefund.reference_number, String).label("reference"),
     ).where(
-        BillingPayment.tenant_id == tenant_id,
-        BillingPayment.student_id.in_(student_ids),
-        BillingPayment.deleted_at.is_(None),
+        BillingRefund.tenant_id == tenant_id,
+        BillingRefund.student_id.in_(student_ids),
+        BillingRefund.deleted_at.is_(None),
     )
-    if hide_drafts:
-        # A parent never sees a draft/cancelled invoice, so its payments
-        # would be a credit with no matching charge.
-        payments = _parent_visible_payments(payments)
-    return union_all(charges, payments).subquery("ledger")
+    return union_all(
+        charges, payment_rows(_PAYMENT), payment_rows(_REVERSAL), notes, refunds,
+    ).subquery("ledger")
+
+
+def _other_entries(rows, tz: ZoneInfo) -> dict[uuid.UUID, list[StatementEntry]]:
+    """Credit note / reversal / refund statement lines from ledger rows,
+    per learner, in school language."""
+    out: dict[uuid.UUID, list[StatementEntry]] = {}
+    for r in rows:
+        if r.kind == _CREDIT_NOTE:
+            entry = StatementEntry(
+                date=r.payment_date, type=_CREDIT_NOTE,
+                description=f"Credit note {r.number} on invoice {r.method}"
+                            + (f": {r.status}" if r.status else ""),
+                reference=r.number or "", debit=Decimal("0.00"), credit=r.amount,
+                entity_id=r.entry_id,
+            )
+        elif r.kind == _REVERSAL:
+            entry = StatementEntry(
+                date=_local_date(r.issued_at, tz) if r.issued_at else r.payment_date,
+                type=_REVERSAL,
+                description="Payment reversed" + (f": {r.status}" if r.status else ""),
+                reference=r.reference or "", debit=r.amount, credit=Decimal("0.00"),
+                entity_id=r.entry_id,
+            )
+        elif r.kind == _REFUND:
+            entry = StatementEntry(
+                date=r.payment_date, type=_REFUND,
+                description="Refund paid to the family"
+                            + (f" ({_METHOD_WORDS.get(r.method, 'other')})" if r.method else ""),
+                reference=r.reference or "", debit=r.amount, credit=Decimal("0.00"),
+                entity_id=r.entry_id,
+            )
+        else:
+            continue
+        out.setdefault(r.student_id, []).append(entry)
+    return out
 
 
 @dataclass(frozen=True, slots=True)
 class StudentBalance:
-    """One child's figures from ``BillingService._balances_for``."""
+    """One child's figures from ``BillingService._balances_for``.
+
+    ``total_invoiced`` = invoices; ``total_credited`` = credit notes;
+    ``total_paid`` = payments less reversals and refunds (what the school
+    kept); balance = invoiced - credited - paid."""
 
     student_id: uuid.UUID
     total_invoiced: Decimal
@@ -289,6 +439,7 @@ class StudentBalance:
     overdue_count: int
     invoice_count: int
     payment_count: int
+    total_credited: Decimal = Decimal("0.00")
 
     @property
     def has_activity(self) -> bool:
@@ -406,6 +557,19 @@ class BillingService:
             )).first()
             if found is None:
                 raise ValidationException(f"{label} not found")
+        account_id = values.get("income_account_id")
+        if account_id is not None:
+            from app.models.accounting import AccountType, ChartAccount
+
+            account = (await db.execute(
+                select(ChartAccount.id).where(
+                    ChartAccount.id == account_id, ChartAccount.tenant_id == tenant_id,
+                    ChartAccount.deleted_at.is_(None), ChartAccount.is_active.is_(True),
+                    ChartAccount.type == AccountType.INCOME.value,
+                )
+            )).first()
+            if account is None:
+                raise ValidationException("Choose an active income category for this fee")
         over = values.get("overrides_fee_item_id")
         if over is not None and fee_id is not None:
             # Walk up from the overridden fee: we must not meet ourselves.
@@ -455,7 +619,7 @@ class BillingService:
 
         merged = {c: getattr(item, c) for c in (
             "applies_to", "class_id", "grade_level_id", "category_id",
-            "effective_from", "effective_to", "overrides_fee_item_id",
+            "effective_from", "effective_to", "overrides_fee_item_id", "income_account_id",
         )}
         merged.update(update_data)
         await self._check_fee_fields(db, merged, fee_id=item.id)
@@ -574,7 +738,7 @@ class BillingService:
 
     async def get_invoice(
         self, db: AsyncSession, invoice_id: uuid.UUID, view: bool = False,
-        lock: bool = False,
+        lock: bool = False, with_payments: bool = True,
     ) -> BillingInvoice:
         """Get a single invoice with items and payments.
 
@@ -596,7 +760,7 @@ class BillingService:
                 BillingInvoice.status != InvoiceStatus.DRAFT.value,
             )
         if view:
-            query = query.options(*_invoice_view_options())
+            query = query.options(*_invoice_view_options(with_payments))
         if lock:
             query = query.with_for_update(of=BillingInvoice).execution_options(
                 populate_existing=True
@@ -743,6 +907,11 @@ class BillingService:
         # sending settles it as PARTIALLY_PAID / PAID from those payments.
         await self._recompute_invoice_totals(db, invoice)
         await db.flush()
+        if first_send:
+            # Under "oldest invoice first", account credit pays it now.
+            from app.services import billing_credit_service as credit
+
+            await credit.apply_credit_to_new_invoices(db, [invoice])
 
         # In-app now; email (with the PDF) and WhatsApp as notification
         # outbox rows, sent after the caller commits and calls
@@ -766,14 +935,21 @@ class BillingService:
     async def cancel_invoice(
         self, db: AsyncSession, invoice_id: uuid.UUID
     ) -> BillingInvoice:
-        """Cancel an invoice."""
-        invoice = await self.get_invoice(db, invoice_id)
+        """Cancel an invoice. Money already matched to it (a part-paid
+        invoice) goes back to the learner's account credit, where the
+        bursar can match it to another invoice or refund it."""
+        from app.services import billing_credit_service as credit
+
+        head = await self.get_invoice(db, invoice_id)
+        await credit.lock_learner(db, head.student_id)
+        invoice = await self.get_invoice(db, invoice_id, lock=True)
         if invoice.status == InvoiceStatus.PAID.value:
             raise ValidationException("Cannot cancel a fully paid invoice")
         if invoice.status == InvoiceStatus.CANCELLED.value:
             raise ValidationException("Invoice is already cancelled")
 
         invoice.status = InvoiceStatus.CANCELLED.value
+        await credit.release_invoice(db, invoice, "Invoice cancelled")
         # A cancelled invoice no longer holds its billing periods: the
         # learner can be invoiced for them again.
         await db.execute(
@@ -922,6 +1098,11 @@ class BillingService:
 
         if not data.send:
             return invoices
+
+        # Under "oldest invoice first", account credit pays the new invoices.
+        from app.services import billing_credit_service as credit
+
+        await credit.apply_credit_to_new_invoices(db, list(invoices))
 
         # Tell parents: in-app rows in one insert, email + WhatsApp as
         # notification outbox rows sent after commit (the caller commits,
@@ -1116,10 +1297,12 @@ class BillingService:
         page: int = 1,
         page_size: int = 20,
         light: bool = False,
+        payment_ids: list[uuid.UUID] | None = None,
     ) -> tuple[list[BillingPayment], int]:
-        """List payments.
+        """List payments (reversed ones included: they stay on record).
 
-        ``light=True`` loads only each payment's student and invoice row.
+        ``light=True`` loads only each payment's student and invoice row;
+        ``payment_ids`` narrows the list to those payments.
         """
         tenant_id = get_tenant_id()
 
@@ -1127,11 +1310,26 @@ class BillingService:
             BillingPayment.tenant_id == tenant_id,
             BillingPayment.deleted_at.is_(None),
         )
+        if payment_ids is not None:
+            query = query.where(BillingPayment.id.in_(payment_ids)).execution_options(
+                populate_existing=True)
 
         if student_id:
             query = query.where(BillingPayment.student_id == student_id)
         if invoice_id:
-            query = query.where(BillingPayment.invoice_id == invoice_id)
+            from app.models.billing import BillingPaymentAllocation
+
+            # Payments matched to the invoice (a split payment counts on
+            # each invoice it paid), or recorded against it.
+            query = query.where(
+                (BillingPayment.invoice_id == invoice_id)
+                | select(BillingPaymentAllocation.id).where(
+                    BillingPaymentAllocation.payment_id == BillingPayment.id,
+                    BillingPaymentAllocation.tenant_id == tenant_id,
+                    BillingPaymentAllocation.invoice_id == invoice_id,
+                    BillingPaymentAllocation.deleted_at.is_(None),
+                ).exists()
+            )
 
         count_query = select(func.count()).select_from(query.subquery())
         total = (await db.execute(count_query)).scalar() or 0
@@ -1153,54 +1351,79 @@ class BillingService:
     async def record_payment(
         self, db: AsyncSession, data: PaymentCreate
     ) -> BillingPayment:
-        """Record a payment and update invoice balances.
+        """Record money a family paid and match it to invoices.
 
-        Concurrency-safe: the invoice row is locked (FOR UPDATE) before the
-        balance check, so two payments on one invoice run one after the
-        other, and amount_paid / balance are recomputed from the live
-        payment rows. ``data.idempotency_key`` (client-generated) makes a
-        retry or double-click return the original payment; a reference
+        With ``data.invoice_id`` the payment pays that invoice first (up to
+        what is owed); without it (a deposit with an unclear reference) the
+        learner in ``data.student_id`` is credited. Under the school's
+        allocation policy ``oldest_first`` (default) what is left pays the
+        learner's other open invoices oldest first; anything still left —
+        or everything, under ``manual`` — is account credit ("payments not
+        yet matched"), which the bursar can match later.
+
+        Concurrency-safe: the learner lock then the invoice row lock are
+        taken before any check, so payments for one learner run one after
+        the other and invoice totals are recomputed from the live
+        allocation rows. ``data.idempotency_key`` (client-generated) makes
+        a retry or double-click return the original payment; a reference
         number already booked on a live payment is a 409.
         """
+        from app.services import billing_credit_service as credit
+
         tenant_id = get_tenant_id()
         user_id = get_current_user_id()
         reference = (data.reference_number or "").strip() or None
 
-        invoice = await self.get_invoice(db, data.invoice_id, lock=True)
+        invoice: BillingInvoice | None = None
+        if data.invoice_id is not None:
+            head = await self.get_invoice(db, data.invoice_id)
+            student_id = head.student_id
+            if data.student_id is not None and data.student_id != student_id:
+                raise ValidationException("That invoice belongs to another learner")
+        else:
+            if data.student_id is None:
+                raise ValidationException("Choose the learner this payment is for")
+            student_ok = (await db.execute(select(Student.id).where(
+                Student.id == data.student_id, Student.tenant_id == tenant_id,
+                Student.deleted_at.is_(None),
+            ))).first()
+            if student_ok is None:
+                raise NotFoundException("Student not found")
+            student_id = data.student_id
 
-        # Checked after taking the lock, so a concurrent twin with the same
+        await credit.lock_learner(db, student_id)
+        if data.invoice_id is not None:
+            invoice = await self.get_invoice(db, data.invoice_id, lock=True)
+
+        # Checked after taking the locks, so a concurrent twin with the same
         # key has committed (or rolled back) by the time we look.
         if data.idempotency_key is not None:
             original = await self._payment_by_idempotency_key(db, data.idempotency_key)
             if original is not None:
                 return await self._replayed_payment(db, original, data)
 
-        if invoice.status in (
+        if invoice is not None and invoice.status in (
             InvoiceStatus.PAID.value,
             InvoiceStatus.CANCELLED.value,
         ):
             raise ValidationException(
                 f"Cannot record payment on a {invoice.status} invoice"
             )
-
-        paid_so_far = await self._live_payments_total(db, invoice.id)
-        balance = invoice.total_amount - paid_so_far
-        if data.amount > balance:
-            raise ValidationException(
-                f"Payment amount ({data.amount}) exceeds invoice balance ({balance})"
-            )
+        if invoice is not None:
+            # Totals from the live rows, never a stale stored figure.
+            await credit.recompute_invoice(db, invoice)
 
         if reference is not None:
             await self._ensure_reference_free(db, reference)
 
         # Decided before the payment lands: clearing the last balance can
         # end a leaver's parent's access, and they still get this receipt.
-        recipients = await self._get_parent_ids_for_student(db, invoice.student_id)
+        recipients = await self._get_parent_ids_for_student(db, student_id)
 
         payment = BillingPayment(
             tenant_id=tenant_id,
-            invoice_id=invoice.id,
-            student_id=invoice.student_id,
+            invoice_id=invoice.id if invoice else None,
+            student_id=student_id,
             amount=data.amount,
             payment_method=data.payment_method.value,
             reference_number=reference,
@@ -1214,8 +1437,8 @@ class BillingService:
                 db.add(payment)
                 await db.flush()
         except IntegrityError as exc:
-            # Lost a race with a payment on another invoice (the invoice
-            # lock only serialises payments on the same invoice).
+            # Lost a race with a payment for another learner (the locks only
+            # serialise payments for the same learner).
             constraint = str(getattr(exc, "orig", exc))
             if data.idempotency_key is not None and "idempotency_key" in constraint:
                 original = await self._payment_by_idempotency_key(db, data.idempotency_key)
@@ -1227,21 +1450,30 @@ class BillingService:
                 )
             raise
 
-        await self._recompute_invoice_totals(db, invoice)
-        await db.flush()
+        tenant = await db.get(Tenant, tenant_id)
+        touched = await credit.allocate_new_payment(
+            db, payment, invoice, credit.allocation_policy(tenant),
+        )
+        matched = sum(
+            (v for v in (await credit.matched_by_payment(db, [payment.id])).values()),
+            Decimal("0.00"),
+        )
+        receipt_invoice = next(
+            (inv for inv in touched if inv.id == payment.invoice_id), invoice,
+        )
+        if receipt_invoice is not None and receipt_invoice is not invoice:
+            receipt_invoice = await self.get_invoice(db, receipt_invoice.id)
 
-        # Notify parents
+        # Notify parents (one receipt per payment).
         try:
-            await self._notify_parents_payment(db, payment, invoice, recipients)
+            await self._notify_parents_payment(db, payment, receipt_invoice, recipients)
         except Exception:
-            logger.exception("Failed to notify parents for payment on invoice %s", invoice.id)
+            logger.exception("Failed to notify parents for payment %s", payment.id)
 
-        # Auto-link to the accounting module (single-entry INCOME transaction)
-        # so the P&L picks it up. Best-effort — never block the payment.
-        # The result is stashed on the payment as a transient attribute so
-        # the API layer can surface it in the success message ("Payment
-        # recorded. Income posted to Accounting.") — the school admin gets
-        # explicit confirmation rather than wondering if the post happened.
+        # Post the fee income to the books (one row per income category).
+        # Best-effort — never block the payment. The result is stashed on
+        # the payment as a transient attribute so the API layer can say so
+        # in the success message.
         accounting_tx_created = False
         try:
             from app.services.accounting_service import get_accounting_service
@@ -1254,8 +1486,9 @@ class BillingService:
             logger.exception("Failed to auto-link payment %s to accounting", payment.id)
 
         await db.refresh(payment)
-        # Stash the flag AFTER refresh — refresh wipes non-ORM attributes
+        # Stash the flags AFTER refresh — refresh wipes non-ORM attributes
         payment.accounting_linked = accounting_tx_created  # type: ignore[attr-defined]
+        payment.unmatched_amount = Decimal(payment.amount) - matched  # type: ignore[attr-defined]
         return payment
 
     async def bulk_import_payments(
@@ -1287,6 +1520,7 @@ class BillingService:
             # use the student_id's oldest unpaid invoice (OVERDUE > SENT >
             # PARTIALLY_PAID, oldest first).
             invoice: BillingInvoice | None = None
+            unmatched_student: uuid.UUID | None = None
             inv_num = (row.get("invoice_number") or "").strip()
             if inv_num:
                 q = select(BillingInvoice).where(
@@ -1335,13 +1569,21 @@ class BillingService:
                 ).order_by(BillingInvoice.due_date.asc(), BillingInvoice.created_at.asc())
                 invoice = (await db.execute(q)).scalars().first()
                 if not invoice:
-                    errors.append({
-                        "row": row_num, "field": "invoice_number",
-                        "value": "",
-                        "message": "No open invoice for this student.",
-                    })
-                    failed += 1
-                    continue
+                    # No open invoice: the money is the learner's account
+                    # credit ("payments not yet matched") if they are ours.
+                    known = (await db.execute(select(Student.id).where(
+                        Student.id == student_uuid, Student.tenant_id == tenant_id,
+                        Student.deleted_at.is_(None),
+                    ))).first()
+                    if known is None:
+                        errors.append({
+                            "row": row_num, "field": "student_id",
+                            "value": student_id_str,
+                            "message": "No learner with this id at this school.",
+                        })
+                        failed += 1
+                        continue
+                    unmatched_student = student_uuid
 
             # Amount
             amount = row.get("amount")
@@ -1411,7 +1653,8 @@ class BillingService:
             # updates invoice balance + creates the accounting entry.
             try:
                 payload = PaymentCreate(
-                    invoice_id=invoice.id,
+                    invoice_id=invoice.id if invoice else None,
+                    student_id=unmatched_student if invoice is None else None,
                     amount=amt,
                     payment_method=method,
                     reference_number=(row.get("reference_number") or "").strip() or None,
@@ -1445,87 +1688,34 @@ class BillingService:
     async def delete_payment(
         self, db: AsyncSession, payment_id: uuid.UUID
     ) -> None:
-        """Delete a payment and recalculate invoice balance."""
-        tenant_id = get_tenant_id()
+        """Remove a payment captured by mistake (wrong learner, typed
+        twice): soft-deleted with its invoice matches and its accounting
+        rows, as if it never happened. A payment that really came in and
+        then failed (bounced cheque) is *reversed* instead
+        (``billing_credit_service.reverse_payment``), which keeps the
+        history; a reversed payment can't be removed."""
+        from app.services import billing_credit_service as credit
 
-        query = select(BillingPayment).where(
-            BillingPayment.id == payment_id,
-            BillingPayment.tenant_id == tenant_id,
-            BillingPayment.deleted_at.is_(None),
-        )
-        result = await db.execute(query)
-        payment = result.scalar_one_or_none()
-        if not payment:
-            raise NotFoundException("Payment not found")
-
-        # Same lock as record_payment, so a delete and a new payment on one
-        # invoice can't interleave their balance updates.
-        invoice = await self.get_invoice(db, payment.invoice_id, lock=True)
-        await db.refresh(payment, ["deleted_at"])
-        if payment.deleted_at is not None:  # deleted by a concurrent request
-            raise NotFoundException("Payment not found")
-
-        # Soft-delete the payment
-        payment.deleted_at = datetime.now(timezone.utc)
-
-        # The auto-linked income goes with its source payment (it can't be
-        # deleted from Accounting directly).
-        from app.models.accounting import AccountingTransaction
-        await db.execute(
-            update(AccountingTransaction)
-            .where(
-                AccountingTransaction.tenant_id == tenant_id,
-                AccountingTransaction.billing_payment_id == payment.id,
-                AccountingTransaction.deleted_at.is_(None),
-            )
-            .values(deleted_at=datetime.now(timezone.utc))
-        )
-
-        await db.flush()
-        await self._recompute_invoice_totals(db, invoice)
-        await db.flush()
+        await credit.remove_payment(db, payment_id)
 
     # -------------------------------------------------------------------------
     # Payment integrity helpers
     # -------------------------------------------------------------------------
 
     async def _live_payments_total(self, db: AsyncSession, invoice_id: uuid.UUID) -> Decimal:
-        """Sum of the invoice's non-deleted payments (the source of truth)."""
-        total = (await db.execute(
-            select(func.coalesce(func.sum(BillingPayment.amount), 0)).where(
-                BillingPayment.tenant_id == get_tenant_id(),
-                BillingPayment.invoice_id == invoice_id,
-                BillingPayment.deleted_at.is_(None),
-            )
-        )).scalar()
-        return Decimal(total or 0)
+        """What is matched to the invoice from live, not-reversed payments
+        (the source of truth for amount_paid)."""
+        from app.services import billing_credit_service as credit
+
+        return await credit.invoice_paid_total(db, invoice_id)
 
     async def _recompute_invoice_totals(self, db: AsyncSession, invoice: BillingInvoice) -> None:
-        """Set amount_paid / balance / status from the live payment rows.
+        """Set amount_paid / amount_credited / balance / status from the
+        live allocation and credit-note rows
+        (``billing_credit_service.recompute_invoice``)."""
+        from app.services import billing_credit_service as credit
 
-        A DRAFT stays a draft (a payment must not publish it to parents;
-        ``send_invoice`` settles its status) and a CANCELLED invoice stays
-        cancelled (deleting one of its payments must not revive it)."""
-        paid = await self._live_payments_total(db, invoice.id)
-        invoice.amount_paid = paid
-        balance = invoice.total_amount - paid
-        if invoice.status in (InvoiceStatus.DRAFT.value, InvoiceStatus.CANCELLED.value):
-            invoice.balance = max(balance, Decimal("0.00"))
-            return
-        if balance <= Decimal("0.00"):
-            invoice.balance = Decimal("0.00")
-            invoice.status = InvoiceStatus.PAID.value
-        elif paid > Decimal("0.00"):
-            invoice.balance = balance
-            # An overdue invoice stays overdue after a part-payment: flipping
-            # it to part-paid made the nightly check re-mark it overdue and
-            # send the parent the overdue notice again.
-            if invoice.status != InvoiceStatus.OVERDUE.value:
-                invoice.status = InvoiceStatus.PARTIALLY_PAID.value
-        else:
-            invoice.balance = balance
-            if invoice.status in (InvoiceStatus.PAID.value, InvoiceStatus.PARTIALLY_PAID.value):
-                invoice.status = InvoiceStatus.SENT.value
+        await credit.recompute_invoice(db, invoice)
 
     async def _payment_by_idempotency_key(
         self, db: AsyncSession, key: uuid.UUID,
@@ -1543,12 +1733,19 @@ class BillingService:
         self, db: AsyncSession, original: BillingPayment, data: PaymentCreate,
     ) -> BillingPayment:
         """A retry of an already-recorded payment: hand back the original.
-        The same key on a different invoice or amount is a client bug."""
-        if original.invoice_id != data.invoice_id or original.amount != data.amount:
+        The same key for a different invoice / learner / amount is a client
+        bug."""
+        same_target = (
+            original.invoice_id == data.invoice_id if data.invoice_id is not None
+            else original.student_id == data.student_id
+        )
+        if not same_target or original.amount != data.amount:
             raise ConflictException(
                 "This idempotency key was already used for a different payment."
             )
         from app.models.accounting import AccountingTransaction
+        from app.services import billing_credit_service as credit
+
         linked = (await db.execute(
             select(AccountingTransaction.id).where(
                 AccountingTransaction.tenant_id == get_tenant_id(),
@@ -1556,15 +1753,20 @@ class BillingService:
             )
         )).first() is not None
         logger.info("Payment %s replayed by idempotency key", original.id)
+        matched = (await credit.matched_by_payment(db, [original.id]))[original.id]
         original.accounting_linked = linked  # type: ignore[attr-defined]
         original.replayed = True  # type: ignore[attr-defined]
+        original.unmatched_amount = Decimal(original.amount) - matched  # type: ignore[attr-defined]
         return original
 
     async def _ensure_reference_free(self, db: AsyncSession, reference: str) -> None:
         """409 when a live payment on this school already has the reference."""
         clash = (await db.execute(
             select(BillingPayment.id, BillingInvoice.invoice_number)
-            .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
+            .outerjoin(BillingInvoice, and_(
+                BillingInvoice.id == BillingPayment.invoice_id,
+                BillingInvoice.tenant_id == BillingPayment.tenant_id,
+            ))
             .where(
                 BillingPayment.tenant_id == get_tenant_id(),
                 BillingPayment.reference_number == reference,
@@ -1573,9 +1775,9 @@ class BillingService:
             .limit(1)
         )).first()
         if clash is not None:
+            where = f" (invoice {clash.invoice_number})" if clash.invoice_number else ""
             raise ConflictException(
-                f"A payment with reference '{reference}' is already recorded "
-                f"(invoice {clash.invoice_number})."
+                f"A payment with reference '{reference}' is already recorded{where}."
             )
 
     # =========================================================================
@@ -1641,22 +1843,32 @@ class BillingService:
         ]
 
         tz = _statement_tz(await db.get(Tenant, tenant_id))
+        others = _other_entries(rows, tz)
         out: dict[uuid.UUID, StudentStatement] = {}
+        zero = Decimal("0.00")
         for student in students:
             entries = _statement_rows(
                 [i for i in invoices if i.student_id == student.id],
                 [p for p in payments if p.student_id == student.id],
                 tz,
+                others.get(student.id, ()),
             )
-            total_invoiced = sum((e.debit for e in entries), Decimal("0.00"))
-            total_paid = sum((e.credit for e in entries), Decimal("0.00"))
+
+            def total(kind: str, field: str) -> Decimal:
+                return sum((getattr(e, field) for e in entries if e.type == kind), zero)
+
+            total_invoiced = total(_CHARGE, "debit")
+            total_credited = total(_CREDIT_NOTE, "credit")
+            total_paid = (total(_PAYMENT, "credit") - total(_REVERSAL, "debit")
+                          - total(_REFUND, "debit"))
             out[student.id] = StudentStatement(
                 student_id=student.id,
                 student_name=f"{student.first_name} {student.last_name}",
                 entries=entries,
                 total_invoiced=total_invoiced,
                 total_paid=total_paid,
-                balance=total_invoiced - total_paid,
+                total_credited=total_credited,
+                balance=total_invoiced - total_credited - total_paid,
             )
         return out
 
@@ -1681,21 +1893,31 @@ class BillingService:
             return out
         src = _ledger_source(tenant_id, student_ids, hide_drafts)
         charge = src.c.kind == _CHARGE
+
+        def total(*kinds):
+            return func.coalesce(func.sum(case((src.c.kind.in_(kinds), src.c.amount), else_=0)), 0)
+
         q = select(
             src.c.student_id,
-            func.coalesce(func.sum(case((charge, src.c.amount), else_=0)), 0),
-            func.coalesce(func.sum(case((charge, 0), else_=src.c.amount)), 0),
+            total(_CHARGE),
+            total(_PAYMENT),
+            total(_REVERSAL, _REFUND),
+            total(_CREDIT_NOTE),
             func.count().filter(and_(charge, src.c.status == InvoiceStatus.OVERDUE.value)),
             func.count().filter(charge),
             func.count().filter(src.c.kind == _PAYMENT),
         ).group_by(src.c.student_id)
-        for sid, invoiced, paid, overdue, n_inv, n_pay in (await db.execute(q)).all():
+        for sid, invoiced, paid, paid_back, credited, overdue, n_inv, n_pay in (
+            await db.execute(q)
+        ).all():
             invoiced = Decimal(str(invoiced or 0))
-            paid = Decimal(str(paid or 0))
+            paid = Decimal(str(paid or 0)) - Decimal(str(paid_back or 0))
+            credited = Decimal(str(credited or 0))
             out[sid] = StudentBalance(
                 student_id=sid, total_invoiced=invoiced, total_paid=paid,
-                balance=invoiced - paid, overdue_count=int(overdue or 0),
+                balance=invoiced - credited - paid, overdue_count=int(overdue or 0),
                 invoice_count=int(n_inv or 0), payment_count=int(n_pay or 0),
+                total_credited=credited,
             )
         return out
 
@@ -1715,6 +1937,8 @@ class BillingService:
             "overdue_count": bal.overdue_count,
             "invoice_count": bal.invoice_count,
             "payment_count": bal.payment_count,
+            "total_credited": bal.total_credited,
+            "account_credit": max(-bal.balance, Decimal("0.00")),
         }
 
     async def get_children_balances(
@@ -1759,6 +1983,7 @@ class BillingService:
                 overdue_count=bal.overdue_count,
                 invoice_count=bal.invoice_count,
                 payment_count=bal.payment_count,
+                total_credited=bal.total_credited,
             ))
         return out
 
@@ -1796,7 +2021,16 @@ class BillingService:
     # =========================================================================
 
     async def get_billing_summary(self, db: AsyncSession) -> BillingSummary:
-        """Get billing dashboard summary stats."""
+        """Fees overview figures.
+
+        Billed = issued invoices (not drafts, not cancelled). Collected =
+        money matched to those invoices from payments that stood (not
+        reversed or removed). Outstanding / overdue = what is still owed
+        on them (after payments and credit notes). ``total_unmatched`` =
+        account credit at the school (payments not yet matched)."""
+        from app.models.billing import BillingCreditNote, BillingPaymentAllocation
+        from app.services import billing_credit_service as credit
+
         tenant_id = get_tenant_id()
 
         base_filter = and_(
@@ -1809,86 +2043,86 @@ class BillingService:
             ),
         )
 
-        total_invoiced = Decimal(
-            str(
-                (
-                    await db.execute(
-                        select(func.coalesce(func.sum(BillingInvoice.total_amount), 0)).where(base_filter)
-                    )
-                ).scalar()
-                or 0
+        async def scalar_money(q) -> Decimal:
+            return Decimal(str((await db.execute(q)).scalar() or 0))
+
+        total_invoiced = await scalar_money(
+            select(func.coalesce(func.sum(BillingInvoice.total_amount), 0)).where(base_filter)
+        )
+        live_payment = (
+            (BillingPayment.tenant_id == tenant_id)
+            & BillingPayment.deleted_at.is_(None)
+            & BillingPayment.reversed_at.is_(None)
+        )
+        # Collected = live matches to these invoices, plus (legacy rows
+        # written without allocation rows) payments by their invoice_id.
+        never_matched = ~(
+            select(BillingPaymentAllocation.id)
+            .where(BillingPaymentAllocation.payment_id == BillingPayment.id,
+                   BillingPaymentAllocation.tenant_id == tenant_id)
+            .exists()
+        )
+        matched_sum = (
+            select(func.coalesce(func.sum(BillingPaymentAllocation.amount), 0))
+            .join(BillingInvoice, BillingInvoice.id == BillingPaymentAllocation.invoice_id)
+            .join(BillingPayment, BillingPayment.id == BillingPaymentAllocation.payment_id)
+            .where(BillingPaymentAllocation.tenant_id == tenant_id,
+                   BillingPaymentAllocation.deleted_at.is_(None), live_payment, base_filter)
+            .scalar_subquery()
+        )
+        legacy_sum = (
+            select(func.coalesce(func.sum(BillingPayment.amount), 0))
+            .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
+            .where(live_payment, never_matched, base_filter)
+            .scalar_subquery()
+        )
+        total_collected = await scalar_money(select(matched_sum + legacy_sum))
+        paid_ids = (
+            select(BillingPaymentAllocation.payment_id.label("pid"))
+            .join(BillingInvoice, BillingInvoice.id == BillingPaymentAllocation.invoice_id)
+            .join(BillingPayment, BillingPayment.id == BillingPaymentAllocation.payment_id)
+            .where(BillingPaymentAllocation.tenant_id == tenant_id,
+                   BillingPaymentAllocation.deleted_at.is_(None), live_payment, base_filter)
+            .union(
+                select(BillingPayment.id.label("pid"))
+                .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
+                .where(live_payment, base_filter)
             )
+            .subquery()
+        )
+        payment_count = (await db.execute(
+            select(func.count()).select_from(paid_ids)
+        )).scalar() or 0
+        total_credited = await scalar_money(
+            select(func.coalesce(func.sum(BillingCreditNote.amount), 0))
+            .join(BillingInvoice, BillingInvoice.id == BillingCreditNote.invoice_id)
+            .where(BillingCreditNote.tenant_id == tenant_id,
+                   BillingCreditNote.deleted_at.is_(None), base_filter)
         )
 
-        total_collected = Decimal(
-            str(
-                (
-                    await db.execute(
-                        select(func.coalesce(func.sum(BillingPayment.amount), 0))
-                        .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
-                        .where(
-                            BillingPayment.tenant_id == tenant_id,
-                            BillingPayment.deleted_at.is_(None),
-                            base_filter,
-                        )
-                    )
-                ).scalar()
-                or 0
+        total_outstanding = await scalar_money(
+            select(func.coalesce(func.sum(BillingInvoice.balance), 0)).where(
+                base_filter,
+                BillingInvoice.status.in_([
+                    InvoiceStatus.SENT.value,
+                    InvoiceStatus.PARTIALLY_PAID.value,
+                    InvoiceStatus.OVERDUE.value,
+                ]),
             )
         )
-
-        outstanding_q = select(
-            func.coalesce(func.sum(BillingInvoice.balance), 0)
-        ).where(
-            base_filter,
-            BillingInvoice.status.in_([
-                InvoiceStatus.SENT.value,
-                InvoiceStatus.PARTIALLY_PAID.value,
-                InvoiceStatus.OVERDUE.value,
-            ]),
+        total_overdue = await scalar_money(
+            select(func.coalesce(func.sum(BillingInvoice.balance), 0)).where(
+                base_filter, BillingInvoice.status == InvoiceStatus.OVERDUE.value,
+            )
         )
-        total_outstanding = Decimal(str((await db.execute(outstanding_q)).scalar() or 0))
-
-        overdue_q = select(
-            func.coalesce(func.sum(BillingInvoice.balance), 0)
-        ).where(
-            base_filter,
-            BillingInvoice.status == InvoiceStatus.OVERDUE.value,
-        )
-        total_overdue = Decimal(str((await db.execute(overdue_q)).scalar() or 0))
-
-        invoice_count = (
-            await db.execute(
-                select(func.count()).select_from(
-                    select(BillingInvoice).where(base_filter).subquery()
-                )
+        invoice_count = (await db.execute(
+            select(func.count(BillingInvoice.id)).where(base_filter)
+        )).scalar() or 0
+        overdue_count = (await db.execute(
+            select(func.count(BillingInvoice.id)).where(
+                base_filter, BillingInvoice.status == InvoiceStatus.OVERDUE.value,
             )
-        ).scalar() or 0
-
-        overdue_count = (
-            await db.execute(
-                select(func.count()).select_from(
-                    select(BillingInvoice)
-                    .where(base_filter, BillingInvoice.status == InvoiceStatus.OVERDUE.value)
-                    .subquery()
-                )
-            )
-        ).scalar() or 0
-
-        payment_count = (
-            await db.execute(
-                select(func.count()).select_from(
-                    select(BillingPayment.id)
-                    .join(BillingInvoice, BillingInvoice.id == BillingPayment.invoice_id)
-                    .where(
-                        BillingPayment.tenant_id == tenant_id,
-                        BillingPayment.deleted_at.is_(None),
-                        base_filter,
-                    )
-                    .subquery()
-                )
-            )
-        ).scalar() or 0
+        )).scalar() or 0
 
         return BillingSummary(
             total_invoiced=total_invoiced,
@@ -1898,6 +2132,8 @@ class BillingService:
             invoice_count=invoice_count,
             overdue_count=overdue_count,
             payment_count=payment_count,
+            total_unmatched=max(await credit.school_credit_total(db), Decimal("0.00")),
+            total_credited=total_credited,
         )
 
     # =========================================================================
@@ -2246,38 +2482,56 @@ class BillingService:
         return await live_parent_ids(db, student_id)
 
     async def _notify_parents_payment(
-        self, db: AsyncSession, payment: BillingPayment, invoice: BillingInvoice,
+        self, db: AsyncSession, payment: BillingPayment, invoice: BillingInvoice | None,
         parent_ids: list[uuid.UUID],
     ) -> None:
-        """Tell parents a payment was recorded: in-app now; email (with
-        the receipt PDF) and WhatsApp as notification outbox rows, sent
-        after the caller commits and calls ``kick_pending``. Opt-outs are
-        checked when the outbox sends. The admins' notice stays as it was."""
+        """Tell parents a payment was recorded (once per payment): in-app
+        now; email (with the receipt PDF) and WhatsApp as notification
+        outbox rows, sent after the caller commits and calls
+        ``kick_pending``. Opt-outs are checked when the outbox sends.
+        ``invoice`` is the first invoice the payment paid, or None when it
+        is all account credit. The admins' notice stays as it was."""
         from app.config import get_settings as _get_settings
         from app.services import billing_reminder_service
         from app.services.email_service import get_email_service
         from app.services.notification_service import get_notification_service
 
-        tenant = await db.get(Tenant, invoice.tenant_id)
+        tenant = await db.get(Tenant, payment.tenant_id)
         currency = await billing_currency_symbol(db, tenant)
         payment_amount_str = money(currency, payment.amount)
-        remaining_str = money(currency, invoice.balance)
-        student_name = (
-            f"{invoice.student.first_name} {invoice.student.last_name}"
-            if invoice.student else "Student"
-        )
+        student = invoice.student if invoice is not None else await db.get(Student, payment.student_id)
+        student_name = f"{student.first_name} {student.last_name}" if student else "Student"
+        if invoice is not None:
+            remaining_str = money(currency, invoice.balance)
+            title = f"Payment received: {invoice.invoice_number}"
+            body = (f"A payment of {payment_amount_str} for {student_name} has been recorded. "
+                    f"Outstanding now: {remaining_str}")
+            admin_body = (f"A {payment.payment_method or 'payment'} of {payment_amount_str} was "
+                          f"recorded against invoice {invoice.invoice_number} for {student_name}. "
+                          f"Remaining balance: {remaining_str}.")
+            view_url = f"{_get_settings().app_base_url.rstrip('/')}/billing/invoices/{invoice.id}"
+            ref_type, ref_id = "invoice", invoice.id
+        else:
+            title = f"Payment received for {student_name}"
+            body = (f"A payment of {payment_amount_str} for {student_name} has been recorded "
+                    f"as credit on the account.")
+            admin_body = (f"A {payment.payment_method or 'payment'} of {payment_amount_str} was "
+                          f"recorded for {student_name}. It is not matched to an invoice yet: "
+                          f"it is account credit.")
+            view_url = (f"{_get_settings().app_base_url.rstrip('/')}"
+                        f"/billing/students/{payment.student_id}/fees")
+            ref_type, ref_id = "student", payment.student_id
 
         if parent_ids:
             await get_notification_service().create_bulk_notifications(
                 db=db,
                 user_ids=parent_ids,
-                title=f"Payment received: {invoice.invoice_number}",
-                body=(f"A payment of {payment_amount_str} for {student_name} has been recorded. "
-                      f"Outstanding now: {remaining_str}"),
+                title=title,
+                body=body,
                 notification_type="PAYMENT_RECEIVED",
-                reference_type="invoice",
-                reference_id=invoice.id,
-                student_id=invoice.student_id,
+                reference_type=ref_type,
+                reference_id=ref_id,
+                student_id=payment.student_id,
             )
             try:
                 async with db.begin_nested():
@@ -2288,19 +2542,13 @@ class BillingService:
 
         # Admin receipt notification — one of the key enrolment / billing
         # events admins want to see in their inbox (2026-11-18 tester bug).
-        view_url = f"{_get_settings().app_base_url.rstrip('/')}/billing/invoices/{invoice.id}"
         try:
             await get_email_service().notify_admins(
                 db=db,
-                tenant_id=invoice.tenant_id,
+                tenant_id=payment.tenant_id,
                 notification_type="PAYMENT_RECEIVED",
                 title=f"Payment recorded: {payment_amount_str} for {student_name}",
-                body=(
-                    f"A {payment.payment_method or 'payment'} of "
-                    f"{payment_amount_str} was recorded against invoice "
-                    f"{invoice.invoice_number} for {student_name}. "
-                    f"Remaining balance: {remaining_str}."
-                ),
+                body=admin_body,
                 action_url=view_url,
             )
         except Exception:

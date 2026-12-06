@@ -79,7 +79,7 @@ from app.services.wa_bot.plan import (
 from app.services.whatsapp_bot import BotMode
 
 ROOT = Path(__file__).resolve().parents[2]
-HEAD = "20261206_000101"
+HEAD = "20261206_000201"
 
 
 def _phone() -> str:
@@ -140,7 +140,7 @@ def test_single_migration_head():
     chain = [script.get_revision(r) for r in (
         "20261203_000101", "20261203_000102", "20261203_000103", "20261203_000104",
         "20261205_000101", "20261205_000201", "20261205_000301", "20261205_000401",
-        "20261206_000101")]
+        "20261206_000101", "20261206_000201")]
     assert chain[0].down_revision == "20261202_000401"
     for prev, nxt in zip(chain, chain[1:]):
         assert nxt.down_revision == prev.revision

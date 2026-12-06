@@ -47,6 +47,8 @@ DEFAULT_INCOME_ACCOUNTS: list[tuple[str, str, bool]] = [
     ("4040", "Fundraising", False),
     ("4050", "Government Grants", False),
     ("4900", "Other Income", False),
+    # Contra-income: school fees paid back to families (billing refunds).
+    ("4950", "Fee refunds", True),
 ]
 DEFAULT_EXPENSE_ACCOUNTS: list[tuple[str, str, bool]] = [
     ("5000", "Salaries & Wages", False),
@@ -83,6 +85,8 @@ DEFAULT_EQUITY_ACCOUNTS: list[tuple[str, str, bool]] = [
 
 # Code that the system considers the "tuition" / default-income account
 SYSTEM_TUITION_CODE = "4000"
+# Fee refunds (contra-income): refunds post money out against it.
+SYSTEM_REFUNDS_CODE = "4950"
 
 
 class AccountingService:
@@ -932,7 +936,7 @@ class AccountingService:
         tx = await self.get_transaction(db, tx_id)
         # Don't allow updating auto-linked billing payments — they're driven
         # by the source. Flag instead and tell the user.
-        if tx.billing_payment_id:
+        if tx.billing_payment_id or tx.billing_refund_id:
             raise ValidationException([
                 {"field": "id", "message": "This transaction is auto-linked from a billing payment; edit the source payment instead"}
             ])
@@ -962,7 +966,7 @@ class AccountingService:
         self, db: AsyncSession, tx_id: uuid.UUID
     ) -> None:
         tx = await self.get_transaction(db, tx_id)
-        if tx.billing_payment_id:
+        if tx.billing_payment_id or tx.billing_refund_id:
             raise ValidationException([
                 {"field": "id", "message": "This transaction is auto-linked from a billing payment; delete the source payment to remove it"}
             ])
@@ -973,60 +977,28 @@ class AccountingService:
     # Auto-link from billing
     # ============================================================
 
-    async def link_billing_payment(
-        self,
-        db: AsyncSession,
-        billing_payment,
-    ) -> AccountingTransaction | None:
-        """Called when a BillingPayment is recorded. Creates a matching
-        INCOME accounting transaction so the P&L picks it up.
-
-        Idempotent — does nothing if a transaction already exists for the
-        same billing_payment_id.
-
-        Backfill behaviour: if the tenant hasn't been seeded yet (no chart
-        of accounts, no bank), we seed them HERE so the first ever payment
-        already produces an accounting record. This matters because the
-        billing flow can fire before anyone has visited the accounting
-        dashboard (which is the other place the seed runs).
-        """
-        # Already linked?
-        existing = await db.execute(
-            select(AccountingTransaction).where(
-                AccountingTransaction.tenant_id == billing_payment.tenant_id,
-                AccountingTransaction.billing_payment_id == billing_payment.id,
-                AccountingTransaction.deleted_at.is_(None),
-            )
-        )
-        if existing.scalar_one_or_none():
-            return None
-
-        tenant_id = get_tenant_id()
-
-        # Find the system Tuition Fees account
-        income_acct = await self.get_account_by_code(db, SYSTEM_TUITION_CODE)
-        if not income_acct:
-            # First payment on a tenant who hasn't opened the accounting
-            # module yet. Seed the defaults so the link can land, then
-            # re-fetch the account.
+    async def _fee_income_account(self, db: AsyncSession, code: str) -> ChartAccount | None:
+        """A system fee account (4000 / 4950), seeding the school's chart
+        first if it has none yet (the billing flow can run before anyone
+        opens the accounting module)."""
+        acct = await self.get_account_by_code(db, code)
+        if acct is None:
+            tenant_id = get_tenant_id()
             if tenant_id:
                 try:
                     await self.seed_defaults_for_tenant(db, tenant_id)
-                    income_acct = await self.get_account_by_code(db, SYSTEM_TUITION_CODE)
+                    acct = await self.get_account_by_code(db, code)
                 except Exception:
                     logger.exception(
                         f"Failed to backfill accounting defaults for tenant {tenant_id}"
                     )
-            if not income_acct:
-                logger.warning(
-                    f"Payment {billing_payment.id} not linked: Tuition Fees account "
-                    f"missing for tenant {tenant_id} (chart of accounts not seeded)"
-                )
-                return None
+        return acct
 
-        # Fees are in the school's fees currency: prefer the default bank if it
-        # holds that currency, else any active bank that does. Only fall back
-        # to a default bank in another currency (flagged in the log).
+    async def _fees_bank(self, db: AsyncSession, what: str) -> BankAccount | None:
+        """The bank fee money goes through: the default bank if it holds the
+        school's fees currency, else any active bank that does, else the
+        default bank in another currency (flagged in the log)."""
+        tenant_id = get_tenant_id()
         fees_currency = await home_currency(db, tenant_id)
         bank = await self.get_default_bank_account(db)
         if bank and bank.currency != fees_currency:
@@ -1042,44 +1014,166 @@ class AccountingService:
                 bank = match
             else:
                 logger.warning(
-                    f"Payment {billing_payment.id}: no {fees_currency} bank account for "
-                    f"tenant {tenant_id}; recording in {bank.name} ({bank.currency})"
+                    f"{what}: no {fees_currency} bank account for tenant {tenant_id}; "
+                    f"recording in {bank.name} ({bank.currency})"
                 )
         if not bank:
-            logger.warning(
-                f"Payment {billing_payment.id} not linked: no default bank account "
-                f"for tenant {tenant_id}"
-            )
-            return None
+            logger.warning(f"{what} not linked: no default bank account for tenant {tenant_id}")
+        return bank
+
+    async def sync_billing_payment(
+        self,
+        db: AsyncSession,
+        billing_payment,
+        *,
+        on_date: date | None = None,
+    ) -> list[AccountingTransaction]:
+        """Make a fee payment's accounting rows add up to what it means now.
+
+        Target (``billing_credit_service.payment_posting_target``): each
+        invoice match posts to its fees' income accounts (fee → category →
+        4000), the part not matched yet to 4000; a reversed payment means
+        nothing. Current: the payment's live rows (INCOME adds, EXPENSE —
+        a counter-entry — takes away). Only the difference is written, as
+        new rows, so history is never edited:
+
+        - first posting: INCOME rows dated the payment date (``PAYMENT``);
+        - matched later to another category: a counter-entry on the old
+          account and income on the new one, dated ``on_date`` (``MATCH``);
+        - reversed: counter-entries dated ``on_date`` (``REVERSAL``).
+
+        Idempotent: a second call with nothing changed writes nothing.
+        Callers hold the learner lock. Returns the rows written.
+        """
+        from app.services import billing_credit_service as credit
 
         tenant_id = get_tenant_id()
-        student_id = billing_payment.student_id if hasattr(billing_payment, "student_id") else None
-        amount = billing_payment.amount
+        default = await self._fee_income_account(db, SYSTEM_TUITION_CODE)
+        if default is None:
+            logger.warning(
+                f"Payment {billing_payment.id} not linked: Tuition Fees account "
+                f"missing for tenant {tenant_id} (chart of accounts not seeded)"
+            )
+            return []
+        target = await credit.payment_posting_target(db, billing_payment, default.id)
+        rows = list((await db.execute(
+            select(AccountingTransaction).where(
+                AccountingTransaction.tenant_id == tenant_id,
+                AccountingTransaction.billing_payment_id == billing_payment.id,
+                AccountingTransaction.deleted_at.is_(None),
+            ).order_by(AccountingTransaction.created_at, AccountingTransaction.id)
+            .options(lazyload("*"))
+        )).scalars())
+        current: dict = defaultdict(lambda: Decimal("0"))
+        for r in rows:
+            sign = 1 if r.type == TransactionType.INCOME.value else -1
+            current[r.account_id] += sign * Decimal(r.amount)
+        deltas = {
+            acct: Decimal(target.get(acct, 0)) - current.get(acct, Decimal("0"))
+            for acct in set(target) | set(current)
+        }
+        deltas = {a: d for a, d in deltas.items() if d != 0}
+        if not deltas:
+            return []
 
+        if rows:
+            bank = await db.get(BankAccount, rows[0].bank_account_id)
+        else:
+            bank = await self._fees_bank(db, f"Payment {billing_payment.id}")
+        if not bank:
+            return []
+        first = not rows
+        if first:
+            event, when = "PAYMENT", billing_payment.payment_date
+        elif billing_payment.reversed_at is not None:
+            event, when = "REVERSAL", on_date or date.today()
+        else:
+            event, when = "MATCH", on_date or date.today()
+        ref = billing_payment.reference_number
+        words = {
+            "PAYMENT": f"School fees received {ref or ''}".strip(),
+            "MATCH": f"School fees matched to an invoice {ref or ''}".strip(),
+            "REVERSAL": f"School fee payment reversed {ref or ''}".strip(),
+        }
+        created: list[AccountingTransaction] = []
+        # Money taken away first, then added: a reader of the bank list sees
+        # the move in order.
+        for acct, delta in sorted(deltas.items(), key=lambda kv: (kv[1] > 0, str(kv[0]))):
+            tx = AccountingTransaction(
+                tenant_id=tenant_id,
+                date=when,
+                type=(TransactionType.INCOME if delta > 0 else TransactionType.EXPENSE).value,
+                amount=abs(delta),
+                currency=bank.currency,
+                account_id=acct,
+                bank_account_id=bank.id,
+                student_id=billing_payment.student_id,
+                billing_payment_id=billing_payment.id,
+                billing_event=event,
+                description=words[event],
+                reference=ref,
+                created_by=get_current_user_id_or_none() or billing_payment.recorded_by,
+            )
+            db.add(tx)
+            created.append(tx)
+        await db.flush()
+        logger.info(
+            f"Payment {billing_payment.id}: {event} posted {len(created)} accounting row(s) "
+            f"in {bank.currency}"
+        )
+        return created
+
+    async def link_billing_payment(
+        self,
+        db: AsyncSession,
+        billing_payment,
+    ) -> AccountingTransaction | None:
+        """Called when a BillingPayment is recorded: posts its fee income
+        (``sync_billing_payment``). Idempotent — returns None when the
+        payment's books are already up to date, else the first row written.
+
+        Backfill behaviour: if the tenant hasn't been seeded yet (no chart
+        of accounts, no bank), we seed them HERE so the first ever payment
+        already produces an accounting record.
+        """
+        rows = await self.sync_billing_payment(db, billing_payment)
+        if not rows:
+            return None
+        await db.refresh(rows[0])
+        return rows[0]
+
+    async def post_billing_refund(self, db: AsyncSession, refund) -> AccountingTransaction | None:
+        """Money paid back to a family: one money-out row on 4950 Fee
+        refunds (contra-income) from the fees bank. Idempotent per refund."""
+        tenant_id = get_tenant_id()
+        existing = (await db.execute(select(AccountingTransaction.id).where(
+            AccountingTransaction.tenant_id == tenant_id,
+            AccountingTransaction.billing_refund_id == refund.id,
+        ))).first()
+        if existing is not None:
+            return None
+        acct = await self._fee_income_account(db, SYSTEM_REFUNDS_CODE)
+        bank = await self._fees_bank(db, f"Refund {refund.id}")
+        if acct is None or bank is None:
+            logger.warning(f"Refund {refund.id} not posted: no Fee refunds account or bank")
+            return None
         tx = AccountingTransaction(
             tenant_id=tenant_id,
-            date=billing_payment.payment_date,
-            type=TransactionType.INCOME.value,
-            amount=amount,
+            date=refund.refund_date,
+            type=TransactionType.EXPENSE.value,
+            amount=refund.amount,
             currency=bank.currency,
-            account_id=income_acct.id,
+            account_id=acct.id,
             bank_account_id=bank.id,
-            student_id=student_id,
-            billing_payment_id=billing_payment.id,
-            description=(
-                f"Auto-linked from invoice payment "
-                f"{billing_payment.reference_number or ''}"
-            ).strip(),
-            reference=billing_payment.reference_number,
-            created_by=billing_payment.recorded_by if hasattr(billing_payment, "recorded_by") else None,
+            student_id=refund.student_id,
+            billing_refund_id=refund.id,
+            billing_event="REFUND",
+            description=f"School fees paid back to the family {refund.reference_number or ''}".strip(),
+            reference=refund.reference_number,
+            created_by=refund.refunded_by,
         )
         db.add(tx)
         await db.flush()
-        await db.refresh(tx)
-        logger.info(
-            f"Auto-linked payment {billing_payment.id} ({amount} {bank.currency}) "
-            f"to accounting transaction {tx.id} on {income_acct.code} {income_acct.name}"
-        )
         return tx
 
     # ============================================================
@@ -1111,6 +1205,7 @@ class AccountingService:
                 ChartAccount.id,
                 ChartAccount.code,
                 ChartAccount.name,
+                ChartAccount.type.label("account_type"),
                 AccountingTransaction.currency,
                 func.coalesce(func.sum(AccountingTransaction.amount), 0).label("total"),
             )
@@ -1128,20 +1223,39 @@ class AccountingService:
                 AccountingTransaction.date <= to_date,
             )
             .group_by(AccountingTransaction.type, ChartAccount.id, ChartAccount.code,
-                      ChartAccount.name, AccountingTransaction.currency)
+                      ChartAccount.name, ChartAccount.type, AccountingTransaction.currency)
             .order_by(ChartAccount.code, AccountingTransaction.currency)
         )
         income: list[dict[str, Any]] = []
         expense: list[dict[str, Any]] = []
+        income_rows: dict[tuple, dict[str, Any]] = {}
         for r in (await db.execute(stmt)).all():
-            row = {
+            total = Decimal(str(r.total or 0))
+            # Money out against an income account (fee refunds on 4950, a
+            # reversed fee payment) is contra-income: it reduces income,
+            # it is not an expense.
+            is_income_side = (
+                r.type == TransactionType.INCOME.value
+                or r.account_type == AccountType.INCOME.value
+            )
+            if is_income_side:
+                key = (r.id, r.currency)
+                line = income_rows.get(key)
+                if line is None:
+                    line = income_rows[key] = {
+                        "account_id": str(r.id), "code": r.code, "name": r.name,
+                        "currency": r.currency, "total": Decimal("0"),
+                    }
+                    income.append(line)
+                line["total"] += total if r.type == TransactionType.INCOME.value else -total
+                continue
+            expense.append({
                 "account_id": str(r.id),
                 "code": r.code,
                 "name": r.name,
                 "currency": r.currency,
-                "total": Decimal(str(r.total or 0)),
-            }
-            (income if r.type == TransactionType.INCOME.value else expense).append(row)
+                "total": total,
+            })
         if home is None:
             home = await home_currency(db, tenant_id)
 
@@ -1193,6 +1307,8 @@ class AccountingService:
                 AccountingTransaction.tenant_id == tenant_id,
                 AccountingTransaction.deleted_at.is_(None),
                 AccountingTransaction.type == TransactionType.EXPENSE.value,
+                # Fee refunds / reversals reduce income; they aren't expenses.
+                ChartAccount.type != AccountType.INCOME.value,
                 AccountingTransaction.date >= from_date,
                 AccountingTransaction.date <= to_date,
             )
