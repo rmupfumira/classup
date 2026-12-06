@@ -26,6 +26,7 @@
 | — | 2026-12-04 | As-built amendment (P1 answer modes) | Answer modes, citation rule, `answer_mode` + used-only citations on turns, `WA_ANSWER_MODES`, prompt `wa-v2.3`, offline answer evaluation (`scripts/eval_wa_answers.py`, 74 golden cases) BUILT; sections 10.4–10.7, 13.1 |
 | — | 2026-12-04 | Addition (development tooling, PROPOSED) | Section 21: local Ollama provider for development and model evaluation — server verified, smoke probe recorded, design and implementation plan for approval (D-13); no code changed |
 | — | 2026-12-04 | As-built amendments (P0 operations) | Capacity settings (D-2), graceful drain, outbound LISTEN on a dedicated connection and non-blocking outbound loops, correlation fields + `wa_turn` line, `/admin/whatsapp-health` and `wa_health_check` alerts BUILT; load re-run recorded in 12.5 (target not met) |
+| — | 2026-12-04 | As-built amendment (capacity follow-up) | Quiet-machine benchmark and CPU profile recorded in 12.5.1: the single worker process is CPU-bound (p95 42–52 s); the claim-time skip (12.5 option 3) was tried and not adopted |
 
 ### How to read this document
 
@@ -934,7 +935,7 @@ Each listed concern is covered by a BUILT mechanism (section 7.3) and a QA scena
 | Concern | Gap | Action |
 |---|---|---|
 | Worker restarts / graceful shutdown | SIGTERM cancelled in-flight turns and sends immediately; recovery relied on lease expiry (up to ~150 s delay) and could turn an in-flight send into `UNKNOWN` | **BUILT (P0): graceful drain** (12.4) |
-| Capacity | Burst latency p95 83 s in the local load test; pool saturated 15/15 (L1) | D-2 setting BUILT; pool no longer saturated (16/30); p95 target still missed — see 12.5 options |
+| Capacity | Burst latency p95 83 s in the local load test; pool saturated 15/15 (L1) | D-2 setting BUILT; pool no longer saturated (16/30); p95 target still missed (42–52 s on a quiet machine; worker CPU-bound) — see 12.5 and 12.5.1 |
 | Receipt correlation | `biz_opaque_callback_data` echo not yet verified on live Meta (A1) | **P0 staging verification** (query in `docs/deploy-checklist.md`) |
 | Meta redelivery horizon during a Postgres outage | Assumed, not measured (A9) | Document Meta's retry behaviour; alert on 503 rate |
 | Per-process state (unmatched-receipt backoff, breaker fallback) | Reset on restart; not shared across workers | Accepted (low); revisit with > 1 worker process |
@@ -985,8 +986,31 @@ One more run of C crashed in the harness (the 200-webhook burst exhausted the si
 
 1. **Benchmark on an isolated host** (or a Railway staging replica with its own Postgres) before deciding anything else; laptop numbers swing ±50 % with machine load (QA-R-04).
 2. **A second worker process** (Railway replicas = 2). Safe by construction (claims, fences, per-sender advisory locks); doubles CPU for turns. Needs the benchmark above to confirm, and 2 × 30 connections.
-3. **Cheaper supersede path:** skip a superseded backlog message in the claim transaction itself instead of claiming it into a turn slot (saves ~150 ms of slot time for ~80 % of a burst). Touches the claim SQL and the backlog rule; not done in P0 because it changes fenced-state transitions.
+3. **Cheaper supersede path:** skip a superseded backlog message in the claim transaction itself instead of claiming it into a turn slot. **Tried 2026-12-04 and not adopted** (12.5.1): no gain, because the turn slots were never the limit.
 4. Raise `WA_TURN_CONCURRENCY` (pool headroom exists: 16 / 30), only after option 1 shows the process is not CPU-bound.
+
+
+#### 12.5.1 Quiet-machine benchmark and profile (2026-12-04)
+
+Same setting as run C (200 × 5, Meta mock 3 % 429 / 2 % 5xx, one inbound + one outbound dispatcher, 8 / 10, worker pool 20 + 10, web pool separate), with no other test suite using Postgres. "First try" = answers whose first part was accepted on its first send attempt; about 3–6 % of answers wait a part retry (5–30 s) or UNKNOWN reconciliation (120 s), which sets p99 and max. The load test reports this split.
+
+| Run | Code | inbound → ACCEPTED p50 / p95 / p99 | p95 first try | Queue lag p50 / p95 | Planned → send p50 / p95 | Worker pool peak | Dup / order / DEAD |
+|---|---|---|---|---|---|---|---|
+| Q1 | `718a4db` | 42 / 52 / 58 s | — | 27 / 39 s | 12 / 18 s | 17 | 0 / 0 / 0 |
+| Q2 | `718a4db` | 33 / 42 / 60 s | — | 22 / 28 s | 9 / 13 s | 16 | 0 / 0 / 0 |
+| Q12 | `718a4db` (CPU probe) | 38 / 51 / 164 s | 44 s | 25 / 32 s | 10 / 14 s | 18 | 0 / 0 / 0 |
+| Q3, Q10, Q11 | claim-time skip (option 3) | 19–28 / 50–57 / 58–134 s | 54–56 s | 18–26 / 46–55 s | 0.6–0.7 / 1.9–3.8 s | 14 | 0 / 0 / 0 |
+| Q4–Q7, Q9 | claim-time skip, claims inside the turn slots | 26–33 / 48–57 / 61–156 s | 51–56 s | 11–18 / 36–42 s | 10–14 / 16–22 s | 18–19 | 0 / 0 / 0 |
+
+Every run: 1,000 stored, 0 lost, 0 duplicate sends, 0 ordering violations, 0 DEAD.
+
+**Claim-time skip: tried, not adopted.** Skipping superseded backlog inside the claim transaction (under the sender's advisory lock, fenced like claim + `mark_skipped`) was built and tested on branch `worktree-agent-abb0aa8edcd318a40` (`5d57105`, `cff7528`) but did not lower p95 (54–56 s first try against 44 s without it). It changes the fenced claim path, which staging has changed since (C3/C4 below), so it was left on that branch.
+
+**Profile.**
+- **The worker process is CPU-bound.** The event loop is busy 98 % and the process uses 0.93–1.0 CPU-seconds per second for the whole ~90 s burst. Postgres is idle: on average 1.1 backends active, 11.7 "idle in transaction" waiting for the client, commits 0.4 ms. The pool stays at 14–19 of 30.
+- **Worker work per burst** is ~68 CPU-seconds per 1,000 messages (≈ 250 answers, ≈ 500 parts) on this laptop, about 15 inbound messages per second per core. The harness's simulated web tier used another ~22 CPU-s in the same process, which production does not.
+- **Where the CPU goes** (cProfile): SQLAlchemy 44 % of the busy CPU, asyncio / IOCP machinery ~15 %, asyncpg 4 %, webhook HMAC 3 %, pydantic 2.5 %, application code < 5 %.
+- **Consequence:** raising `WA_TURN_CONCURRENCY` / `WA_SEND_CONCURRENCY` cannot help while the process is CPU-bound. What can: a second worker process (one process needs ≥ 68 s for this burst; two ~34 s, three ~23 s; measure worker CPU-s per burst on a staging replica first), fewer statements per message (the C1–C4 trims below), or a re-stated target. The owner decision (D-2) is to not scale yet and watch real traffic.
 
 **Worker statement trims (perf Wave C1–C4, BUILT 2026-12-05).** The worker spends most of its CPU in the database client (~0.6–1.1 ms per statement, ~3.3 ms per session on this laptop), so fewer statements is more messages per core. Counted with a statement counter on the QA scenarios, private database:
 
@@ -1988,7 +2012,7 @@ SELECT count(*) FROM whatsapp_delivery_events
 
 | # | Limitation | Impact | Status / owner |
 |---|---|---|---|
-| L1 | **Capacity (QA-R-04).** 200 senders × 5 messages, 3 + 3 workers in one process, pool 15: inbound → `ACCEPTED` p50 73 s, p95 83 s, p99 138 s. A turn takes 0.7 s; queue lag ~45 s and planned → send ~27 s dominate; the pool saturates at 15/15; `process_unmatched` p95 3 s, max 9.9 s | Slow answers at school-wide bursts | Still open after the 2026-12-04 re-run: D-2 setting and non-blocking outbound loops BUILT (pool 16/30, planned → send halved), but p95 101–164 s on a shared laptop; next steps in section 12.5 |
+| L1 | **Capacity (QA-R-04).** 200 senders × 5 messages, 3 + 3 workers in one process, pool 15: inbound → `ACCEPTED` p50 73 s, p95 83 s, p99 138 s. A turn takes 0.7 s; queue lag ~45 s and planned → send ~27 s dominate; the pool saturates at 15/15; `process_unmatched` p95 3 s, max 9.9 s | Slow answers at school-wide bursts | Still open after the 2026-12-04 re-run: D-2 setting and non-blocking outbound loops BUILT (pool 16/30, planned → send halved), but p95 101–164 s on a shared laptop; quiet-machine p95 42–52 s with the worker CPU-bound (12.5.1); next steps in section 12.5 |
 | L2 | No production `classup-worker` service | With the flag on and no worker, nothing answers | Flag stays off in production until the worker exists |
 | L3 | Exactly-once delivery is impossible | ≤ 1 duplicate per part after an ambiguous outcome with no receipt | By design; measured by `duplicate_confirmed` |
 | L4 | `biz_opaque_callback_data` echo not yet verified against live Meta (A1) | Without it more `UNKNOWN` parts end retried or `UNCERTAIN` | Verify on staging |
