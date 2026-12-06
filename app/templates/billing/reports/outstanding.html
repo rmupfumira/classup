@@ -1,0 +1,77 @@
+{% extends "billing/reports/_layout.html" %}
+{% from "billing/reports/_macros.html" import m, money_tile, empty %}
+
+{% block filter_note %}
+<p class="mt-3 text-xs text-navy-500">Ages count from each invoice's due date to today ({{ report.today.strftime('%d %b %Y') }}, school time). {{ term('parents', cap=True) }} owing most come first.</p>
+{% endblock %}
+
+{% block report %}
+{% set t = report.totals %}
+<section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+    {{ money_tile('Outstanding school fees', t.outstanding, currency, report.learners ~ ' ' ~ (term('student') if report.learners == 1 else term('students')) ~ ' with fees owing') }}
+    {{ money_tile('Not yet due', t.current, currency) }}
+    {{ money_tile('Over 90 days overdue', t.d90_plus, currency) }}
+</section>
+
+{% if report.rows %}
+<p class="cu-scroll-hint">Amounts in {{ currency }}. Swipe sideways to see how long each amount has been owed</p>
+<div class="cu-table-wrap">
+    <div class="cu-table-scroll">
+        <table class="cu-table">
+            <thead>
+                <tr>
+                    <th class="cu-sticky-col">{{ term('student', cap=True) }}</th>
+                    <th style="text-align:right">Outstanding</th>
+                    {% for key, label in age_buckets %}
+                    <th style="text-align:right">{{ label }}</th>
+                    {% endfor %}
+                    <th>{{ term('class', cap=True) }} / grade</th>
+                    <th>{{ term('parent', cap=True) }}</th>
+                    <th class="whitespace-nowrap">Oldest due</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in report.rows %}
+                <tr>
+                    <td class="cu-sticky-col">
+                        <a href="/billing/students/{{ r.student_id }}/fees" class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600">{{ r.student_name }}</a>
+                    </td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums font-semibold text-navy-800">{{ m(r.outstanding) }}</td>
+                    {% for key, label in age_buckets %}
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums {% if key == 'd90_plus' and r[key] > 0 %}text-rose-700 font-bold{% elif key in ('d60', 'd90') and r[key] > 0 %}text-rose-600 font-semibold{% elif key == 'd30' and r[key] > 0 %}text-gold-700 font-medium{% else %}text-navy-600{% endif %}">
+                        {% if r[key] > 0 %}{{ m(r[key]) }}{% else %}—{% endif %}
+                    </td>
+                    {% endfor %}
+                    <td class="text-navy-600">{{ r.class_name or '—' }}{% if r.grade_name %}<div class="text-xs text-navy-500">{{ r.grade_name }}</div>{% endif %}</td>
+                    <td class="text-sm">
+                        {% for p in r.parents[:2] %}
+                        <div class="{% if not loop.first %}mt-1{% endif %}">
+                            <span class="text-navy-800">{{ p.name }}</span>
+                            {% if p.phone %}<a href="tel:{{ p.phone }}" class="cu-tap inline-flex items-center text-navy-600 hover:text-navy-800 whitespace-nowrap ml-1">{{ p.phone }}</a>{% endif %}
+                            {% if p.email %}<div class="text-xs text-navy-500 break-words">{{ p.email }}</div>{% endif %}
+                        </div>
+                        {% else %}
+                        <span class="text-navy-400">No {{ term('parent') }} linked</span>
+                        {% endfor %}
+                    </td>
+                    <td class="whitespace-nowrap text-navy-600">{{ r.oldest_due.strftime('%d %b %Y') if r.oldest_due else '' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr class="font-bold text-sm">
+                    <td class="cu-sticky-col">Totals</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.outstanding) }}</td>
+                    {% for key, label in age_buckets %}
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t[key]) }}</td>
+                    {% endfor %}
+                    <td></td><td></td><td></td>
+                </tr>
+            </tfoot>
+        </table>
+    </div>
+</div>
+{% else %}
+{{ empty('No outstanding school fees', 'Every invoice in this selection is paid in full, or none have been sent yet.') }}
+{% endif %}
+{% endblock %}

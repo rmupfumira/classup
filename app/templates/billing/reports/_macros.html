@@ -1,0 +1,25 @@
+{#- Fee report building blocks. Money is always "{:,.2f}" with the
+    currency shown once in the tile unit or the table note. -#}
+
+{% macro m(value) -%}{{ "{:,.2f}".format(value or 0) }}{%- endmacro %}
+
+{% macro money_tile(label, value, currency, hint='') -%}
+<div class="cu-stat-tile">
+    <div class="cu-stat-tile-label">{{ label }}</div>
+    <div class="cu-stat-tile-value cu-stat-tile-value--money"><span class="cu-stat-unit">{{ currency }}</span>{{ m(value) }}</div>
+    {% if hint %}<div class="cu-stat-tile-hint">{{ hint }}</div>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro more_note(more) -%}
+{% if more %}
+<p class="text-sm text-navy-600 px-1">Showing the latest rows only. The totals cover every row; download the CSV for the full list.</p>
+{% endif %}
+{%- endmacro %}
+
+{% macro empty(title, text) -%}
+<div class="cu-card cu-empty">
+    <p class="cu-empty-title">{{ title }}</p>
+    <p class="cu-empty-text">{{ text }}</p>
+</div>
+{%- endmacro %}

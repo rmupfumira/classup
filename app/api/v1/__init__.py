@@ -11,6 +11,7 @@ from app.api.v1 import (
     audit,
     auth,
     billing,
+    billing_reports,
     classes,
     documents,
     events,
@@ -70,6 +71,12 @@ api_router.include_router(events.router)  # School events + parent RSVPs (email 
 api_router.include_router(search.router, tags=["Search"])  # Global search — role-scoped
 
 # Plan-gated routers — blocked (402) if the tenant's plan doesn't include the feature
+api_router.include_router(
+    billing_reports.router,
+    prefix="/billing/reports",
+    tags=["Billing"],
+    dependencies=[Depends(require_feature("billing"))],
+)
 api_router.include_router(
     billing.router,
     prefix="/billing",

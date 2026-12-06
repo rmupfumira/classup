@@ -28,7 +28,7 @@
     </section>
 
     {# ------ How is the school doing on fees? (principal / bursar view) ------ #}
-    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-4" aria-label="School fees at a glance">
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4" aria-label="School fees at a glance">
         <div class="cu-stat-tile">
             <div class="cu-stat-tile-label">Fees billed</div>
             <div class="cu-stat-tile-value cu-stat-tile-value--money"><span class="cu-stat-unit">{{ currency }}</span>{{ "{:,.2f}".format(summary.total_invoiced) }}</div>
@@ -54,7 +54,33 @@
             <div class="cu-stat-tile-value cu-stat-tile-value--money"><span class="cu-stat-unit">{{ currency }}</span>{{ "{:,.2f}".format(summary.total_overdue) }}</div>
             <div class="cu-stat-tile-hint">Past the due date and not yet paid ({{ summary.overdue_count }} invoice{{ 's' if summary.overdue_count != 1 else '' }})</div>
         </div>
+        {# Filled in after the page loads (the fee engine runs for every
+           learner), so this page's own queries stay within budget. #}
+        <a href="/billing/reports" class="cu-stat-tile hover:bg-navy-50" data-expected-income>
+            <div class="cu-stat-tile-label">Expected income</div>
+            <div class="cu-stat-tile-value cu-stat-tile-value--money" aria-live="polite"><span class="cu-stat-unit">{{ currency }}</span><span data-expected-amount>&hellip;</span></div>
+            <div class="cu-stat-tile-hint" data-expected-hint>What the school will bill next month</div>
+        </a>
     </section>
+    <script nonce="{{ csp_nonce() }}">
+    (() => {
+        const tile = document.querySelector('[data-expected-income]');
+        if (!tile) return;
+        const amount = tile.querySelector('[data-expected-amount]');
+        const hint = tile.querySelector('[data-expected-hint]');
+        const one = {{ term('student')|tojson }};
+        const many = {{ term('students')|tojson }};
+        fetch('/api/v1/billing/reports/expected-income', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+            .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
+            .then((body) => {
+                const d = body.data || {};
+                const n = Number(d.learners) || 0;
+                amount.textContent = (Number(d.total) || 0).toLocaleString('en-US',{ minimumFractionDigits: 2, maximumFractionDigits: 2 });
+                hint.textContent = `Still to bill for ${d.label} (${n} ${n === 1 ? one : many})`;
+            })
+            .catch(() => { amount.textContent = '—'; hint.textContent = 'Could not work this out just now'; });
+    })();
+    </script>
 
     {% if summary.total_unmatched and summary.total_unmatched > 0 %}
     <a href="/billing/payments#unmatched-h" class="cu-card p-4 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 border-l-4 border-gold-400 hover:bg-navy-50 min-h-[44px]">
@@ -129,7 +155,7 @@
             </svg>
         </a>
 
-        <a href="/billing/arrears" class="cu-card cu-card-hover p-5 flex items-center gap-3">
+        <a href="/billing/reports/outstanding" class="cu-card cu-card-hover p-5 flex items-center gap-3">
             <div class="cu-nav-icon">
                 <svg class="h-5 w-5 text-navy-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -139,6 +165,22 @@
             <div class="flex-1 min-w-0">
                 <p class="text-sm font-semibold text-navy-800">Outstanding fees by age</p>
                 <p class="text-xs text-navy-500">Which families owe, and for how long</p>
+            </div>
+            <svg class="w-4 h-4 text-navy-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/>
+            </svg>
+        </a>
+
+        <a href="/billing/reports" class="cu-card cu-card-hover p-5 flex items-center gap-3">
+            <div class="cu-nav-icon">
+                <svg class="h-5 w-5 text-navy-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                          d="M9 17v-6m4 6V7m4 10v-3M5 21h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v14a2 2 0 002 2z"/>
+                </svg>
+            </div>
+            <div class="flex-1 min-w-0">
+                <p class="text-sm font-semibold text-navy-800">Fee reports</p>
+                <p class="text-xs text-navy-500">Registers, discounts and bursaries, monthly summary, expected income</p>
             </div>
             <svg class="w-4 h-4 text-navy-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M9 5l7 7-7 7"/>

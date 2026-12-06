@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+{#-
+    Fee reports (school-finance phase 7): shared hero, report menu, filters,
+    CSV / print actions and the print layout. Each report extends this and
+    fills {% block report %}. Pages are GET-only; filters are a plain GET form.
+-#}
+
+{% block title %}{{ report_title }} - Fee reports - {{ app_name }}{% endblock %}
+
+{% block head %}
+<style>
+@media print {
+    nav, aside, header, form, button, .no-print, .cu-scroll-hint, [data-reports-nav] { display: none !important; }
+    body { background: white; font-size: 11px; }
+    .cu-hero { background: none !important; color: #111 !important; padding: 0 !important; box-shadow: none !important; }
+    .cu-hero * { color: #111 !important; }
+    .cu-card, .cu-table-wrap, .cu-stat-tile { box-shadow: none !important; border: 1px solid #ddd !important; }
+    .cu-table-scroll { overflow: visible !important; }
+    .cu-sticky-col { position: static !important; }
+    table { width: 100%; }
+    th, td { padding: 3px 6px !important; }
+    [data-print-only] { display: block !important; }
+    a { color: inherit !important; text-decoration: none !important; }
+}
+[data-print-only] { display: none; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="space-y-6">
+
+    <section class="cu-hero">
+        <div class="relative flex flex-col md:flex-row md:items-end md:justify-between gap-6">
+            <div class="max-w-xl">
+                <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">{{ term('school_fees', cap=True) }} · Fee reports</span>
+                <h1 class="cu-page-title leading-tight text-white">{{ report_question }}</h1>
+                <p class="mt-2 text-sm md:text-base text-white/80 leading-relaxed">
+                    {{ report_title }} · {{ filter_words }}{% if currency %} · amounts in {{ currency }}{% endif %}
+                </p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0 no-print">
+                <a href="{{ csv_url }}" class="cu-btn-ghost-dark cu-tap" download>
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/>
+                    </svg>
+                    Download CSV
+                </a>
+                <button type="button" data-onclick="window.print()" class="cu-btn-ghost-dark cu-tap">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z"/>
+                    </svg>
+                    Print
+                </button>
+            </div>
+        </div>
+    </section>
+
+    <div data-print-only class="text-sm text-navy-700">
+        <strong>{{ tenant.name if tenant else '' }}</strong> · {{ report_title }} · {{ filter_words }} ·
+        printed {{ generated_at.strftime('%d %b %Y %H:%M') }}
+    </div>
+
+    {# ------ Report menu ------ #}
+    <nav class="cu-card p-2 flex flex-nowrap md:flex-wrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
+         aria-label="Fee reports" data-reports-nav>
+        {% for s, label, _q in reports_menu %}
+        {% set active = (s == slug) %}
+        <a href="/billing/reports{{ '/' ~ s if s else '' }}" class="cu-pill cu-tap shrink-0 justify-center {% if active %}cu-pill-active{% endif %}"
+           {% if active %}aria-current="page"{% endif %}>{{ label }}</a>
+        {% endfor %}
+    </nav>
+    <script nonce="{{ csp_nonce() }}">
+    (() => {
+        const nav = document.querySelector('[data-reports-nav]');
+        const active = nav && nav.querySelector('[aria-current="page"]');
+        if (active && nav.scrollWidth > nav.clientWidth) {
+            nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2;
+        }
+    })();
+    </script>
+
+    {# ------ Filters ------ #}
+    <section class="cu-card p-4 no-print">
+        <form method="get" class="flex flex-wrap items-end gap-3" aria-label="Filter this report">
+            {% if 'dates' in show %}
+            <div class="flex-1 min-w-[8.5rem] sm:flex-none">
+                <label for="r-from" class="block text-xs font-medium text-navy-700 mb-1">From</label>
+                <input type="date" id="r-from" name="date_from" value="{{ f.date_from or '' }}" class="cu-input">
+            </div>
+            <div class="flex-1 min-w-[8.5rem] sm:flex-none">
+                <label for="r-to" class="block text-xs font-medium text-navy-700 mb-1">To</label>
+                <input type="date" id="r-to" name="date_to" value="{{ f.date_to or '' }}" class="cu-input">
+            </div>
+            {% endif %}
+            {% if 'month' in show %}
+            <div class="flex-1 min-w-[8.5rem] sm:flex-none">
+                <label for="r-month" class="block text-xs font-medium text-navy-700 mb-1">Expected income for</label>
+                <input type="month" id="r-month" name="month" value="{{ q.get('month', '') }}" class="cu-input">
+            </div>
+            {% endif %}
+            {% if 'class' in show and classes %}
+            <div class="w-full sm:w-auto">
+                <label for="r-class" class="block text-xs font-medium text-navy-700 mb-1">{{ term('class', cap=True) }}</label>
+                <select id="r-class" name="class_id" class="cu-select">
+                    <option value="">All {{ term('classes') }}</option>
+                    {% for cid, cname in classes %}
+                    <option value="{{ cid }}" {% if f.class_id == cid %}selected{% endif %}>{{ cname }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            {% if 'grade' in show and grades %}
+            <div class="w-full sm:w-auto">
+                <label for="r-grade" class="block text-xs font-medium text-navy-700 mb-1">Grade</label>
+                <select id="r-grade" name="grade_level_id" class="cu-select">
+                    <option value="">All grades</option>
+                    {% for gid, gname in grades %}
+                    <option value="{{ gid }}" {% if f.grade_level_id == gid %}selected{% endif %}>{{ gname }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            {% if 'category' in show and categories %}
+            <div class="w-full sm:w-auto">
+                <label for="r-cat" class="block text-xs font-medium text-navy-700 mb-1">Fee category</label>
+                <select id="r-cat" name="category_id" class="cu-select">
+                    <option value="">All fee categories</option>
+                    {% for cid, cname in categories %}
+                    <option value="{{ cid }}" {% if f.category_id == cid %}selected{% endif %}>{{ cname }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            {% if 'status' in show %}
+            <div class="w-full sm:w-auto">
+                <label for="r-status" class="block text-xs font-medium text-navy-700 mb-1">Status</label>
+                <select id="r-status" name="status" class="cu-select">
+                    <option value="">Any status</option>
+                    {% for value, words in status_words.items() %}
+                    <option value="{{ value }}" {% if f.status == value %}selected{% endif %}>{{ words }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            {% if 'method' in show %}
+            <div class="w-full sm:w-auto">
+                <label for="r-method" class="block text-xs font-medium text-navy-700 mb-1">Paid by</label>
+                <select id="r-method" name="method" class="cu-select">
+                    <option value="">Any method</option>
+                    {% for value, label in PAYMENT_METHOD_LABELS.items() %}
+                    <option value="{{ value }}" {% if f.method == value %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            <div class="flex items-center gap-2 w-full sm:w-auto">
+                <button type="submit" class="cu-btn-primary cu-tap flex-1 sm:flex-none justify-center">Show</button>
+                <a href="/billing/reports{{ '/' ~ slug if slug else '' }}" class="cu-btn-soft cu-tap justify-center">Clear</a>
+            </div>
+        </form>
+        {% block filter_note %}{% endblock %}
+    </section>
+
+    {% block report %}{% endblock %}
+</div>
+{% endblock %}

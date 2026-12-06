@@ -1,0 +1,64 @@
+{% extends "billing/reports/_layout.html" %}
+{% from "billing/reports/_macros.html" import m, money_tile, empty %}
+
+{% block filter_note %}
+<p class="mt-3 text-xs text-navy-500">Discount and bursary lines on invoices issued in the dates chosen (drafts and cancelled invoices left out). A fee category picks the discounts on that category's fees.</p>
+{% endblock %}
+
+{% block report %}
+{% set t = report.totals %}
+<section class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    {{ money_tile('Discounts and bursaries given', t.amount, currency,
+                  t.learners ~ ' ' ~ (term('student') if t.learners == 1 else term('students'))) }}
+    <div class="cu-stat-tile">
+        <div class="cu-stat-tile-label">Invoice lines</div>
+        <div class="cu-stat-tile-value">{{ t.lines }}</div>
+        <div class="cu-stat-tile-hint">Each discount or bursary applied to a fee</div>
+    </div>
+</section>
+
+{% if report.by_type %}
+<div class="cu-card">
+    <div class="px-4 sm:px-5 py-3 border-b border-navy-100"><h2 class="text-base font-semibold text-navy-800">By type</h2></div>
+    <div class="cu-table-scroll">
+        <table class="cu-table">
+            <thead><tr><th>Type</th><th style="text-align:right">{{ term('students', cap=True) }}</th><th style="text-align:right">Lines</th><th style="text-align:right">Amount ({{ currency }})</th></tr></thead>
+            <tbody>
+                {% for r in report.by_type %}
+                <tr><td>{{ r.label }}</td><td style="text-align:right">{{ r.learners }}</td><td style="text-align:right">{{ r.lines }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(r.amount) }}</td></tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr class="font-bold"><td>Total</td><td style="text-align:right">{{ t.learners }}</td><td style="text-align:right">{{ t.lines }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.amount) }}</td></tr>
+            </tfoot>
+        </table>
+    </div>
+</div>
+
+<h2 class="text-base font-semibold text-navy-800 px-1">By {{ term('student') }}</h2>
+<div class="cu-table-wrap">
+    <div class="cu-table-scroll">
+        <table class="cu-table">
+            <thead><tr><th class="cu-sticky-col">{{ term('student', cap=True) }}</th><th>{{ term('class', cap=True) }}</th><th>Types</th><th style="text-align:right">Amount ({{ currency }})</th></tr></thead>
+            <tbody>
+                {% for r in report.by_learner %}
+                <tr>
+                    <td class="cu-sticky-col whitespace-nowrap"><a href="/billing/students/{{ r.student_id }}/fees" class="cu-tap inline-flex items-center text-navy-800 hover:text-navy-600">{{ r.student_name }}</a></td>
+                    <td class="text-navy-600">{{ r.class_name or '—' }}</td>
+                    <td class="text-navy-600">{{ r.types }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(r.amount) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr class="font-bold text-sm"><td class="cu-sticky-col" colspan="3">Total</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.amount) }}</td></tr>
+            </tfoot>
+        </table>
+    </div>
+</div>
+{% else %}
+{{ empty('No discounts or bursaries', 'No invoices in this selection carry a discount or bursary line. Set them up on the Fees page.') }}
+{% endif %}
+{% endblock %}

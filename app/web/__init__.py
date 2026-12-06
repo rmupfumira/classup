@@ -10,6 +10,7 @@ from app.web import (
     attendance,
     auth,
     billing,
+    billing_reports,
     classes,
     dashboard,
     documents,
@@ -65,6 +66,10 @@ web_router.include_router(unsubscribe.router)  # Public List-Unsubscribe handler
 web_router.include_router(search.router)  # Global search results page — role-scoped
 
 # Plan-gated pages — redirect to /subscription?locked=X when feature is off
+web_router.include_router(
+    billing_reports.router,
+    dependencies=[Depends(require_feature("billing"))],
+)
 web_router.include_router(
     billing.router,
     dependencies=[Depends(require_feature("billing"))],

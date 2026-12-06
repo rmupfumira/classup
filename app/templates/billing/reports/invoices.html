@@ -1,0 +1,77 @@
+{% extends "billing/reports/_layout.html" %}
+{% from "billing/reports/_macros.html" import m, money_tile, more_note, empty %}
+{% from "billing/_status.html" import invoice_status %}
+
+{% block filter_note %}
+<p class="mt-3 text-xs text-navy-500">Dates pick invoices by the day they were issued (a draft: the day it was made). Fees billed leaves out drafts and cancelled invoices.</p>
+{% endblock %}
+
+{% block report %}
+{% set t = report.totals %}
+<section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+    {{ money_tile('Fees billed', t.billed, currency, t.billed_count ~ ' invoice' ~ ('s' if t.billed_count != 1 else '') ~ ' issued') }}
+    {{ money_tile('Paid on these invoices', t.paid, currency, ('Credit notes ' ~ currency ~ ' ' ~ m(t.credited)) if t.credited else '') }}
+    {{ money_tile('Still owed', t.outstanding, currency) }}
+</section>
+
+{% if report.by_status %}
+<div class="cu-card p-3 flex flex-wrap gap-2" aria-label="Invoices by status">
+    {% for value, words in status_words.items() if value in report.by_status %}
+    {% set s = report.by_status[value] %}
+    <span class="cu-pill">{{ words }}: {{ s.count }} · {{ currency }} {{ m(s.total) }}</span>
+    {% endfor %}
+</div>
+{% endif %}
+
+{% if report.rows %}
+<p class="cu-scroll-hint">Amounts in {{ currency }}. Swipe sideways for every column</p>
+<div class="cu-table-wrap">
+    <div class="cu-table-scroll">
+        <table class="cu-table">
+            <thead>
+                <tr>
+                    <th class="cu-sticky-col">Invoice</th>
+                    <th>Issued</th>
+                    <th>{{ term('student', cap=True) }}</th>
+                    <th>{{ term('class', cap=True) }}</th>
+                    <th>Status</th>
+                    <th class="whitespace-nowrap">Due date</th>
+                    <th style="text-align:right">Amount</th>
+                    <th style="text-align:right">Credit notes</th>
+                    <th style="text-align:right">Paid</th>
+                    <th style="text-align:right">Still owed</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in report.rows %}
+                <tr>
+                    <td class="cu-sticky-col"><a href="/billing/invoices/{{ r.id }}" class="cu-tap inline-flex items-center font-semibold text-navy-800 hover:text-navy-600 whitespace-nowrap">{{ r.invoice_number }}</a></td>
+                    <td class="whitespace-nowrap text-navy-600">{{ r.issued_on.strftime('%d %b %Y') if r.issued_on else '' }}</td>
+                    <td class="whitespace-nowrap">{{ r.student_name }}</td>
+                    <td class="text-navy-600">{{ r.class_name or '—' }}</td>
+                    <td>{{ invoice_status(r.status) }}</td>
+                    <td class="whitespace-nowrap text-navy-600">{{ r.due_date.strftime('%d %b %Y') if r.due_date else '' }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums {% if r.status == 'CANCELLED' %}line-through text-navy-400{% endif %}">{{ m(r.total) }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{% if r.credited %}{{ m(r.credited) }}{% else %}—{% endif %}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums text-emerald-700">{% if r.paid %}{{ m(r.paid) }}{% else %}—{% endif %}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums font-semibold">{% if r.balance %}{{ m(r.balance) }}{% else %}—{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr class="font-bold text-sm">
+                    <td class="cu-sticky-col" colspan="6">Fees billed (not drafts or cancelled)</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.billed) }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.credited) }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.paid) }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.outstanding) }}</td>
+                </tr>
+            </tfoot>
+        </table>
+    </div>
+</div>
+{{ more_note(report.more) }}
+{% else %}
+{{ empty('No invoices', 'No invoices match this selection.') }}
+{% endif %}
+{% endblock %}

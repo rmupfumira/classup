@@ -1,0 +1,82 @@
+{% extends "billing/reports/_layout.html" %}
+{% from "billing/reports/_macros.html" import m, money_tile, more_note %}
+
+{% block filter_note %}
+<p class="mt-3 text-xs text-navy-500">Credit notes lower what a family owes on an invoice (no money moves). Refunds pay account credit back to a family. Dates pick each by the day it was issued or paid back.</p>
+{% endblock %}
+
+{% block report %}
+{% set t = report.totals %}
+<section class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    {{ money_tile('Credit notes', t.credit_notes, currency, t.credit_note_count ~ ' credit note' ~ ('s' if t.credit_note_count != 1 else '')
+                  ~ ((' (plus ' ~ currency ~ ' ' ~ m(t.not_counted) ~ ' on invoices since cancelled)') if t.not_counted_count else '')) }}
+    {{ money_tile('Refunds paid', t.refunds, currency, t.refund_count ~ ' refund' ~ ('s' if t.refund_count != 1 else '')) }}
+</section>
+
+<h2 class="text-base font-semibold text-navy-800 px-1">Credit notes</h2>
+{% if report.credit_notes %}
+<p class="cu-scroll-hint">Amounts in {{ currency }}. Swipe sideways for every column</p>
+<div class="cu-table-wrap">
+    <div class="cu-table-scroll">
+        <table class="cu-table">
+            <thead>
+                <tr><th class="cu-sticky-col">Credit note</th><th>Date</th><th>{{ term('student', cap=True) }}</th><th>{{ term('class', cap=True) }}</th><th>Invoice</th><th>Reason</th><th>Issued by</th><th style="text-align:right">Amount</th></tr>
+            </thead>
+            <tbody>
+                {% for r in report.credit_notes %}
+                <tr>
+                    <td class="cu-sticky-col whitespace-nowrap font-semibold text-navy-800">{{ r.number }}</td>
+                    <td class="whitespace-nowrap">{{ r.issued_on.strftime('%d %b %Y') }}</td>
+                    <td class="whitespace-nowrap">{{ r.student_name }}</td>
+                    <td class="text-navy-600">{{ r.class_name or '—' }}</td>
+                    <td class="whitespace-nowrap"><a href="/billing/invoices/{{ r.invoice_id }}" class="cu-tap inline-flex items-center text-navy-700 hover:text-navy-900">{{ r.invoice_number }}</a>
+                        {% if not r.counted %}<div class="text-xs text-navy-500">Invoice cancelled: not counted</div>{% endif %}</td>
+                    <td class="text-navy-600">{{ r.reason }}</td>
+                    <td class="whitespace-nowrap text-navy-600">{{ r.issued_by or '—' }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums {% if not r.counted %}line-through text-navy-400{% endif %}">{{ m(r.amount) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr class="font-bold text-sm"><td class="cu-sticky-col" colspan="7">Total credit notes</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.credit_notes) }}</td></tr>
+            </tfoot>
+        </table>
+    </div>
+</div>
+{% else %}
+<p class="cu-card p-5 text-sm text-navy-500">No credit notes in this selection.</p>
+{% endif %}
+
+<h2 class="text-base font-semibold text-navy-800 px-1">Refunds</h2>
+{% if report.refunds %}
+<div class="cu-table-wrap">
+    <div class="cu-table-scroll">
+        <table class="cu-table">
+            <thead>
+                <tr><th class="cu-sticky-col">Date</th><th>{{ term('student', cap=True) }}</th><th>{{ term('class', cap=True) }}</th><th>Paid back by</th><th>Reference</th><th>Reason</th><th>Recorded by</th><th style="text-align:right">Amount</th></tr>
+            </thead>
+            <tbody>
+                {% for r in report.refunds %}
+                <tr>
+                    <td class="cu-sticky-col whitespace-nowrap">{{ r.refund_date.strftime('%d %b %Y') }}</td>
+                    <td class="whitespace-nowrap"><a href="/billing/students/{{ r.student_id }}/fees" class="cu-tap inline-flex items-center text-navy-800 hover:text-navy-600">{{ r.student_name }}</a></td>
+                    <td class="text-navy-600">{{ r.class_name or '—' }}</td>
+                    <td class="whitespace-nowrap">{{ payment_method_label(r.method) }}</td>
+                    <td class="text-navy-600">{{ r.reference or '—' }}</td>
+                    <td class="text-navy-600">{{ r.reason }}</td>
+                    <td class="whitespace-nowrap text-navy-600">{{ r.refunded_by or '—' }}</td>
+                    <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(r.amount) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot>
+                <tr class="font-bold text-sm"><td class="cu-sticky-col" colspan="7">Total refunds</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.refunds) }}</td></tr>
+            </tfoot>
+        </table>
+    </div>
+</div>
+{% else %}
+<p class="cu-card p-5 text-sm text-navy-500">No refunds in this selection.</p>
+{% endif %}
+{{ more_note(report.more) }}
+{% endblock %}
