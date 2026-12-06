@@ -108,7 +108,7 @@ async def test_menu_mode_text_gets_main_menu(db, fam, runtime):
     expected = main_menu_reply(fam.parent.first_name, True)
     assert [p.kind for p in plan.parts] == ["interactive_list"]
     assert plan.parts[0].body == expected.body
-    assert plan.parts[0].payload["sections"][0]["rows"][0]["id"] == "menu:balance"
+    assert plan.parts[0].payload["sections"][0]["rows"][0]["id"] == "menu:attendance"
     assert plan.parts[0].dedupe_suffix == "p0"
     assert plan.tenant_id == fam.tenant_id and plan.user_id == fam.parent.id
     row = await s.inbound_row(claim.inbound_id)

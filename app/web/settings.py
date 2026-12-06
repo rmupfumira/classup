@@ -345,6 +345,7 @@ async def settings_audit(
     tenant_id = get_tenant_id()
     tenant = await current_tenant(request, db) if tenant_id else None
 
+    from app.services.finance_audit import page_words as finance_audit_words
     from app.utils.tenant_context import get_current_language
     return templates.TemplateResponse(
         "settings/audit.html",
@@ -353,6 +354,8 @@ async def settings_audit(
             "user": user,
             "tenant": tenant,
             "current_language": get_current_language(),
+            # School-language labels for the before / after of money changes.
+            "audit_words": finance_audit_words(),
         },
     )
 
@@ -521,7 +524,16 @@ async def settings_billing_schedule_save(
                 "due_in_days": schedule_due_in_days, "bill_for": schedule_bill_for}
         return await _billing_page(request, db, schedule_error=exc.errors[0]["message"],
                                    schedule_form=form)
+    from app.services import finance_audit
+
+    audit_keys = ("enabled", "day_of_month", "send_hour", "action", "due_in_days", "bill_for")
+    before = {k: billing_schedule.get_schedule(tenant).get(k) for k in audit_keys}
     billing_schedule.save_schedule(tenant, cleaned, user_id)
+    await finance_audit.record(
+        db, "billing.settings.schedule", resource_type="tenant_settings", resource_id=tenant.id,
+        summary="Automatic invoicing " + ("changed" if cleaned.get("enabled") else "switched off"),
+        before=before, after={k: cleaned.get(k) for k in audit_keys},
+    )
     await db.commit()
     return RedirectResponse(url="/settings/billing?saved=1#invoice-schedule", status_code=302)
 
@@ -557,6 +569,22 @@ async def settings_billing_save(
     tenant = await db.get(Tenant, tenant_id)
 
     if tenant:
+        from app.services import billing_credit_service, billing_plan_service, finance_audit
+
+        def _billing_words(t) -> dict:
+            s = t.settings or {}
+            b = s.get("billing") if isinstance(s.get("billing"), dict) else {}
+            return {
+                "billing_currency": s.get("billing_currency"),
+                "billing_banking_details": s.get("billing_banking_details"),
+                "billing_payment_instructions": s.get("billing_payment_instructions"),
+                "teacher_fee_status": bool(b.get("teacher_fee_status")),
+                "prorate_new_enrolments": bool(b.get("prorate_new_enrolments")),
+                "allocation_policy": billing_credit_service.allocation_policy(t),
+                "broken_after_days": billing_plan_service.broken_after_days(t),
+            }
+
+        before = _billing_words(tenant)
         settings = dict(tenant.settings or {})
         settings["billing_currency"] = billing_currency
         settings["billing_banking_details"] = billing_banking_details
@@ -588,6 +616,11 @@ async def settings_billing_save(
                 billing_opts["payment_plans"] = plans
         settings["billing"] = billing_opts
         tenant.settings = settings
+        await finance_audit.record(
+            db, "billing.settings.general", resource_type="tenant_settings",
+            resource_id=tenant.id, summary="Billing settings saved",
+            before=before, after=_billing_words(tenant),
+        )
 
         await db.commit()
 
@@ -701,11 +734,28 @@ async def settings_fee_messages_save(
         changed = {f: text[f] for f in ("subject", "body") if text[f] != default[f]}
         if changed:
             saved[key] = changed
+    from app.services import finance_audit
+
+    def _words(templates_: dict) -> dict:
+        out = {}
+        for key, _title, _when in fee_messages.TEMPLATE_KEYS:
+            text = {**fee_messages.DEFAULT_TEMPLATES[key], **(templates_.get(key) or {})}
+            out[f"{key}.subject"] = text["subject"]
+            out[f"{key}.body"] = text["body"]
+        return out
+
+    old_templates = ((tenant.settings or {}).get("billing") or {}).get("message_templates") or {}
     settings = dict(tenant.settings or {})
     billing = dict(settings.get("billing") or {})
     billing["message_templates"] = saved
     settings["billing"] = billing
     tenant.settings = settings
+    await finance_audit.record(
+        db, "billing.settings.fee_messages", resource_type="tenant_settings",
+        resource_id=tenant.id, summary="Fee messages to parents saved",
+        before=_words(old_templates if isinstance(old_templates, dict) else {}),
+        after=_words(saved),
+    )
     await db.commit()
     return RedirectResponse(url="/settings/fee-messages?saved=1", status_code=302)
 

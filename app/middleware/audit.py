@@ -153,9 +153,20 @@ class AuditMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        response = await call_next(request)
+        # Financial writes record their own row, with before/after
+        # (app/services/finance_audit.py). On success that row stands for
+        # the request and this generic one is skipped; failures (and a
+        # write whose own row could not be written) still get this row.
+        from app.services import finance_audit
 
-        if path in SELF_AUDITED_ON_SUCCESS and getattr(response, "status_code", 500) < 400:
+        marker, token = finance_audit.start_request()
+        try:
+            response = await call_next(request)
+        finally:
+            finance_audit.end_request(token)
+
+        ok = getattr(response, "status_code", 500) < 400
+        if ok and (path in SELF_AUDITED_ON_SUCCESS or finance_audit.wrote_row(marker)):
             return response
 
         try:

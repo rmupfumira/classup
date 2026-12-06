@@ -28,7 +28,31 @@ from app.models import (
     TransactionType,
     Vendor,
 )
+from app.services import finance_audit
 from app.utils.tenant_context import get_current_user_id_or_none, get_tenant_id
+
+# Fields recorded in the financial audit log (before / after).
+ACCOUNT_AUDIT_FIELDS = ("code", "name", "type", "description", "is_active", "invoice_only")
+BANK_AUDIT_FIELDS = (
+    "name", "bank_name", "account_number", "branch_code", "account_type", "currency",
+    "opening_balance", "opening_balance_date", "is_default", "is_active", "notes",
+)
+VENDOR_AUDIT_FIELDS = (
+    "name", "contact_person", "email", "phone", "address", "vat_number", "banking_details",
+    "notes", "is_active",
+)
+TX_AUDIT_FIELDS = (
+    "date", "type", "amount", "currency", "account_id", "bank_account_id",
+    "transfer_to_bank_account_id", "vendor_id", "student_id", "description", "reference",
+    "vat_amount", "vat_rate",
+)
+_TX_WORDS = {"INCOME": "Money in", "EXPENSE": "Expense", "TRANSFER": "Transfer"}
+
+
+def _tx_summary(tx, verb: str) -> str:
+    what = _TX_WORDS.get(tx.type, "Transaction")
+    text = f"{what} of {finance_audit.money_words(tx.amount, tx.currency)} {verb}"
+    return text + (f": {tx.description}" if tx.description else "")
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +293,11 @@ class AccountingService:
         db.add(acct)
         await db.flush()
         await db.refresh(acct)
+        await finance_audit.record(
+            db, "accounting.accounts.create", resource_type="chart_account", resource_id=acct.id,
+            summary=f"Category {acct.code} {acct.name} added to the chart of accounts",
+            after=finance_audit.snapshot(acct, ACCOUNT_AUDIT_FIELDS),
+        )
         return acct
 
     async def update_chart_account(
@@ -281,6 +310,7 @@ class AccountingService:
         invoice_only: bool | None = None,
     ) -> ChartAccount:
         acct = await self.get_chart_account(db, account_id)
+        before = finance_audit.snapshot(acct, ACCOUNT_AUDIT_FIELDS)
         if name is not None:
             if not name.strip():
                 raise ValidationException([{"field": "name", "message": "Name cannot be empty"}])
@@ -314,6 +344,11 @@ class AccountingService:
             acct.invoice_only = invoice_only
         await db.flush()
         await db.refresh(acct)
+        await finance_audit.record(
+            db, "accounting.accounts.update", resource_type="chart_account", resource_id=acct.id,
+            summary=f"Chart of accounts category {acct.code} {acct.name} changed",
+            before=before, after=finance_audit.snapshot(acct, ACCOUNT_AUDIT_FIELDS),
+        )
         return acct
 
     async def delete_chart_account(
@@ -338,6 +373,11 @@ class AccountingService:
         acct.deleted_at = datetime.utcnow()
         acct.is_active = False
         await db.flush()
+        await finance_audit.record(
+            db, "accounting.accounts.delete", resource_type="chart_account", resource_id=acct.id,
+            summary=f"Chart of accounts category {acct.code} {acct.name} removed",
+            before=finance_audit.snapshot(acct, ("code", "name", "type")),
+        )
 
     # ============================================================
     # Bank accounts CRUD
@@ -427,6 +467,11 @@ class AccountingService:
         db.add(bank)
         await db.flush()
         await db.refresh(bank)
+        await finance_audit.record(
+            db, "accounting.banks.create", resource_type="bank_account", resource_id=bank.id,
+            summary=f"Bank account added: {bank.name}",
+            after=finance_audit.snapshot(bank, BANK_AUDIT_FIELDS),
+        )
         return bank
 
     async def update_bank_account(
@@ -436,6 +481,7 @@ class AccountingService:
         **fields,
     ) -> BankAccount:
         bank = await self.get_bank_account(db, bank_id)
+        before = finance_audit.snapshot(bank, BANK_AUDIT_FIELDS)
 
         if "is_default" in fields and fields["is_default"]:
             await self._unset_default_banks(db, except_id=bank_id)
@@ -469,6 +515,11 @@ class AccountingService:
         )
         await db.flush()
         await db.refresh(bank)
+        await finance_audit.record(
+            db, "accounting.banks.update", resource_type="bank_account", resource_id=bank.id,
+            summary=f"Bank account changed: {bank.name}",
+            before=before, after=finance_audit.snapshot(bank, BANK_AUDIT_FIELDS),
+        )
         return bank
 
     async def _check_currency_change(
@@ -518,6 +569,11 @@ class AccountingService:
         bank.deleted_at = datetime.utcnow()
         bank.is_active = False
         await db.flush()
+        await finance_audit.record(
+            db, "accounting.banks.delete", resource_type="bank_account", resource_id=bank.id,
+            summary=f"Bank account removed: {bank.name}",
+            before=finance_audit.snapshot(bank, ("name", "bank_name", "currency")),
+        )
 
     async def _unset_default_banks(
         self, db: AsyncSession, except_id: uuid.UUID | None = None
@@ -670,12 +726,18 @@ class AccountingService:
         db.add(v)
         await db.flush()
         await db.refresh(v)
+        await finance_audit.record(
+            db, "accounting.vendors.create", resource_type="vendor", resource_id=v.id,
+            summary=f"Supplier added: {v.name}",
+            after=finance_audit.snapshot(v, VENDOR_AUDIT_FIELDS),
+        )
         return v
 
     async def update_vendor(
         self, db: AsyncSession, vendor_id: uuid.UUID, **fields
     ) -> Vendor:
         v = await self.get_vendor(db, vendor_id)
+        before = finance_audit.snapshot(v, VENDOR_AUDIT_FIELDS)
         editable = {
             "name", "contact_person", "email", "phone", "address",
             "vat_number", "banking_details", "notes", "is_active",
@@ -687,6 +749,11 @@ class AccountingService:
                 setattr(v, k, val.strip() if isinstance(val, str) else val)
         await db.flush()
         await db.refresh(v)
+        await finance_audit.record(
+            db, "accounting.vendors.update", resource_type="vendor", resource_id=v.id,
+            summary=f"Supplier changed: {v.name}",
+            before=before, after=finance_audit.snapshot(v, VENDOR_AUDIT_FIELDS),
+        )
         return v
 
     async def delete_vendor(self, db: AsyncSession, vendor_id: uuid.UUID) -> None:
@@ -694,6 +761,10 @@ class AccountingService:
         v.deleted_at = datetime.utcnow()
         v.is_active = False
         await db.flush()
+        await finance_audit.record(
+            db, "accounting.vendors.delete", resource_type="vendor", resource_id=v.id,
+            summary=f"Supplier removed: {v.name}", before=finance_audit.snapshot(v, ("name",)),
+        )
 
     # ============================================================
     # Transactions
@@ -825,7 +896,15 @@ class AccountingService:
         db.add(tx)
         await db.flush()
         await db.refresh(tx)
+        await self._audit_new_tx(db, tx)
         return tx
+
+    async def _audit_new_tx(self, db: AsyncSession, tx: AccountingTransaction) -> None:
+        await finance_audit.record(
+            db, "accounting.transactions.create", resource_type="accounting_transaction",
+            resource_id=tx.id, student_id=tx.student_id, summary=_tx_summary(tx, "recorded"),
+            after=finance_audit.snapshot(tx, TX_AUDIT_FIELDS),
+        )
 
     async def record_income(
         self,
@@ -882,6 +961,7 @@ class AccountingService:
         db.add(tx)
         await db.flush()
         await db.refresh(tx)
+        await self._audit_new_tx(db, tx)
         return tx
 
     async def record_transfer(
@@ -925,6 +1005,7 @@ class AccountingService:
         db.add(tx)
         await db.flush()
         await db.refresh(tx)
+        await self._audit_new_tx(db, tx)
         return tx
 
     async def update_transaction(
@@ -940,6 +1021,7 @@ class AccountingService:
             raise ValidationException([
                 {"field": "id", "message": "This transaction is auto-linked from a billing payment; edit the source payment instead"}
             ])
+        before = finance_audit.snapshot(tx, TX_AUDIT_FIELDS)
         editable = {
             "date", "amount", "account_id", "bank_account_id", "vendor_id",
             "student_id", "description", "reference", "vat_amount", "vat_rate",
@@ -960,6 +1042,11 @@ class AccountingService:
                 setattr(tx, k, v)
         await db.flush()
         await db.refresh(tx)
+        await finance_audit.record(
+            db, "accounting.transactions.update", resource_type="accounting_transaction",
+            resource_id=tx.id, student_id=tx.student_id, summary=_tx_summary(tx, "changed"),
+            before=before, after=finance_audit.snapshot(tx, TX_AUDIT_FIELDS),
+        )
         return tx
 
     async def delete_transaction(
@@ -972,6 +1059,12 @@ class AccountingService:
             ])
         tx.deleted_at = datetime.utcnow()
         await db.flush()
+        await finance_audit.record(
+            db, "accounting.transactions.delete", resource_type="accounting_transaction",
+            resource_id=tx.id, student_id=tx.student_id, summary=_tx_summary(tx, "removed"),
+            before=finance_audit.snapshot(tx, ("date", "type", "amount", "description",
+                                               "reference")),
+        )
 
     # ============================================================
     # Auto-link from billing

@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from app.services.wa_bot import cards
 from app.services.wa_bot.capabilities import _common as c
@@ -382,5 +383,318 @@ PAYMENT_HISTORY = register(CapabilitySpec(
 INVOICE_PDF = register(CapabilitySpec(
     name="invoice_pdf", kind=CapabilityKind.DELIVERABLE, request_model=InvoicePdfRequest,
     result_model=InvoicePdfResult, handler=_invoice_pdf, requires_features=BILLING,
+    child_scoped=True,
+))
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: next_payment, payment_arrangement, receipts, receipt_pdf.
+# The answers come from ``app.services.parent_fee_answers`` (shared with the
+# legacy bots); cards from ``wa_bot.cards``.
+# ---------------------------------------------------------------------------
+
+class NextPaymentRequest(BaseModel):
+    model_config = c.STRICT
+
+
+class DueItemModel(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["INVOICE", "INSTALMENT"]
+    label: str
+    amount: Decimal
+    due_date: date | None
+    overdue: bool
+    of: int = 0
+
+
+class NextPaymentResult(CapabilityResult):
+    card_kind = "next_payment"
+
+    child_name: str
+    currency: str
+    has_activity: bool
+    balance: Decimal
+    account_credit: Decimal
+    overdue_amount: Decimal
+    overdue_since: date | None
+    overdue_items: tuple[DueItemModel, ...]
+    due_date: date | None
+    due_amount: Decimal
+    due_items: tuple[DueItemModel, ...]
+
+    def facts(self, locale: str) -> tuple[FactSpec, ...]:
+        if not self.has_activity:
+            return (c.no_data_fact("fees_billed"),)
+        out: list[FactSpec] = []
+        if self.overdue_items:
+            out.append(c.money_fact("overdue_amount", self.currency, self.overdue_amount))
+            if self.overdue_since:
+                out.append(c.date_fact("overdue_since", self.overdue_since, locale))
+        if self.due_items:
+            out.append(c.money_fact("next_payment_amount", self.currency, self.due_amount))
+            out.append(c.date_fact("next_payment_due_date", self.due_date, locale))
+        for item in (*self.overdue_items, *self.due_items):
+            if item.kind == "INVOICE":
+                out.append(FactSpec(FactKind.INVOICE_REF, item.label, item.label,
+                                    "invoice_number"))
+        if self.account_credit > 0:
+            out.append(c.money_fact("account_in_credit", self.currency, self.account_credit))
+        if not out:
+            out.append(c.no_data_fact("payment_due"))
+        return tuple(out)
+
+    def card(self, locale: str) -> str:
+        return cards.next_payment_card(self, locale)
+
+    def model_summary(self) -> dict[str, Any]:
+        if not self.has_activity:
+            return {"no_account_activity": True}
+        kind = None
+        if self.due_items:
+            kind = ("instalment" if any(i.kind == "INSTALMENT" for i in self.due_items)
+                    else "invoice")
+        return {
+            "overdue": bool(self.overdue_items),
+            "next_payment_kind": kind,
+            "nothing_due": not self.overdue_items and not self.due_items,
+            "in_credit": self.account_credit > 0,
+        }
+
+
+def _due_items(items) -> tuple[DueItemModel, ...]:
+    return tuple(DueItemModel(kind=i.kind, label=i.label, amount=i.amount, due_date=i.due_date,
+                              overdue=i.overdue, of=i.of) for i in items)
+
+
+async def _next_payment(call: CapabilityCall) -> NextPaymentResult:
+    from app.services import parent_fee_answers as answers
+
+    info = await answers.next_payment(call.session, call.child.student_id)
+    return NextPaymentResult(
+        child_name=info.child_name, currency=info.currency, has_activity=info.has_activity,
+        balance=info.balance, account_credit=info.account_credit,
+        overdue_amount=info.overdue_amount, overdue_since=info.overdue_since,
+        overdue_items=_due_items(info.overdue_items), due_date=info.due_date,
+        due_amount=info.due_amount, due_items=_due_items(info.due_items),
+    )
+
+
+class PaymentArrangementRequest(BaseModel):
+    model_config = c.STRICT
+
+
+class InstalmentModel(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    number: int
+    due_date: date
+    amount: Decimal
+    paid: Decimal
+    remaining: Decimal
+    state: str
+
+
+class PaymentArrangementResult(CapabilityResult):
+    card_kind = "payment_arrangement"
+
+    child_name: str
+    currency: str
+    has_arrangement: bool
+    status: str | None = None
+    total: Decimal = Decimal("0.00")
+    paid: Decimal = Decimal("0.00")
+    remaining: Decimal = Decimal("0.00")
+    count: int = 0
+    frequency_words: str = ""
+    start_date: date | None = None
+    instalments: tuple[InstalmentModel, ...] = ()
+    next_instalment: InstalmentModel | None = None
+    late_instalments: tuple[InstalmentModel, ...] = ()
+
+    def facts(self, locale: str) -> tuple[FactSpec, ...]:
+        if not self.has_arrangement:
+            return (c.no_data_fact("payment_arrangement"),)
+        out = [
+            c.status_fact("arrangement_status", self.status or "", locale),
+            c.money_fact("arrangement_total", self.currency, self.total),
+            c.money_fact("arrangement_paid_so_far", self.currency, self.paid),
+            c.money_fact("arrangement_still_to_pay", self.currency, self.remaining),
+            c.count_fact("instalment_count", self.count),
+        ]
+        if self.next_instalment is not None:
+            out.append(c.money_fact("next_instalment_amount", self.currency,
+                                    self.next_instalment.remaining))
+            out.append(c.date_fact("next_instalment_due_date", self.next_instalment.due_date,
+                                   locale))
+        return tuple(out)
+
+    def card(self, locale: str) -> str:
+        return cards.arrangement_card(self if self.has_arrangement else None,
+                                      self.child_name, locale)
+
+    def model_summary(self) -> dict[str, Any]:
+        if not self.has_arrangement:
+            return {"no_arrangement": True}
+        return {"status": self.status, "late_instalments": len(self.late_instalments)}
+
+
+def _inst(i) -> InstalmentModel:
+    return InstalmentModel(number=i.number, due_date=i.due_date, amount=i.amount, paid=i.paid,
+                           remaining=i.remaining, state=i.state)
+
+
+async def _payment_arrangement(call: CapabilityCall) -> PaymentArrangementResult:
+    from app.services import parent_fee_answers as answers
+
+    info = await answers.arrangement(call.session, call.child.student_id)
+    if info is None:
+        _first, full, _cls = await c.student_names(call.session, call.context.tenant_id,
+                                                  call.child.student_id)
+        return PaymentArrangementResult(
+            child_name=full, currency=await c.currency_code(call.session, call.context.tenant_id),
+            has_arrangement=False)
+    return PaymentArrangementResult(
+        child_name=info.child_name, currency=info.currency, has_arrangement=True,
+        status=info.status, total=info.total, paid=info.paid, remaining=info.remaining,
+        count=info.count, frequency_words=info.frequency_words, start_date=info.start_date,
+        instalments=tuple(_inst(i) for i in info.instalments),
+        next_instalment=_inst(info.next_instalment) if info.next_instalment else None,
+        late_instalments=tuple(_inst(i) for i in info.late_instalments),
+    )
+
+
+class ReceiptsRequest(BaseModel):
+    model_config = c.STRICT
+
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class ReceiptItem(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    payment_id: uuid.UUID          # never shown to the model (facts carry no ids)
+    date: date
+    amount: Decimal
+    method: str
+    reference: str | None
+    reversed: bool
+
+
+class ReceiptsResult(CapabilityResult):
+    card_kind = "receipts"
+
+    child_name: str
+    currency: str
+    payments: tuple[ReceiptItem, ...]      # newest first; number = position + 1
+
+    def facts(self, locale: str) -> tuple[FactSpec, ...]:
+        if not self.payments:
+            return (c.no_data_fact("payments"),)
+        out = [c.count_fact("payment_count", len(self.payments))]
+        for n, p in enumerate(self.payments, start=1):
+            out.append(c.date_fact(f"payment_{n}_date", p.date, locale))
+            out.append(c.money_fact(f"payment_{n}_amount", self.currency, p.amount))
+        return tuple(out)
+
+    def card(self, locale: str) -> str:
+        return cards.receipts_card(self.child_name, self.currency, self.payments, locale)
+
+    def model_summary(self) -> dict[str, Any]:
+        return {"payments": len(self.payments),
+                "reversed_payment_numbers": [n for n, p in enumerate(self.payments, start=1)
+                                             if p.reversed]}
+
+
+async def _receipts(call: CapabilityCall) -> ReceiptsResult:
+    from app.services import parent_fee_answers as answers
+
+    req: ReceiptsRequest = call.request
+    info = await answers.recent_payments(call.session, call.child.student_id, limit=req.limit)
+    return ReceiptsResult(
+        child_name=info.child_name, currency=info.currency,
+        payments=tuple(ReceiptItem(payment_id=p.payment_id, date=p.date, amount=p.amount,
+                                   method=p.method, reference=p.reference, reversed=p.reversed)
+                       for p in info.payments),
+    )
+
+
+class ReceiptPdfRequest(BaseModel):
+    model_config = c.STRICT
+
+    # The payment's number in the receipts list (1 = the most recent payment).
+    payment_number: int = Field(default=1, ge=1, le=10)
+    # A MENU row names the payment itself; hidden from the model's schema
+    # (it is still checked against this child's own payments).
+    payment_id: SkipJsonSchema[uuid.UUID | None] = None
+
+
+class ReceiptPdfResult(CapabilityResult):
+    child_name: str
+    reversed: bool = False
+    payment_date: date | None = None
+    amount: Decimal | None = None
+    currency: str = ""
+    recipe: Any = None
+
+    def facts(self, locale: str) -> tuple[FactSpec, ...]:
+        if self.reversed or self.amount is None or self.payment_date is None:
+            return (c.no_data_fact("receipt"),)
+        return (c.date_fact("receipt_payment_date", self.payment_date, locale),
+                c.money_fact("receipt_amount", self.currency, self.amount))
+
+    def deliverables(self) -> tuple[Deliverable, ...]:
+        if self.recipe is None:
+            return ()
+        return (Deliverable(part_kind="document", recipe=self.recipe,
+                            caption=cards.receipt_caption(self.child_name, self.currency,
+                                                          self.amount, self.payment_date)),)
+
+    def model_summary(self) -> dict[str, Any]:
+        return {"payment_reversed_no_receipt": True} if self.reversed else {}
+
+
+async def _receipt_pdf(call: CapabilityCall) -> ReceiptPdfResult:
+    from app.services import parent_fee_answers as answers
+    from app.services.wa_bot.plan import receipt_pdf_recipe
+
+    req: ReceiptPdfRequest = call.request
+    sid = call.child.student_id
+    _first, full, _cls = await c.student_names(call.session, call.context.tenant_id, sid)
+    try:
+        pid = await answers.resolve_payment(call.session, sid, payment_id=req.payment_id,
+                                            number=req.payment_number)
+        payment, _invoice = await answers.load_receipt_payment(call.session, sid, pid)
+    except answers.ReceiptUnavailable as exc:
+        if exc.reason == "reversed":
+            return ReceiptPdfResult(child_name=full, reversed=True)
+        raise CapabilityError(ErrorCode.NOT_FOUND, "payment") from None
+    return ReceiptPdfResult(
+        child_name=full, payment_date=payment.payment_date, amount=Decimal(payment.amount),
+        currency=await c.currency_code(call.session, call.context.tenant_id),
+        recipe=receipt_pdf_recipe(student_id=sid, payment_id=payment.id,
+                                  parent_id=call.context.user_id,
+                                  tenant_id=call.context.tenant_id),
+    )
+
+
+NEXT_PAYMENT = register(CapabilitySpec(
+    name="next_payment", kind=CapabilityKind.READ, request_model=NextPaymentRequest,
+    result_model=NextPaymentResult, handler=_next_payment, requires_features=BILLING,
+    child_scoped=True,
+))
+PAYMENT_ARRANGEMENT = register(CapabilitySpec(
+    name="payment_arrangement", kind=CapabilityKind.READ,
+    request_model=PaymentArrangementRequest, result_model=PaymentArrangementResult,
+    handler=_payment_arrangement, requires_features=BILLING, child_scoped=True,
+))
+RECEIPTS = register(CapabilitySpec(
+    name="receipts", kind=CapabilityKind.READ, request_model=ReceiptsRequest,
+    result_model=ReceiptsResult, handler=_receipts, requires_features=BILLING,
+    child_scoped=True,
+))
+RECEIPT_PDF = register(CapabilitySpec(
+    name="receipt_pdf", kind=CapabilityKind.DELIVERABLE, request_model=ReceiptPdfRequest,
+    result_model=ReceiptPdfResult, handler=_receipt_pdf, requires_features=BILLING,
     child_scoped=True,
 ))

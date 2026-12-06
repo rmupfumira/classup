@@ -84,6 +84,7 @@ from app.models.billing_plan import (
 )
 from app.models.student import Student
 from app.models.tenant import Tenant
+from app.services import finance_audit
 from app.utils.tenant_context import get_current_user_id_or_none, get_tenant_id
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,7 @@ async def save_settings(db: AsyncSession, days: Any) -> dict:
     tenant = await db.get(Tenant, get_tenant_id())
     if tenant is None:
         raise NotFoundException("School not found")
+    before = broken_after_days(tenant)
     settings = dict(tenant.settings or {})
     billing = dict(settings.get("billing") or {})
     plans = dict(billing.get("payment_plans") or {})
@@ -166,6 +168,12 @@ async def save_settings(db: AsyncSession, days: Any) -> dict:
     settings["billing"] = billing
     tenant.settings = settings
     await db.flush()
+    await finance_audit.record(
+        db, "billing.settings.payment_plans", resource_type="tenant_settings",
+        resource_id=tenant.id,
+        summary="Changed how many days late an instalment may be before an arrangement is broken",
+        before={"broken_after_days": before}, after={"broken_after_days": n},
+    )
     return {"broken_after_days": n}
 
 
@@ -681,6 +689,18 @@ async def create_plan(db: AsyncSession, student_id: uuid.UUID, *, notes: str | N
                                       due_date=d, amount=a)
                 for n, (d, a) in enumerate(t["instalments"], start=1)])
     await db.flush()
+    currency = await finance_audit.currency(db)
+    await finance_audit.record(
+        db, "billing.payment_plans.create", resource_type="billing_payment_plan",
+        resource_id=plan.id, student_id=student_id,
+        summary=(f"Payment arrangement set up: {finance_audit.money_words(t['total'], currency)} "
+                 f"in {len(t['instalments'])} instalment(s), {FREQUENCY_WORDS.get(t['frequency'], '')}"
+                 ).rstrip(", "),
+        after={"status": plan.status, "total_amount": t["total"], "start_date": t["start_date"],
+               "frequency": t["frequency"],
+               "instalments": [f"{d.isoformat()}: {money(a)}" for d, a in t["instalments"]],
+               "invoice_number": ", ".join(inv.invoice_number for inv in t["invoices"])},
+    )
     return plan
 
 
@@ -711,11 +731,19 @@ async def cancel_plan(db: AsyncSession, plan_id: uuid.UUID, reason: str) -> Bill
         raise ValidationException("This arrangement is already cancelled.")
     if plan.status == PlanStatus.COMPLETED.value:
         raise ValidationException("This arrangement is completed; there is nothing to cancel.")
+    before = plan.status
     plan.status = PlanStatus.CANCELLED.value
     plan.cancelled_at = datetime.now(timezone.utc)
     plan.cancelled_by = get_current_user_id_or_none()
     plan.cancel_reason = reason
     await db.flush()
+    await finance_audit.record(
+        db, "billing.payment_plans.cancel", resource_type="billing_payment_plan",
+        resource_id=plan.id, student_id=plan.student_id,
+        summary=f"Payment arrangement cancelled: {reason}",
+        before={"status": before, "cancel_reason": None},
+        after={"status": plan.status, "cancel_reason": reason},
+    )
     return plan
 
 
@@ -729,6 +757,7 @@ async def mark_plans(db: AsyncSession, today: date | None = None) -> dict:
         return {}
     now = datetime.now(timezone.utc)
     stats: dict[str, int] = {}
+    changed: list[tuple[BillingPaymentPlan, str, PlanView]] = []
     for v in await views(db, plans, today=today):
         if v.status == v.plan.status:
             continue
@@ -736,12 +765,25 @@ async def mark_plans(db: AsyncSession, today: date | None = None) -> dict:
             v.plan.broken_at = now
         elif v.status == PlanStatus.COMPLETED.value:
             v.plan.completed_at = now
+        changed.append((v.plan, v.plan.status, v))
         v.plan.status = v.status
         key = v.status.lower()
         stats[key] = stats.get(key, 0) + 1
     if stats:
         await db.flush()
         logger.info("tenant %s: payment arrangements marked %s", get_tenant_id(), stats)
+        # Made by the jobs (or the fees-overview safety net): the system.
+        for plan, old, v in changed:
+            words = {PlanStatus.BROKEN.value: "an instalment was missed",
+                     PlanStatus.COMPLETED.value: "paid in full"}.get(plan.status, "")
+            await finance_audit.record(
+                db, "billing.payment_plans.status", resource_type="billing_payment_plan",
+                resource_id=plan.id, student_id=plan.student_id, system=True,
+                summary=(f"Payment arrangement is now {STATUS_WORDS.get(plan.status, plan.status).split(':')[0].lower()}"
+                         + (f": {words}" if words else "")),
+                before={"status": old, "paid": None},
+                after={"status": plan.status, "paid": v.paid},
+            )
     return stats
 
 

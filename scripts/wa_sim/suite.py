@@ -46,7 +46,9 @@ REDIS_PORT = 6391
 REDIS_URL = f"redis://127.0.0.1:{REDIS_PORT}/0"
 REDIS_CONTAINER = "classup-wasim-redis"
 DATA_TOOLS = {"get_fee_balance", "get_family_balance", "get_payment_history", "get_attendance",
-              "get_latest_report", "prepare_invoice_pdf", "prepare_report_pdf", "prepare_photos"}
+              "get_latest_report", "prepare_invoice_pdf", "prepare_report_pdf", "prepare_photos",
+              "get_next_payment", "get_payment_arrangement", "get_receipts",
+              "prepare_receipt_pdf"}
 
 
 # --- processes -----------------------------------------------------------------

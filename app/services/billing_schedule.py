@@ -57,6 +57,7 @@ from app.models.billing import BillingFeeItem
 from app.models.student import Student
 from app.models.tenant import Tenant
 from app.models.user import Role, User
+from app.services import finance_audit
 from app.utils.tenant_context import get_tenant_id
 
 logger = logging.getLogger(__name__)
@@ -330,8 +331,11 @@ async def _run(db: AsyncSession, tenant: Tenant, due: Due, now: datetime) -> dic
         for start, end, fee_ids, is_month in await _billing_runs(db, tenant, month):
             if not fee_ids:
                 continue
-            out = await svc.generate_invoices(db, _request(
-                learners, fee_ids, start, end, due_date, send), created_by=created_by)
+            # Automatic: the audit row names the system, not the admin
+            # the invoices are created in the name of.
+            with finance_audit.as_system():
+                out = await svc.generate_invoices(db, _request(
+                    learners, fee_ids, start, end, due_date, send), created_by=created_by)
             created += len(out)
             without_parent += out.students_without_parents
             # A term's fees are skipped in its later months by design; only

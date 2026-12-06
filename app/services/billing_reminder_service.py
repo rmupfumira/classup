@@ -204,6 +204,7 @@ async def save_policy(db: AsyncSession, raw: Any) -> dict:
         raise NotFoundException("School not found")
     policy = normalise_policy(raw)
     policy.pop("migrated_from_overdue_reminders", None)  # the school has now chosen
+    before = get_policy(tenant)
     settings = dict(tenant.settings or {})
     billing = dict(settings.get("billing") or {})
     billing["reminders"] = policy
@@ -213,7 +214,22 @@ async def save_policy(db: AsyncSession, raw: Any) -> dict:
     settings["billing_overdue_reminders_enabled"] = policy["enabled"]
     tenant.settings = settings
     await db.flush()
+    from app.services import finance_audit
+
+    await finance_audit.record(
+        db, "billing.settings.reminders", resource_type="tenant_settings", resource_id=tenant.id,
+        summary="Payment reminders " + ("changed" if policy["enabled"] else "switched off"),
+        before=_policy_words(before), after=_policy_words(policy),
+    )
     return policy
+
+
+def _policy_words(policy: dict) -> dict:
+    """The reminder policy as the audit log shows it."""
+    steps = [f"{describe_step(int(s.get('offset_days', 0)))} ({', '.join(s.get('channels') or [])})"
+             for s in (policy or {}).get("steps") or []]
+    return {"enabled": bool((policy or {}).get("enabled")),
+            "send_hour": (policy or {}).get("send_hour"), "steps": steps}
 
 
 def _school_tz(tenant):

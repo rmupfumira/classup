@@ -521,7 +521,9 @@ async def test_invoice_generation_is_flat_and_queues_emails(db, school30, provid
     assert sends10 == 0 and sends30 == 0
     # 10 then 20 students: the statement count must not grow per student.
     assert c30.n <= c10.n + 1, f"10 students: {c10.n}, 20 students: {c30.n}\n" + "\n".join(c30.sql)
-    assert c30.n <= 20
+    # 20 + the run's one financial audit row (savepoint, who did it, insert,
+    # release): a fixed cost, not per student.
+    assert c30.n <= 24
 
     # Numbers, totals and statuses exactly as before.
     snaps = snap10 + snap30

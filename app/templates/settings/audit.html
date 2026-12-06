@@ -11,8 +11,9 @@
             <h1 class="text-3xl md:text-4xl lg:text-5xl font-extrabold tracking-tight leading-[1.05] text-white mb-3">Activity log</h1>
             <p class="text-navy-100 text-base md:text-lg leading-relaxed">
                 Who did what at <strong class="text-white">{{ tenant.name if tenant else 'this school' }}</strong>:
-                sign-ins and every change, including invoices, payments, cancellations,
-                settings, imports, and student and class edits.
+                sign-ins and every change, including invoices, payments, credit notes, refunds,
+                payment arrangements, fee settings, the school's books, imports, and learner
+                and class edits. Money changes show what they were before and after.
             </p>
         </div>
     </section>
@@ -23,9 +24,15 @@
             <label for="f-area" class="block text-xs font-medium text-navy-600 mb-1">Area</label>
             <select id="f-area" class="cu-select">
                 <option value="">All activity</option>
-                <option value="billing.">Billing (invoices + payments)</option>
-                <option value="billing.payments">Payments only</option>
-                <option value="billing.invoices">Invoices only</option>
+                <option value="billing.">School fees (every money change)</option>
+                <option value="billing.payments">Payments</option>
+                <option value="billing.invoices">Invoices</option>
+                <option value="billing.fee_">Fees, discounts and bursaries</option>
+                <option value="billing.credit_notes">Credit notes</option>
+                <option value="billing.refunds">Refunds</option>
+                <option value="billing.payment_plans">Payment arrangements</option>
+                <option value="billing.settings">Fee settings</option>
+                <option value="accounting.">Accounts (the school's books)</option>
                 <option value="students.">Students</option>
                 <option value="classes.">Classes</option>
                 <option value="attendance.">Attendance</option>
@@ -86,8 +93,101 @@
     </div>
 </div>
 
+<script type="application/json" id="audit-words">{{ audit_words | tojson }}</script>
 <script nonce="{{ csp_nonce() }}">
 let _page = 1;
+const WORDS = JSON.parse(document.getElementById('audit-words').textContent || '{}');
+
+function esc(v) {
+    return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// One value in school words: status codes become "Awaiting payment",
+// yes / no for switches; money with thousands separators.
+function showValue(field, v) {
+    if (v === null || v === undefined || v === '') return '—';
+    if (v === true) return 'Yes';
+    if (v === false) return 'No';
+    if (Array.isArray(v)) return v.length ? v.map(x => showValue(field, x)).join('; ') : '—';
+    if (typeof v === 'object') return Object.entries(v).map(([k, x]) => fieldLabel(k) + ': ' + showValue(k, x)).join('; ');
+    const map = (WORDS.values || {})[field];
+    if (map && map[v]) return map[v];
+    if (/^\d{4}-\d{2}-\d{2}T/.test(v)) return new Date(v).toLocaleString();
+    // Money is stored as "1500.00": shown as "1,500.00" like the fee pages.
+    if (typeof v === 'string' && /^-?\d+\.\d{2}$/.test(v)) {
+        const [whole, cents] = v.split('.');
+        return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + cents;
+    }
+    return String(v);
+}
+
+function fieldLabel(field) {
+    const parts = String(field).split('.');
+    const key = parts[parts.length - 1];
+    const base = (WORDS.fields || {})[key] || key.replace(/_/g, ' ');
+    if (parts.length > 1) {
+        const head = parts[0].replace(/_/g, ' ');
+        return head.charAt(0).toUpperCase() + head.slice(1) + ' — ' + base.toLowerCase();
+    }
+    return base;
+}
+
+// before / after as a small table: what it was, what it is now.
+function changesTable(before, after) {
+    const b = before || {};
+    const a = after || {};
+    const keys = [...new Set([...Object.keys(b), ...Object.keys(a)])];
+    if (!keys.length) return '';
+    const created = !Object.keys(b).length;
+    const removed = !Object.keys(a).length;
+    return `<table class="mt-1 w-full text-xs">
+        <thead><tr class="text-navy-500">
+            <th class="text-left font-medium pr-2 py-0.5">What</th>
+            ${created ? '' : '<th class="text-left font-medium pr-2 py-0.5">Before</th>'}
+            ${removed ? '' : '<th class="text-left font-medium py-0.5">After</th>'}
+        </tr></thead>
+        <tbody>${keys.map(k => `<tr class="align-top">
+            <td class="pr-2 py-0.5 text-navy-600">${esc(fieldLabel(k))}</td>
+            ${created ? '' : `<td class="pr-2 py-0.5 text-rose-700 break-words">${esc(showValue(k, b[k]))}</td>`}
+            ${removed ? '' : `<td class="py-0.5 text-success-700 break-words">${esc(showValue(k, a[k]))}</td>`}
+        </tr>`).join('')}</tbody>
+    </table>`;
+}
+
+function changesBlock(d) {
+    if (!d || (!d.before && !d.after && !d.items)) return '';
+    let inner = changesTable(d.before, d.after);
+    (d.items || []).forEach(it => {
+        const t = changesTable(it.before, it.after);
+        if (t) inner += `<div class="mt-2 text-xs font-medium text-navy-700">${esc(it.label)}</div>${t}`;
+    });
+    if (d.items_not_listed) inner += `<p class="mt-1 text-xs text-navy-500">and ${esc(d.items_not_listed)} more</p>`;
+    if (!inner) return '<div class="text-xs text-navy-400 mt-1">Saved with nothing changed.</div>';
+    return `<details class="mt-1">
+        <summary class="cursor-pointer text-xs font-medium text-primary-700 inline-flex items-center min-h-[44px]">Show what changed</summary>
+        <div class="rounded-md bg-navy-50 p-2 overflow-x-auto">${inner}</div>
+    </details>`;
+}
+
+function actionCell(e) {
+    const d = e.details || {};
+    const label = (WORDS.actions || {})[e.action];
+    let html = `<div class="font-medium text-neutral-800">${esc(label || fmtAction(e.action))}</div>`;
+    if (d.summary) html += `<div class="text-xs text-navy-600">${esc(d.summary)}</div>`;
+    if (d.student_name) html += `<div class="text-xs text-navy-500">Learner: ${esc(d.student_name)}</div>`;
+    return html + changesBlock(d);
+}
+
+function whoCell(e) {
+    if (e.user_role === 'SYSTEM') {
+        return `<div class="text-neutral-800 font-medium">${esc(e.user_name || 'System (automatic)')}</div>
+                <div class="text-xs text-navy-400">Done automatically by ClassUp</div>`;
+    }
+    return `<div class="text-neutral-800 font-medium">${esc((e.user_name && e.user_name.trim()) || e.user_email || 'Unknown')}</div>
+            <div class="text-xs text-navy-400">${esc(e.user_role || '')}${e.ip_address ? ' · ' + esc(e.ip_address) : ''}</div>`;
+}
 let _totalPages = 1;
 
 function fmtDate(iso) {
@@ -138,12 +238,9 @@ async function load(page = 1) {
             body.innerHTML = rows.map(e => `
                 <tr class="hover:bg-navy-50/50">
                     <td data-label="When" class="px-3 py-2 whitespace-nowrap text-navy-600">${fmtDate(e.created_at)}</td>
-                    <td class="cu-stack-primary px-3 py-2">
-                        <div class="text-neutral-800 font-medium">${(e.user_name && e.user_name.trim()) || e.user_email || 'Unknown'}</div>
-                        <div class="text-xs text-navy-400">${e.user_role || ''}${e.ip_address ? ' · ' + e.ip_address : ''}</div>
-                    </td>
-                    <td data-label="Action" class="px-3 py-2 text-neutral-700">${fmtAction(e.action)}</td>
-                    <td data-label="Path" class="px-3 py-2 text-navy-500 font-mono text-xs break-all"><div class="min-w-0">${e.method || ''} ${e.path || ''}</div></td>
+                    <td class="cu-stack-primary px-3 py-2">${whoCell(e)}</td>
+                    <td data-label="Action" class="px-3 py-2 text-neutral-700 sm:min-w-64">${actionCell(e)}</td>
+                    <td data-label="Path" class="px-3 py-2 text-navy-500 font-mono text-xs break-all"><div class="min-w-0">${esc(e.method || '')} ${esc(e.path || '')}</div></td>
                     <td data-label="Status" class="px-3 py-2 text-right whitespace-nowrap">${statusBadge(e.status_code)}</td>
                 </tr>
             `).join('');
@@ -156,7 +253,7 @@ async function load(page = 1) {
     } catch (err) {
         body.innerHTML = `<tr><td colspan="5" class="text-center py-8">
             <p class="text-sm text-danger-600">Couldn't load activity.</p>
-            <p class="text-xs text-navy-500 mt-1">${err.message || 'Request failed'}</p>
+            <p class="text-xs text-navy-500 mt-1">${esc(err.message || 'Request failed')}</p>
         </td></tr>`;
     }
 }

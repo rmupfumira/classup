@@ -66,7 +66,8 @@ class RecipeRef:
         return PartKind.IMAGE.value if self.name == "photo" else PartKind.DOCUMENT.value
 
 
-_RECORD_KEY = {"invoice_pdf": "invoice_id", "report_pdf": "report_id", "photo": "file_entity_id"}
+_RECORD_KEY = {"invoice_pdf": "invoice_id", "report_pdf": "report_id", "photo": "file_entity_id",
+               "receipt_pdf": "payment_id"}
 
 
 def strip_private(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -144,6 +145,8 @@ async def render(recipe: Mapping[str, Any], session: AsyncSession) -> RenderedMe
                 return await _render_invoice(session, ref, record)
             if ref.name == "report_pdf":
                 return await _render_report(session, ref, record)
+            if ref.name == "receipt_pdf":
+                return await _render_receipt(session, ref, record)
             return await _render_photo(ref, record)
         except CapabilityError:
             raise
@@ -166,6 +169,8 @@ async def _load_record(session: AsyncSession, ref: RecipeRef) -> Any:
                 BillingInvoice.status.not_in(("DRAFT", "CANCELLED")),
             )
         )).scalar_one_or_none()
+    elif ref.name == "receipt_pdf":
+        record = await _load_receipt(session, ref)
     elif ref.name == "report_pdf":
         record = (await session.execute(
             select(DailyReport).where(
@@ -211,6 +216,37 @@ async def _render_invoice(session: AsyncSession, ref: RecipeRef, invoice: Billin
         # The invoice exists (checked above), so the tool's renderer failed.
         raise CapabilityError(ErrorCode.INTERNAL, "invoice PDF render")
     return RenderedMedia(PartKind.DOCUMENT.value, doc.file_bytes, doc.mime_type,
+                         doc.filename, doc.caption)
+
+
+async def _load_receipt(session: AsyncSession, ref: RecipeRef) -> Any:
+    """The payment, re-checked at send time with the parent's viewer
+    rules (``parent_fee_answers.load_receipt_payment``): a payment reversed
+    or removed since planning is never sent (NOT_FOUND → part FAILED)."""
+    from app.services import parent_fee_answers as answers
+    from app.services.wa_bot.capabilities.runtime import parent_context
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(tenant_id=ref.tenant_id, user_id=ref.parent_id, role="PARENT")
+    try:
+        with parent_context(ctx):
+            return await answers.load_receipt_payment(session, ref.student_id, ref.record_id)
+    except answers.ReceiptUnavailable:
+        return None
+
+
+async def _render_receipt(session: AsyncSession, ref: RecipeRef, record: Any) -> RenderedMedia:
+    from app.services import parent_fee_answers as answers
+    from app.services.wa_bot.capabilities.runtime import parent_context
+    from types import SimpleNamespace
+
+    ctx = SimpleNamespace(tenant_id=ref.tenant_id, user_id=ref.parent_id, role="PARENT")
+    try:
+        with parent_context(ctx):
+            doc = await answers.receipt_pdf(session, ref.student_id, ref.record_id)
+    except answers.ReceiptUnavailable as exc:
+        raise CapabilityError(ErrorCode.NOT_FOUND, "receipt payment") from exc
+    return RenderedMedia(PartKind.DOCUMENT.value, doc.file_bytes, "application/pdf",
                          doc.filename, doc.caption)
 
 

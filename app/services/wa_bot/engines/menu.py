@@ -4,7 +4,9 @@ capabilities and rendering the shared cards.
 Same vocabulary and wording as ``whatsapp_menu_bot`` (it reuses that
 module's menu / picker / help builders): ``menu:main``, ``menu:help``,
 ``menu:announcements``, ``menu:<flow>`` and ``pick:<flow>:<child_id>``
-with flow ∈ {balance, attendance, reports, teacher}. Anything else goes
+with flow ∈ {balance, attendance, reports, teacher, next_due, arrangement,
+receipts}, and ``receipt:<child_id>:<payment_id>`` (send that receipt PDF,
+as a recipe). Anything else goes
 home to the main menu. v2 only: with two or more children the balance
 picker has one more row, ``menu:family_balance`` (all children together,
 the ``family_balance`` capability).
@@ -31,11 +33,16 @@ from app.services.wa_bot.context import ChildRef, TurnContext
 from app.services.wa_bot.errors import ErrorCode
 from app.services.whatsapp_menu_bot import (
     NO_CHILDREN_TEXT,
+    RECEIPT_PREFIX,
+    DocumentReply,
     MenuResponse,
     TextReply,
     child_picker_reply,
     help_reply,
     main_menu_reply,
+    parse_receipt_id,
+    receipt_unavailable_reply,
+    receipts_reply,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,6 +52,9 @@ CHILD_FLOWS: Final = {
     "attendance": ("attendance_history", {"days": 7}),
     "reports": ("latest_report", {}),
     "teacher": ("class_teacher", {}),
+    "next_due": ("next_payment", {}),
+    "arrangement": ("payment_arrangement", {}),
+    "receipts": ("receipts", {"limit": 5}),
 }
 
 # The balance picker's "all children" row (v2 only; the legacy menu has none).
@@ -115,6 +125,16 @@ class MenuEngine:
             flow = key[len("menu:"):]
             if flow in CHILD_FLOWS:
                 return await self.choose_child(flow)
+        if key.startswith(RECEIPT_PREFIX):
+            parsed = parse_receipt_id(key)
+            if parsed is None:
+                return self.main_menu()
+            child = self.ctx.child_by_student(parsed[0])
+            if child is None:
+                logger.warning("MENU receipt for a child not on this account (user %s)",
+                               self.ctx.user_id)
+                return self.main_menu()
+            return await self.send_receipt(child, parsed[1])
         if key.startswith("pick:"):
             parts = key.split(":", 2)
             if len(parts) == 3:
@@ -157,7 +177,24 @@ class MenuEngine:
         if flow not in CHILD_FLOWS:
             return self.main_menu()
         name, request = CHILD_FLOWS[flow]
-        return self._render(await self._run(name, dict(request), child))
+        out = await self._run(name, dict(request), child)
+        if flow == "receipts" and out.ok:
+            r = out.result
+            return receipts_reply(child.student_id, r.child_name, r.currency, r.payments,
+                                  self.ctx.locale)
+        return self._render(out)
+
+    async def send_receipt(self, child: ChildRef, payment_id: uuid.UUID) -> MenuResponse:
+        out = await self._run("receipt_pdf", {"payment_id": payment_id}, child)
+        if out.ok and getattr(out.result, "reversed", False):
+            return receipt_unavailable_reply("reversed", self.ctx.locale)
+        if out.ok and out.deliverable_ids:
+            item = self.ledger.deliverables[out.deliverable_ids[0]]
+            return DocumentReply(file_bytes=b"", mime_type="application/pdf", filename="",
+                                 caption=item.caption, recipe=item.recipe)
+        if out.error is ErrorCode.NOT_FOUND:
+            return receipt_unavailable_reply("not_found", self.ctx.locale)
+        return self._render(out)
 
     def _render(self, out: CapabilityOutcome) -> MenuResponse:
         if out.ok and out.card_ref:

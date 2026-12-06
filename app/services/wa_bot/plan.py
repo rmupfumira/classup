@@ -42,6 +42,7 @@ __all__ = [
     "Plan",
     "PlannedPart",
     "RECIPE_KINDS",
+    "ReceiptPdfRecipe",
     "ReportPdfRecipe",
     "TurnEffects",
     "TurnOutcome",
@@ -49,6 +50,7 @@ __all__ = [
     "invoice_pdf_recipe",
     "part_dedupe_key",
     "photo_recipe",
+    "receipt_pdf_recipe",
     "report_pdf_recipe",
     "thaw",
     "validate_recipe",
@@ -108,6 +110,14 @@ class ReportPdfRecipe(TypedDict):
     tenant_id: str
 
 
+class ReceiptPdfRecipe(TypedDict):
+    recipe: str            # "receipt_pdf"
+    student_id: str
+    payment_id: str
+    parent_id: str
+    tenant_id: str
+
+
 class PhotoRecipe(TypedDict):
     recipe: str            # "photo"
     student_id: str
@@ -121,12 +131,14 @@ _RECIPE_IDS: Final = MappingProxyType({
     "invoice_pdf": ("student_id", "invoice_id", "parent_id", "tenant_id"),
     "report_pdf": ("student_id", "report_id", "parent_id", "tenant_id"),
     "photo": ("student_id", "file_entity_id", "parent_id", "tenant_id"),
+    "receipt_pdf": ("student_id", "payment_id", "parent_id", "tenant_id"),
 })
 RECIPE_KINDS: Final[frozenset[str]] = frozenset(_RECIPE_IDS)
 _RECIPE_PART_KIND: Final = MappingProxyType({
     "invoice_pdf": PartKind.DOCUMENT.value,
     "report_pdf": PartKind.DOCUMENT.value,
     "photo": PartKind.IMAGE.value,
+    "receipt_pdf": PartKind.DOCUMENT.value,
 })
 
 
@@ -170,6 +182,12 @@ def report_pdf_recipe(*, student_id: uuid.UUID, report_id: uuid.UUID,
                       parent_id: uuid.UUID, tenant_id: uuid.UUID) -> Mapping[str, Any]:
     return freeze({"recipe": "report_pdf", **_ids(student_id=student_id, report_id=report_id,
                                                   parent_id=parent_id, tenant_id=tenant_id)})
+
+
+def receipt_pdf_recipe(*, student_id: uuid.UUID, payment_id: uuid.UUID,
+                       parent_id: uuid.UUID, tenant_id: uuid.UUID) -> Mapping[str, Any]:
+    return freeze({"recipe": "receipt_pdf", **_ids(student_id=student_id, payment_id=payment_id,
+                                                   parent_id=parent_id, tenant_id=tenant_id)})
 
 
 def photo_recipe(*, student_id: uuid.UUID, file_entity_id: uuid.UUID, parent_id: uuid.UUID,

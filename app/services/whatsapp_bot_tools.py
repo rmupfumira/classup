@@ -118,6 +118,18 @@ class InvoicePdfInput(BaseModel):
     invoice_number: str | None = Field(default=None, max_length=50)
 
 
+class ReceiptsInput(BaseModel):
+    child_id: uuid.UUID
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class ReceiptPdfInput(BaseModel):
+    child_id: uuid.UUID
+    # The payment's number in get_child_receipts (1 = newest). No ids: the
+    # model never needs a payment UUID.
+    payment_number: int = Field(default=1, ge=1, le=10)
+
+
 class PhotosInput(BaseModel):
     limit: int = Field(default=3, ge=1, le=3)
 
@@ -926,3 +938,60 @@ async def get_recent_photos(
                 continue
 
     return payloads
+
+
+# ---------------------------------------------------------------------------
+# School fees: next payment due, payment arrangement, receipts (phase 8)
+# ---------------------------------------------------------------------------
+#
+# Thin wrappers over ``app.services.parent_fee_answers`` (shared with the v2
+# capabilities) that add this module's ownership check. The caller has set
+# the parent's tenant / user / role context (both bot dispatchers do).
+
+
+async def get_child_next_payment(db: AsyncSession, parent_id: uuid.UUID, child_id: uuid.UUID):
+    """When the child's next school-fee payment is due (``NextPayment``)."""
+    from app.services import parent_fee_answers as answers
+
+    tenant_id = await _resolve_tenant_id(db, parent_id)
+    await _verify_parent_owns_child(db, parent_id, child_id, tenant_id)
+    return await answers.next_payment(db, child_id)
+
+
+async def get_child_payment_arrangement(db: AsyncSession, parent_id: uuid.UUID,
+                                        child_id: uuid.UUID):
+    """The child's payment arrangement (``ArrangementInfo``) or None."""
+    from app.services import parent_fee_answers as answers
+
+    tenant_id = await _resolve_tenant_id(db, parent_id)
+    await _verify_parent_owns_child(db, parent_id, child_id, tenant_id)
+    return await answers.arrangement(db, child_id)
+
+
+async def get_child_receipts(db: AsyncSession, parent_id: uuid.UUID, child_id: uuid.UUID,
+                             limit: int = 5):
+    """Recent payments, newest first, reversed ones marked (``PaymentList``)."""
+    from app.services import parent_fee_answers as answers
+
+    tenant_id = await _resolve_tenant_id(db, parent_id)
+    await _verify_parent_owns_child(db, parent_id, child_id, tenant_id)
+    return await answers.recent_payments(db, child_id, limit=limit)
+
+
+async def get_child_receipt_pdf(db: AsyncSession, parent_id: uuid.UUID, child_id: uuid.UUID, *,
+                                payment_id: uuid.UUID | None = None,
+                                payment_number: int | None = None) -> DocumentPayload:
+    """The receipt PDF for one of the child's payments, picked by id (a
+    menu row) or by its number in ``get_child_receipts``. Raises
+    ``parent_fee_answers.ReceiptUnavailable`` (``reversed`` / ``not_found``)."""
+    from app.services import parent_fee_answers as answers
+
+    tenant_id = await _resolve_tenant_id(db, parent_id)
+    await _verify_parent_owns_child(db, parent_id, child_id, tenant_id)
+    pid = await answers.resolve_payment(db, child_id, payment_id=payment_id,
+                                        number=payment_number)
+    doc = await answers.receipt_pdf(db, child_id, pid)
+    return DocumentPayload(
+        file_bytes=doc.file_bytes, mime_type="application/pdf", filename=doc.filename,
+        caption=doc.caption, summary=doc.caption,
+    )

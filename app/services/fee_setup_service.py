@@ -25,7 +25,16 @@ from app.models.billing import (
 from app.models.grade_level import GradeLevel
 from app.models.school_class import SchoolClass
 from app.models.student import Student
+from app.services import finance_audit
 from app.utils.tenant_context import get_current_user_id, get_tenant_id
+
+CATEGORY_AUDIT_FIELDS = ("name", "description", "income_account_id", "display_order", "is_active")
+ASSIGNMENT_AUDIT_FIELDS = ("kind", "amount", "effective_from", "effective_to", "reason")
+ADJUSTMENT_AUDIT_FIELDS = (
+    "name", "kind", "method", "value", "scope", "grade_level_id", "class_id", "student_id",
+    "fee_item_id", "category_id", "sibling_position", "effective_from", "effective_to",
+    "is_active", "notes",
+)
 
 # docs/school-finance/terminology.md §5. Seeded once per school; the school
 # renames, hides or adds its own.
@@ -122,11 +131,17 @@ async def create_category(db: AsyncSession, data) -> BillingFeeCategory:
     )
     db.add(row)
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_categories.create", resource_type="billing_fee_category",
+        resource_id=row.id, summary=f"Fee category added: {row.name}",
+        after=finance_audit.snapshot(row, CATEGORY_AUDIT_FIELDS),
+    )
     return row
 
 
 async def update_category(db: AsyncSession, category_id: uuid.UUID, data) -> BillingFeeCategory:
     row = await _one(db, BillingFeeCategory, category_id, "Fee category")
+    before = finance_audit.snapshot(row, CATEGORY_AUDIT_FIELDS)
     values = data.model_dump(exclude_unset=True)
     if "name" in values:
         values["name"] = await _check_category_name(db, values["name"], exclude=row.id)
@@ -135,6 +150,11 @@ async def update_category(db: AsyncSession, category_id: uuid.UUID, data) -> Bil
     for k, v in values.items():
         setattr(row, k, v)
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_categories.update", resource_type="billing_fee_category",
+        resource_id=row.id, summary=f"Fee category changed: {row.name}",
+        before=before, after=finance_audit.snapshot(row, CATEGORY_AUDIT_FIELDS),
+    )
     return row
 
 
@@ -143,6 +163,11 @@ async def delete_category(db: AsyncSession, category_id: uuid.UUID) -> None:
     row = await _one(db, BillingFeeCategory, category_id, "Fee category")
     row.deleted_at = _now()
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_categories.delete", resource_type="billing_fee_category",
+        resource_id=row.id, summary=f"Fee category removed: {row.name}",
+        before=finance_audit.snapshot(row, ("name",)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +203,7 @@ async def set_arrangement(db: AsyncSession, student_id: uuid.UUID, data) -> Bill
             BillingFeeAssignment.deleted_at.is_(None),
         ).with_for_update()
     )).scalar_one_or_none()
+    before = finance_audit.snapshot(existing, ASSIGNMENT_AUDIT_FIELDS)
     if existing is not None:
         # Keep the history: the old arrangement ends, a new row begins.
         existing.deleted_at = _now()
@@ -190,6 +216,13 @@ async def set_arrangement(db: AsyncSession, student_id: uuid.UUID, data) -> Bill
     )
     db.add(row)
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_arrangements.set", resource_type="billing_fee_assignment",
+        resource_id=row.id, student_id=student_id,
+        summary=f"Fee arrangement saved for the fee {fee.name}",
+        before=before, after=finance_audit.snapshot(row, ASSIGNMENT_AUDIT_FIELDS),
+        extra={"fee_name": fee.name},
+    )
     return row
 
 
@@ -200,6 +233,11 @@ async def remove_arrangement(db: AsyncSession, student_id: uuid.UUID,
         raise NotFoundException("Fee arrangement not found")
     row.deleted_at = _now()
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_arrangements.remove", resource_type="billing_fee_assignment",
+        resource_id=row.id, student_id=student_id, summary="Fee arrangement removed",
+        before=finance_audit.snapshot(row, ASSIGNMENT_AUDIT_FIELDS),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +303,12 @@ async def create_adjustment(db: AsyncSession, data) -> BillingFeeAdjustment:
     row = BillingFeeAdjustment(tenant_id=get_tenant_id(), **values)
     db.add(row)
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_adjustments.create", resource_type="billing_fee_adjustment",
+        resource_id=row.id, student_id=row.student_id,
+        summary=f"Discount or bursary added: {row.name}",
+        after=finance_audit.snapshot(row, ADJUSTMENT_AUDIT_FIELDS),
+    )
     return row
 
 
@@ -272,6 +316,7 @@ async def update_adjustment(db: AsyncSession, adjustment_id: uuid.UUID, data) ->
     """Invoices already issued keep their discount lines; changes apply to
     invoices generated from now on."""
     row = await _one(db, BillingFeeAdjustment, adjustment_id, "Discount")
+    before = finance_audit.snapshot(row, ADJUSTMENT_AUDIT_FIELDS)
     current = {c: getattr(row, c) for c in (
         "name", "kind", "method", "value", "scope", "grade_level_id", "class_id",
         "student_id", "fee_item_id", "category_id", "sibling_position",
@@ -282,6 +327,12 @@ async def update_adjustment(db: AsyncSession, adjustment_id: uuid.UUID, data) ->
     for k, v in values.items():
         setattr(row, k, v)
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_adjustments.update", resource_type="billing_fee_adjustment",
+        resource_id=row.id, student_id=row.student_id,
+        summary=f"Discount or bursary changed: {row.name}",
+        before=before, after=finance_audit.snapshot(row, ADJUSTMENT_AUDIT_FIELDS),
+    )
     return row
 
 
@@ -289,6 +340,12 @@ async def delete_adjustment(db: AsyncSession, adjustment_id: uuid.UUID) -> None:
     row = await _one(db, BillingFeeAdjustment, adjustment_id, "Discount")
     row.deleted_at = _now()
     await db.flush()
+    await finance_audit.record(
+        db, "billing.fee_adjustments.delete", resource_type="billing_fee_adjustment",
+        resource_id=row.id, student_id=row.student_id,
+        summary=f"Discount or bursary removed: {row.name}",
+        before=finance_audit.snapshot(row, ("name", "kind", "method", "value")),
+    )
 
 
 def describe_adjustment(adj: BillingFeeAdjustment, currency: str = "") -> str:

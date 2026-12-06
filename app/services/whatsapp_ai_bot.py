@@ -169,6 +169,50 @@ def _tool_schemas() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "get_child_next_payment",
+            "description": (
+                "When the child's next school-fee payment is due: anything "
+                "already overdue (amount, since when), then the next amount "
+                "and date, and whether it is an invoice or an instalment of a "
+                "payment arrangement. Also says if the account is in credit. "
+                "Use for 'when must I pay', 'what's due next'."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {"child_id": {"type": "string"}},
+                "required": ["child_id"],
+            },
+        },
+        {
+            "name": "get_child_payment_arrangement",
+            "description": (
+                "The child's payment arrangement (paying in instalments): "
+                "what was agreed, paid so far, the next instalment and its "
+                "status. Returns arrangement=null when there is none."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {"child_id": {"type": "string"}},
+                "required": ["child_id"],
+            },
+        },
+        {
+            "name": "get_child_receipts",
+            "description": (
+                "Recent payments for one child, newest first, numbered 1, 2, … "
+                "Reversed payments are marked reversed: they have no receipt."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "child_id": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10,
+                              "description": "How many payments, default 5"},
+                },
+                "required": ["child_id"],
+            },
+        },
+        {
             "name": "get_child_attendance",
             "description": (
                 "Get the child's attendance for the last N days (default 7). "
@@ -260,6 +304,23 @@ def _tool_schemas() -> list[dict[str, Any]]:
                         "type": "string",
                         "description": "Specific invoice, e.g. 'INV-2026-0001'. Omit for oldest open.",
                     },
+                },
+                "required": ["child_id"],
+            },
+        },
+        {
+            "name": "send_child_receipt_pdf",
+            "description": (
+                "Attach the receipt for one of the child's payments as a PDF. "
+                "payment_number is the number from get_child_receipts (1 = "
+                "the most recent payment, the default). Reversed payments "
+                "have no receipt."
+            ),
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "child_id": {"type": "string"},
+                    "payment_number": {"type": "integer", "minimum": 1, "maximum": 10},
                 },
                 "required": ["child_id"],
             },
@@ -365,6 +426,8 @@ async def _run_tool(
         EmptyToolInput,
         InvoicePdfInput,
         PhotosInput,
+        ReceiptPdfInput,
+        ReceiptsInput,
         ToolErrorCode,
         label_untrusted,
         tool_error,
@@ -414,6 +477,103 @@ async def _run_tool(
                     }
                     for i in info.unpaid_invoices
                 ],
+            }
+
+        if name == "get_child_next_payment":
+            args = _validate(ChildIdInput)
+            if args is None:
+                return tool_error(ToolErrorCode.BAD_INPUT)
+            info = await tools.get_child_next_payment(db, parent_id, args.child_id)
+
+            def _item(i):
+                if i.kind == "INVOICE":
+                    what = {"kind": "invoice", "invoice_number": i.label}
+                else:
+                    what = {"kind": "instalment", "instalment": f"{i.label} of {i.of}"}
+                return {**what, "amount": str(i.amount),
+                        "due_date": i.due_date.isoformat() if i.due_date else None}
+
+            return {
+                "child_name": info.child_name,
+                "currency": info.currency,
+                "no_fees_billed_yet": not info.has_activity,
+                "overdue_amount": str(info.overdue_amount),
+                "overdue_since": info.overdue_since.isoformat() if info.overdue_since else None,
+                "overdue": [_item(i) for i in info.overdue_items],
+                "next_due_date": info.due_date.isoformat() if info.due_date else None,
+                "next_due_amount": str(info.due_amount),
+                "next_due": [_item(i) for i in info.due_items],
+                "account_in_credit": str(info.account_credit),
+            }
+
+        if name == "get_child_payment_arrangement":
+            args = _validate(ChildIdInput)
+            if args is None:
+                return tool_error(ToolErrorCode.BAD_INPUT)
+            info = await tools.get_child_payment_arrangement(db, parent_id, args.child_id)
+            if info is None:
+                return {"arrangement": None}
+            nxt = info.next_instalment
+            return {"arrangement": {
+                "child_name": info.child_name,
+                "currency": info.currency,
+                "status": info.status,
+                "has_late_instalment": bool(info.late_instalments),
+                "total": str(info.total), "paid_so_far": str(info.paid),
+                "still_to_pay": str(info.remaining),
+                "instalments": info.count, "frequency": info.frequency_words,
+                "start_date": info.start_date.isoformat(),
+                "next_instalment": None if nxt is None else {
+                    "number": nxt.number, "due_date": nxt.due_date.isoformat(),
+                    "amount_to_pay": str(nxt.remaining), "state": nxt.state},
+            }}
+
+        if name == "get_child_receipts":
+            args = _validate(ReceiptsInput)
+            if args is None:
+                return tool_error(ToolErrorCode.BAD_INPUT)
+            info = await tools.get_child_receipts(db, parent_id, args.child_id, limit=args.limit)
+            return {
+                "child_name": info.child_name,
+                "currency": info.currency,
+                "payments": [
+                    {"payment_number": n, "date": p.date.isoformat(), "amount": str(p.amount),
+                     "method": p.method, "reference": p.reference, "reversed": p.reversed}
+                    for n, p in enumerate(info.payments, start=1)
+                ],
+            }
+
+        if name == "send_child_receipt_pdf":
+            from app.services.parent_fee_answers import ReceiptUnavailable
+
+            args = _validate(ReceiptPdfInput)
+            if args is None:
+                return tool_error(ToolErrorCode.BAD_INPUT)
+            try:
+                payload = await tools.get_child_receipt_pdf(
+                    db, parent_id, args.child_id, payment_number=args.payment_number,
+                )
+            except ReceiptUnavailable as exc:
+                return {
+                    "attached": False,
+                    "reason": "payment_reversed" if exc.reason == "reversed" else "no_such_payment",
+                    "message": (
+                        "That payment was reversed, so there is no receipt for it."
+                        if exc.reason == "reversed" else
+                        "No payment with that number for this child."
+                    ),
+                }
+            pending.append(DocumentReply(
+                file_bytes=payload.file_bytes,
+                mime_type=payload.mime_type,
+                filename=payload.filename,
+                caption=payload.caption,
+            ))
+            return {
+                "attached": True,
+                "kind": "receipt_pdf",
+                "summary": payload.summary,
+                "note": "The PDF will be sent alongside your text reply.",
             }
 
         if name == "get_child_attendance":
@@ -724,10 +884,15 @@ def _build_system_prompt(
         "TOOLS:\n"
         "• The child_ids you need are ALL in the list above — call child-scoped "
         "tools (get_child_balance, get_child_attendance, get_child_latest_report, "
-        "get_child_teacher) directly with those IDs. Do NOT call get_my_children "
+        "get_child_teacher, get_child_next_payment, get_child_payment_arrangement, "
+        "get_child_receipts) directly with those IDs. Do NOT call get_my_children "
         "unless the parent specifically asks 'who are my children'.\n"
         "• Batch tool calls in parallel when the parent asks about multiple "
         "children or multiple facts (e.g. balance for both kids).\n"
+        "• School fees: 'when must I pay' → get_child_next_payment; "
+        "instalments → get_child_payment_arrangement; proof of payment → "
+        "get_child_receipts then send_child_receipt_pdf (the PDF itself, never a "
+        "link). Say 'overdue' plainly but kindly; never use accounting jargon.\n"
         "• To message the school, call contact_school. It only drafts: say "
         "'Please check the message below and tap Send' — never claim it was "
         "sent. The parent can also tap Contact the school in the menu."

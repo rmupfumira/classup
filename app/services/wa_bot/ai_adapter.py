@@ -90,6 +90,24 @@ AI_TOOLS: Final[tuple[AIToolSpec, ...]] = (
     AIToolSpec("get_payment_history",
                "Payments recorded for one child, newest first, and the balance now.",
                "payment_history"),
+    AIToolSpec("get_next_payment",
+               "When one child's next school-fee payment is due: anything already overdue "
+               "(amount, since when), then the next amount and date, and whether it is an "
+               "invoice or an instalment of a payment arrangement; also account credit. "
+               "Returns card 'next_payment:<child>'.", "next_payment"),
+    AIToolSpec("get_payment_arrangement",
+               "One child's payment arrangement (paying in instalments): what was agreed, "
+               "paid so far, the next instalment and the status in plain words. Returns card "
+               "'payment_arrangement:<child>'.", "payment_arrangement"),
+    AIToolSpec("get_receipts",
+               "One child's recent payments, newest first, numbered 1, 2, ... (the number "
+               "prepare_receipt_pdf takes). Reversed payments are marked: they have no "
+               "receipt. Returns card 'receipts:<child>'.", "receipts"),
+    AIToolSpec("prepare_receipt_pdf",
+               "Attach the receipt PDF for one of a child's payments: payment_number from "
+               "get_receipts (1 = the most recent payment, the default). A reversed payment "
+               "has no receipt (summary says so). Returns a deliverable id for respond.",
+               "receipt_pdf", 2),
     AIToolSpec("get_attendance",
                "One child's attendance for the last N days (default 7, max 30). Days "
                "the school did not mark are not listed.", "attendance_history"),

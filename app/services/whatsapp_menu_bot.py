@@ -18,9 +18,15 @@ Menu-ID vocabulary:
     menu:contact         Main menu → "Contact the school" (whatsapp_contact_flow)
     menu:help            Main menu → parent picked "Help"
     menu:main            Special: send the main menu again (e.g. from Back)
+    menu:next_due        Main menu → "Next payment due" (school fees)
+    menu:arrangement     Main menu → "Payment arrangement" (school fees)
+    menu:receipts        Main menu → "Receipts" (recent payments)
 
     pick:<flow>:<child>  Child picker → parent chose child for that flow
-                          flow ∈ {balance, attendance, reports, teacher}
+                          flow ∈ {balance, attendance, reports, teacher,
+                          next_due, arrangement, receipts}
+    receipt:<child>:<payment>
+                         Receipts list → send that payment's receipt PDF
 
 Anything else — plain text, unknown ID — resets to the main menu. This
 "any input goes home" behaviour matches how most banking / utility
@@ -167,8 +173,14 @@ async def _dispatch(
 
     if key.startswith("menu:"):
         flow = key[len("menu:"):]
-        if flow in {"balance", "attendance", "reports", "teacher"}:
+        if flow in CHILD_FLOWS:
             return await _choose_child(db, user, flow)
+
+    if key.startswith(RECEIPT_PREFIX):
+        parsed = parse_receipt_id(key)
+        if parsed is None:
+            return await _main_menu(db, user)
+        return await _send_receipt(db, user, *parsed)
 
     if key.startswith("pick:"):
         # pick:<flow>:<child_uuid>
@@ -183,6 +195,28 @@ async def _dispatch(
 
     # Unknown / stale button ID — send them home.
     return await _main_menu(db, user)
+
+
+# Flows that need a child (picker → ``pick:<flow>:<child>``).
+CHILD_FLOWS = ("balance", "attendance", "reports", "teacher",
+               "next_due", "arrangement", "receipts")
+
+# A receipts-list row: ``receipt:<child id>:<payment id>``.
+RECEIPT_PREFIX = "receipt:"
+
+
+def receipt_row_id(child_id: uuid.UUID, payment_id: uuid.UUID) -> str:
+    return f"{RECEIPT_PREFIX}{child_id}:{payment_id}"
+
+
+def parse_receipt_id(key: str) -> tuple[uuid.UUID, uuid.UUID] | None:
+    parts = key[len(RECEIPT_PREFIX):].split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        return uuid.UUID(parts[0]), uuid.UUID(parts[1])
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -209,10 +243,18 @@ def main_menu_reply(first_name: str, contact_available: bool) -> MenuResponse:
             {
                 "title": "Your child",
                 "rows": [
-                    {"id": "menu:balance",     "title": "Balance",        "description": "See outstanding invoices"},
                     {"id": "menu:attendance",  "title": "Attendance",     "description": "Last 7 days"},
                     {"id": "menu:reports",     "title": "Latest report",  "description": "Most recent finalised report"},
                     {"id": "menu:teacher",     "title": "Teacher contact","description": "Class teacher details"},
+                ],
+            },
+            {
+                "title": "School fees",
+                "rows": [
+                    {"id": "menu:balance",     "title": "Balance",        "description": "See outstanding invoices"},
+                    {"id": "menu:next_due",    "title": "Next payment due", "description": "How much and by when"},
+                    {"id": "menu:arrangement", "title": "Payment arrangement", "description": "Your instalments and how far you are"},
+                    {"id": "menu:receipts",    "title": "Receipts",       "description": "Recent payments and receipt PDFs"},
                 ],
             },
             {
@@ -250,6 +292,9 @@ def _help() -> MenuResponse:
         body=(
             "*School portal on WhatsApp — what I can do*\n\n"
             "• Check your child's *balance* and unpaid invoices\n"
+            "• See when the *next payment* is due\n"
+            "• Follow your *payment arrangement* (instalments)\n"
+            "• Get *receipts* for payments as PDFs\n"
             "• Show recent *attendance*\n"
             "• Link you to the latest *report*\n"
             "• Show your child's *teacher* contact\n"
@@ -295,6 +340,9 @@ def child_picker_reply(
         "attendance": "Whose attendance would you like to see?",
         "reports":    "Whose latest report would you like to see?",
         "teacher":    "Whose teacher would you like to contact?",
+        "next_due":   "Whose next payment would you like to see?",
+        "arrangement": "Whose payment arrangement would you like to see?",
+        "receipts":   "Whose payments and receipts would you like to see?",
     }.get(flow, "Which child?")
 
     rows = [
@@ -343,6 +391,20 @@ async def _answer_for_child(
         if flow == "teacher":
             info = await tools.get_child_teacher(db, user.id, child_id)
             return _format_teacher(info)
+        if flow == "next_due":
+            from app.services.wa_bot import cards
+            info = await tools.get_child_next_payment(db, user.id, child_id)
+            return TextReply(body=cards.next_payment_card(info))
+        if flow == "arrangement":
+            from app.services.wa_bot import cards
+            info = await tools.get_child_payment_arrangement(db, user.id, child_id)
+            child_name = None
+            if info is None:
+                child_name = await _child_full_name(db, user.id, child_id)
+            return TextReply(body=cards.arrangement_card(info, child_name))
+        if flow == "receipts":
+            info = await tools.get_child_receipts(db, user.id, child_id, limit=5)
+            return receipts_reply(child_id, info.child_name, info.currency, info.payments)
     except ForbiddenException:
         # Someone tapped a stale menu button after being unlinked from the
         # child, or an ID from a different tenant. Silent fall-back to
@@ -354,6 +416,67 @@ async def _answer_for_child(
         return await _main_menu(db, user)
 
     return await _main_menu(db, user)
+
+
+async def _child_full_name(
+    db: AsyncSession, parent_id: uuid.UUID, child_id: uuid.UUID
+) -> str:
+    from app.models import Student
+    student = await db.get(Student, child_id)
+    return f"{student.first_name} {student.last_name}".strip() if student else "your child"
+
+
+def receipts_reply(child_id: uuid.UUID, child_name: str, currency: str, payments,
+                   locale: str = "en") -> MenuResponse:
+    """Recent payments (shared with the v2 MENU engine): the receipts
+    card, plus one list row per payment that has a receipt. Reversed
+    payments are listed in the text but get no row."""
+    from app.services.wa_bot import cards
+
+    body = cards.receipts_card(child_name, currency, payments, locale)
+    rows = [
+        {
+            "id": receipt_row_id(child_id, p.payment_id),
+            "title": f"{n}. {cards.fmt_date(p.date, locale)}"[:24],
+            "description": f"{cards.money(currency, p.amount)} · {p.method}"[:72],
+        }
+        for n, p in enumerate(payments, start=1) if not p.reversed
+    ][:10]
+    if not rows:
+        if payments:
+            body = f"{body}\n\n{cards.t('back', locale)}"
+        return TextReply(body=body)
+    body = f"{body}\n\n{cards.t('receipts_pick', locale)}"
+    return ListReply(
+        body=body[:1024],
+        button_text="Get a receipt",
+        sections=[{"title": "Payments", "rows": rows}],
+        footer="Reply with anything to go back",
+    )
+
+
+def receipt_unavailable_reply(reason: str, locale: str = "en") -> MenuResponse:
+    """A receipt that can't be sent (shared with v2): reversed, or gone."""
+    from app.services.wa_bot import cards
+
+    key = "receipt_reversed" if reason == "reversed" else "receipt_missing"
+    return TextReply(body=f"{cards.t(key, locale)}\n\n{cards.t('back', locale)}")
+
+
+async def _send_receipt(
+    db: AsyncSession, user: User, child_id: uuid.UUID, payment_id: uuid.UUID
+) -> MenuResponse:
+    from app.services.parent_fee_answers import ReceiptUnavailable
+
+    try:
+        doc = await tools.get_child_receipt_pdf(db, user.id, child_id, payment_id=payment_id)
+    except ForbiddenException:
+        logger.warning("Parent %s asked for a receipt of a child they don't own", user.id)
+        return await _main_menu(db, user)
+    except ReceiptUnavailable as exc:
+        return receipt_unavailable_reply(exc.reason)
+    return DocumentReply(file_bytes=doc.file_bytes, mime_type=doc.mime_type,
+                         filename=doc.filename, caption=doc.caption)
 
 
 async def _child_first_name(

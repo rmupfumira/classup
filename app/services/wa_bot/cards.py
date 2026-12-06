@@ -115,6 +115,109 @@ _TEXT: Final[dict[str, dict[str, str]]] = {
     "address": {"en": "Address: {v}", "af": "Adres: {v}"},
     "hours": {"en": "Office hours: {v}", "af": "Kantoorure: {v}"},
     "emergency": {"en": "Emergency: {v}", "af": "Noodgeval: {v}"},
+    # Phase 8: next payment due, payment arrangement, receipts.
+    "next_title": {"en": "*{child} — next payment*", "af": "*{child} — volgende betaling*"},
+    "next_overdue": {
+        "en": "⚠️ Overdue: *{amount}* (since {since})",
+        "af": "⚠️ Agterstallig: *{amount}* (sedert {since})",
+    },
+    "next_due": {
+        "en": "Next payment due: *{amount}* on {due}",
+        "af": "Volgende betaling: *{amount}* op {due}",
+    },
+    "next_nothing_more": {
+        "en": "Nothing else is due after that yet.",
+        "af": "Niks anders is daarna nog betaalbaar nie.",
+    },
+    "next_nothing": {
+        "en": "✅ Nothing is due for *{child}* right now.",
+        "af": "✅ Niks is nou vir *{child}* betaalbaar nie.",
+    },
+    "next_invoice": {"en": "Invoice {label}", "af": "Faktuur {label}"},
+    "next_instalment": {
+        "en": "Instalment {label} of {of} (payment arrangement)",
+        "af": "Paaiement {label} van {of} (betalingsreëling)",
+    },
+    "next_credit": {
+        "en": "Account in credit: {amount}. It goes towards the next invoice.",
+        "af": "Rekening in krediet: {amount}. Dit gaan na die volgende faktuur.",
+    },
+    "plan_title": {"en": "*{child} — payment arrangement*",
+                   "af": "*{child} — betalingsreëling*"},
+    "plan_none": {
+        "en": ("There is no payment arrangement for *{child}*. If you would like to pay in "
+               "instalments, please contact the school office."),
+        "af": ("Daar is geen betalingsreëling vir *{child}* nie. As jy in paaiemente wil "
+               "betaal, kontak asseblief die skoolkantoor."),
+    },
+    "plan_agreed": {
+        "en": "Agreed: {total} in {count} instalments ({frequency}), from {start}",
+        "af": "Ooreengekom: {total} in {count} paaiemente ({frequency}), vanaf {start}",
+    },
+    "plan_agreed_one": {
+        "en": "Agreed: {total} in one payment on {start}",
+        "af": "Ooreengekom: {total} in een betaling op {start}",
+    },
+    "plan_paid": {
+        "en": "Paid so far: {paid} · Still to pay: {remaining}",
+        "af": "Reeds betaal: {paid} · Nog om te betaal: {remaining}",
+    },
+    "plan_next": {
+        "en": "Next instalment: *{amount}* due {due}",
+        "af": "Volgende paaiement: *{amount}* betaalbaar {due}",
+    },
+    "plan_late": {
+        "en": "⚠️ Instalment {n} ({amount}) was due {due} and is still unpaid.",
+        "af": "⚠️ Paaiement {n} ({amount}) was betaalbaar {due} en is nog nie betaal nie.",
+    },
+    "plan_status": {"en": "Status: {words}", "af": "Status: {words}"},
+    "plan_ACTIVE": {"en": "On track", "af": "Op koers"},
+    "plan_ACTIVE_LATE": {
+        "en": "An instalment is late. Please pay it as soon as you can.",
+        "af": "'n Paaiement is laat. Betaal dit asseblief so gou as moontlik.",
+    },
+    "plan_BROKEN": {
+        "en": "An instalment was missed. Please contact the school office.",
+        "af": "'n Paaiement is gemis. Kontak asseblief die skoolkantoor.",
+    },
+    "plan_COMPLETED": {
+        "en": "Completed: nothing more to pay. Thank you.",
+        "af": "Voltooi: niks meer om te betaal nie. Dankie.",
+    },
+    "plan_CANCELLED": {
+        "en": "Ended. The invoices are payable as normal.",
+        "af": "Beëindig. Die fakture is soos gewoonlik betaalbaar.",
+    },
+    "plan_instalments": {"en": "Instalments:", "af": "Paaiemente:"},
+    "inst_PAID": {"en": "paid", "af": "betaal"},
+    "inst_SETTLED": {"en": "nothing more to pay", "af": "niks meer om te betaal nie"},
+    "inst_PART_PAID": {"en": "part-paid, {amount} still to pay",
+                       "af": "gedeeltelik betaal, {amount} nog om te betaal"},
+    "inst_OVERDUE": {"en": "overdue, {amount} still to pay",
+                     "af": "agterstallig, {amount} nog om te betaal"},
+    "inst_DUE_TODAY": {"en": "due today", "af": "vandag betaalbaar"},
+    "inst_UPCOMING": {"en": "to pay", "af": "om te betaal"},
+    "receipts_title": {"en": "*{child} — payments and receipts*",
+                       "af": "*{child} — betalings en kwitansies*"},
+    "receipts_reversed": {"en": "reversed, no receipt", "af": "teruggedraai, geen kwitansie"},
+    "receipts_pick": {
+        "en": "Choose a payment to get its receipt as a PDF.",
+        "af": "Kies 'n betaling om die kwitansie as 'n PDF te kry.",
+    },
+    "receipt_caption": {
+        "en": "Receipt for {child}: {amount} paid on {when}",
+        "af": "Kwitansie vir {child}: {amount} betaal op {when}",
+    },
+    "receipt_reversed": {
+        "en": ("That payment was reversed, so it no longer counts towards the school fees and "
+               "there is no receipt for it."),
+        "af": ("Daardie betaling is teruggedraai, so dit tel nie meer vir die skoolfooie nie en "
+               "daar is geen kwitansie daarvoor nie."),
+    },
+    "receipt_missing": {
+        "en": "I couldn't find that payment. Please choose it again from the list.",
+        "af": "Ek kon nie daardie betaling vind nie. Kies dit asseblief weer uit die lys.",
+    },
 }
 
 _STATUS: Final[dict[str, dict[str, str]]] = {
@@ -407,3 +510,122 @@ def school_info_card(school: str, *, phone: str | None, email: str | None,
         lines.append("")
         lines.append(reply_expectation)
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: next payment due, payment arrangement, receipts. The data comes
+# from ``app.services.parent_fee_answers`` (duck-typed here so this module
+# keeps no service imports).
+# ---------------------------------------------------------------------------
+
+def _due_item_text(item, currency: str, locale: str) -> str:
+    key = "next_invoice" if item.kind == "INVOICE" else "next_instalment"
+    when = f", {t('due', locale, due=fmt_date(item.due_date, locale))}" if item.due_date else ""
+    what = t(key, locale, label=item.label, of=getattr(item, "of", 0))
+    return f"• {what} — {money(currency, item.amount)}{when}"
+
+
+_AF_FREQUENCY = {"monthly": "maandeliks", "every two weeks": "elke twee weke",
+                 "weekly": "weekliks", "on agreed dates": "op ooreengekome datums"}
+
+
+def _frequency(words: str, locale: str) -> str:
+    return _AF_FREQUENCY.get(words, words) if norm_locale(locale) == "af" else words
+
+
+def next_payment_card(info, locale: str = "en") -> str:
+    """When the next payment is due: what is late first, then the next
+    date from today, then any account credit."""
+    if not info.has_activity:
+        return f"{t('no_fees', locale, child=info.child_name)}\n\n{t('back', locale)}"
+    credit = (t("next_credit", locale, amount=money(info.currency, info.account_credit))
+              if info.account_credit > 0 else None)
+    if not info.overdue_items and not info.due_items:
+        lines = [t("next_nothing", locale, child=info.child_name)]
+        if credit:
+            lines.append(credit)
+        lines += ["", t("back", locale)]
+        return "\n".join(lines)
+    lines = [t("next_title", locale, child=info.child_name), ""]
+    if info.overdue_items:
+        since = fmt_date(info.overdue_since, locale) if info.overdue_since else ""
+        lines.append(t("next_overdue", locale, amount=money(info.currency, info.overdue_amount),
+                       since=since))
+        lines += [_due_item_text(i, info.currency, locale) for i in info.overdue_items[:5]]
+        if len(info.overdue_items) > 5:
+            lines.append(t("more", locale, n=len(info.overdue_items) - 5))
+        lines.append("")
+    if info.due_items:
+        lines.append(t("next_due", locale, amount=money(info.currency, info.due_amount),
+                       due=fmt_date(info.due_date, locale, "long")))
+        lines += [_due_item_text(i, info.currency, locale) for i in info.due_items]
+    else:
+        lines.append(t("next_nothing_more", locale))
+    if credit:
+        lines += ["", credit]
+    lines += ["", t("back", locale)]
+    return "\n".join(lines)
+
+
+def _instalment_words(i, currency: str, locale: str) -> str:
+    left = money(currency, i.remaining)
+    return t(f"inst_{i.state}", locale, amount=left)
+
+
+def arrangement_card(info, child_name: str | None = None, locale: str = "en") -> str:
+    """A payment arrangement in plain words: what was agreed, paid so far,
+    the next instalment and the status. ``info`` None: there is none."""
+    if info is None:
+        return f"{t('plan_none', locale, child=child_name or '')}\n\n{t('back', locale)}"
+    cur = info.currency
+    status_key = f"plan_{info.status}"
+    if info.status == "ACTIVE" and info.late_instalments:
+        status_key = "plan_ACTIVE_LATE"
+    lines = [t("plan_title", locale, child=info.child_name),
+             t("plan_status", locale, words=t(status_key, locale)), ""]
+    start = fmt_date(info.start_date, locale)
+    if info.count == 1:
+        lines.append(t("plan_agreed_one", locale, total=money(cur, info.total), start=start))
+    else:
+        lines.append(t("plan_agreed", locale, total=money(cur, info.total), count=info.count,
+                       frequency=_frequency(info.frequency_words, locale), start=start))
+    lines.append(t("plan_paid", locale, paid=money(cur, info.paid),
+                   remaining=money(cur, info.remaining)))
+    if info.status in ("ACTIVE", "BROKEN"):
+        for late in info.late_instalments[:3]:
+            lines.append(t("plan_late", locale, n=late.number, amount=money(cur, late.remaining),
+                           due=fmt_date(late.due_date, locale)))
+        nxt = info.next_instalment
+        if nxt is not None and nxt.state != "OVERDUE":
+            lines.append(t("plan_next", locale, amount=money(cur, nxt.remaining),
+                           due=fmt_date(nxt.due_date, locale, "long")))
+    lines += ["", t("plan_instalments", locale)]
+    for i in info.instalments[:12]:
+        icon = "✅" if i.state in ("PAID", "SETTLED") else ("⚠️" if i.state == "OVERDUE" else "•")
+        lines.append(f"{icon} {i.number}. {fmt_date(i.due_date, locale)} — "
+                     f"{money(cur, i.amount)} ({_instalment_words(i, cur, locale)})")
+    if len(info.instalments) > 12:
+        lines.append(t("more", locale, n=len(info.instalments) - 12))
+    lines += ["", t("back", locale)]
+    return "\n".join(lines)
+
+
+def receipts_card(child_name: str, currency: str, payments, locale: str = "en") -> str:
+    """Recent payments, numbered newest first (the number a parent can ask
+    a receipt for). Reversed payments are shown as reversed."""
+    if not payments:
+        return f"{t('no_payments', locale, child=child_name)}\n\n{t('back', locale)}"
+    lines = [t("receipts_title", locale, child=child_name), ""]
+    for n, p in enumerate(payments, start=1):
+        ref = f" ({p.reference})" if p.reference else ""
+        line = f"{n}. {fmt_date(p.date, locale)} — {money(currency, p.amount)} · {p.method}{ref}"
+        if p.reversed:
+            line += f" — _{t('receipts_reversed', locale)}_"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def receipt_caption(child_name: str, currency: str, amount: Decimal, when: date,
+                    locale: str = "en") -> str:
+    return t("receipt_caption", locale, child=child_name, amount=money(currency, amount),
+             when=fmt_date(when, locale))

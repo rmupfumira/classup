@@ -56,6 +56,7 @@ from app.schemas.billing import (
     StatementEntry,
     StudentStatement,
 )
+from app.services import finance_audit
 from app.services.invoice_pdf import money
 from app.services.fee_messages import billing_period_text
 from app.services.jurisdiction_service import billing_currency_symbol
@@ -68,6 +69,20 @@ from app.utils.tenant_context import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Fields recorded in the financial audit log (before / after).
+FEE_AUDIT_FIELDS = (
+    "name", "description", "amount", "frequency", "applies_to", "class_id",
+    "grade_level_id", "category_id", "is_active", "is_optional", "effective_from",
+    "effective_to", "overrides_fee_item_id", "income_account_id", "display_order",
+)
+INVOICE_AUDIT_FIELDS = (
+    "invoice_number", "status", "due_date", "billing_period_start", "billing_period_end",
+    "total_amount", "amount_paid", "amount_credited", "balance", "notes",
+)
+PAYMENT_AUDIT_FIELDS = (
+    "amount", "payment_date", "payment_method", "reference_number", "notes",
+)
 
 
 def _parent_viewer_id() -> uuid.UUID | None:
@@ -599,6 +614,11 @@ class BillingService:
         db.add(item)
         await db.flush()
         await db.refresh(item)
+        await finance_audit.record(
+            db, "billing.fee_items.create", resource_type="billing_fee_item",
+            resource_id=item.id, summary=f"Fee added: {item.name}",
+            after=finance_audit.snapshot(item, FEE_AUDIT_FIELDS),
+        )
         return item
 
     async def update_fee_item(
@@ -617,6 +637,7 @@ class BillingService:
         if update_data.get("is_optional") is None:
             update_data.pop("is_optional", None)
 
+        before = finance_audit.snapshot(item, FEE_AUDIT_FIELDS)
         merged = {c: getattr(item, c) for c in (
             "applies_to", "class_id", "grade_level_id", "category_id",
             "effective_from", "effective_to", "overrides_fee_item_id", "income_account_id",
@@ -629,6 +650,11 @@ class BillingService:
 
         await db.flush()
         await db.refresh(item)
+        await finance_audit.record(
+            db, "billing.fee_items.update", resource_type="billing_fee_item",
+            resource_id=item.id, summary=f"Fee changed: {item.name}",
+            before=before, after=finance_audit.snapshot(item, FEE_AUDIT_FIELDS),
+        )
         return item
 
     async def delete_fee_item(
@@ -638,6 +664,11 @@ class BillingService:
         item = await self.get_fee_item(db, fee_item_id)
         item.deleted_at = datetime.now(timezone.utc)
         await db.flush()
+        await finance_audit.record(
+            db, "billing.fee_items.delete", resource_type="billing_fee_item",
+            resource_id=item.id, summary=f"Fee removed: {item.name}",
+            before=finance_audit.snapshot(item, ("name", "amount", "frequency")),
+        )
 
     # =========================================================================
     # Invoice Number Generation
@@ -835,6 +866,14 @@ class BillingService:
         db.add(invoice)
         await db.flush()
         await db.refresh(invoice)
+        await finance_audit.record(
+            db, "billing.invoices.create", resource_type="billing_invoice",
+            resource_id=invoice.id, student_id=invoice.student_id,
+            summary=(f"Invoice {invoice.invoice_number} created as a draft: "
+                     f"{finance_audit.money_words(invoice.total_amount, await finance_audit.currency(db))}"),
+            after={**finance_audit.snapshot(invoice, INVOICE_AUDIT_FIELDS),
+                   "lines": [f"{i.description}: {i.total_amount:.2f}" for i in invoice_items]},
+        )
         return invoice
 
     async def update_invoice(
@@ -845,6 +884,7 @@ class BillingService:
         (amounts on an issued invoice change through payments and credits,
         never by editing)."""
         invoice = await self.get_invoice(db, invoice_id)
+        before = finance_audit.snapshot(invoice, INVOICE_AUDIT_FIELDS)
         update_data = data.model_dump(exclude_unset=True)
         if invoice.status != InvoiceStatus.DRAFT.value:
             open_statuses = (
@@ -876,6 +916,12 @@ class BillingService:
 
         await db.flush()
         await db.refresh(invoice)
+        await finance_audit.record(
+            db, "billing.invoices.update", resource_type="billing_invoice",
+            resource_id=invoice.id, student_id=invoice.student_id,
+            summary=f"Invoice {invoice.invoice_number} changed",
+            before=before, after=finance_audit.snapshot(invoice, INVOICE_AUDIT_FIELDS),
+        )
         return invoice
 
     async def delete_invoice(
@@ -887,6 +933,12 @@ class BillingService:
             raise ValidationException("Only draft invoices can be deleted")
         invoice.deleted_at = datetime.now(timezone.utc)
         await db.flush()
+        await finance_audit.record(
+            db, "billing.invoices.delete", resource_type="billing_invoice",
+            resource_id=invoice.id, student_id=invoice.student_id,
+            summary=f"Draft invoice {invoice.invoice_number} deleted",
+            before=finance_audit.snapshot(invoice, ("invoice_number", "status", "total_amount")),
+        )
 
     async def send_invoice(
         self, db: AsyncSession, invoice_id: uuid.UUID
@@ -896,6 +948,7 @@ class BillingService:
         if invoice.status not in (InvoiceStatus.DRAFT.value, InvoiceStatus.SENT.value):
             raise ValidationException("Invoice cannot be sent in its current status")
 
+        before = finance_audit.snapshot(invoice, INVOICE_AUDIT_FIELDS + ("sent_at",))
         invoice.status = InvoiceStatus.SENT.value
         # The issue date is the first send; a resend must not move the
         # charge's date on the parent's statement.
@@ -911,7 +964,8 @@ class BillingService:
             # Under "oldest invoice first", account credit pays it now.
             from app.services import billing_credit_service as credit
 
-            await credit.apply_credit_to_new_invoices(db, [invoice])
+            with finance_audit.part_of_bigger_change():
+                await credit.apply_credit_to_new_invoices(db, [invoice])
 
         # In-app now; email (with the PDF) and WhatsApp as notification
         # outbox rows, sent after the caller commits and calls
@@ -930,6 +984,15 @@ class BillingService:
             outbox.forget_pending(db)
 
         await db.refresh(invoice)
+        await finance_audit.record(
+            db, "billing.invoices.send", resource_type="billing_invoice",
+            resource_id=invoice.id, student_id=invoice.student_id,
+            summary=(f"Invoice {invoice.invoice_number} sent to the family"
+                     if first_send else f"Invoice {invoice.invoice_number} sent again"),
+            before=before,
+            after=finance_audit.snapshot(invoice, INVOICE_AUDIT_FIELDS + ("sent_at",)),
+            extra={"resent": not first_send},
+        )
         return invoice
 
     async def cancel_invoice(
@@ -948,6 +1011,7 @@ class BillingService:
         if invoice.status == InvoiceStatus.CANCELLED.value:
             raise ValidationException("Invoice is already cancelled")
 
+        before = finance_audit.snapshot(invoice, INVOICE_AUDIT_FIELDS)
         invoice.status = InvoiceStatus.CANCELLED.value
         await credit.release_invoice(db, invoice, "Invoice cancelled")
         # A cancelled invoice no longer holds its billing periods: the
@@ -962,6 +1026,12 @@ class BillingService:
         )
         await db.flush()
         await db.refresh(invoice)
+        await finance_audit.record(
+            db, "billing.invoices.cancel", resource_type="billing_invoice",
+            resource_id=invoice.id, student_id=invoice.student_id,
+            summary=f"Invoice {invoice.invoice_number} cancelled",
+            before=before, after=finance_audit.snapshot(invoice, INVOICE_AUDIT_FIELDS),
+        )
         return invoice
 
     # =========================================================================
@@ -1097,6 +1167,7 @@ class BillingService:
         await db.flush()
 
         if not data.send:
+            await self._audit_generated(db, invoices, data)
             return invoices
 
         # Under "oldest invoice first", account credit pays the new invoices.
@@ -1125,7 +1196,38 @@ class BillingService:
         # Older callers read the count off the first invoice.
         if invoices and students_without_parents:
             invoices[0]._students_without_parents = students_without_parents  # type: ignore[attr-defined]
+        await self._audit_generated(db, invoices, data)
         return invoices
+
+    async def _audit_generated(self, db: AsyncSession, invoices: "GeneratedInvoices",
+                               data: GenerateInvoicesRequest) -> None:
+        """One audit row for an invoice run (by hand or the automatic
+        schedule), listing every invoice it created."""
+        if not invoices:
+            return
+        currency = await finance_audit.currency(db)
+        total = sum((Decimal(i.total_amount) for i in invoices), Decimal("0.00"))
+        verb = "sent to families" if data.send else "saved as drafts"
+        names = {}
+        for inv in invoices:
+            student = inv.__dict__.get("student")
+            names[inv.id] = (f"{student.first_name} {student.last_name}".strip()
+                             if student is not None else "")
+        skipped = invoices.skipped_duplicates
+        await finance_audit.record(
+            db, "billing.invoices.generate", resource_type="billing_invoice_run",
+            resource_id=invoices[0].id,
+            summary=(f"{len(invoices)} invoice(s) created and {verb}: "
+                     f"{finance_audit.money_words(total, currency)} in total"
+                     + (f"; {skipped} fee(s) already billed were skipped" if skipped else "")),
+            after={"invoices_created": len(invoices), "total_amount": total,
+                   "already_billed": skipped, "send": bool(data.send),
+                   "billing_period_start": data.billing_period_start,
+                   "billing_period_end": data.billing_period_end, "due_date": data.due_date},
+            items=[{"label": f"{inv.invoice_number} {names.get(inv.id, '')}".strip(),
+                    "after": finance_audit.snapshot(inv, ("status", "total_amount", "due_date"))}
+                   for inv in invoices],
+        )
 
     async def preview_charges(self, db: AsyncSession, student_id: uuid.UUID, on: date) -> list:
         """What this learner would be charged for a period starting ``on``,
@@ -1486,9 +1588,23 @@ class BillingService:
             logger.exception("Failed to auto-link payment %s to accounting", payment.id)
 
         await db.refresh(payment)
+        currency = await finance_audit.currency(db)
+        unmatched = Decimal(payment.amount) - matched
+        await finance_audit.record(
+            db, "billing.payments.record", resource_type="billing_payment",
+            resource_id=payment.id, student_id=student_id,
+            summary=(f"Payment of {finance_audit.money_words(payment.amount, currency)} recorded"
+                     + (f" against invoice {invoice.invoice_number}" if invoice is not None else
+                        " with no invoice")
+                     + (f"; {finance_audit.money_words(unmatched, currency)} held as account credit"
+                        if unmatched > 0 else "")),
+            after={**finance_audit.snapshot(payment, PAYMENT_AUDIT_FIELDS),
+                   "invoice_number": invoice.invoice_number if invoice is not None else None,
+                   "matched": matched, "account_credit": unmatched},
+        )
         # Stash the flags AFTER refresh — refresh wipes non-ORM attributes
         payment.accounting_linked = accounting_tx_created  # type: ignore[attr-defined]
-        payment.unmatched_amount = Decimal(payment.amount) - matched  # type: ignore[attr-defined]
+        payment.unmatched_amount = unmatched  # type: ignore[attr-defined]
         return payment
 
     async def bulk_import_payments(
@@ -2243,7 +2359,11 @@ class BillingService:
         result = await db.execute(query)
         overdue_invoices = list(result.scalars().unique().all())
 
+        items = []
         for invoice in overdue_invoices:
+            items.append({"label": invoice.invoice_number,
+                          "before": {"status": invoice.status},
+                          "after": {"status": InvoiceStatus.OVERDUE.value}})
             invoice.status = InvoiceStatus.OVERDUE.value
             try:
                 await self._notify_parents_overdue(db, invoice)
@@ -2251,6 +2371,15 @@ class BillingService:
                 logger.exception("Failed to notify for overdue invoice %s", invoice.id)
 
         await db.flush()
+        if overdue_invoices:
+            # Automatic (the daily job or the fees-overview safety net).
+            await finance_audit.record(
+                db, "billing.invoices.mark_overdue", resource_type="billing_invoice",
+                resource_id=overdue_invoices[0].id if len(overdue_invoices) == 1 else None,
+                summary=(f"{len(overdue_invoices)} invoice(s) passed their due date "
+                         "and are now overdue"),
+                items=items, system=True,
+            )
         return len(overdue_invoices)
 
     # =========================================================================

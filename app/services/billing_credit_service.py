@@ -54,6 +54,7 @@ from app.models.billing import (
 )
 from app.models.student import Student
 from app.models.tenant import Tenant
+from app.services import finance_audit
 from app.utils.tenant_context import get_current_user_id_or_none, get_tenant_id
 
 logger = logging.getLogger(__name__)
@@ -94,13 +95,32 @@ async def save_allocation_policy(db: AsyncSession, policy: str) -> str:
     tenant = await db.get(Tenant, get_tenant_id())
     if tenant is None:
         raise NotFoundException("School not found")
+    before = allocation_policy(tenant)
     settings = dict(tenant.settings or {})
     billing = dict(settings.get("billing") or {})
     billing["allocation_policy"] = policy
     settings["billing"] = billing
     tenant.settings = settings
     await db.flush()
+    await finance_audit.record(
+        db, "billing.settings.allocation", resource_type="tenant_settings",
+        resource_id=tenant.id, summary="Changed how payments are matched to invoices",
+        before={"allocation_policy": before}, after={"allocation_policy": policy},
+    )
     return policy
+
+
+def _invoice_state(invoices) -> dict:
+    """{invoice id: (number, {status, balance})} for before / after rows."""
+    return {inv.id: (inv.invoice_number, finance_audit.snapshot(inv, ("status", "balance")))
+            for inv in invoices}
+
+
+def _invoice_items(before: dict, invoices) -> list[dict]:
+    after = _invoice_state(invoices)
+    return [{"label": f"Invoice {number}", "before": state,
+             "after": after.get(iid, (number, {}))[1]}
+            for iid, (number, state) in before.items()]
 
 
 # ---------------------------------------------------------------------------
@@ -585,11 +605,24 @@ async def match_credit(db: AsyncSession, invoice_id: uuid.UUID, amount: Decimal 
         raise ValidationException(f"Only {need} is still owed on this invoice")
     if want > cap:
         raise ValidationException(f"Only {cap} of account credit is available")
+    before = finance_audit.snapshot(invoice, ("status", "amount_paid", "balance"))
     drawn = await _draw_credit(db, student_id, invoice, want, AllocationSource.MATCH,
                                payment_id=payment_id)
     await recompute_invoice(db, invoice)
     await db.flush()
     await _sync_postings(db, drawn)
+    currency = await finance_audit.currency(db)
+    await finance_audit.record(
+        db, "billing.payments.match", resource_type="billing_invoice", resource_id=invoice.id,
+        student_id=student_id,
+        summary=(f"{finance_audit.money_words(want, currency)} of account credit matched to "
+                 f"invoice {invoice.invoice_number}"),
+        before={**before, "account_credit": cap},
+        after={**finance_audit.snapshot(invoice, ("status", "amount_paid", "balance")),
+               "account_credit": cap - want},
+        extra={"invoice_number": invoice.invoice_number, "amount": want,
+               "payment_ids": sorted(str(p) for p in drawn)},
+    )
     return invoice, want
 
 
@@ -724,12 +757,28 @@ async def issue_credit_note(db: AsyncSession, invoice_id: uuid.UUID, amount: Dec
         credit_note_number=await _next_number(db, "CN", today.year), amount=amount,
         reason=reason, issued_on=today, issued_by=user_id,
     )
+    before = finance_audit.snapshot(invoice, ("status", "amount_credited", "balance"))
     db.add(note)
     await db.flush()
     await recompute_invoice(db, invoice)
     moved = await trim_overpaid(
         db, invoice, f"Credit note {note.credit_note_number}: more paid than owed")
     await db.flush()
+    currency = await finance_audit.currency(db)
+    await finance_audit.record(
+        db, "billing.credit_notes.issue", resource_type="billing_credit_note",
+        resource_id=note.id, student_id=invoice.student_id,
+        summary=(f"Credit note {note.credit_note_number} of "
+                 f"{finance_audit.money_words(amount, currency)} issued on invoice "
+                 f"{invoice.invoice_number}"
+                 + (f"; {finance_audit.money_words(moved, currency)} already paid is now "
+                    "account credit" if moved > 0 else "")),
+        before=before,
+        after={**finance_audit.snapshot(invoice, ("status", "amount_credited", "balance")),
+               "credit_note_number": note.credit_note_number, "amount": amount,
+               "reason": reason, "account_credit": moved if moved > 0 else None},
+        extra={"invoice_number": invoice.invoice_number},
+    )
     return note, moved
 
 
@@ -812,6 +861,17 @@ async def record_refund(db: AsyncSession, student_id: uuid.UUID, amount: Decimal
             posted = await get_accounting_service().post_billing_refund(db, refund) is not None
     except Exception:
         logger.exception("Could not post refund %s to the books", refund.id)
+    currency = await finance_audit.currency(db)
+    await finance_audit.record(
+        db, "billing.refunds.record", resource_type="billing_refund", resource_id=refund.id,
+        student_id=student_id,
+        summary=(f"Refund of {finance_audit.money_words(amount, currency)} paid back to the "
+                 "family from account credit"),
+        before={"account_credit": credit},
+        after={"account_credit": credit - amount, "amount": amount,
+               "refund_date": refund_date, "payment_method": payment_method,
+               "reference_number": refund.reference_number, "reason": reason},
+    )
     refund.accounting_linked = posted  # type: ignore[attr-defined]
     return refund
 
@@ -887,6 +947,7 @@ async def reverse_payment(db: AsyncSession, payment_id: uuid.UUID, reason: str) 
     await _check_credit_after(db, payment, "reversed")
     allocations = await _live_allocations(db, payment.id)
     invoices = await _lock_invoices(db, {a.invoice_id for a in allocations})
+    before_invoices = _invoice_state(invoices.values())
     user_id = get_current_user_id_or_none()
     payment.reversed_at = datetime.now(timezone.utc)
     payment.reversal_reason = reason
@@ -896,6 +957,17 @@ async def reverse_payment(db: AsyncSession, payment_id: uuid.UUID, reason: str) 
         await recompute_invoice(db, inv)
     await db.flush()
     await _sync_postings(db, {payment.id}, on_date=await get_billing_service()._school_today(db))
+    currency = await finance_audit.currency(db)
+    await finance_audit.record(
+        db, "billing.payments.reverse", resource_type="billing_payment", resource_id=payment.id,
+        student_id=payment.student_id,
+        summary=(f"Payment of {finance_audit.money_words(payment.amount, currency)} "
+                 f"({payment.payment_date:%d %b %Y}) reversed: {reason}"),
+        before={"reversed_at": None, "reversal_reason": None},
+        after={"reversed_at": payment.reversed_at, "reversal_reason": reason},
+        items=_invoice_items(before_invoices, invoices.values()),
+        extra={"amount": payment.amount, "payment_date": payment.payment_date},
+    )
     return payment
 
 
@@ -915,6 +987,7 @@ async def remove_payment(db: AsyncSession, payment_id: uuid.UUID) -> None:
     invoices = await _lock_invoices(db, {a.invoice_id for a in allocations})
     if payment.invoice_id is not None and payment.invoice_id not in invoices:
         invoices.update(await _lock_invoices(db, [payment.invoice_id]))
+    before_invoices = _invoice_state(invoices.values())
     now = datetime.now(timezone.utc)
     payment.deleted_at = now
     await _release(db, allocations, "Payment removed")
@@ -933,6 +1006,18 @@ async def remove_payment(db: AsyncSession, payment_id: uuid.UUID) -> None:
     for inv in invoices.values():
         await recompute_invoice(db, inv)
     await db.flush()
+    currency = await finance_audit.currency(db)
+    await finance_audit.record(
+        db, "billing.payments.delete", resource_type="billing_payment", resource_id=payment.id,
+        student_id=payment.student_id,
+        summary=(f"Payment of {finance_audit.money_words(payment.amount, currency)} "
+                 f"({payment.payment_date:%d %b %Y}) removed as entered by mistake"),
+        before={**finance_audit.snapshot(payment, ("amount", "payment_date", "payment_method",
+                                                   "reference_number")), "deleted": False},
+        after={"deleted": True},
+        items=[i for i in _invoice_items(before_invoices, invoices.values())
+               if i["before"] != i["after"]],
+    )
 
 
 # ---------------------------------------------------------------------------
