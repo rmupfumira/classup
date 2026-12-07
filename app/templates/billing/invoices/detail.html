@@ -405,10 +405,14 @@
                         </td>
                         <td data-label="Reference" class="text-navy-600">{{ payment.reference_number or '—' }}</td>
                         <td data-label="Towards this invoice" style="text-align:right" class="font-semibold text-navy-800">
-                            {{ currency }} {{ "%.2f"|format(row.allocation.amount) }}
-                            {% if row.allocation.amount != payment.amount %}
-                            <span class="block text-xs font-normal text-navy-500">of a {{ currency }} {{ "%.2f"|format(payment.amount) }} payment</span>
-                            {% endif %}
+                            {# One block: on phones the cell is a label/value row, and two
+                               loose pieces would sit side by side and wrap. #}
+                            <span class="block text-right" data-towards-invoice>
+                                <span class="block whitespace-nowrap">{{ currency }} {{ "%.2f"|format(row.allocation.amount) }}</span>
+                                {% if row.allocation.amount != payment.amount %}
+                                <span class="block text-xs font-normal text-navy-500">of a {{ currency }} {{ "%.2f"|format(payment.amount) }} payment</span>
+                                {% endif %}
+                            </span>
                         </td>
                         <td data-label="Recorded by" class="text-navy-600">
                             {% if payment.recorded_by_user %}

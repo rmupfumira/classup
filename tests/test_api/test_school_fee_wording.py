@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, update
+from sqlalchemy import select, delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.main import app
@@ -250,6 +250,31 @@ class TestStaffPages:
         dialog_at = html.index('<dialog id="record-payment-modal"')
         assert dialog_at < html.index('id="record-payment-form"') < html.index("</dialog>", dialog_at)
         assert 'data-onclick="closeRecordPayment()"' in html
+
+    async def test_payment_row_amount_and_note_stay_together(self, school, db):
+        """On phones each cell is a label/value row: the amount and its
+        "of a ... payment" note must be one block, not two loose pieces.
+        An overpayment makes the note appear (the rest is account credit)."""
+        inv = (await db.execute(
+            BillingInvoice.__table__.select().where(BillingInvoice.student_id == school["Rudo"].id,
+                                                    BillingInvoice.status == "SENT")
+        )).first()
+        admin = school["admin"]
+        token = create_access_token(admin.id, admin.tenant_id, admin.role, "Admin")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://testserver",
+                                     cookies={"access_token": token}) as client:
+            resp = await client.post("/api/v1/billing/payments", json={
+                "invoice_id": str(inv.id), "amount": str(inv.balance + 100),
+                "payment_method": "CASH", "payment_date": date.today().isoformat(),
+            })
+        assert resp.status_code in (200, 201), resp.text
+        html = (await _get(admin, f"/billing/invoices/{inv.id}")).text
+        at = html.index('data-label="Towards this invoice"')
+        cell = html[at:html.index("</td>", at)]
+        assert "data-towards-invoice" in cell and "payment</span>" in cell
+        block = cell[cell.index("data-towards-invoice"):]
+        assert f"{inv.balance:.2f}" in block and "of a" in block
 
     async def test_paid_invoice_has_no_payment_popup(self, school, db):
         inv = (await db.execute(
