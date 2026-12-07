@@ -202,7 +202,7 @@ async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
                         tenant: Tenant | None, mode, plan_features,
                         window: WindowState,
                         conversation: ConversationState | None = None,
-                        child_rows: list | None = None) -> TurnContext:
+                        child_rows: list | None = None, school=None) -> TurnContext:
     """The frozen context. Children are rebuilt from live parent links
     (``parent_dashboard_service.load_children``), in portal order, or
     taken from ``child_rows`` when the turn already loaded them. The
@@ -241,6 +241,8 @@ async def build_context(session: AsyncSession, *, claim: ClaimLike, user: User,
         active_child=active, pending=pending, window=window,
         terminology=_terminology(tenant), last_intents=last_intents,
         languages=languages,
+        schools=tuple(school.options) if school is not None and school.multi else (),
+        school_switched=bool(school is not None and school.multi and school.switched),
     )
 
 
@@ -685,7 +687,8 @@ async def _bot_turn(session: AsyncSession, turn: _Turn, *, user: User, tenant: T
         claim = turn.claim
         ctx = await build_context(session, claim=claim, user=user, tenant=tenant,
                                   mode=gate.mode, plan_features=gate.plan_features,
-                                  window=window, conversation=state, child_rows=child_rows)
+                                  window=window, conversation=state, child_rows=child_rows,
+                                  school=match.school)
         ledger = TurnLedger()
         deadline = turn.started + timing.TURN_DEADLINE_S
         try:
@@ -777,7 +780,8 @@ async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, led
     hint = None if r.active_child else state.active_handle(ctx.children)
     if r.active_child:
         ctx = ctx.with_active_child(r.active_child)
-    menu = MenuEngine(ctx, MenuSender(first_name=first_name, contact_available=contact),
+    menu = MenuEngine(ctx, MenuSender(first_name=first_name, contact_available=contact,
+                                      school=ctx.school_session(), tenant_name=tenant_name),
                       session, ledger, deadline=deadline)
 
     def done(outcome: TurnOutcome, reply: MenuResponse | None, *, reason: str | None = None,
@@ -785,6 +789,16 @@ async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, led
         update_ = _settle_conversation(draft, state, ctx, r, ledger, ai, now=now)
         return turn.plan(outcome, reply, ledger=ledger, ai=ai, reason=reason,
                          conversation=update_)
+
+    from app.services import whatsapp_school_switch as school_switch
+
+    if (not ctx.multi_school and r.name in (router.ROUTE_AI, router.ROUTE_MENU)
+            and not r.interactive_id and school_switch.is_explicit_request(r.text)):
+        # One school on this number: say so instead of letting the AI
+        # guess what "switch school" means.
+        turn.route = "switch_school"
+        return done(TurnOutcome.REPLIED_FLOW,
+                    school_switch.single_school_reply(tenant_name, ctx.locale))
 
     if r.engine == "flow":
         reply = await retry_delivery(ctx, session, ledger, r.request_ref, deadline=deadline)
@@ -802,6 +816,13 @@ async def _engine_turn(session: AsyncSession, turn: _Turn, ctx: TurnContext, led
                       session, ledger, cfg=ai_cfg, llm=llm, deadline=deadline,
                       active_child_hint=hint)
     result = await engine.run(r.text)
+    if result.switch_to is not None:
+        # switch_school: remember the school for this number (the same
+        # store a picker tap writes); the next message is served by it.
+        from app.services import whatsapp_identity as wa_identity
+
+        await wa_identity.remember_choice(turn.to_phone, result.switch_to.user_id)
+        logger.info("v2 turn: AI switched school for %s", mask_phone(turn.to_phone))
     if result.replies is not None:
         reply = MultiReply(parts=list(result.replies))
         outcome = TurnOutcome.FALLBACK_MENU if result.kind == "fallback" else TurnOutcome.REPLIED_AI

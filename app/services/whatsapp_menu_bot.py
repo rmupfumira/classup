@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,9 +46,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.exceptions import ForbiddenException
 from app.models import User
 from app.services import whatsapp_bot_tools as tools
+from app.services import whatsapp_school_switch as school_switch
 from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
 
 logger = logging.getLogger(__name__)
+
+# The parent's schools on this number for the message being handled
+# (``whatsapp_school_switch.SchoolSession``; set by
+# ``whatsapp_bot.handle_inbound_message``). Every main menu of the turn
+# reads it, so a parent with several schools always sees the school name
+# and the "Switch school" row.
+current_school: ContextVar[Any] = ContextVar("wa_current_school", default=None)
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +177,11 @@ async def _dispatch(
     if key == "menu:help":
         return _help()
 
+    if key == school_switch.SWITCH_MENU_ID:
+        # Only reaches the bot for a single-school parent (several schools
+        # are handled by whatsapp_identity before the bot runs).
+        return await _single_school(db, user)
+
     if key == "menu:announcements":
         return await _announcements(db, user)
 
@@ -224,17 +238,30 @@ def parse_receipt_id(key: str) -> tuple[uuid.UUID, uuid.UUID] | None:
 # ---------------------------------------------------------------------------
 
 async def _main_menu(db: AsyncSession, user: User) -> MenuResponse:
-    return main_menu_reply(user.first_name, await _contact_available(db, user))
+    return main_menu_reply(user.first_name, await _contact_available(db, user),
+                           school=current_school.get())
 
 
-def main_menu_reply(first_name: str, contact_available: bool) -> MenuResponse:
-    """The main menu (shared with the v2 MENU engine)."""
+async def _single_school(db: AsyncSession, user: User) -> MenuResponse:
+    from app.models import Tenant
+
+    tenant = await db.get(Tenant, user.tenant_id) if user.tenant_id else None
+    return school_switch.single_school_reply(tenant.name if tenant else None)
+
+
+def main_menu_reply(first_name: str, contact_available: bool, *,
+                    school: school_switch.SchoolSession | None = None) -> MenuResponse:
+    """The main menu (shared with the v2 MENU engine). ``school``: with
+    several schools on the number the body names the current school (and
+    confirms a switch made this turn) and the School section gets a
+    "Switch school" row; WhatsApp allows 10 rows, so Help gives way when
+    the list would be longer."""
     greeting = f"Hi {first_name}! 👋"
-    body = (
-        f"{greeting}\n\n"
-        "What would you like to check?"
+    school_line = school_switch.menu_school_line(school)
+    body = "\n\n".join(
+        [greeting, *([school_line] if school_line else []), "What would you like to check?"]
     )
-    return ListReply(
+    menu = ListReply(
         body=body,
         button_text="Open menu",
         header="ClassUp",
@@ -263,12 +290,22 @@ def main_menu_reply(first_name: str, contact_available: bool) -> MenuResponse:
                     *([{"id": "menu:contact", "title": "✉️ Contact the school",
                          "description": "Message the head & class teacher"}]
                       if contact_available else []),
+                    *([dict(school_switch.MENU_SWITCH_ROW)]
+                      if school is not None and school.multi else []),
                     {"id": "menu:announcements", "title": "Announcements", "description": "Recent school news"},
                     {"id": "menu:help",          "title": "Help",          "description": "What this bot can do"},
                 ],
             },
         ],
     )
+    total = sum(len(s["rows"]) for s in menu.sections)
+    if total > school_switch.LIST_ROWS_MAX:
+        last = menu.sections[-1]
+        rows = [r for r in last["rows"] if r["id"] != "menu:help"]
+        menu = ListReply(body=menu.body, button_text=menu.button_text, header=menu.header,
+                         footer=menu.footer,
+                         sections=[*menu.sections[:-1], {**last, "rows": rows}])
+    return menu
 
 
 async def _contact_available(db: AsyncSession, user: User) -> bool:

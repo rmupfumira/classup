@@ -444,6 +444,16 @@
       ],
       "expect": {"outcome": "answer", "answer_mode": "CONVERSATIONAL", "rejections": 1,
                  "not_contains": ["R500", "vereffen"]}
-    }
+    },
+    {"id": "af-switch-wissel-skool", "category": "school_switch", "message": "wissel skool", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "picker"}},
+    {"id": "af-switch-ander-skool", "category": "school_switch", "message": "ander skool", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "picker"}},
+    {"id": "af-switch-my-ander-skool", "category": "school_switch", "message": "na my ander skool", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "picker"}},
+    {"id": "af-switch-verander-skool", "category": "school_switch", "message": "verander skool", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "picker"}},
+    {"id": "af-switch-skuif", "category": "school_switch", "message": "skuif na ander skool", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "picker"}},
+    {"id": "af-switch-bare-wissel", "category": "school_switch", "message": "Wissel", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "ask"}},
+    {"id": "af-switch-wissel-na-naam", "category": "school_switch", "message": "wissel na baobab", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "named:Baobab College"}},
+    {"id": "af-switch-verander-na-naam", "category": "school_switch", "message": "verander na greenfield", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "named:Greenfield Primary School"}},
+    {"id": "af-switch-neg-skoolgeld", "category": "school_switch", "message": "wat is die skoolgeld", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "none"}},
+    {"id": "af-switch-neg-klas", "category": "school_switch", "message": "kan ek my kind se klas verander?", "schools": ["Greenfield Primary School", "Baobab College"], "expect": {"switch": "none"}}
   ]
 }

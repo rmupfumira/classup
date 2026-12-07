@@ -680,6 +680,7 @@ async def _answer_one(inbound_id: uuid.UUID, *, caught_up: bool) -> None:
                         interactive_id=match.interactive_id or interactive_id,
                         media=msg.get("media"),
                         all_users=users,
+                        school=match.school,
                     )
                 if mode is BotMode.OFF and not keyword:
                     reply = None

@@ -374,6 +374,9 @@ class SenderMatch:
     keyword: bool
     reply: Any = None
     interactive_id: str | None = None
+    # The parent's schools on this number (several verified accounts only)
+    # and whether this message just switched school.
+    school: Any = None
 
 
 async def match_sender(
@@ -402,6 +405,7 @@ async def match_sender(
         keyword=keyword,
         reply=resolution.reply,
         interactive_id=resolution.interactive_id,
+        school=resolution.school,
     )
 
 

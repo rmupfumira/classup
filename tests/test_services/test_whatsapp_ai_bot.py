@@ -39,7 +39,7 @@ from app.models import (
 from app.models.user import Role
 from app.services import ai_config, whatsapp_ai_bot
 from app.services.ai_config import AIConfig, MASKED
-from app.services.whatsapp_menu_bot import TextReply
+from app.services.whatsapp_menu_bot import ButtonReply, TextReply
 from app.utils.security import hash_password
 from app.utils.tenant_context import _tenant_id
 
@@ -447,8 +447,10 @@ class TestAILoop:
                 tenant_name=parent_with_child.tenant.name,
                 text="loop forever", cfg=cfg,
             )
-        assert isinstance(reply, TextReply)
+        # Not a dead end: the canned text carries a Main menu button.
+        assert isinstance(reply, ButtonReply)
         assert "one thing at a time" in reply.body
+        assert "menu:main" in [b["id"] for b in reply.buttons]
         assert mock_client.messages.create.await_count == whatsapp_ai_bot.MAX_LOOP_ITERATIONS
 
     async def test_anthropic_error_falls_back_to_menu(

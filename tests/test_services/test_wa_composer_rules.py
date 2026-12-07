@@ -239,18 +239,20 @@ def test_no_answer_has_contact_button(reason):
     reply = comp.replies[0]
     assert isinstance(reply, ButtonReply)
     assert reply.body == composer.fixed_text(reason, "en")
-    assert reply.buttons == [{"id": "menu:contact", "title": "Contact the school"}]
+    assert reply.buttons == [{"id": "menu:main", "title": "Main menu"},
+                             {"id": "menu:contact", "title": "Contact the school"}]
 
 
-def test_no_answer_without_contact_or_out_of_scope_is_text():
+def test_no_answer_without_contact_or_out_of_scope_has_only_main_menu():
     ctx = _ctx(locale="af")
     comp = composer.compose({"no_answer": {"reason": "OUT_OF_SCOPE"}}, ctx, TurnLedger(),
                             contact=True)
-    assert isinstance(comp.replies[0], TextReply)
+    assert isinstance(comp.replies[0], ButtonReply)
     assert comp.replies[0].body == composer.fixed_text("OUT_OF_SCOPE", "af")
+    assert comp.replies[0].buttons == [{"id": "menu:main", "title": "Hoofkieslys"}]
     comp = composer.compose({"no_answer": {"reason": "NO_DATA"}}, _ctx(), TurnLedger(),
                             contact=False)
-    assert isinstance(comp.replies[0], TextReply)
+    assert [b["id"] for b in comp.replies[0].buttons] == ["menu:main"]
 
 
 # ---------------------------------------------------------------------------

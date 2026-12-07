@@ -50,13 +50,16 @@ async def test_out_of_scope_gets_the_fixed_no_answer(world, v2, ai_runtime):
     assert texts and "Lima" not in " ".join(texts)
     assert turn.knowledge_no_answer is False
     # QA-R-01: exactly the app's fixed, honest text (OUT_OF_SCOPE offers
-    # what the bot can do instead; no Contact button).
+    # what the bot can do instead; no Contact button, but a Main menu quick
+    # button so it is never a dead end).
     [body] = _sent(school)
-    assert body["type"] == "text"
-    assert body["text"]["body"] == composer.fixed_text("OUT_OF_SCOPE", "en")
-    assert body["text"]["body"] == (
+    assert body["type"] == "interactive"
+    text = wf.message_text(body)
+    assert text == composer.fixed_text("OUT_OF_SCOPE", "en")
+    assert text == (
         "I can help with school questions about your children — try asking about "
         "attendance, balances, reports, or announcements.")
+    assert [b["id"] for b in _buttons(body)] == ["menu:main"]
     assert turn.answer_mode == "NO_ANSWER"
 
 
@@ -107,7 +110,8 @@ async def test_knowledge_search_with_no_hit(db, world, v2, ai_runtime):
     assert wf.message_text(body) == composer.fixed_text("KNOWLEDGE_NOT_FOUND", "en")
     assert wf.message_text(body) == (
         "I couldn't find that in the school's information. The school office can help.")
-    assert _buttons(body) == [{"id": composer.CONTACT_BUTTON_ID, "title": "Contact the school"}]
+    assert _buttons(body) == [{"id": "menu:main", "title": "Main menu"},
+                              {"id": composer.CONTACT_BUTTON_ID, "title": "Contact the school"}]
     assert turn.answer_mode == "NO_ANSWER"
 
 

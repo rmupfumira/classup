@@ -707,6 +707,112 @@ class TestIdentity:
         assert wa_svc["svc"].sent[-1][0] == "list"  # picker again, nobody chosen
         assert a.id not in {c["user"].id for c in calls}
 
+    async def _two_schools(self, world, wa_svc):
+        phone = _phone()
+        a = await world.user(await world.tenant(name="Greenfield Primary School"), phone)
+        b = await world.user(await world.tenant(name="Baobab College"), phone)
+        return phone, a, b
+
+    async def test_naming_a_school_switches_straight_to_it(self, world, wa_svc):
+        phone, a, b = await self._two_schools(world, wa_svc)
+        calls, bot = _bot_spy()
+        with bot:
+            await _post(_text(phone, "change to greenfeild"))
+            assert calls[-1]["user"].id == a.id
+            assert calls[-1]["interactive_id"] == "menu:main"
+            school = calls[-1]["school"]
+            assert school.multi and school.switched and school.current.name == \
+                "Greenfield Primary School"
+            # Remembered: the next question is for Greenfield.
+            await _post(_text(phone, "what's the school fees"))
+            assert calls[-1]["user"].id == a.id and calls[-1]["text"] == "what's the school fees"
+            assert not calls[-1]["school"].switched
+            await _post(_text(phone, "Baobab"))
+            assert calls[-1]["user"].id == b.id
+
+    async def test_bare_switch_asks_first(self, world, wa_svc):
+        phone, a, b = await self._two_schools(world, wa_svc)
+        calls, bot = _bot_spy()
+        with bot:
+            await _post(_pick(phone, f"school:{b.id}"))
+            before = len(calls)
+            await _post(_text(phone, "Switch"))
+            assert len(calls) == before                      # no bot, no AI
+            assert wa_svc["svc"].sent[-1] == (
+                "buttons", "You're talking about *Baobab College*.\n\n"
+                           "Switch to another school?")
+            # No → stays on Baobab, main menu.
+            await _post(_body(phone, {"type": "interactive", "interactive": {
+                "type": "button_reply", "button_reply": {"id": "switch:no", "title": "No"}}}))
+            assert calls[-1]["user"].id == b.id and calls[-1]["interactive_id"] == "menu:main"
+            # Ask again, typed yes → the picker.
+            await _post(_text(phone, "change"))
+            n = len(calls)
+            await _post(_text(phone, "yes"))
+            assert len(calls) == n and wa_svc["svc"].sent[-1][0] == "list"
+
+    async def test_real_questions_are_not_hijacked(self, world, wa_svc):
+        phone, a, b = await self._two_schools(world, wa_svc)
+        calls, bot = _bot_spy()
+        with bot:
+            await _post(_pick(phone, f"school:{a.id}"))
+            for text in ("can I change my child's class?", "switch off notifications",
+                         "what's the school fees"):
+                await _post(_text(phone, text))
+                assert calls[-1]["user"].id == a.id and calls[-1]["text"] == text
+
+    async def test_menu_switch_row_shows_the_picker(self, world, wa_svc):
+        phone, a, b = await self._two_schools(world, wa_svc)
+        calls, bot = _bot_spy()
+        with bot:
+            await _post(_pick(phone, f"school:{a.id}"))
+            n = len(calls)
+            await _post(_pick(phone, "menu:switch_school"))
+            assert len(calls) == n and wa_svc["svc"].sent[-1][0] == "list"
+
+    async def test_menu_after_a_pick_names_the_school(self, world, wa_svc):
+        """The real menu bot (one reply), with the Switch school row."""
+        phone, a, b = await self._two_schools(world, wa_svc)
+        sent_lists: list = []
+        svc = wa_svc["svc"]
+        orig = svc.send_interactive_list
+
+        async def _list(to_phone, body, button_text, sections, header=None, footer=None):
+            sent_lists.append((body, sections))
+            return await orig(to_phone, body, button_text, sections, header, footer)
+
+        svc.send_interactive_list = _list
+        with patch("app.services.whatsapp_bot._load_plan_features",
+                   new=AsyncMock(return_value={"whatsapp_enabled": True})):
+            await _post(_pick(phone, f"school:{b.id}"))
+        body, sections = sent_lists[-1]
+        assert "You're talking about *Baobab College*. Tap *Switch school* anytime." in body
+        rows = [r for s in sections for r in s["rows"]]
+        assert "menu:switch_school" in {r["id"] for r in rows} and len(rows) <= 10
+
+    async def test_single_school_parent_switch_school(self, world, wa_svc):
+        t = await world.tenant(name="Greenfield Primary School")
+        phone = _phone()
+        await world.user(t, phone)
+        with patch("app.services.whatsapp_bot._load_plan_features",
+                   new=AsyncMock(return_value={"whatsapp_enabled": True})):
+            await _post(_text(phone, "switch school"))
+        [(kind, body)] = wa_svc["svc"].sent
+        assert kind == "buttons"
+        assert body.startswith("Your number is only linked to *Greenfield Primary School*")
+
+    async def test_one_free_text_turn_sends_exactly_one_reply(self, world, wa_svc):
+        """Legacy path guard against double replies (MENU mode, real bot)."""
+        t = await world.tenant()
+        phone = _phone()
+        await world.user(t, phone)
+        with patch("app.services.whatsapp_bot._load_plan_features",
+                   new=AsyncMock(return_value={"whatsapp_enabled": True})):
+            await _post(_text(phone, "Switch"))
+            assert len(wa_svc["svc"].sent) == 1
+            await _post(_text(phone, "There other school"))
+            assert len(wa_svc["svc"].sent) == 2
+
     async def test_several_unverified_parents_take_the_unverified_path(self, world, wa_svc):
         phone = _phone()
         older = await world.user(
