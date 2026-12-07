@@ -1,0 +1,54 @@
+{% from "billing/_status.html" import payment_method %}
+{#-
+    A learner's fees statement as a table: the parent Fees page ("Show
+    full statement") and the staff learner fees page show the same lines.
+
+    Needs: ledger (a StudentStatement: entries, total_invoiced,
+    total_credited, total_paid, balance) and currency.
+
+    Columns: Charged = invoices; Paid or credited = payments and credit
+    notes, with a reversed payment or a refund as a minus (money that no
+    longer counts as paid); Balance = running balance. The footer splits
+    the totals the same way, so "Paid" is what the family actually paid.
+-#}
+<table class="cu-table cu-table--stack" data-statement-ledger>
+    <thead>
+        <tr>
+            <th>Date</th>
+            <th>What</th>
+            <th style="text-align:right">Charged</th>
+            <th style="text-align:right">Paid or credited</th>
+            <th style="text-align:right">Balance</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for entry in ledger.entries %}
+        {% set _minus = entry.type in ('REVERSAL', 'REFUND') %}
+        {% set _charged = entry.debit if entry.type == 'INVOICE' else None %}
+        {% set _paid = (-entry.debit) if _minus else (entry.credit if entry.credit else None) %}
+        <tr>
+            <td class="cu-stack-primary">
+                <span class="block text-sm font-semibold text-navy-900 sm:font-normal sm:text-navy-600">{{ entry.date.strftime('%d %b %Y') if entry.date else '' }}</span>
+            </td>
+            <td data-label="What">
+                {% if entry.type == 'INVOICE' %}
+                <a href="/billing/invoices/{{ entry.entity_id }}" class="inline-flex items-center min-h-[44px] text-navy-700 hover:text-navy-900 font-semibold">Invoice {{ entry.reference }}</a>
+                {% elif entry.type == 'PAYMENT' %}
+                {% set _m = (entry.description or '').replace('Payment - ', '') %}
+                <span class="text-navy-800">Payment ({{ payment_method(_m) }})</span>
+                {% else %}
+                {# Credit note, reversed payment or refund: the service words it. #}
+                <span class="text-navy-800 break-words">{{ entry.description }}</span>
+                {% endif %}
+            </td>
+            <td data-label="Charged" style="text-align:right" class="{{ '' if _charged else 'cu-stack-hide' }}">{% if _charged %}{{ _charged|money(currency) }}{% endif %}</td>
+            <td data-label="Paid or credited" style="text-align:right" class="{{ 'text-rose-700' if _minus else 'text-emerald-700' }} {{ '' if _paid else 'cu-stack-hide' }}">{% if _paid %}{% if _minus %}&minus;{{ (-_paid)|money(currency) }}{% else %}{{ _paid|money(currency) }}{% endif %}{% endif %}</td>
+            <td data-label="Balance" style="text-align:right" class="font-semibold">{{ entry.running_balance|balance_money(currency) }}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+<div class="px-4 py-3 bg-navy-50 flex flex-wrap justify-between gap-2 text-sm" data-statement-totals>
+    <span class="text-navy-600">Charged {{ ledger.total_invoiced|money(currency) }}{% if ledger.total_credited %} &middot; Credit notes {{ ledger.total_credited|money(currency) }}{% endif %} &middot; Paid {{ ledger.total_paid|money(currency) }}</span>
+    <span class="font-bold text-navy-900">Balance {{ ledger.balance|balance_money(currency) }}</span>
+</div>

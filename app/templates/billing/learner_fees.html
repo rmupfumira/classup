@@ -99,6 +99,22 @@
         {% endif %}
     </section>
 
+    {# ------ Account statement on the page (the PDF has the same lines) ------ #}
+    <section id="statement" class="cu-table-wrap scroll-mt-24" aria-labelledby="statement-title">
+        <div class="px-4 md:px-6 py-4 border-b border-navy-100 flex flex-wrap items-center justify-between gap-2">
+            <div>
+                <h2 id="statement-title" class="text-base font-bold text-navy-800">Account statement</h2>
+                <p class="text-xs text-navy-500 mt-0.5">Every invoice, payment, credit note and refund for {{ student.first_name }}, oldest first.</p>
+            </div>
+            <a href="/billing/students/{{ student.id }}/statement/pdf" class="cu-btn-soft min-h-[44px]">Download PDF</a>
+        </div>
+        {% if ledger and ledger.entries %}
+        {% include "billing/_statement_ledger.html" %}
+        {% else %}
+        <p class="px-4 md:px-6 py-4 text-sm text-navy-500">No invoices or payments yet.</p>
+        {% endif %}
+    </section>
+
     {% include "billing/_payment_plan_card.html" %}
 
     <section class="cu-card p-4 md:p-6" aria-labelledby="preview-title">

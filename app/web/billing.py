@@ -397,6 +397,8 @@ async def learner_fees_page(
     from app.services import billing_credit_service as credit
 
     account = await billing_service.get_student_balance(db, student_id)
+    # The account statement shown on the page (same lines as the PDF).
+    ledger = await billing_service.get_student_statement(db, student_id)
 
     payment_plans = (await billing_plan_service.plans_for_students(
         db, [student_id], today=school_today, tenant=tenant)).get(student_id, [])
@@ -406,6 +408,7 @@ async def learner_fees_page(
         "user": user,
         "student": student,
         "account": account,
+        "ledger": ledger,
         # Payment arrangements (phase 6): the open one (active or broken)
         # on a card, earlier ones in a list.
         "open_plan": open_plan,
@@ -865,11 +868,16 @@ async def statement_pdf_document(db: AsyncSession, student_id: uuid.UUID):
             what = f"Payment ({payment_method_label((e.description or '').replace('Payment - ', ''))})"
         else:  # credit note, reversed payment, refund: already in school words
             what = e.description
+        # Charged = invoices; Paid or credited = payments and credit notes,
+        # with a reversed payment or a refund as a minus (the same lines as
+        # billing/_statement_ledger.html).
+        minus = e.type in ("REVERSAL", "REFUND")
         rows.append(StatementRow(
             date=e.date.strftime("%d %b %Y") if e.date else "",
             what=what,
-            charged=money(e.debit, currency) if e.debit else "",
-            paid=money(e.credit, currency) if e.credit else "",
+            charged=money(e.debit, currency) if e.type == "INVOICE" and e.debit else "",
+            paid=(f"-{money(e.debit, currency)}" if minus and e.debit
+                  else money(e.credit, currency) if e.credit else ""),
             balance=balance_money(e.running_balance, currency),
         ))
     today = date.today()
@@ -895,10 +903,12 @@ async def statement_pdf_document(db: AsyncSession, student_id: uuid.UUID):
         class_name=student.school_class.name if student.school_class else None,
         as_at=today.strftime("%d %b %Y"),
         rows=rows,
-        # Column totals: charges (with reversed payments and refunds) and
-        # money in (payments and credit notes), so the columns add up.
-        total_charged=money(sum((e.debit for e in statement.entries), Decimal("0")), currency),
-        total_paid=money(sum((e.credit for e in statement.entries), Decimal("0")), currency),
+        # Invoices, credit notes and what the family actually paid
+        # (payments less reversals and refunds): charged - credited - paid
+        # = balance.
+        total_charged=money(statement.total_invoiced, currency),
+        total_credited=money(statement.total_credited, currency) if statement.total_credited else None,
+        total_paid=money(statement.total_paid, currency),
         balance=money(statement.balance, currency),
         balance_is_owed=statement.balance > 0,
         credit=money(-statement.balance, currency) if statement.balance < 0 else None,

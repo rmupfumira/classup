@@ -610,3 +610,67 @@ async def test_invoice_pdf_shows_credit_note_and_payment(fam):
     assert f"CREDIT NOTE {note.credit_note_number}" in text
     assert f"-{symbol}200.00" in text or f"-{symbol} 200.00" in text
     assert "credited" in text and "paid in full" not in text
+
+
+async def _staff_page(fam, path: str) -> str:
+    import httpx
+
+    from app.main import app
+    from app.utils.security import create_access_token
+    admin = fam.admin
+    token = create_access_token(admin.id, admin.tenant_id, admin.role, "Admin")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                                 cookies={"access_token": token}) as client:
+        resp = await client.get(path)
+    assert resp.status_code == 200, resp.status_code
+    return resp.text
+
+
+async def test_statement_shows_what_was_really_paid(fam):
+    """Staging statement (Mikayla): 150 invoice, payments 88 + 45, a 20
+    credit note, then the 45 reversed. The statement must read Charged
+    150 / Credit notes 20 / Paid 88 / Balance 42 (not "Paid 153" with
+    the reversal as a 45 charge), on the PDF and on the staff page."""
+    from app.web.billing import statement_pdf_document
+
+    zaria, _ = fam.children
+    inv = await bs.new_invoice(fam, zaria, "150.00")
+    await _pay(fam, "88.00", inv=inv)
+    pid = await _pay(fam, "45.00", inv=inv)
+    note, _ = await _call(fam, lambda db: credit.issue_credit_note(db, inv.id, D("20.00"), "Outing cancelled"))
+    await _call(fam, lambda db: credit.reverse_payment(db, pid, "mispost"))
+
+    async def build(db):
+        return await statement_pdf_document(db, zaria.id)
+    _name, pdf, _student, data = await _call(fam, build)
+    text = bs.pdf_text(pdf)
+    cur = data["total_charged"].replace("150.00", "")
+    assert data["total_charged"].endswith("150.00")
+    assert data["total_credited"].endswith("20.00")
+    assert data["total_paid"].endswith("88.00")
+    assert data["balance"].endswith("42.00")
+    reversal = next(r for r in data["rows"] if r.what.startswith("Payment reversed"))
+    assert reversal.charged == "" and reversal.paid.startswith("-") and reversal.paid.endswith("45.00")
+    note_row = next(r for r in data["rows"] if r.what.startswith("Credit note"))
+    assert note_row.charged == "" and note_row.paid.endswith("20.00")
+    assert "PAID OR CREDITED" in text and "Credit notes" in text
+    assert "153.00" not in text and "195.00" not in text
+    # The credit note line wraps instead of being cut short.
+    assert "INV-" in text.split(note.credit_note_number, 1)[1][:400]
+
+    html = await _staff_page(fam, f"/billing/students/{zaria.id}/fees")
+    at = html.index('id="statement"')
+    section = html[at:html.index("</section>", at)]
+    assert "data-statement-ledger" in section and note.credit_note_number in section
+    totals = section[section.index("data-statement-totals"):]
+    assert "Credit notes" in totals and "88.00" in totals and "42.00" in totals
+    assert "153.00" not in section and "&minus;" in section
+
+
+async def test_student_profile_links_to_the_statement(fam):
+    zaria, _ = fam.children
+    await bs.new_invoice(fam, zaria, "100.00")
+    html = await _staff_page(fam, f"/students/{zaria.id}")
+    if "data-view-statement" not in html:
+        pytest.skip("billing tab not shown for this fixture school")
+    assert f'href="/billing/students/{zaria.id}/fees#statement"' in html

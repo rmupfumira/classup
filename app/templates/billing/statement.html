@@ -278,44 +278,7 @@
             <svg class="cu-disclosure-chevron w-4 h-4 text-navy-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
         </summary>
         <div class="border-t border-navy-100">
-            <table class="cu-table cu-table--stack">
-                <thead>
-                    <tr>
-                        <th>Date</th>
-                        <th>What</th>
-                        <th style="text-align:right">Charged</th>
-                        <th style="text-align:right">Paid or credited</th>
-                        <th style="text-align:right">Balance</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for entry in entries %}
-                    <tr>
-                        <td class="cu-stack-primary">
-                            <span class="block text-sm font-semibold text-navy-900 sm:font-normal sm:text-navy-600">{{ entry.date.strftime('%d %b %Y') if entry.date else '' }}</span>
-                        </td>
-                        <td data-label="What">
-                            {% if entry.type == 'INVOICE' %}
-                            <a href="/billing/invoices/{{ entry.entity_id }}" class="inline-flex items-center min-h-[44px] text-navy-700 hover:text-navy-900 font-semibold">Invoice {{ entry.reference }}</a>
-                            {% elif entry.type == 'PAYMENT' %}
-                            {% set _m = (entry.description or '').replace('Payment - ', '') %}
-                            <span class="text-navy-800">Payment ({{ payment_method(_m) }})</span>
-                            {% else %}
-                            {# Credit note, reversed payment or refund: the service words it. #}
-                            <span class="text-navy-800 break-words">{{ entry.description }}</span>
-                            {% endif %}
-                        </td>
-                        <td data-label="Charged" style="text-align:right" class="{{ '' if entry.debit else 'cu-stack-hide' }}">{% if entry.debit %}{{ entry.debit|money(currency) }}{% endif %}</td>
-                        <td data-label="Paid or credited" style="text-align:right" class="text-emerald-700 {{ '' if entry.credit else 'cu-stack-hide' }}">{% if entry.credit %}{{ entry.credit|money(currency) }}{% endif %}</td>
-                        <td data-label="Balance" style="text-align:right" class="font-semibold">{{ entry.running_balance|balance_money(currency) }}</td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-            <div class="px-4 py-3 bg-navy-50 flex flex-wrap justify-between gap-2 text-sm">
-                <span class="text-navy-600">Charged {{ sf.total_invoiced|money(currency) }}{% if sf.total_credited %} &middot; Credit notes {{ sf.total_credited|money(currency) }}{% endif %} &middot; Paid {{ sf.total_paid|money(currency) }}</span>
-                <span class="font-bold text-navy-900">Balance {{ sf.balance|balance_money(currency) }}</span>
-            </div>
+            {% with ledger = sf.statement %}{% include "billing/_statement_ledger.html" %}{% endwith %}
             {% if sf.plan and sf.plan.status == 'ACTIVE' %}
             <p class="px-4 pb-3 bg-navy-50 text-xs text-navy-600">Payment arrangement: {{ sf.plan.total|money(currency) }} in {{ sf.plan.count }} instalments; {{ sf.plan.paid|money(currency) }} paid so far.{% if sf.plan.next_instalment %} Next instalment {{ sf.plan.next_instalment.remaining|money(currency) }} by {{ sf.plan.next_instalment.due_date.strftime('%d %b %Y') }}.{% endif %}</p>
             {% endif %}

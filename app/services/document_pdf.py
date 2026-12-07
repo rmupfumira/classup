@@ -105,7 +105,7 @@ def _who_block(pdf: BrandedPDF, label: str, name: str, lines: Sequence[str]) -> 
 
 
 def _amount_card(pdf: BrandedPDF, top: float, label: str, big: str, small: str,
-                 big_color=NAVY) -> None:
+                 big_color=NAVY, small2: str | None = None) -> None:
     card_w = 72
     card_x = pdf.w - pdf.r_margin - card_w
     pdf.set_fill_color(*NAVY_50)
@@ -121,7 +121,30 @@ def _amount_card(pdf: BrandedPDF, top: float, label: str, big: str, small: str,
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(*NAVY_500)
     pdf.cell(card_w - 10, 5, fit(pdf, small, card_w - 10))
+    if small2:
+        pdf.set_xy(card_x + 6, top + 23)
+        pdf.cell(card_w - 10, 5, fit(pdf, small2, card_w - 10))
     pdf.set_text_color(0, 0, 0)
+
+
+def _wrap(pdf: BrandedPDF, text: str, width: float, max_lines: int = 3) -> list[str]:
+    """Word-wrap ``text`` to ``width`` (current font); the last line is
+    shortened with "..." if it still doesn't fit."""
+    words = safe(text).split()
+    lines: list[str] = []
+    line = ""
+    for word in words:
+        trial = f"{line} {word}".strip()
+        if pdf.get_string_width(trial) <= width or not line:
+            line = trial
+        else:
+            lines.append(line)
+            line = word
+    if line:
+        lines.append(line)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines - 1] + [" ".join(lines[max_lines - 1:])]
+    return [fit(pdf, ln, width) for ln in lines] or [""]
 
 
 def _table(
@@ -131,8 +154,11 @@ def _table(
     *,
     row_colors: Sequence[Sequence[tuple | None]] | None = None,
     empty_text: str = "Nothing to show.",
+    wrap_cols: Sequence[int] = (),
 ) -> None:
-    """Navy-header zebra table. ``columns`` = (title, width-fraction, align)."""
+    """Navy-header zebra table. ``columns`` = (title, width-fraction, align).
+    Cells in ``wrap_cols`` wrap onto up to three lines instead of being
+    cut short; the row grows to fit."""
     content_w = pdf.w - pdf.l_margin - pdf.r_margin
     widths = [content_w * frac for _t, frac, _a in columns]
 
@@ -153,20 +179,40 @@ def _table(
         pdf.set_text_color(*NAVY_500)
         pdf.cell(content_w, row_h, "  " + safe(empty_text), new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(*NAVY_900)
+    line_h = 4.6
     for i, row in enumerate(rows):
-        if pdf.get_y() + row_h > pdf.h - pdf.b_margin:
+        wrapped = {c: _wrap(pdf, row[c], widths[c] - 5) for c in wrap_cols if c < len(row)}
+        n_lines = max((len(v) for v in wrapped.values()), default=1)
+        h = row_h if n_lines <= 1 else line_h * n_lines + 3.9
+        if pdf.get_y() + h > pdf.h - pdf.b_margin:
             pdf.add_page()
             header()
             pdf.set_font("Helvetica", "", 9.5)
         zebra = i % 2 == 1
         pdf.set_fill_color(*NAVY_50)
         colors = row_colors[i] if row_colors else [None] * len(row)
-        for (title, _f, align), w, value, color in zip(columns, widths, row, colors):
-            text = fit(pdf, value, w - 5)
-            text = f"  {text}" if align == "L" else f"{text}  " if align == "R" else text
+        y0 = pdf.get_y()
+        x = pdf.l_margin
+        for c, ((title, _f, align), w, value, color) in enumerate(zip(columns, widths, row, colors)):
             pdf.set_text_color(*(color or NAVY_900))
-            pdf.cell(w, row_h, text, fill=zebra, align=align)
-        pdf.ln()
+            lines = wrapped.get(c)
+            if n_lines > 1:
+                if zebra:
+                    pdf.rect(x, y0, w, h, style="F")
+                if not lines:
+                    lines = [fit(pdf, value, w - 5)]
+                pad = (h - line_h * len(lines)) / 2
+                for k, ln in enumerate(lines):
+                    pdf.set_xy(x, y0 + pad + k * line_h)
+                    text = f"  {ln}" if align == "L" else f"{ln}  " if align == "R" else ln
+                    pdf.cell(w, line_h, text, align=align)
+            else:
+                pdf.set_xy(x, y0)
+                text = fit(pdf, value, w - 5)
+                text = f"  {text}" if align == "L" else f"{text}  " if align == "R" else text
+                pdf.cell(w, row_h, text, fill=zebra, align=align)
+            x += w
+        pdf.set_xy(pdf.l_margin, y0 + h)
     pdf.set_text_color(0, 0, 0)
     pdf.set_draw_color(*NAVY_100)
     pdf.set_line_width(0.3)
@@ -236,6 +282,7 @@ def generate_statement_pdf(
     balance: str,
     balance_is_owed: bool,
     credit: str | None = None,
+    total_credited: str | None = None,
     banking_details: str | None = None,
     payment_instructions: str | None = None,
     arrangement: str | None = None,
@@ -243,7 +290,13 @@ def generate_statement_pdf(
     """A child's fees statement — the same ledger as "Show full
     statement" on the Fees page, in the same order and wording.
     ``credit`` is the overpaid amount, when there is one; ``arrangement``
-    describes a payment arrangement in progress, in plain words."""
+    describes a payment arrangement in progress, in plain words.
+
+    ``total_charged`` is the invoices, ``total_credited`` the credit
+    notes (when any) and ``total_paid`` what the family actually paid
+    (payments less reversals and refunds): charged - credited - paid =
+    balance. In the rows a reversed payment or a refund is a minus in
+    "Paid or credited", never a charge."""
     pdf = _new_pdf(school, "ACCOUNT STATEMENT", f"As at {as_at}")
     top = _who_block(pdf, f"For {school.student_word}", student_name, [class_name or ""])
     _amount_card(
@@ -252,20 +305,25 @@ def generate_statement_pdf(
         balance if balance_is_owed else credit or "Paid in full",
         f"Charged {total_charged}  |  Paid {total_paid}",
         big_color=NAVY if balance_is_owed else _GREEN,
+        small2=f"Credit notes {total_credited}" if total_credited else None,
     )
     pdf.set_xy(pdf.l_margin, top + 38)
     _table(
         pdf,
         # Balance is wide enough for "R12,345.00 in credit": a truncated
         # "R1,500.00 i..." reads like money owed.
-        [("Date", 0.15, "L"), ("Details", 0.31, "L"), ("Charged", 0.15, "R"),
-         ("Paid", 0.15, "R"), ("Balance", 0.24, "R")],
+        [("Date", 0.14, "L"), ("Details", 0.33, "L"), ("Charged", 0.14, "R"),
+         ("Paid or credited", 0.18, "R"), ("Balance", 0.21, "R")],
         [(r.date, r.what, r.charged, r.paid, r.balance) for r in rows],
-        row_colors=[(None, None, None, _GREEN if r.paid else None, None) for r in rows],
+        row_colors=[(None, None, None,
+                     (_ROSE if r.paid.startswith("-") else _GREEN) if r.paid else None, None)
+                    for r in rows],
         empty_text="No invoices or payments yet.",
+        wrap_cols=(1,),
     )
     _totals(pdf, [
         ("Charged", total_charged, False),
+        *([("Credit notes", f"-{total_credited}", False)] if total_credited else []),
         ("Paid", total_paid, False),
         ("Balance", balance if balance_is_owed else f"In credit by {credit}" if credit else "Paid in full", True),
     ])
