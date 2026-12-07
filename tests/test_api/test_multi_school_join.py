@@ -972,3 +972,31 @@ async def test_whatsapp_consent_source_when_number_not_proven():
     assert u.whatsapp_consent_source == "PARENT_OPTED_IN"
     assert u.whatsapp_consent_at is not None and u.whatsapp_consent_version
     assert u.email_opted_in is False
+
+
+def _school_banner(html: str) -> str:
+    start = html.index("data-current-school")
+    return html[start:html.index("</div>", start)]
+
+
+async def test_dashboard_shows_current_school_above_the_child(db, world):
+    """The parent dashboard names the school this login belongs to, above
+    the child's name; a parent at several schools also gets a switch link
+    there, and the banner never names the other school."""
+    async with client(world["parent_a"]) as c:
+        single = await c.get("/dashboard")
+    assert single.status_code == 200
+    banner = _school_banner(single.text)
+    assert world["a"].name in banner
+    assert 'href="/switch-school"' not in banner
+    assert single.text.index("data-current-school") < single.text.index("Sipho")
+
+    old, new = await _joined(db, world)
+    async with client(new) as c:
+        page = await c.get("/dashboard")
+    assert page.status_code == 200
+    banner = _school_banner(page.text)
+    assert world["b"].name in banner
+    assert world["a"].name not in banner
+    assert 'href="/switch-school"' in banner
+    assert page.text.index("data-current-school") < page.text.index("Lebo")

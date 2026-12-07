@@ -12,7 +12,24 @@
 -#}
 {% if parent_children is defined and parent_children %}
 {% set _next = switch_next if switch_next is defined and switch_next else (request.url.path ~ ('?' ~ request.url.query if request.url.query else '')) %}
+{% set _school = tenant if tenant is defined and tenant else request.state.tenant %}
 <section class="cu-child-switcher{% if parent_children|length == 2 %} cu-child-switcher--pair{% endif %}" aria-label="Choose a child" data-child-switcher>
+    {# The school this login belongs to, above the child's name: a parent
+       at several schools always sees which one they are looking at. #}
+    {% if _school %}
+    <div class="flex items-center gap-3 mb-3 rounded-lg border border-navy-100 bg-white px-3 py-2 shadow-sm" data-current-school>
+        <span class="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-md bg-primary-50 text-primary-600" aria-hidden="true">
+            <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4.26 10.147a60.436 60.436 0 00-.491 6.347A48.627 48.627 0 0112 20.904a48.627 48.627 0 018.232-4.41 60.46 60.46 0 00-.491-6.347m-15.482 0a50.57 50.57 0 00-2.658-.813A59.905 59.905 0 0112 3.493a59.902 59.902 0 0110.399 5.84c-.896.248-1.783.52-2.658.814m-15.482 0A50.697 50.697 0 0112 13.489a50.702 50.702 0 017.74-3.342"/></svg>
+        </span>
+        <span class="min-w-0 flex-1">
+            <span class="block text-[11px] font-bold uppercase tracking-wider text-navy-500">School</span>
+            <span class="block text-base font-bold text-navy-900 truncate">{{ _school.name }}</span>
+        </span>
+        {% if user is defined and user and user.person_id %}
+        <a href="/switch-school" class="inline-flex min-h-[44px] flex-shrink-0 items-center px-2 text-sm font-semibold text-primary-600 hover:text-primary-700">Switch school</a>
+        {% endif %}
+    </div>
+    {% endif %}
     {% if parent_children|length > 1 %}
     <p class="text-[11px] font-bold uppercase tracking-wider text-gold-600 mb-2">{{ switcher_label if switcher_label is defined and switcher_label else 'Showing' }}</p>
     {% endif %}
