@@ -51,8 +51,10 @@
                 <div>
                     <label class="block text-sm font-medium text-navy-700 mb-1">Model</label>
                     <select id="model" class="cu-select">
-                        <option value="claude-haiku-4-5">Haiku 4.5 (cheapest, recommended)</option>
-                        <option value="claude-sonnet-5">Sonnet 5 (smarter, ~10× cost)</option>
+                        <option value="claude-haiku-5-5">Haiku 5.5 (cheapest, try first)</option>
+                        <option value="claude-haiku-4-5">Haiku 4.5 (older Haiku)</option>
+                        <option value="claude-sonnet-5-5">Sonnet 5.5 (smarter, ~20× Haiku 5.5)</option>
+                        <option value="claude-sonnet-5">Sonnet 5 (older Sonnet, same price)</option>
                         <option value="claude-opus-5">Opus 5 (top tier)</option>
                     </select>
                 </div>
@@ -93,26 +95,27 @@
         <h3 class="text-sm font-semibold text-navy-800 mb-3">Rough cost per exchange</h3>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 text-sm">
             <div class="border border-navy-100 rounded-lg p-3">
-                <p class="font-semibold text-navy-800">Haiku 4.5</p>
-                <p class="text-navy-500 text-xs">$1 / $5 per 1M tokens</p>
+                <p class="font-semibold text-navy-800">Haiku 5.5</p>
+                <p class="text-navy-500 text-xs">$0.10 / $0.50 per 1M tokens</p>
                 <p class="mt-2 text-navy-700">~<strong>$0.001</strong> per parent question</p>
             </div>
             <div class="border border-navy-100 rounded-lg p-3">
-                <p class="font-semibold text-navy-800">Sonnet 5</p>
-                <p class="text-navy-500 text-xs">$2 / $10 per 1M tokens</p>
-                <p class="mt-2 text-navy-700">~<strong>$0.003</strong> per parent question</p>
+                <p class="font-semibold text-navy-800">Haiku 4.5</p>
+                <p class="text-navy-500 text-xs">$1 / $5 per 1M tokens</p>
+                <p class="mt-2 text-navy-700">~<strong>$0.005–0.014</strong> per parent question</p>
             </div>
             <div class="border border-navy-100 rounded-lg p-3">
-                <p class="font-semibold text-navy-800">Opus 5</p>
-                <p class="text-navy-500 text-xs">$5 / $25 per 1M tokens</p>
-                <p class="mt-2 text-navy-700">~<strong>$0.008</strong> per parent question</p>
+                <p class="font-semibold text-navy-800">Sonnet 5 / 5.5</p>
+                <p class="text-navy-500 text-xs">$2 / $10 per 1M tokens</p>
+                <p class="mt-2 text-navy-700">~<strong>$0.01–0.027</strong> per parent question</p>
             </div>
         </div>
         <p class="text-xs text-navy-500 mt-3">
-            Costs quoted in USD — Anthropic bills in USD directly. Estimates assume prompt
-            caching enabled + typical 3-turn tool-use loop (~1.5K input, 200 output tokens).
-            A school of 200 active parents at 50 msgs/mo on Haiku ≈ $10/mo of API cost;
-            convert to the platform currency using the current exchange rate.
+            Costs in USD (Anthropic bills in USD). Measured on staging in December 2026: a
+            question takes about 2.6 model calls, ~2,250 fresh input tokens, ~11,000 cached input
+            tokens and ~290 output tokens. The low figure is a follow-up within 5 minutes; the high
+            figure is a first question, which also writes the cache. Menu taps cost nothing.
+            Example: 1,500 AI questions a month at one school ≈ $2 on Haiku 5.5, $25–40 on Sonnet.
         </p>
     </div>
 </div>
