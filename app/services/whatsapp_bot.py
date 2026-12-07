@@ -276,6 +276,7 @@ async def handle_inbound_message(
     interactive_id: str | None,
     media: dict | None = None,
     all_users: list[User] | None = None,
+    school=None,
 ) -> tuple[BotMode, MenuResponse | None]:
     """Dispatch an inbound WhatsApp message to the right mode handler.
 
@@ -286,7 +287,37 @@ async def handle_inbound_message(
     Phase 2B: MENU delegates to the whatsapp_menu_bot state machine.
     Phase 2C: AI will delegate to a Claude tool-use loop; today it still
     returns a placeholder text reply.
+
+    ``school`` (``whatsapp_school_switch.SchoolSession``): the parent's
+    schools on this number, from sender matching. Several → the menus
+    show the school and a "Switch school" row and the AI gets the
+    ``switch_school`` tool; none / one → a typed "switch school" gets the
+    short "only linked to <School>" reply (after the gates, like any
+    other answer).
     """
+    from app.services.whatsapp_menu_bot import current_school
+
+    token = current_school.set(school)
+    try:
+        return await _handle_inbound_message(
+            db, tenant, user, from_phone, text, interactive_id, media, all_users, school,
+        )
+    finally:
+        current_school.reset(token)
+
+
+async def _handle_inbound_message(
+    db: AsyncSession,
+    tenant: Tenant | None,
+    user: User | None,
+    from_phone: str,
+    text: str | None,
+    interactive_id: str | None,
+    media: dict | None,
+    all_users: list[User] | None,
+    school,
+) -> tuple[BotMode, MenuResponse | None]:
+    from app.services import whatsapp_school_switch as school_switch
     # The gate chain (tenant block, subscription, mode, cancel-in-flow,
     # STOP/START, OFF, parent only, opted in, verified, Contact the
     # school) lives in wa_bot.guards so the v2 pipeline runs the very
@@ -301,6 +332,10 @@ async def handle_inbound_message(
     if not gate.passed:
         return mode, gate.reply
     text = gate.text
+
+    multi = school is not None and school.multi
+    if not multi and not interactive_id and school_switch.is_explicit_request(text):
+        return mode, school_switch.single_school_reply(tenant.name if tenant else None)
 
     if mode is BotMode.MENU:
         # Lazy import — whatsapp_menu_bot imports whatsapp_bot_tools which
@@ -327,9 +362,10 @@ async def handle_inbound_message(
         )
         return mode, reply
 
+    extra = {"school": school} if multi else {}
     reply = await handle_ai_message(
         db=db, user=user, tenant_name=tenant.name if tenant else "your school",
-        text=text or "", cfg=ai_cfg,
+        text=text or "", cfg=ai_cfg, **extra,
     )
     return mode, reply
 

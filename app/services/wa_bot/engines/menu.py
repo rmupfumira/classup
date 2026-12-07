@@ -22,10 +22,11 @@ import dataclasses
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services import whatsapp_school_switch as school_switch
 from app.services.wa_bot import cards
 from app.services.wa_bot.capabilities import catalogue
 from app.services.wa_bot.capabilities.runtime import CapabilityOutcome, TurnLedger, execute
@@ -84,6 +85,9 @@ class MenuSender:
 
     first_name: str
     contact_available: bool
+    # The parent's schools on this number (whatsapp_school_switch.SchoolSession).
+    school: Any = None
+    tenant_name: str | None = None
 
 
 def error_reply(code: ErrorCode, locale: str) -> MenuResponse:
@@ -106,7 +110,8 @@ class MenuEngine:
                              source="MENU", ledger=self.ledger, deadline=self.deadline)
 
     def main_menu(self) -> MenuResponse:
-        return main_menu_reply(self.sender.first_name, self.sender.contact_available)
+        return main_menu_reply(self.sender.first_name, self.sender.contact_available,
+                               school=self.sender.school)
 
     async def handle(self, interactive_id: str | None) -> MenuResponse:
         key = (interactive_id or "").strip()
@@ -114,6 +119,10 @@ class MenuEngine:
             return self.main_menu()
         if key == "menu:help":
             return help_reply()
+        if key == school_switch.SWITCH_MENU_ID:
+            # Several schools are handled by sender matching before the
+            # bot: only a single-school parent (a stale button) gets here.
+            return school_switch.single_school_reply(self.sender.tenant_name, self.ctx.locale)
         if key == "menu:announcements":
             out = await self._run("announcements", {"limit": 5}, None)
             return self._render(out)

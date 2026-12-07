@@ -237,7 +237,38 @@ def make_context(case: Mapping[str, Any]):
         children=children, active_child=None, pending=None,
         window=WindowState(last_inbound_at=now, closes_at=now + timedelta(hours=24)),
         languages=tuple(case.get("languages", ("en", "af"))),
+        schools=school_options(case) if len(case.get("schools") or ()) > 1 else (),
     )
+
+
+def school_options(case: Mapping[str, Any]):
+    """The case's schools (``schools``: names, the first is the current
+    one) as the AI engine sees them."""
+    from app.services.whatsapp_school_switch import build_options
+
+    names = list(case.get("schools") or ())
+    accounts = [(_uid("account", case["id"], str(i)), n) for i, n in enumerate(names)]
+    return build_options(accounts, accounts[0][0] if accounts else None)
+
+
+def switch_verdict(case: Mapping[str, Any]) -> str | None:
+    """What the deterministic matcher (which runs before any engine) does
+    with the case's message: ``named:<school>``, ``picker``, ``ask``,
+    ``single_school`` (one school on the number and an explicit "switch
+    school"), or None (the bot answers as usual)."""
+    from app.services import whatsapp_school_switch as switch
+
+    names = list(case.get("schools") or ())
+    if len(names) > 1:
+        if switch.is_legacy_phrase(case["message"]):
+            return switch.PICKER
+        intent = switch.classify(case["message"], names)
+        if intent is None:
+            return None
+        return f"named:{names[intent.target]}" if intent.named else intent.kind
+    if switch.is_explicit_request(case["message"]):
+        return "single_school"
+    return None
 
 
 def _fixture_adapter_cls():
@@ -402,6 +433,12 @@ def supported_strings(ledger, ctx) -> list[str]:
     out += [c.first_name for c in ctx.children]
     out += [text for texts in composer._FIXED.values() for text in texts.values()]
     out += ["Choose", "Options"]
+    from app.services import whatsapp_school_switch as switch
+
+    out += [text for texts in switch.QUICK_TITLES.values() for text in texts.values()]
+    out += [o.name for o in ctx.schools]
+    out += [switch.PICKER_BODY, switch.PICKER_BUTTON, "Schools"]
+    out += [switch.SWITCHED_LINE.format(school=o.name) for o in ctx.schools]
     return sorted({s for s in out if s}, key=len, reverse=True)
 
 
@@ -451,6 +488,27 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
 
     ctx = make_context(case)
     ledger = TurnLedger()
+    expect = case.get("expect", {})
+    if "schools" in case:
+        # School switching (one number, several schools): the matcher runs
+        # before any engine; when it decides, no model is called.
+        verdict = switch_verdict(case)
+        result = CaseResult(id=case["id"], language=language,
+                            category=case.get("category", ""), ok=True)
+        want = expect.get("switch", "none")
+        if (verdict or "none") != want:
+            result.failures.append(f"switch {verdict or 'none'} != {want}")
+        if verdict is not None:
+            result.outcome = "switch"
+            result.ok = not result.failures
+            return result
+        if not case.get("script") and llm == "fake":
+            result.outcome = "engine"
+            result.ok = not result.failures
+            return result
+        failures = result.failures
+    else:
+        failures = []
     tools = case.get("tools", {})
     content = frozenset({"knowledge_search"}) if "search_school_knowledge" in tools else frozenset()
     adapter_cls = _fixture_adapter_cls()
@@ -501,7 +559,7 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
         settings.wa_answer_modes = saved
 
     result = CaseResult(id=case["id"], language=language, category=case.get("category", ""),
-                        ok=True, rejections=run.respond_rejections)
+                        ok=True, rejections=run.respond_rejections, failures=list(failures))
     result.reason, result.error, result.wall_s = run.reason, error, round(wall, 2)
     result.llm_ms, result.llm_calls = run.llm_ms, run.iterations
     result.prompt_tokens, result.completion_tokens = run.input_tokens, run.output_tokens
@@ -538,7 +596,15 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
     if answer_modes and run.answer_mode in ("KNOWLEDGE", "MIXED") and not run.citations:
         result.failures.append("knowledge answer without a citation")
 
-    expect = case.get("expect", {})
+    if "parts" in expect and expect["parts"] != len(parts):
+        # One parent message, one reply bubble (the double-reply bug).
+        result.failures.append(f"parts {len(parts)} != {expect['parts']}")
+    if "ai_switch" in expect:
+        target = getattr(run, "switch_to", None)
+        got = (f"named:{target.name}" if target is not None
+               else ("picker" if run.reason == "SWITCH_SCHOOL" else "none"))
+        if got != expect["ai_switch"]:
+            result.failures.append(f"ai_switch {got} != {expect['ai_switch']}")
     for text in expect.get("not_contains", ()):
         if text.lower() in joined.lower():
             result.failures.append(f"must not contain {text!r}")

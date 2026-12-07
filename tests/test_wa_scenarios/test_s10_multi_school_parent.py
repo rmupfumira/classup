@@ -79,3 +79,112 @@ async def test_school_picker_isolates_each_school(world, v2):
     text = wf.message_text(sent.body)
     assert "Zaria" in text and "Thandi" not in text
     assert turn.tenant_id == a.tenant_id and all(p.tenant_id == a.tenant_id for p in parts)
+
+
+# ---------------------------------------------------------------------------
+# Switching school (visible, forgiving, AI backstop, one reply per turn)
+# ---------------------------------------------------------------------------
+
+async def _name_schools(a, b) -> None:
+    from app.models import Tenant
+
+    async with async_session_factory() as session:
+        await session.execute(update(Tenant).where(Tenant.id == a.tenant_id)
+                              .values(name="Greenfield Primary School"))
+        await session.execute(update(Tenant).where(Tenant.id == b.tenant_id)
+                              .values(name="Baobab College"))
+        await session.commit()
+
+
+def _rows(body: dict) -> list[dict]:
+    return [r for s in body["interactive"]["action"]["sections"] for r in s["rows"]]
+
+
+async def test_switching_is_visible_and_forgiving(world, v2):
+    a = await world.school()
+    b = await world.school()
+    await _share_phone(a, b)
+    await _name_schools(a, b)
+    b_user = b.fam.parent.id
+
+    # A pick opens the school's menu: the school named, Switch school offered.
+    _, turn, parts, sent = await _turn(a, list_id=f"school:{b_user}")
+    assert len(parts) == 1 and turn.tenant_id == b.tenant_id
+    assert ("You're talking about *Baobab College*. Tap *Switch school* anytime."
+            in wf.message_text(sent.body))
+    rows = _rows(sent.body)
+    assert "menu:switch_school" in {r["id"] for r in rows} and len(rows) <= 10
+
+    # The screenshot: "Switch" → one Yes / No question, no AI.
+    _, turn, parts, sent = await _turn(a, text="Switch")
+    assert turn.route == "picker" and len(parts) == 1
+    assert "Switch to another school?" in wf.message_text(sent.body)
+    assert [x["reply"]["id"] for x in sent.body["interactive"]["action"]["buttons"]] == \
+        ["switch:yes", "switch:no"]
+    _, turn, _, sent = await _turn(a, button_id="switch:yes")
+    assert turn.route == "picker" and {r["id"] for r in _rows(sent.body)} == {
+        f"school:{a.fam.parent.id}", f"school:{b_user}"}
+
+    # "There other school" → the picker in one bubble.
+    _, turn, parts, _ = await _turn(a, text="There other school")
+    assert turn.route == "picker" and len(parts) == 1
+
+    # Naming a school (with a typo) switches straight to it.
+    _, turn, parts, sent = await _turn(a, text="change to greenfeild")
+    assert turn.tenant_id == a.tenant_id and len(parts) == 1
+    assert "You're talking about *Greenfield Primary School*" in wf.message_text(sent.body)
+
+    # A real question stays with the current school.
+    _, turn, _, _ = await _turn(a, list_id="menu:balance")
+    assert turn.tenant_id == a.tenant_id
+
+
+async def test_single_school_parent_is_told_there_is_one(world, v2):
+    a = await world.school()
+    _, turn, parts, sent = await _turn(a, text="switch school")
+    assert turn.route == "switch_school" and len(parts) == 1
+    assert wf.message_text(sent.body).startswith("Your number is only linked to")
+
+
+async def test_free_text_clarification_is_one_reply(world, v2, ai_runtime):
+    """The double reply: prose plus the same clarification question was
+    planned as two parts. Now one interactive message with quick buttons."""
+    a = await world.school(ai=True)
+    llm = wf.FakeLLM([wf.respond(
+        message="Sorry, I'm not sure what you mean 🤔 Could you tell me a bit more?",
+        needs_clarification={"kind": "FREE_TEXT",
+                             "question": "Could you clarify what you'd like to ask or switch to?"},
+    )])
+    inbound_id = await send_inbound(a.phone, text="There other thing")
+    assert await run_inbound([a.phone], llm=llm) == 1
+    await drain_outbound(a)
+    parts = await parts_for(inbound_id)
+    assert len(parts) == 1
+    [sent] = a.meta.accepted_to(a.phone)
+    assert sent.body["type"] == "interactive"
+    ids = [x["reply"]["id"] for x in sent.body["interactive"]["action"]["buttons"]]
+    assert ids[0] == "menu:main" and "menu:switch_school" not in ids
+
+
+async def test_ai_backstop_switches_school(world, v2, ai_runtime):
+    a = await world.school(ai=True)
+    b = await world.school(ai=True)
+    await _share_phone(a, b)
+    await _name_schools(a, b)
+    await _turn(a, list_id=f"school:{a.fam.parent.id}")
+
+    llm = wf.FakeLLM([wf.llm_result(wf.tool_use("switch_school", {"school": "Baobab"}))])
+    inbound_id = await send_inbound(a.phone, text="Can you show me Thandi at Baobab instead")
+    assert await run_inbound([a.phone], llm=llm) == 1
+    await drain_outbound(a)
+    system = llm.requests[0]["system_blocks"][0]
+    assert "Baobab College" in system and "Greenfield Primary School" in system
+    assert str(b.fam.parent.id) not in llm.all_text()
+    parts = await parts_for(inbound_id)
+    assert len(parts) == 1
+    assert "You're talking about *Baobab College*" in wf.message_text(
+        a.meta.accepted_to(a.phone)[-1].body)
+
+    _, turn, _, sent = await _turn(a, list_id="menu:balance")
+    assert turn.tenant_id == b.tenant_id
+    assert "Thandi" in wf.message_text(sent.body)

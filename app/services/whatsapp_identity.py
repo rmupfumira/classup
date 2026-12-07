@@ -11,7 +11,10 @@ Resolving the sender (``resolve_sender``):
 1. Verified PARENT accounts on this number win. One → that account.
    Several (the same parent at two schools) → the parent picks the
    school from a WhatsApp list; the choice is remembered for 24 hours
-   (``wa:school:<digits>``). Never picked arbitrarily.
+   (``wa:school:<digits>``). Never picked arbitrarily. Switching later:
+   the "Switch school" menu row / quick button, or typed text matched by
+   ``whatsapp_school_switch.classify`` — always only among the accounts
+   verified for this exact number.
 2. No verified parent but at least one unverified PARENT → the
    unverified path (the bot answers with the connect prompt only).
 3. Only staff accounts → a neutral "this number is for parents" reply.
@@ -38,18 +41,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Tenant, User
 from app.models.user import Role
+from app.services import whatsapp_school_switch as switch
 from app.services.whatsapp_service import mask_phone
 
 logger = logging.getLogger(__name__)
 
 STAFF_TEXT = "This number is for parents. Please use the ClassUp app."
-PICKER_BODY = (
-    "This number is linked to more than one school. "
-    "Which school is this about?"
-)
-PICKER_BUTTON = "Choose school"
-PICK_PREFIX = "school:"
-SWITCH_PHRASES = frozenset({"switch school", "change school", "other school"})
+PICKER_BODY = switch.PICKER_BODY
+PICKER_BUTTON = switch.PICKER_BUTTON
+PICK_PREFIX = switch.PICK_PREFIX
+# The original exact phrases (still honoured, even mid "Contact the school").
+SWITCH_PHRASES = switch.LEGACY_PHRASES
 
 CHOICE_TTL_SECONDS = 24 * 60 * 60
 # >= the whatsapp_inbound job timeout (300 s) + margin, so a slow job never
@@ -239,36 +241,63 @@ async def sender_lock(from_phone: str, *, wait: float = LOCK_WAIT_SECONDS, poll:
 @dataclass
 class Resolution:
     """``kind``: ``user`` (dispatch to the bot as ``user``), ``picker``
-    (send ``reply``), ``staff`` (send STAFF_TEXT). ``interactive_id``
-    overrides the inbound one (a school pick opens the main menu)."""
+    (send ``reply``: the school picker or the "Switch to another school?"
+    question), ``staff`` (send STAFF_TEXT). ``interactive_id`` overrides
+    the inbound one (a school pick opens the main menu).
+
+    ``school``: the parent's schools on this number (set only when the
+    number is verified for more than one parent account) and whether this
+    message just switched school."""
 
     kind: str
     user: User | None = None
     reply: Any = None
     interactive_id: str | None = None
     choices: list[User] = field(default_factory=list)
+    school: switch.SchoolSession | None = None
 
 
 def _is_parent(user: User) -> bool:
     return str(getattr(user, "role", "") or "").upper() == Role.PARENT.value
 
 
-async def _picker(db: AsyncSession, parents: list[User]):
-    from app.services.whatsapp_menu_bot import ListReply
-
+async def _school_names(db: AsyncSession, parents: list[User]) -> dict[uuid.UUID, str]:
     tenant_ids = {u.tenant_id for u in parents if u.tenant_id}
-    names: dict[uuid.UUID, str] = {}
-    if tenant_ids:
-        rows = await db.execute(select(Tenant.id, Tenant.name).where(Tenant.id.in_(tenant_ids)))
-        names = {tid: name for tid, name in rows.all()}
-    rows = [
-        {"id": f"{PICK_PREFIX}{u.id}", "title": (names.get(u.tenant_id) or "School")[:24]}
-        for u in parents[:10]
-    ]
-    return ListReply(
-        body=PICKER_BODY, button_text=PICKER_BUTTON,
-        sections=[{"title": "Schools", "rows": rows}],
+    if not tenant_ids:
+        return {}
+    rows = await db.execute(select(Tenant.id, Tenant.name).where(Tenant.id.in_(tenant_ids)))
+    return {tid: name for tid, name in rows.all()}
+
+
+async def school_options(db: AsyncSession, parents: list[User],
+                         current: User | None) -> tuple[switch.SchoolOption, ...]:
+    """The picker / menu / AI view of ``parents`` (the verified parent
+    accounts of one number only), ``current`` marked."""
+    names = await _school_names(db, parents)
+    return switch.build_options(
+        [(u.id, names.get(u.tenant_id) or "School") for u in parents[:switch.LIST_ROWS_MAX]],
+        current.id if current is not None else None,
     )
+
+
+async def _picker(db: AsyncSession, parents: list[User]):
+    return switch.picker_reply(await school_options(db, parents, None))
+
+
+def _ask_key(digits: str) -> str:
+    return f"wa:switchask:{digits}"
+
+
+async def _in_contact_flow(db: AsyncSession, parents: list[User]) -> bool:
+    """Part-way through "Contact the school" on any account: typed text
+    belongs to the message being written, never to a school switch."""
+    from app.services import whatsapp_contact_flow as contact
+    from app.services.wa_bot import conversation as conv_state
+
+    for u in parents:
+        if await contact.has_session(u.id):
+            return True
+    return await conv_state.any_active_flow(db, [u.id for u in parents])
 
 
 async def resolve_sender(
@@ -280,30 +309,30 @@ async def resolve_sender(
     interactive_id: str | None = None,
 ) -> Resolution:
     """Pick the account this message is for. ``users`` comes from
-    ``find_users_by_whatsapp_phone`` (non-empty)."""
-    from app.services.whatsapp_bot import _normalise_keyword
+    ``find_users_by_whatsapp_phone`` (non-empty).
+
+    Several verified parent accounts (the same parent at several schools):
+
+    - a picker tap (``school:<id>``, only ids of this number's verified
+      accounts) remembers that school and opens its main menu with the
+      "You're talking about <School>" line;
+    - "Switch school" (menu row, quick button, or the Yes answer) shows
+      the picker; the No answer keeps the current school;
+    - typed text goes through the forgiving matcher
+      (``whatsapp_school_switch.classify``): a school named → switch to it
+      directly; "other school" → picker; a bare "switch" → "Switch to
+      another school?" [Yes] [No] (pending for ``ASK_TTL_SECONDS``). Not
+      while "Contact the school" is part-way (the original exact phrases
+      still work);
+    - otherwise the remembered school, else the picker."""
     from app.services.whatsapp_verification import is_verified_for
 
     verified_parents = [u for u in users if _is_parent(u) and is_verified_for(u, from_phone)]
     if len(verified_parents) == 1:
         return Resolution("user", user=verified_parents[0])
     if verified_parents:
-        by_id = {str(u.id): u for u in verified_parents}
-        if interactive_id and interactive_id.startswith(PICK_PREFIX):
-            picked = by_id.get(interactive_id[len(PICK_PREFIX):])
-            if picked is not None:
-                await remember_choice(from_phone, picked.id)
-                logger.info("WhatsApp school picked by %s: user %s", mask_phone(from_phone), picked.id)
-                return Resolution("user", user=picked, interactive_id="menu:main")
-        if _normalise_keyword(text) in SWITCH_PHRASES:
-            await forget_choice(from_phone)
-        else:
-            chosen = await remembered_choice(from_phone)
-            if chosen and chosen in by_id:
-                return Resolution("user", user=by_id[chosen])
-        return Resolution(
-            "picker", reply=await _picker(db, verified_parents), choices=verified_parents,
-        )
+        return await _resolve_several(db, verified_parents, from_phone, text=text,
+                                      interactive_id=interactive_id)
 
     parents = [u for u in users if _is_parent(u)]
     if parents:
@@ -311,3 +340,82 @@ async def resolve_sender(
         # prompt, so which row we pass doesn't expose anything.
         return Resolution("user", user=parents[0])
     return Resolution("staff")
+
+
+async def _resolve_several(db: AsyncSession, verified: list[User], from_phone: str, *,
+                           text: str | None, interactive_id: str | None) -> Resolution:
+    digits = phone_digits(from_phone)
+    by_id = {str(u.id): u for u in verified}
+    key = (interactive_id or "").strip()
+
+    async def as_user(user: User, *, switched: bool = False,
+                      interactive: str | None = None) -> Resolution:
+        options = await school_options(db, verified, user)
+        return Resolution("user", user=user, interactive_id=interactive,
+                          school=switch.SchoolSession(options, switched, from_phone))
+
+    async def picker() -> Resolution:
+        await forget_choice(from_phone)
+        return Resolution("picker", reply=await _picker(db, verified), choices=verified)
+
+    async def switch_to(user: User, how: str) -> Resolution:
+        await remember_choice(from_phone, user.id)
+        await _kv_delete(_ask_key(digits))
+        logger.info("WhatsApp school %s by %s: user %s", how, mask_phone(from_phone), user.id)
+        return await as_user(user, switched=True, interactive=switch.MAIN_MENU_ID)
+
+    if key.startswith(PICK_PREFIX):
+        picked = by_id.get(key[len(PICK_PREFIX):])
+        if picked is not None:
+            return await switch_to(picked, "picked")
+    if key in (switch.SWITCH_MENU_ID, switch.SWITCH_YES_ID):
+        await _kv_delete(_ask_key(digits))
+        return await picker()
+
+    chosen_id = await remembered_choice(from_phone)
+    chosen = by_id.get(chosen_id) if chosen_id else None
+
+    if key == switch.SWITCH_NO_ID:
+        await _kv_delete(_ask_key(digits))
+        if chosen is None:
+            return await picker()
+        return await as_user(chosen, interactive=switch.MAIN_MENU_ID)
+
+    if not key and (text or "").strip():
+        if await _kv_get(_ask_key(digits)):
+            await _kv_delete(_ask_key(digits))
+            answer = switch.yes_no(text)
+            if answer is True:
+                return await picker()
+            if answer is False:
+                if chosen is None:
+                    return await picker()
+                return await as_user(chosen, interactive=switch.MAIN_MENU_ID)
+        intent = await _switch_intent(db, verified, text)
+        if intent is not None:
+            if intent.named:
+                return await switch_to(verified[intent.target], "switched by name")
+            if intent.kind == switch.PICKER or chosen is None:
+                return await picker()
+            # A bare "switch" / "change": confirm before leaving the school.
+            await _kv_set(_ask_key(digits), "1", switch.ASK_TTL_SECONDS)
+            current = switch.current_option(await school_options(db, verified, chosen))
+            return Resolution("picker", reply=switch.ask_reply(current.name if current else ""),
+                              choices=verified)
+
+    if chosen is not None:
+        return await as_user(chosen)
+    return Resolution("picker", reply=await _picker(db, verified), choices=verified)
+
+
+async def _switch_intent(db: AsyncSession, verified: list[User],
+                         text: str | None) -> switch.SwitchIntent | None:
+    """The matcher's verdict on ``text`` (the original exact phrases
+    always mean the picker)."""
+    if switch.is_legacy_phrase(text):
+        return switch.SwitchIntent(switch.PICKER)
+    names = await _school_names(db, verified)
+    intent = switch.classify(text, [names.get(u.tenant_id) or "" for u in verified])
+    if intent is None or await _in_contact_flow(db, verified):
+        return None
+    return intent

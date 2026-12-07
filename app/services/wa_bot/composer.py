@@ -480,13 +480,48 @@ def contact_available(tenant) -> bool:
     return whatsapp_contact_enabled(tenant)
 
 
-def no_answer_reply(reason: str, locale: str, *, contact: bool) -> MenuResponse:
-    body = fixed_text(reason, locale)
-    if contact and reason in _CONTACT_RELEVANT:
-        return ButtonReply(body=body, buttons=[
-            {"id": CONTACT_BUTTON_ID, "title": fixed_text("contact_button", locale)},
-        ])
-    return TextReply(body=body)
+def no_answer_reply(reason: str, locale: str, *, contact: bool,
+                    can_switch: bool = False) -> MenuResponse:
+    """The fixed no-answer text with quick buttons, so it is never a dead
+    end: Main menu, Switch school (several schools on the number),
+    Contact the school (when the school has it on and it is relevant)."""
+    from app.services.whatsapp_school_switch import with_quick_buttons
+
+    return with_quick_buttons(fixed_text(reason, locale), can_switch=can_switch,
+                              contact=contact and reason in _CONTACT_RELEVANT, locale=locale)
+
+
+def _clarification_with_message(message_texts: list[str], clar: MenuResponse,
+                                ctx: TurnContext, *, contact: bool) -> MenuResponse | None:
+    """One bubble for "prose + clarification question" (the model often
+    writes the question in both places): the prose and the question
+    together in the clarification's own message, the question dropped
+    when the prose already asks it. A free-text question gets the quick
+    buttons. None when it cannot be one message (cards in between, or
+    longer than an interactive body)."""
+    from app.services.whatsapp_school_switch import INTERACTIVE_BODY_MAX, with_quick_buttons
+
+    if len(message_texts) > 1:
+        return None
+    message = message_texts[0] if message_texts else ""
+    question = clar.body
+    squash = lambda t: " ".join(re.sub(r"[^\w\s]", " ", t.casefold()).split())  # noqa: E731
+    if message and squash(question) and squash(question) in squash(message):
+        body = message
+    else:
+        body = "\n\n".join(t for t in (message, question) if t)
+    if isinstance(clar, TextReply):
+        if len(body) > WA_TEXT_MAX:
+            return None
+        return with_quick_buttons(body, can_switch=ctx.multi_school, contact=contact,
+                                  locale=ctx.locale)
+    if len(body) > INTERACTIVE_BODY_MAX:
+        return None
+    if isinstance(clar, ButtonReply):
+        return ButtonReply(body=body, buttons=clar.buttons, header=clar.header,
+                           footer=clar.footer)
+    return ListReply(body=body, button_text=clar.button_text, sections=clar.sections,
+                     header=clar.header, footer=clar.footer)
 
 
 def _clarification_reply(clar: Clarification, ctx: TurnContext, ledger: TurnLedger,
@@ -872,7 +907,8 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
 
     if respond.no_answer is not None:
         return Composition(ok=True, kind="no_answer", replies=[
-            no_answer_reply(respond.no_answer.reason, ctx.locale, contact=contact),
+            no_answer_reply(respond.no_answer.reason, ctx.locale, contact=contact,
+                            can_switch=ctx.multi_school),
         ], answer_mode=AnswerMode.NO_ANSWER.value)
 
     problems = _check_placeholders(respond.message, ctx, ledger)
@@ -917,6 +953,15 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
         completions = _completions(use, shown)
     else:
         body = [ledger.cards[r] for r in card_refs]
+    clar_text = clar_reply.body if clar_reply is not None else None
+    if clar_reply is not None and not body:
+        # The prose and the question are one message, never two bubbles
+        # ("Sure — what would you like to switch to?" + "What would you
+        # like to switch to?" was two replies to one parent message).
+        merged = _clarification_with_message(_split_text([message]), clar_reply, ctx,
+                                             contact=contact)
+        if merged is not None:
+            message, clar_reply, clar_text = "", merged, merged.body
     texts = _split_text([message, *body])
     replies: list[MenuResponse] = [TextReply(body=t) for t in texts]
     if clar_reply is not None:
@@ -929,7 +974,7 @@ def compose(raw: Any, ctx: TurnContext, ledger: TurnLedger, *,
                        kind="clarification" if clar_reply is not None else "answer",
                        clarification=respond.needs_clarification if clar_reply is not None
                        else None,
-                       clarification_text=clar_reply.body if clar_reply is not None else None,
+                       clarification_text=clar_text,
                        answer_mode=use.mode.value, citations=citations,
                        completions=completions)
 
@@ -962,7 +1007,8 @@ def fallback(ctx: TurnContext, ledger: TurnLedger, *, contact: bool = False,
         if modes and _knowledge_searched(ledger) and not knowledge_hits(ledger):
             return Composition(ok=True, kind="fallback",
                                replies=[no_answer_reply("KNOWLEDGE_NOT_FOUND", ctx.locale,
-                                                        contact=contact)],
+                                                        contact=contact,
+                                                        can_switch=ctx.multi_school)],
                                answer_mode=AnswerMode.NO_ANSWER.value)
         return None
     texts = _split_text([fixed_text("fallback_intro", ctx.locale), *card_texts, *blocks])

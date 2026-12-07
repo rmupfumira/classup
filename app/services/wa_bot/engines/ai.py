@@ -19,11 +19,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services import whatsapp_school_switch as school_switch
 from app.services.wa_bot import composer
 from app.services.wa_bot.ai_adapter import AIAdapter, available_content
 from app.services.wa_bot.capabilities.runtime import TurnLedger
@@ -40,7 +42,7 @@ MAX_LOOP_ITERATIONS: Final = 10
 WHOLE_LOOP_TIMEOUT_S: Final = 30.0
 MAX_TOKENS: Final = 1024
 USER_TEXT_MAX: Final = 4000
-PROMPT_VERSION: Final = "wa-v2.3"
+PROMPT_VERSION: Final = "wa-v2.4"
 PROTOCOL_NUDGE: Final = "Answer by calling the respond tool."
 # respond sent in the same message as other tool calls was written before
 # their results existed, so its placeholders could not come from facts the
@@ -95,6 +97,9 @@ class AIRun:
     # hits it shows (``whatsapp_bot_turns.answer_mode`` / ``citations``).
     answer_mode: str | None = None
     citations: tuple[dict[str, Any], ...] = ()
+    # switch_school picked this school (``whatsapp_school_switch.
+    # SchoolOption``); the pipeline remembers it for the number.
+    switch_to: Any = None
 
 
 def build_system_prompt(ctx: TurnContext, sender: AISender) -> str:
@@ -112,7 +117,8 @@ def build_system_prompt(ctx: TurnContext, sender: AISender) -> str:
         f"{_escape_name(sender.tenant_name, max_len=120)}. You are talking to "
         f"{_escape_name(sender.first_name)} {_escape_name(sender.last_name)}. "
         f"Their linked {term_child}(ren), by handle:\n{children}\n\n"
-        "HOW TO ANSWER:\n"
+        + (school_switch.ai_prompt_section(ctx.schools, _escape_name) if ctx.multi_school else "")
+        + "HOW TO ANSWER:\n"
         "• Use the tools to look things up, then finish with exactly ONE call to the "
         "`respond` tool. Never answer in plain text.\n"
         "• Refer to a child only by handle (c1, c2…) in tool calls. Never use ids or names "
@@ -360,6 +366,30 @@ class AIEngine:
                 texts.append(comp.clarification_text)
         state.history_text = "\n\n".join(texts) if texts else None
 
+    def _switch_school(self, tool_input: Any) -> None:
+        """``switch_school``: the named school (one of this number's
+        verified accounts) and its confirmation, or the picker. Audited
+        like every tool call; the pipeline remembers the school."""
+        from app.services.wa_bot.ai_adapter import fingerprint
+        from app.services.wa_bot.capabilities.runtime import record_audit
+
+        args = dict(tool_input) if isinstance(tool_input, Mapping) else {}
+        name = args.get("school") if isinstance(args.get("school"), str) else None
+        target, reply = school_switch.ai_switch(self.ctx.schools, name)
+        if target is not None:
+            reply = school_switch.switched_reply(target.name, self.ctx.locale)
+        record_audit(self.ledger, self.ctx, school_switch.AI_TOOL_NAME,
+                     fingerprint(school_switch.AI_TOOL_NAME, args),
+                     outcome="switched" if target is not None else "picker",
+                     error_class=None, duration_ms=0, source="AI", model=self.run_state.model)
+        state = self.run_state
+        state.switch_to = target
+        state.replies, state.kind, state.reason = [reply], "answer", "SWITCH_SCHOOL"
+        state.answer_mode = composer.AnswerMode.CONVERSATIONAL.value
+        state.history_text = reply.body
+        logger.info("AI switch_school for user %s: %s", self.ctx.user_id,
+                    "switched" if target is not None else "picker")
+
     async def _loop(self, history: list[dict[str, Any]], text: str) -> None:
         from app.services import ai_telemetry
 
@@ -370,7 +400,9 @@ class AIEngine:
             adapter = AIAdapter(self.ctx, self.session, self.ledger, deadline=self.deadline,
                                 model=state.model,
                                 content=await available_content(self.ctx, self.session))
-        tools = [*adapter.tool_definitions(), composer.respond_tool_definition()]
+        tools = [*adapter.tool_definitions(),
+                 *([school_switch.ai_tool_definition()] if self.ctx.multi_school else []),
+                 composer.respond_tool_definition()]
         system = [build_system_prompt(self.ctx, self.sender)]
         messages: list[dict[str, Any]] = [*history,
                                           {"role": "user", "content": self._user_content(text)}]
@@ -410,6 +442,14 @@ class AIEngine:
                 messages.append({"role": "user", "content": PROTOCOL_NUDGE})
                 forced = True
                 continue
+
+            switch_call = next((c for c in result.tool_calls
+                                if c.name == school_switch.AI_TOOL_NAME), None)
+            if switch_call is not None and self.ctx.multi_school:
+                # Ends the turn: the confirmation or the school picker,
+                # nothing from this school's tools alongside it.
+                self._switch_school(switch_call.input)
+                return
 
             results: list[dict[str, Any]] = []
             respond_call = None

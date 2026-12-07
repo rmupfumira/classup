@@ -129,6 +129,12 @@ class TurnContext:
     # Languages the school may use (jurisdiction rule: Afrikaans only in
     # South Africa). ``locale`` is always one of these.
     languages: tuple[str, ...] = field(default=("en",))
+    # The parent's schools on this number (``whatsapp_school_switch.
+    # SchoolOption``), only when it is verified for several parent
+    # accounts; empty otherwise. The AI sees names and refs, never ids.
+    schools: tuple = field(default=())
+    # This message just switched school (the menu confirms it).
+    school_switched: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.features, (set, list, tuple)):
@@ -153,7 +159,19 @@ class TurnContext:
             isinstance(i, str) for i in self.last_intents
         ):
             raise TypeError("last_intents must be a tuple of strings")
+        if not isinstance(self.schools, tuple):
+            raise TypeError("schools must be a tuple")
         ensure_immutable(self, "TurnContext")
+
+    @property
+    def multi_school(self) -> bool:
+        return len(self.schools) > 1
+
+    def school_session(self):
+        """The schools as the menus read them."""
+        from app.services.whatsapp_school_switch import SchoolSession
+
+        return SchoolSession(self.schools, self.school_switched)
 
     def child(self, handle: str) -> ChildRef | None:
         """The child with this handle, or None (lookup over the tuple)."""

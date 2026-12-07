@@ -45,6 +45,7 @@ from app.models import User
 from app.services import whatsapp_bot_tools as tools
 from app.services.ai_config import AIConfig
 from app.services.bot_session_store import get_bot_session_store
+from app.services import whatsapp_school_switch as _school_switch
 from app.services.whatsapp_menu_bot import (
     ButtonReply, DocumentReply, ImageReply, MultiReply, TextReply,
 )
@@ -804,8 +805,14 @@ def _build_system_prompt(
     tenant_name: str,
     children: "list[tools.ChildSummary]",
     english_only: bool = False,
+    schools=(),
 ) -> str:
     """Freeze the personality + safety rules into a single system prompt.
+
+    ``schools``: the parent's schools on this number when there are
+    several (``whatsapp_school_switch.SchoolOption``); adds the SCHOOLS
+    block and the ``switch_school`` rule. Empty for everyone else, so
+    their prompt is unchanged.
 
     Kept stable across turns so Anthropic prompt caching kicks in — same
     prefix bytes = ~90% input cost reduction. Anything that changes per
@@ -830,7 +837,8 @@ def _build_system_prompt(
         f"{safe_first} {safe_last}, who has {child_count} child(ren) "
         "linked to their account:\n"
         f"{children_block}\n\n"
-        "HOW TO REPLY:\n"
+        + (_school_switch.ai_prompt_section(schools, _escape_name) if len(schools) > 1 else "")
+        + "HOW TO REPLY:\n"
         "• WhatsApp only — keep replies short and scannable. Use *bold* for "
         "emphasis, • for lists, and 1-2 relevant emoji sparingly. NO markdown "
         "headers, tables, or code blocks — WhatsApp can't render them.\n"
@@ -909,11 +917,16 @@ async def handle_ai_message(
     tenant_name: str,
     text: str,
     cfg: AIConfig,
+    school=None,
 ) -> TextReply:
     """Run one full turn of the AI bot and return the text to send back.
 
     Falls through to a menu-bot response on any Anthropic error so the
     parent never sees silence — bots that go quiet feel broken.
+
+    ``school`` (``whatsapp_school_switch.SchoolSession``, several schools
+    only): the model sees the schools and gets the ``switch_school``
+    tool; calling it ends the turn with the confirmation or the picker.
 
     Sets the user's tenant + role context so tools that rely on
     ``get_tenant_id()`` (billing, attendance, my children) work
@@ -982,7 +995,7 @@ async def handle_ai_message(
             return await asyncio.wait_for(
                 _handle_ai_message_inner(
                     db=db, user=user, tenant_name=tenant_name,
-                    text=text, cfg=cfg,
+                    text=text, cfg=cfg, school=school,
                 ),
                 timeout=WHOLE_LOOP_TIMEOUT_S,
             )
@@ -1024,7 +1037,7 @@ async def handle_ai_message(
                     return await asyncio.wait_for(
                         _handle_ai_message_inner(
                             db=db, user=user, tenant_name=tenant_name,
-                            text=text, cfg=cfg,
+                            text=text, cfg=cfg, school=school,
                         ),
                         timeout=WHOLE_LOOP_TIMEOUT_S,
                     )
@@ -1049,9 +1062,11 @@ async def _handle_ai_message_inner(
     tenant_name: str,
     text: str,
     cfg: AIConfig,
+    school=None,
 ) -> TextReply:
     """The actual Claude loop, called from handle_ai_message which owns
     the tenant/user/role context lifecycle."""
+    schools = tuple(school.options) if school is not None and school.multi else ()
 
     from anthropic import AsyncAnthropic
 
@@ -1089,8 +1104,10 @@ async def _handle_ai_message_inner(
     tenant_row = await db.get(Tenant, user.tenant_id) if user.tenant_id else None
     english_only = "af" not in await tenant_languages(db, tenant_row)
     system_prompt = _build_system_prompt(user, tenant_name, children,
-                                         english_only=english_only)
+                                         english_only=english_only, schools=schools)
     tool_schemas = _tool_schemas()
+    if schools:
+        tool_schemas.append(_school_switch.ai_tool_definition())
 
     # Attachments Claude queued during this turn. Filled in by
     # _run_tool for send_* tools; sent as a MultiReply after the loop
@@ -1184,6 +1201,16 @@ async def _handle_ai_message_inner(
             # tokens on a duplicate round-trip (Principal AI review,
             # 2026-10-08). Cache lives only for this turn — a fresh
             # inbound starts a fresh cache.
+            switch_call = next(
+                (b for b in resp.content if getattr(b, "type", None) == "tool_use"
+                 and getattr(b, "name", None) == _school_switch.AI_TOOL_NAME),
+                None,
+            ) if schools else None
+            if switch_call is not None:
+                # Ends the turn: the confirmation or the picker, nothing
+                # from this school's tools alongside it.
+                return await _switch_school(db, user, school, switch_call.input or {}, cfg)
+
             tool_results: list[dict[str, Any]] = []
             seen_calls: dict[str, Any] = {}
             for block in resp.content:
@@ -1247,10 +1274,7 @@ async def _handle_ai_message_inner(
             logger.warning(
                 "AI loop hit iteration cap for user %s — bailing", user.id,
             )
-            final_text = (
-                "Sorry, I had trouble putting that answer together. "
-                "Could you try asking one thing at a time?"
-            )
+            final_text = ITERATION_CAP_TEXT
 
     except ai_telemetry.AIBudgetExceeded:
         logger.warning("AI platform budget used up mid-turn for user %s — menu fallback", user.id)
@@ -1280,6 +1304,14 @@ async def _handle_ai_message_inner(
     await store.save_history(user.id, clean_history)
 
     text_reply = TextReply(body=final_text.strip()[:WA_MAX_REPLY_CHARS])
+    if final_text == ITERATION_CAP_TEXT and not pending_attachments:
+        # No dead end: Main menu / Switch school / Contact the school.
+        from app.services.contact_service import whatsapp_contact_enabled
+
+        return _school_switch.with_quick_buttons(
+            text_reply.body, can_switch=bool(schools),
+            contact=user.role == "PARENT" and whatsapp_contact_enabled(tenant_row),
+        )
 
     # If Claude queued any attachments, wrap them + the text into a
     # MultiReply so the dispatcher sends everything as one interaction.
@@ -1288,6 +1320,36 @@ async def _handle_ai_message_inner(
         return MultiReply(parts=[text_reply, *pending_attachments])
 
     return text_reply
+
+
+ITERATION_CAP_TEXT = (
+    "Sorry, I had trouble putting that answer together. "
+    "Could you try asking one thing at a time?"
+)
+
+
+async def _switch_school(db: AsyncSession, user: User, school, tool_input: dict[str, Any],
+                         cfg: AIConfig):
+    """The ``switch_school`` tool (legacy AI path): remember the named
+    school (only one of this number's verified accounts) and confirm, or
+    show the picker. Same rules as the v2 engine."""
+    from app.services import ai_telemetry
+    from app.services import whatsapp_identity
+
+    name = tool_input.get("school") if isinstance(tool_input, dict) else None
+    target, reply = _school_switch.ai_switch(school.options,
+                                             name if isinstance(name, str) else None)
+    if target is not None and school.from_phone:
+        await whatsapp_identity.remember_choice(school.from_phone, target.user_id)
+    await ai_telemetry.record_tool_call(
+        db=db, tenant_id=user.tenant_id, user_id=user.id, whatsapp_message_id=None,
+        tool_name=_school_switch.AI_TOOL_NAME,
+        args_hash=_tool_call_fingerprint(_school_switch.AI_TOOL_NAME, tool_input or {}),
+        outcome="switched" if target is not None else "picker", model=cfg.model,
+    )
+    logger.info("AI switch_school for user %s: %s", user.id,
+                "switched" if target is not None else "picker")
+    return reply
 
 
 # ---------------------------------------------------------------------------
