@@ -185,6 +185,12 @@
                 {% endif %}
 
                 {% if invoice.status not in ('PAID', 'CANCELLED') %}
+                <button type="button" data-onclick="openRecordPayment()" class="cu-btn-gold" data-open-record-payment>
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
+                    </svg>
+                    Record a payment
+                </button>
                 <button type="button" data-onclick="cancelInvoice('{{ invoice.id }}')" class="cu-btn-ghost-dark">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
@@ -495,64 +501,66 @@
     </section>
     {% endif %}
 
-    {# ------ Record payment form (admin only, not paid/cancelled) ------ #}
-    {% if is_admin and invoice.status not in ('PAID', 'CANCELLED') %}
-    <div class="cu-card p-6">
-        <h2 class="text-lg font-bold text-navy-800 mb-4">Record a payment</h2>
-        <form id="record-payment-form" class="space-y-4">
-            {# One key per page load: a double-click or retry resends it and the
-               API returns the original payment instead of booking a second. #}
-            <input type="hidden" id="payment-idempotency-key" name="idempotency_key" value="">
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                    <label for="payment-amount" class="block text-sm font-medium text-navy-700 mb-1">Amount</label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-navy-400 text-sm z-10">{{ currency }}</span>
-                        <input type="number" id="payment-amount" name="amount" inputmode="decimal"
-                               step="0.01" min="0.01" required aria-describedby="payment-amount-hint"
-                               value="{{ "%.2f"|format(invoice.balance) }}"
-                               class="cu-input !pl-12">
-                    </div>
-                    <p id="payment-amount-hint" class="text-xs text-navy-500 mt-1">Paid more than is owed? Record the full amount: the rest is held as account credit.</p>
-                </div>
-                <div>
-                    <label for="payment-method" class="block text-sm font-medium text-navy-700 mb-1">How it was paid</label>
-                    <select id="payment-method" name="payment_method" required class="cu-select">
-                        {{ payment_method_options('CASH') }}
-                    </select>
-                </div>
-                <div>
-                    <label for="payment-reference" class="block text-sm font-medium text-navy-700 mb-1">Reference</label>
-                    <input type="text" id="payment-reference" name="reference_number" maxlength="100"
-                           placeholder="e.g. receipt or transaction number" class="cu-input">
-                </div>
-                <div>
-                    <label for="payment-date" class="block text-sm font-medium text-navy-700 mb-1">Date paid</label>
-                    <input type="date" id="payment-date" name="payment_date" required class="cu-input">
-                </div>
-            </div>
-            <div>
-                <label for="payment-notes" class="block text-sm font-medium text-navy-700 mb-1">Notes</label>
-                <textarea id="payment-notes" name="notes" rows="2"
-                          placeholder="Optional notes about this payment" class="cu-textarea"></textarea>
-            </div>
-
-            <div id="payment-error" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
-
-            <div class="flex justify-end">
-                <button type="submit" id="payment-submit-btn" class="cu-btn-gold">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
-                    </svg>
-                    Record a payment
-                </button>
-            </div>
-        </form>
-    </div>
-    {% endif %}
 
 </div>
+{% if is_admin and invoice.status not in ('PAID', 'CANCELLED') %}
+{# Record a payment: opened from the button at the top of the invoice. #}
+<dialog id="record-payment-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-2xl backdrop:bg-black/50" aria-labelledby="record-payment-title">
+    <form id="record-payment-form" class="p-6 space-y-4">
+        <h2 id="record-payment-title" class="text-lg font-bold text-navy-800">Record a payment</h2>
+        <p class="text-sm text-navy-600">For {{ invoice.invoice_number }}{% if invoice.student %} ({{ invoice.student.first_name }} {{ invoice.student.last_name }}){% endif %}. Still owed: {{ currency }} {{ "{:,.2f}".format(invoice.balance) }}.</p>
+        {# One key per page load: a double-click or retry resends it and the
+           API returns the original payment instead of booking a second. #}
+        <input type="hidden" id="payment-idempotency-key" name="idempotency_key" value="">
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+                <label for="payment-amount" class="block text-sm font-medium text-navy-700 mb-1">Amount</label>
+                <div class="relative">
+                    <span class="absolute inset-y-0 left-0 pl-3 flex items-center text-navy-400 text-sm z-10">{{ currency }}</span>
+                    <input type="number" id="payment-amount" name="amount" inputmode="decimal"
+                           step="0.01" min="0.01" required aria-describedby="payment-amount-hint"
+                           value="{{ "%.2f"|format(invoice.balance) }}"
+                           class="cu-input !pl-12">
+                </div>
+                <p id="payment-amount-hint" class="text-xs text-navy-500 mt-1">Paid more than is owed? Record the full amount: the rest is held as account credit.</p>
+            </div>
+            <div>
+                <label for="payment-method" class="block text-sm font-medium text-navy-700 mb-1">How it was paid</label>
+                <select id="payment-method" name="payment_method" required class="cu-select">
+                    {{ payment_method_options('CASH') }}
+                </select>
+            </div>
+            <div>
+                <label for="payment-reference" class="block text-sm font-medium text-navy-700 mb-1">Reference</label>
+                <input type="text" id="payment-reference" name="reference_number" maxlength="100"
+                       placeholder="e.g. receipt or transaction number" class="cu-input">
+            </div>
+            <div>
+                <label for="payment-date" class="block text-sm font-medium text-navy-700 mb-1">Date paid</label>
+                <input type="date" id="payment-date" name="payment_date" required class="cu-input">
+            </div>
+        </div>
+        <div>
+            <label for="payment-notes" class="block text-sm font-medium text-navy-700 mb-1">Notes</label>
+            <textarea id="payment-notes" name="notes" rows="2"
+                      placeholder="Optional notes about this payment" class="cu-textarea"></textarea>
+        </div>
+
+        <div id="payment-error" class="hidden text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-2xl p-3"></div>
+
+        <div class="flex justify-end gap-2">
+            <button type="button" data-onclick="closeRecordPayment()" class="cu-btn-soft min-h-[44px]">Cancel</button>
+            <button type="submit" id="payment-submit-btn" class="cu-btn-gold min-h-[44px]">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6v6m0 0v6m0-6h6m-6 0H6"/>
+                </svg>
+                Record a payment
+            </button>
+        </div>
+    </form>
+</dialog>
+{% endif %}
 {% if is_admin %}
 <dialog id="cn-modal" class="rounded-3xl shadow-xl p-0 w-full max-w-lg backdrop:bg-black/50" aria-labelledby="cn-modal-title">
     <form id="cn-form" class="p-6 space-y-4">
@@ -659,6 +667,13 @@ async function useCredit(id) {
         ClassUp.toast(error.message || 'Could not use the credit', 'error');
     }
 }
+
+function openRecordPayment() {
+    document.getElementById('payment-error').classList.add('hidden');
+    document.getElementById('record-payment-modal').showModal();
+    document.getElementById('payment-amount').focus();
+}
+function closeRecordPayment() { document.getElementById('record-payment-modal').close(); }
 
 function openCreditNote() {
     document.getElementById('cn-form').reset();
@@ -767,7 +782,7 @@ async function recordPayment() {
             try { modal.close(); } catch (_) {}
         }
         ClassUp.toast((res && res.message) || 'Payment recorded.', 'success');
-        setTimeout(() => { window.location.href = '/billing'; }, 900);
+        setTimeout(() => window.location.reload(), 600);
     } catch (error) {
         errorDiv.textContent = error.message || 'Failed to record payment. Please try again.';
         errorDiv.classList.remove('hidden');

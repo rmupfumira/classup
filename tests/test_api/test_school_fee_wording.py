@@ -238,6 +238,30 @@ class TestStaffPages:
         for old in ("Line Items", "Unit Price", "Balance Outstanding", "Payment Summary", "Billing Period"):
             assert old not in html
 
+    async def test_invoice_payment_form_is_a_popup(self, school, db):
+        """The payment form sits in a dialog opened from a "Record a payment"
+        button at the top of the invoice, not open on the page."""
+        inv_id = (await db.execute(
+            BillingInvoice.__table__.select().where(BillingInvoice.student_id == school["Rudo"].id,
+                                                    BillingInvoice.status == "SENT")
+        )).first().id
+        html = (await _get(school["admin"], f"/billing/invoices/{inv_id}")).text
+        assert "data-open-record-payment" in html
+        dialog_at = html.index('<dialog id="record-payment-modal"')
+        assert dialog_at < html.index('id="record-payment-form"') < html.index("</dialog>", dialog_at)
+        assert 'data-onclick="closeRecordPayment()"' in html
+
+    async def test_paid_invoice_has_no_payment_popup(self, school, db):
+        inv = (await db.execute(
+            BillingInvoice.__table__.select().where(BillingInvoice.status == "PAID",
+                                                    BillingInvoice.tenant_id == school["tenant"].id)
+        )).first()
+        if inv is None:
+            pytest.skip("seed has no paid invoice")
+        html = (await _get(school["admin"], f"/billing/invoices/{inv.id}")).text
+        assert '<dialog id="record-payment-modal"' not in html
+        assert "data-open-record-payment" not in html
+
     async def test_arrears_page_and_csv(self, school):
         html = (await _get(school["admin"], "/billing/arrears")).text
         assert "Outstanding fees by age" in html and "Which families owe, and for how long" in html

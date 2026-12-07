@@ -1465,9 +1465,19 @@ thead .cu-sticky-col, th.cu-sticky-col { z-index: 2; background: #f4f7fb; }
 
 /* ---------- Dialogs fit the viewport ---------- */
 
+/* The width cap must not beat a dialog's own max-w-* class (this selector
+   is more specific than a Tailwind class): each size keeps its width and
+   still fits a phone. */
 dialog[open] {
     max-width: calc(100vw - 1.5rem);
     max-height: calc(100dvh - 1.5rem);
+}
+dialog[open].max-w-md { max-width: min(28rem, calc(100vw - 1.5rem)); }
+dialog[open].max-w-lg { max-width: min(32rem, calc(100vw - 1.5rem)); }
+dialog[open].max-w-xl { max-width: min(36rem, calc(100vw - 1.5rem)); }
+dialog[open].max-w-2xl { max-width: min(42rem, calc(100vw - 1.5rem)); }
+dialog[open].max-w-3xl { max-width: min(48rem, calc(100vw - 1.5rem)); }
+dialog[open] {
     overflow-y: auto;
     overscroll-behavior: contain;
 }
