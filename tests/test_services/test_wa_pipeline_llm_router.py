@@ -77,6 +77,21 @@ async def test_adapter_downgrades_forced_choice_where_unsupported(fake_client):
     assert fake_client.kwargs["tool_choice"] == {"type": "auto"}
 
 
+async def test_adapter_sends_effort_when_set(fake_client):
+    llm = adapter.AnthropicLLM(api_key="k", model="claude-haiku-5-5", effort="high")
+    await llm.run(system_blocks=["p"], messages=[], tools=[], tool_choice={"type": "auto"})
+    assert fake_client.kwargs["extra_body"] == {"output_config": {"effort": "high"}}
+
+
+async def test_adapter_omits_effort_by_default_and_where_rejected(fake_client):
+    await adapter.AnthropicLLM(api_key="k", model="claude-sonnet-5").run(
+        system_blocks=["p"], messages=[], tools=[], tool_choice={"type": "auto"})
+    assert "extra_body" not in fake_client.kwargs
+    # Haiku 4.5 400s on effort, and a made-up level is ignored.
+    assert adapter.AnthropicLLM(api_key="k", model="claude-haiku-4-5", effort="high").effort is None
+    assert adapter.AnthropicLLM(api_key="k", model="claude-haiku-5-5", effort="huge").effort is None
+
+
 def _status_error(cls, code):
     import anthropic
 

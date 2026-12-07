@@ -37,6 +37,14 @@ _NO_FORCED_TOOL_CHOICE: Final = (
 
 _clients: dict[str, Any] = {}
 
+EFFORT_LEVELS: Final = ("low", "medium", "high", "xhigh", "max")
+# Models that reject ``output_config.effort`` (it 400s there).
+_NO_EFFORT: Final = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-3")
+
+
+def supports_effort(model: str) -> bool:
+    return not any(model.startswith(prefix) for prefix in _NO_EFFORT)
+
 
 def supports_forced_tool_choice(model: str) -> bool:
     return not any(model.startswith(prefix) for prefix in _NO_FORCED_TOOL_CHOICE)
@@ -83,9 +91,12 @@ def _block_dict(block: Any) -> dict[str, Any]:
 class AnthropicLLM:
     """``LLMClient`` for Anthropic's Messages API."""
 
-    def __init__(self, *, api_key: str, model: str) -> None:
+    def __init__(self, *, api_key: str, model: str, effort: str | None = None) -> None:
         self.model = model
         self._api_key = api_key
+        # Reasoning effort (``output_config.effort``); None = the model's
+        # default. Ignored for models that reject it.
+        self.effort = effort if effort in EFFORT_LEVELS and supports_effort(model) else None
 
     async def run(
         self,
@@ -105,9 +116,11 @@ class AnthropicLLM:
         if choice.get("type") in ("tool", "any") and not supports_forced_tool_choice(self.model):
             choice = {"type": "auto"}
         try:
+            # The pinned SDK predates ``output_config``: send it raw.
+            extra = {"extra_body": {"output_config": {"effort": self.effort}}} if self.effort else {}
             resp = await _client(self._api_key).messages.create(
                 model=self.model, max_tokens=max_tokens, system=system,
-                tools=list(tools), tool_choice=choice, messages=list(messages),
+                tools=list(tools), tool_choice=choice, messages=list(messages), **extra,
             )
         except Exception as exc:
             raise map_error(exc) from exc

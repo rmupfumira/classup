@@ -335,6 +335,23 @@ def resolve_symbols(value: Any, ledger) -> Any:
     return value
 
 
+class RecordingLLM:
+    """Wraps a live LLM client and keeps one record per call (the tool
+    calls it made), as ``OllamaLLM.records`` does, so live runs grade the
+    data lookups too."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.model = inner.model
+        self.records: list[dict[str, Any]] = []
+
+    async def run(self, **kw):
+        result = await self._inner.run(**kw)
+        self.records.append({"tool_calls": [{"name": c.name, "input": dict(c.input)}
+                                            for c in result.tool_calls]})
+        return result
+
+
 class ScriptedLLM:
     """Replays a case's scripted steps (``LLMClient``)."""
 
@@ -479,7 +496,8 @@ OLLAMA_DEFAULTS = {"url": "http://192.168.1.27:11434", "num_ctx": 8192, "timeout
 
 async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool = True,
                    llm: str = "fake", model: str | None = None,
-                   ollama: Mapping[str, Any] = OLLAMA_DEFAULTS) -> CaseResult:
+                   ollama: Mapping[str, Any] = OLLAMA_DEFAULTS,
+                   effort: str | None = None) -> CaseResult:
     from app.services.wa_bot import composer
     from app.services.wa_bot.capabilities.runtime import TurnLedger
     from app.services.wa_bot.engines import ai as ai_engine
@@ -523,8 +541,8 @@ async def run_case(case: Mapping[str, Any], *, language: str, answer_modes: bool
 
         from app.services.wa_bot.llm.anthropic import AnthropicLLM
 
-        client = AnthropicLLM(api_key=os.environ["ANTHROPIC_API_KEY"],
-                              model=model or "claude-haiku-4-5")
+        client = RecordingLLM(AnthropicLLM(api_key=os.environ["ANTHROPIC_API_KEY"],
+                                           model=model or "claude-haiku-4-5", effort=effort))
     else:
         client = ScriptedLLM(case.get("script", ()), ledger)
     cfg = SimpleNamespace(configured=True, model=getattr(client, "model", "scripted"),
@@ -724,6 +742,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--num-ctx", type=int, default=OLLAMA_DEFAULTS["num_ctx"])
     parser.add_argument("--timeout", type=float, default=OLLAMA_DEFAULTS["timeout_s"])
     parser.add_argument("--think", choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"),
+                        default=None, help="Anthropic reasoning effort (default: model's)")
     parser.add_argument("--language", action="append", default=[],
                         help="run only cases of this language (en, af)")
     args = parser.parse_args(argv)
@@ -739,7 +759,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ollama = {"url": args.ollama_url, "num_ctx": args.num_ctx, "timeout_s": args.timeout,
               "think": args.think}
     results = asyncio.run(run_all(cases, answer_modes=args.answer_modes == "on",
-                                  llm=args.llm, model=args.model, ollama=ollama))
+                                  llm=args.llm, model=args.model, ollama=ollama,
+                                  effort=args.effort))
     for r in results:
         status = "PASS" if r.ok else "FAIL"
         live = (f" {r.wall_s:5.1f}s calls={r.llm_calls} tok={r.prompt_tokens}/"
