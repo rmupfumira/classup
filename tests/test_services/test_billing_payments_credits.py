@@ -594,3 +594,19 @@ async def test_data_migration_backfills_one_allocation_per_payment(db, fam):
                              commit=False) == D("600.00")
     assert await _credit(fam, zaria) == D("0.00")
     assert await _credit(fam, thabo) == D("100.00")
+
+
+async def test_invoice_pdf_shows_credit_note_and_payment(fam):
+    """Staging INV-2026-0001: a 650 invoice settled by a 200 credit note
+    and a 450 payment. The invoice PDF (route, email and WhatsApp builder)
+    lists the credit note by number and never says "650 paid in full"."""
+    zaria, _ = fam.children
+    inv = await bs.new_invoice(fam, zaria, "650.00")
+    note, _ = await _call(fam, lambda db: credit.issue_credit_note(db, inv.id, D("200.00"), "Meals not taken"))
+    await _pay(fam, "450.00", inv=inv)
+    invoice, text, symbol = await bs.invoice_pdf_view(fam, inv)
+    assert (invoice.amount_paid, invoice.amount_credited, invoice.balance, invoice.status) == (
+        D("450.00"), D("200.00"), D("0.00"), "PAID")
+    assert f"CREDIT NOTE {note.credit_note_number}" in text
+    assert f"-{symbol}200.00" in text or f"-{symbol} 200.00" in text
+    assert "credited" in text and "paid in full" not in text

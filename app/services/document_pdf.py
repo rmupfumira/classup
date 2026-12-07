@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import io
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 from app.services import invoice_pdf
 from app.services.invoice_pdf import money
@@ -407,6 +407,25 @@ async def guardian_name(db, student_id) -> str | None:
     return " ".join(p for p in (row[0], row[1]) if p) or None
 
 
+async def invoice_credit_notes(db, invoice) -> list[tuple[str, Any]]:
+    """(number, amount) of the live credit notes on an invoice, oldest
+    first. Skipped (no query) when nothing has been credited."""
+    from sqlalchemy import select
+
+    from app.models.billing import BillingCreditNote
+
+    if not getattr(invoice, "amount_credited", None):
+        return []
+    rows = (await db.execute(
+        select(BillingCreditNote.credit_note_number, BillingCreditNote.amount)
+        .where(BillingCreditNote.tenant_id == invoice.tenant_id,
+               BillingCreditNote.invoice_id == invoice.id,
+               BillingCreditNote.deleted_at.is_(None))
+        .order_by(BillingCreditNote.issued_on, BillingCreditNote.credit_note_number)
+    )).all()
+    return [(r[0], r[1]) for r in rows]
+
+
 async def invoice_document(db, invoice, tenant) -> tuple[str, bytes]:
     """(filename, PDF) of an invoice from its stored values — the one
     builder for the route, the emails and the WhatsApp bot. Data is read
@@ -433,6 +452,8 @@ async def invoice_document(db, invoice, tenant) -> tuple[str, bytes]:
         amount_paid=invoice.amount_paid,
         balance_due=invoice.balance,
         cancelled=invoice.status == "CANCELLED",
+        amount_credited=getattr(invoice, "amount_credited", None),
+        credit_notes=await invoice_credit_notes(db, invoice),
         student_label=school.student_word,
         guardian_name=await guardian_name(db, invoice.student_id),
         logo_path=school.logo_path,

@@ -112,6 +112,40 @@ class TestInvoicePdfPaymentState:
         assert "paid in full" in text
         assert "Amount due" not in text
 
+    def test_credit_note_and_part_payment_settle_the_invoice(self):
+        """Staging INV-2026-0001: 650 total, 200 credit note, 450 paid.
+        The PDF must show the credit note, not "650 paid in full" with
+        only 450 paid."""
+        text = _pdf_text(_render(currency="$", total_amount="650.00",
+                                 amount_paid="450.00", balance_due="0.00",
+                                 amount_credited="200.00",
+                                 credit_notes=[("CN-2026-0001", "200.00")]))
+        assert "CREDIT NOTE CN-2026-0001" in text and "-$200.00" in text
+        assert "AMOUNT PAID" in text and "$450.00" in text
+        assert "$450.00 paid, $200.00 credited" in text
+        assert "paid in full" not in text
+
+    def test_credit_note_on_part_paid_invoice(self):
+        text = _pdf_text(_render(currency="$", total_amount="650.00",
+                                 amount_paid="100.00", balance_due="350.00",
+                                 amount_credited="200.00",
+                                 credit_notes=[("CN-2026-0002", "200.00")]))
+        assert "CREDIT NOTE CN-2026-0002" in text and "-$200.00" in text
+        assert "BALANCE DUE" in text and "$350.00" in text
+
+    def test_credited_amount_without_note_list_still_shows(self):
+        text = _pdf_text(_render(currency="$", total_amount="650.00",
+                                 amount_paid="450.00", balance_due="0.00",
+                                 amount_credited="200.00"))
+        assert "CREDIT NOTES" in text and "-$200.00" in text
+
+    def test_no_credit_no_credit_line(self):
+        text = _pdf_text(_render(currency="$", total_amount="650.00",
+                                 amount_paid="650.00", balance_due="0.00",
+                                 amount_credited="0.00", credit_notes=[]))
+        assert "CREDIT" not in text
+        assert "paid in full" in text
+
     def test_letter_code_currency_format(self):
         text = _pdf_text(_render(currency="USD", total_amount="2300"))
         assert "USD 2,300.00" in text
