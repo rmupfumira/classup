@@ -37,6 +37,10 @@ Kinds (``kind``) and what writes them:
 * ``instalment_reminder``: payment arrangement instalment reminders
   (billing_reminder_service); re-checked just before sending, dropped if
   the instalment was paid or the arrangement is no longer active
+* ``payment_plan_agreed`` / ``payment_plan_ended``: a payment arrangement
+  was agreed, or ended (cancelled by the school or broken by a missed
+  instalment) (payment_plan_notices); re-checked just before sending,
+  dropped if the arrangement's status changed meanwhile
 
 Writers build rows with ``outbox_row`` and insert them with ``queue`` in
 the same transaction as the change, then call ``kick_pending`` after the
@@ -95,6 +99,8 @@ KIND_PREFS: dict[str, tuple[str | None, str]] = {
     "fee_reminder": ("invoices", "invoices"),
     "payment_received": ("invoices", "invoices"),
     "instalment_reminder": ("invoices", "invoices"),
+    "payment_plan_agreed": ("invoices", "invoices"),
+    "payment_plan_ended": ("invoices", "invoices"),
 }
 
 
@@ -198,6 +204,8 @@ async def _send_email(row: NotificationOutbox, user, factory=None) -> SendOutcom
         return await _send_instalment_email(row, user, _session_factory(factory))
     if row.kind == "payment_received":
         return await _send_receipt_email(row, user, _session_factory(factory))
+    if row.kind in ("payment_plan_agreed", "payment_plan_ended"):
+        return await _send_plan_notice_email(row, user, _session_factory(factory))
     svc = get_email_service()
     try:
         if row.kind == "announcement":
@@ -275,7 +283,8 @@ async def _source_gone(row: NotificationOutbox, factory) -> SendOutcome | None:
     a reminder for an invoice paid / cancelled / deleted meanwhile, or a
     receipt for a payment that was removed. Fills in the live outstanding
     amount on a reminder. None = still send."""
-    if row.kind not in ("fee_reminder", "payment_received", "instalment_reminder"):
+    if row.kind not in ("fee_reminder", "payment_received", "instalment_reminder",
+                        "payment_plan_agreed", "payment_plan_ended"):
         return None
     from app.models import BillingInvoice, BillingPayment
     from app.utils.rls import tenant_scope
@@ -283,6 +292,15 @@ async def _source_gone(row: NotificationOutbox, factory) -> SendOutcome | None:
     p = row.payload or {}
     with tenant_scope(row.tenant_id):
         async with factory() as db:
+            if row.kind in ("payment_plan_agreed", "payment_plan_ended"):
+                from app.services import payment_plan_notices
+
+                ok, owed, why = await payment_plan_notices.still_holds(db, p, row.tenant_id)
+                if not ok:
+                    return SendOutcome(False, skipped=True, error=why)
+                if owed is not None:
+                    row.payload = {**p, "outstanding_amount": owed}
+                return None
             if row.kind == "instalment_reminder":
                 from app.services import billing_plan_service
                 from app.services.invoice_pdf import money as _money
@@ -372,6 +390,28 @@ async def _send_instalment_email(row: NotificationOutbox, user, factory) -> Send
             template_key=p.get("template_key") or "instalment_reminder", raise_errors=True,
             instalment={"instalment_number": p.get("instalment_number") or "",
                         "instalment_amount": p.get("instalment_amount") or ""},
+        )
+    except Exception as exc:
+        return classify_email_error(exc)
+    return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
+
+
+async def _send_plan_notice_email(row: NotificationOutbox, user, factory) -> SendOutcome:
+    """A payment arrangement agreed / ended notice in the school's own
+    words; the agreed one lists every instalment."""
+    from app.services import payment_plan_notices
+    from app.services.email_service import get_email_service
+
+    p = row.payload or {}
+    try:
+        msg_id = await get_email_service().send_payment_plan_notice(
+            to=user.email, template_key=p["template_key"],
+            variables=payment_plan_notices.email_variables(p, user.first_name or ""),
+            student_name=p["student_name"], view_url=p["view_url"], tenant_name=p["tenant_name"],
+            tenant=await _school(row, factory), instalments=p.get("instalments"),
+            outstanding_amount=p.get("outstanding_amount"),
+            banking_details=p.get("banking_details"),
+            payment_instructions=p.get("payment_instructions"), raise_errors=True,
         )
     except Exception as exc:
         return classify_email_error(exc)
@@ -545,6 +585,12 @@ def _whatsapp_attempts(row: NotificationOutbox, user, svc, language: str) -> lis
             subject = (f"Friendly reminder: instalment {p['instalment_number']} for "
                        f"{p['student_name']} ({balance}) is due {p['due_date']}.")
         return [announcement(subject[:120])]
+    if row.kind in ("payment_plan_agreed", "payment_plan_ended"):
+        # No Meta-approved arrangement template: the approved announcement
+        # template carries it (owner ruling: no new templates).
+        from app.services.payment_plan_notices import whatsapp_subject
+
+        return [announcement(whatsapp_subject(p))]
     if row.kind == "payment_received" and not p.get("invoice_id"):
         # Not matched to an invoice yet: the approved receipt template's
         # button opens an invoice, so the announcement template carries it.
@@ -865,6 +911,11 @@ def note_kick(db: AsyncSession, tenant_id: uuid.UUID, channels) -> None:
     """Remember that this transaction wrote outbox rows (see kick_pending)."""
     if channels:
         db.info.setdefault(_KICK_KEY, set()).update((tenant_id, c) for c in channels)
+
+
+def has_pending_kick(db: AsyncSession) -> bool:
+    """True when this transaction wrote outbox rows not yet kicked."""
+    return bool(db.info.get(_KICK_KEY))
 
 
 async def kick_pending(db: AsyncSession) -> None:

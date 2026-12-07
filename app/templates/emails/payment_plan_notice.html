@@ -1,0 +1,85 @@
+{% extends "base_email.html" %}
+
+{% block title %}Payment arrangement - {{ student_name }}{% endblock %}
+
+{% block preheader %}{% if agreed %}Payment arrangement for {{ student_name }}: {{ arrangement_total }} in {{ instalments|length }} instalment{{ 's' if instalments|length != 1 }}.{% else %}The payment arrangement for {{ student_name }} has ended. The invoices are due as normal again.{% endif %}{% endblock %}
+
+{% block content %}
+<div style="font-size: 11px; font-weight: 800; color: #3a5f96; letter-spacing: 0.12em; text-transform: uppercase; margin: 0 0 12px 0; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    Payment arrangement
+</div>
+
+<h1 class="h1-mobile" style="margin: 0 0 16px 0; font-size: 26px; font-weight: 800; color: #0e1b34; line-height: 1.25; letter-spacing: -0.02em; font-family: 'Inter', Arial, Helvetica, sans-serif;">
+    {% if agreed %}Your instalments for {{ student_name }}.{% else %}The arrangement has ended.{% endif %}
+</h1>
+
+{# Greeting, message and sign-off: the school's own text (Settings ->
+   Messages to parents), escaped by app.services.fee_messages. #}
+<div style="margin: 0 0 8px 0;">
+{{ message_html }}
+</div>
+
+{% if agreed and instalments %}
+{# ===== Every instalment: date and amount ===== #}
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 28px 0; border: 1px solid #e3ebf5; border-radius: 16px; border-collapse: separate; overflow: hidden;">
+    <tr>
+        <th scope="col" align="left" style="padding: 12px 16px; background-color: #f4f7fb; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Instalment</th>
+        <th scope="col" align="left" style="padding: 12px 16px; background-color: #f4f7fb; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Due on</th>
+        <th scope="col" align="right" style="padding: 12px 16px; background-color: #f4f7fb; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Amount</th>
+    </tr>
+    {% for i in instalments %}
+    <tr>
+        <td style="padding: 12px 16px; border-top: 1px solid #e3ebf5; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 15px; color: #162f57;">{{ i.number }} of {{ instalments|length }}</td>
+        <td style="padding: 12px 16px; border-top: 1px solid #e3ebf5; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 15px; color: #162f57; white-space: nowrap;">{{ i.due_date }}</td>
+        <td align="right" style="padding: 12px 16px; border-top: 1px solid #e3ebf5; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 15px; font-weight: 700; color: #0e1b34; white-space: nowrap;">{{ i.amount }}</td>
+    </tr>
+    {% endfor %}
+    <tr>
+        <td colspan="2" style="padding: 12px 16px; border-top: 1px solid #e3ebf5; background-color: #f4f7fb; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 15px; font-weight: 700; color: #0e1b34;">Total</td>
+        <td align="right" style="padding: 12px 16px; border-top: 1px solid #e3ebf5; background-color: #f4f7fb; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 15px; font-weight: 800; color: #0e1b34; white-space: nowrap;">{{ arrangement_total }}</td>
+    </tr>
+</table>
+{% elif not agreed and outstanding_amount %}
+{# ===== What is owed now ===== #}
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 28px 0;">
+    <tr>
+        <td style="background-color: #fff1f2; border: 1px solid #fecdd3; border-radius: 16px; padding: 24px;">
+            <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 700; color: #3a5f96; letter-spacing: 0.06em; text-transform: uppercase;">Still outstanding on the invoices</p>
+            <p style="margin: 4px 0 0 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 28px; font-weight: 800; color: #9f1239; letter-spacing: -0.01em;">{{ outstanding_amount }}</p>
+        </td>
+    </tr>
+</table>
+{% endif %}
+
+{% if banking_details %}
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 16px 0;">
+    <tr>
+        <td style="padding: 16px 18px; background-color: #fdf9ec; border: 1px solid #f4df8e; border-radius: 12px;">
+            <p style="margin: 0 0 8px 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 800; color: #7f5b1c; letter-spacing: 0.08em; text-transform: uppercase;">Banking details</p>
+            <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 14px; color: #162f57; line-height: 1.65; white-space: pre-line;">{{ banking_details }}</p>
+        </td>
+    </tr>
+</table>
+{% endif %}
+
+{% if payment_instructions %}
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin: 0 0 24px 0;">
+    <tr>
+        <td style="padding: 16px 18px; background-color: #f4f7fb; border: 1px solid #e3ebf5; border-radius: 12px;">
+            <p style="margin: 0 0 8px 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 11px; font-weight: 800; color: #3a5f96; letter-spacing: 0.08em; text-transform: uppercase;">How to pay</p>
+            <p style="margin: 0; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 14px; color: #162f57; line-height: 1.65; white-space: pre-line;">{{ payment_instructions }}</p>
+        </td>
+    </tr>
+</table>
+{% endif %}
+
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 24px auto 0 auto;">
+    <tr>
+        <td class="cta-full" align="center" bgcolor="#C9962A" style="border-radius: 12px; background-color: #C9962A; background-image: linear-gradient(135deg, #dcae31 0%, #C9962A 60%, #a07420 100%); box-shadow: 0 10px 30px -10px rgba(201, 150, 42, 0.45);">
+            <a href="{{ view_url }}" target="_blank" style="display: inline-block; padding: 14px 32px; font-family: 'Inter', Arial, Helvetica, sans-serif; font-size: 16px; font-weight: 700; color: #0e1b34; text-decoration: none; line-height: 1;">
+                View your fees &rarr;
+            </a>
+        </td>
+    </tr>
+</table>
+{% endblock %}

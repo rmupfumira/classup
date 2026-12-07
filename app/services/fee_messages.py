@@ -38,6 +38,12 @@ TEMPLATE_KEYS: tuple[tuple[str, str, str], ...] = (
      "Payment arrangements: sent before or on an instalment's date while it is still unpaid."),
     ("instalment_overdue", "Instalment overdue",
      "Payment arrangements: sent after an instalment's date has passed and it is still unpaid."),
+    ("payment_plan_agreed", "Payment arrangement agreed",
+     "Payment arrangements: sent when an arrangement is set up, with every instalment's date and amount."),
+    ("payment_plan_cancelled", "Payment arrangement ended",
+     "Payment arrangements: sent when the school cancels an arrangement. Your reason is never included."),
+    ("payment_plan_broken", "Payment arrangement missed",
+     "Payment arrangements: sent when an instalment is not paid in time and the arrangement ends."),
 )
 
 # name -> what it is (shown on the settings page).
@@ -56,6 +62,10 @@ VARIABLES: dict[str, str] = {
     "school_email": "School office email address",
     "instalment_number": "Which instalment, e.g. 2 of 4 (payment arrangements)",
     "instalment_amount": "Amount of the instalment (payment arrangements)",
+    "arrangement_total": "Total agreed in the payment arrangement",
+    "instalments_summary": "How it is paid, e.g. 4 monthly instalments (payment arrangements)",
+    "first_instalment_amount": "Amount of the first instalment (payment arrangements)",
+    "first_instalment_date": "Date of the first instalment (payment arrangements)",
 }
 
 # Values used for the settings-page preview.
@@ -74,6 +84,10 @@ SAMPLE_VALUES: dict[str, str] = {
     "school_email": "office@sunrise.example",
     "instalment_number": "2 of 4",
     "instalment_amount": "R 1,125.00",
+    "arrangement_total": "R 4,500.00",
+    "instalments_summary": "4 monthly instalments",
+    "first_instalment_amount": "R 1,125.00",
+    "first_instalment_date": "15 Jan 2027",
 }
 
 DEFAULT_TEMPLATES: dict[str, dict[str, str]] = {
@@ -145,6 +159,49 @@ DEFAULT_TEMPLATES: dict[str, dict[str, str]] = {
             "The amount still to pay on this instalment is {{outstanding_amount}}.\n\n"
             "We kindly request that you make this payment, or contact the school office if "
             "your circumstances have changed so that we can discuss the arrangement.\n\n"
+            "Thank you for your attention.\n"
+            "{{school_name}} Administration"
+        ),
+    },
+    "payment_plan_agreed": {
+        "subject": "Payment arrangement for {{student_name}}",
+        "body": (
+            "Dear {{guardian_name}},\n\n"
+            "Thank you for agreeing a payment arrangement with us for the school fees of "
+            "{{student_name}}. The total of {{arrangement_total}} will be paid in "
+            "{{instalments_summary}}. The first instalment of {{first_instalment_amount}} is due "
+            "on {{first_instalment_date}}.\n\n"
+            "The date and amount of every instalment are listed below. Please pay each "
+            "instalment by its date; as long as you do, no other payment is needed for the "
+            "invoices this arrangement covers.\n\n"
+            "Please contact the school office if your circumstances change.\n\n"
+            "Thank you for your continued support.\n"
+            "{{school_name}} Administration"
+        ),
+    },
+    "payment_plan_cancelled": {
+        "subject": "Payment arrangement for {{student_name}} has ended",
+        "body": (
+            "Dear {{guardian_name}},\n\n"
+            "Please note that the payment arrangement for the school fees of {{student_name}} "
+            "has ended. The invoices are now due as normal again. The amount still outstanding "
+            "is {{outstanding_amount}}.\n\n"
+            "Please contact the school office if you have any questions.\n\n"
+            "Thank you.\n"
+            "{{school_name}} Administration"
+        ),
+    },
+    "payment_plan_broken": {
+        "subject": "Payment arrangement for {{student_name}} has ended",
+        "body": (
+            "Dear {{guardian_name}},\n\n"
+            "Our records indicate that an instalment of the payment arrangement for "
+            "{{student_name}} was not paid in time, so the arrangement has ended. The invoices "
+            "are now due as normal again. The amount still outstanding is "
+            "{{outstanding_amount}}.\n\n"
+            "If you have recently made a payment, thank you; it will be counted towards the "
+            "invoices. Please contact the school office so that we can discuss the fees, "
+            "especially if your circumstances have changed.\n\n"
             "Thank you for your attention.\n"
             "{{school_name}} Administration"
         ),

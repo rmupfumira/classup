@@ -35,6 +35,10 @@ ALL_VALUES = {
     "school_email": "office@sunrise.test",
     "instalment_number": "2 of 4",
     "instalment_amount": "R 1,125.00",
+    "arrangement_total": "R 4,500.00",
+    "instalments_summary": "4 monthly instalments",
+    "first_instalment_amount": "R 1,125.00",
+    "first_instalment_date": "15 Jan 2027",
 }
 
 

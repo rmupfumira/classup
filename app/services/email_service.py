@@ -1005,6 +1005,52 @@ class EmailService:
             raise_errors=raise_errors,
         )
 
+    async def send_payment_plan_notice(
+        self,
+        to: str,
+        *,
+        template_key: str,
+        variables: dict[str, Any],
+        student_name: str,
+        view_url: str,
+        tenant_name: str,
+        tenant: Any | None = None,
+        instalments: list[dict[str, Any]] | None = None,
+        outstanding_amount: str | None = None,
+        banking_details: str | None = None,
+        payment_instructions: str | None = None,
+        raise_errors: bool = False,
+    ) -> str | None:
+        """A payment arrangement notice in the school's own words
+        (fee_messages ``payment_plan_agreed`` / ``payment_plan_cancelled``
+        / ``payment_plan_broken``). The agreed notice lists every
+        instalment (date, amount) under the message."""
+        from app.services import fee_messages
+
+        subject, message_html = fee_messages.render_html(tenant, template_key, {
+            **fee_messages.school_variables(tenant, tenant_name), **variables,
+        })
+        return await self.send(
+            to=to,
+            subject=subject,
+            template_name="payment_plan_notice.html",
+            context={
+                "message_html": message_html,
+                "agreed": template_key == "payment_plan_agreed",
+                "student_name": student_name,
+                "instalments": instalments or [],
+                "arrangement_total": variables.get("arrangement_total"),
+                "outstanding_amount": outstanding_amount,
+                "view_url": view_url,
+                "tenant_name": tenant_name,
+                "app_name": settings.app_name,
+                "banking_details": banking_details,
+                "payment_instructions": payment_instructions,
+            },
+            from_name=tenant_name,
+            raise_errors=raise_errors,
+        )
+
     async def send_event_invitation(
         self,
         to: str,

@@ -44,6 +44,7 @@ async def event_reminders(ctx) -> dict:
                        "(reminders are billing_reminders)")
 async def billing_overdue(ctx) -> dict:
     from app.services import billing_plan_service
+    from app.services import notification_outbox_service as outbox
     from app.services.billing_service import get_billing_service
 
     svc = get_billing_service()
@@ -51,8 +52,13 @@ async def billing_overdue(ctx) -> dict:
     async def one(db: AsyncSession, tenant_id: uuid.UUID):
         marked = await svc.check_overdue_invoices(db)
         # Payment arrangements: an instalment missed by the school's
-        # setting -> BROKEN; paid off -> COMPLETED. Idempotent.
+        # setting -> BROKEN; paid off -> COMPLETED. Idempotent. A broken
+        # one queues the family's "arrangement ended" notice: send it
+        # once this school commits.
         plans = await billing_plan_service.mark_plans(db)
+        if plans:
+            await db.commit()
+            await outbox.kick_pending(db)
         out = {"marked": marked} if marked else {}
         out.update({f"plans_{k}": v for k, v in plans.items()})
         return out or None
@@ -86,7 +92,9 @@ async def billing_reminders(ctx) -> dict:
 
     async def one(db: AsyncSession, tenant_id: uuid.UUID):
         stats = await run_due_reminders(db, tenant_id)
-        if stats:
+        # Commit + send whenever outbox rows were written: reminders, or
+        # an arrangement broken by the marking at the start of the run.
+        if stats or outbox.has_pending_kick(db):
             await db.commit()
             await outbox.kick_pending(db)
         return stats
