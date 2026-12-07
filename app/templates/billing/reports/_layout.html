@@ -38,12 +38,18 @@
                     {{ report_title }} · {{ filter_words }}{% if currency %} · amounts in {{ currency }}{% endif %}
                 </p>
             </div>
-            <div class="flex items-center gap-2 shrink-0 no-print">
+            <div class="flex flex-wrap items-center gap-2 shrink-0 no-print">
                 <a href="{{ csv_url }}" class="cu-btn-ghost-dark cu-tap" download>
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/>
                     </svg>
                     Download CSV
+                </a>
+                <a href="{{ xlsx_url }}" class="cu-btn-ghost-dark cu-tap" download>
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3.375 19.5h17.25m-17.25 0a1.125 1.125 0 01-1.125-1.125M3.375 19.5h7.5c.621 0 1.125-.504 1.125-1.125m-9.75 0V5.625m0 12.75v-1.5c0-.621.504-1.125 1.125-1.125m18.375 2.625V5.625m0 12.75c0 .621-.504 1.125-1.125 1.125m1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125m0 3.75h-7.5A1.125 1.125 0 0112 18.375m9.75-12.75c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125m19.5 0v1.5c0 .621-.504 1.125-1.125 1.125M2.25 5.625v1.5c0 .621.504 1.125 1.125 1.125m0 0h17.25m-17.25 0h7.5c.621 0 1.125.504 1.125 1.125M3.375 8.25c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125m17.25-3.75h-7.5c-.621 0-1.125.504-1.125 1.125m8.625-1.125c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125m-17.25 0h7.5m-7.5 0c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125M12 10.875v-1.5m0 1.5c0 .621-.504 1.125-1.125 1.125M12 10.875c0 .621.504 1.125 1.125 1.125m-2.25 0c.621 0 1.125.504 1.125 1.125M13.125 12h7.5m-7.5 0c-.621 0-1.125.504-1.125 1.125M20.625 12c.621 0 1.125.504 1.125 1.125v1.5c0 .621-.504 1.125-1.125 1.125m-17.25 0h7.5M12 14.625v-1.5m0 1.5c0 .621-.504 1.125-1.125 1.125M12 14.625c0 .621.504 1.125 1.125 1.125m-2.25 0c.621 0 1.125.504 1.125 1.125m0 1.5v-1.5m0 0c0-.621.504-1.125 1.125-1.125m0 0h7.5"/>
+                    </svg>
+                    Download Excel
                 </a>
                 <button type="button" data-onclick="window.print()" class="cu-btn-ghost-dark cu-tap">
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
@@ -122,9 +128,9 @@
             {% endif %}
             {% if 'category' in show and categories %}
             <div class="w-full sm:w-auto">
-                <label for="r-cat" class="block text-xs font-medium text-navy-700 mb-1">Fee category</label>
+                <label for="r-cat" class="block text-xs font-medium text-navy-700 mb-1">{% if slug == 'invoices' %}Type of fee (fee category){% else %}Fee category{% endif %}</label>
                 <select id="r-cat" name="category_id" class="cu-select">
-                    <option value="">All fee categories</option>
+                    <option value="">{% if slug == 'invoices' %}All types of fee{% else %}All fee categories{% endif %}</option>
                     {% for cid, cname in categories %}
                     <option value="{{ cid }}" {% if f.category_id == cid %}selected{% endif %}>{{ cname }}</option>
                     {% endfor %}
@@ -138,6 +144,17 @@
                     <option value="">Any status</option>
                     {% for value, words in status_words.items() %}
                     <option value="{{ value }}" {% if f.status == value %}selected{% endif %}>{{ words }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            {% endif %}
+            {% if 'plan_status' in show %}
+            <div class="w-full sm:w-auto">
+                <label for="r-plan-status" class="block text-xs font-medium text-navy-700 mb-1">Arrangement status</label>
+                <select id="r-plan-status" name="plan_status" class="cu-select">
+                    <option value="">Any status</option>
+                    {% for value, words in plan_status_words.items() %}
+                    <option value="{{ value }}" {% if f.plan_status == value %}selected{% endif %}>{{ words }}</option>
                     {% endfor %}
                 </select>
             </div>

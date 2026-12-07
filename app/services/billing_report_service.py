@@ -31,6 +31,10 @@ Reports:
 * ``invoice_register`` / ``payment_register`` / ``credit_register``.
 * ``discounts``: discount and bursary lines on billed invoices, by type and
   by learner.
+* ``arrangements``: payment arrangements agreed in the date range, with
+  how far each family is (paid so far, next instalment, missed
+  instalments) and today's status. Cancel reasons and notes are never
+  part of it.
 * ``monthly_summary``: per month billed, collected (payments received
   that stood), credit notes, refunds and the closing balance owed (less
   account credit), rolling forward from an opening balance.
@@ -90,6 +94,8 @@ ISSUED_EXCLUDED = (InvoiceStatus.DRAFT.value, InvoiceStatus.CANCELLED.value)
 OPEN = (InvoiceStatus.SENT.value, InvoiceStatus.PARTIALLY_PAID.value, InvoiceStatus.OVERDUE.value)
 STATUSES = tuple(s.value for s in InvoiceStatus)
 METHODS = ("CASH", "BANK_TRANSFER", "EFT", "CARD", "CHEQUE", "OTHER")
+# Payment-arrangement statuses (billing_plan.PlanStatus), in report order.
+PLAN_STATUSES = ("BROKEN", "ACTIVE", "COMPLETED", "CANCELLED")
 
 # Discount / bursary types in school words (fee_engine labels).
 ADJUSTMENT_WORDS = {
@@ -125,6 +131,7 @@ class ReportFilters:
     category_id: uuid.UUID | None = None
     status: str | None = None
     method: str | None = None
+    plan_status: str | None = None
 
     def __post_init__(self):
         if self.date_from and self.date_to and self.date_from > self.date_to:
@@ -135,11 +142,13 @@ class ReportFilters:
             object.__setattr__(self, "status", None)
         if self.method is not None and self.method not in METHODS:
             object.__setattr__(self, "method", None)
+        if self.plan_status is not None and self.plan_status not in PLAN_STATUSES:
+            object.__setattr__(self, "plan_status", None)
 
     @property
     def any_set(self) -> bool:
         return any((self.date_from, self.date_to, self.class_id, self.grade_level_id,
-                    self.category_id, self.status, self.method))
+                    self.category_id, self.status, self.method, self.plan_status))
 
 
 # ---------------------------------------------------------------------------
@@ -623,12 +632,34 @@ async def invoice_register(db: AsyncSession, f: ReportFilters = ReportFilters(),
                            limit: int | None = SCREEN_ROWS) -> dict:
     """Invoices issued in the date range (drafts: made in it), any status
     unless one is chosen. Totals per status cover every matching invoice;
-    ``billed`` is the issued ones (not drafts, not cancelled)."""
+    ``billed`` is the issued ones (not drafts, not cancelled).
+
+    With a fee category chosen the register lists every invoice with at
+    least one fee of that category on it (an invoice can mix categories),
+    and ``category_amount`` says how much of each invoice is that category
+    (its fee lines less their discount lines), so the bursar sees both the
+    whole invoice and the part that is, say, transport."""
     tid, _tenant, tz = await _school(db)
     conds = _invoice_conds(f, tid, tz, issued=False, with_status=True)
     issued = _issued_on(tz)
+    cat_name = None
+    cat = None
+    if f.category_id is not None:
+        cat_name = (await db.execute(select(BillingFeeCategory.name).where(
+            BillingFeeCategory.id == f.category_id, BillingFeeCategory.tenant_id == tid,
+        ))).scalar_one_or_none()
+        cat = (
+            select(BillingInvoiceItem.invoice_id.label("iid"),
+                   func.sum(BillingInvoiceItem.total_amount).label("amount"))
+            .join(BillingFeeItem, BillingFeeItem.id == BillingInvoiceItem.fee_item_id)
+            .where(BillingFeeItem.tenant_id == tid, BillingFeeItem.category_id == f.category_id)
+            .group_by(BillingInvoiceItem.invoice_id)
+            .subquery("cat")
+        )
+    cat_amount = (func.coalesce(cat.c.amount, 0) if cat is not None else literal(0)).label("category_amount")
     q = (
         select(
+            cat_amount,
             BillingInvoice.id, BillingInvoice.invoice_number, issued.label("issued_on"),
             BillingInvoice.due_date, BillingInvoice.billing_period_start,
             BillingInvoice.billing_period_end, BillingInvoice.status,
@@ -643,22 +674,30 @@ async def invoice_register(db: AsyncSession, f: ReportFilters = ReportFilters(),
         .where(*conds)
         .order_by(issued.desc(), BillingInvoice.invoice_number.desc())
     )
+    if cat is not None:
+        q = q.outerjoin(cat, cat.c.iid == BillingInvoice.id)
     if limit:
         q = q.limit(limit + 1)
     rows = (await db.execute(q)).all()
     more = bool(limit) and len(rows) > limit
     rows = rows[:limit] if limit else rows
 
-    by_status = (await db.execute(
+    agg = (
         select(BillingInvoice.status, func.count(BillingInvoice.id),
                func.coalesce(func.sum(BillingInvoice.total_amount), 0),
                func.coalesce(func.sum(BillingInvoice.amount_credited), 0),
                func.coalesce(func.sum(BillingInvoice.amount_paid), 0),
-               func.coalesce(func.sum(BillingInvoice.balance), 0))
+               func.coalesce(func.sum(BillingInvoice.balance), 0),
+               func.coalesce(func.sum(cat.c.amount), 0) if cat is not None else literal(0))
+        .select_from(BillingInvoice)
         .where(*conds).group_by(BillingInvoice.status)
-    )).all()
+    )
+    if cat is not None:
+        agg = agg.outerjoin(cat, cat.c.iid == BillingInvoice.id)
+    by_status = (await db.execute(agg)).all()
     statuses = {s: {"count": int(n), "total": money(t), "credited": money(c), "paid": money(p),
-                    "balance": money(b)} for s, n, t, c, p, b in by_status}
+                    "balance": money(b), "category_amount": money(ca)}
+                for s, n, t, c, p, b, ca in by_status}
     issued_rows = [v for s, v in statuses.items() if s not in ISSUED_EXCLUDED]
     open_rows = [v for s, v in statuses.items() if s in OPEN]
     return {
@@ -671,9 +710,12 @@ async def invoice_register(db: AsyncSession, f: ReportFilters = ReportFilters(),
             "total": money(r.total_amount), "credited": money(r.amount_credited),
             "paid": money(r.amount_paid),
             "balance": money(r.balance) if r.status in OPEN else ZERO,
+            "category_amount": money(r.category_amount),
         } for r in rows],
         "more": more,
         "by_status": statuses,
+        "category_id": f.category_id,
+        "category_name": (cat_name or "Chosen fee category") if f.category_id is not None else None,
         "totals": {
             "count": sum(v["count"] for v in statuses.values()),
             "billed": sum((v["total"] for v in issued_rows), ZERO),
@@ -681,6 +723,7 @@ async def invoice_register(db: AsyncSession, f: ReportFilters = ReportFilters(),
             "credited": sum((v["credited"] for v in issued_rows), ZERO),
             "paid": sum((v["paid"] for v in issued_rows), ZERO),
             "outstanding": sum((v["balance"] for v in open_rows), ZERO),
+            "category_amount": sum((v["category_amount"] for v in issued_rows), ZERO),
         },
     }
 
@@ -1085,3 +1128,129 @@ async def monthly_summary(db: AsyncSession, f: ReportFilters = ReportFilters()) 
     return {"date_from": first, "date_to": last, "as_of": min(last, today),
             "opening": opening, "months": months,
             "totals": totals, "closing": running}
+
+
+# ---------------------------------------------------------------------------
+# Payment arrangements
+# ---------------------------------------------------------------------------
+
+def _regular_amount(amounts: list[Decimal]) -> Decimal | None:
+    """The instalment amount when the instalments are equal shares (the
+    last may differ by the rounding remainder); None when they vary."""
+    if not amounts:
+        return None
+    first = amounts[0]
+    if all(a == first for a in amounts[:-1]) and abs(amounts[-1] - first) < Decimal("1.00"):
+        return first
+    return None
+
+
+async def arrangements(db: AsyncSession, f: ReportFilters = ReportFilters(),
+                       limit: int | None = SCREEN_ROWS) -> dict:
+    """Payment arrangements agreed in the date range (the day the school
+    agreed it, school timezone), for the learner's current class / grade,
+    with today's status (the same rule as the arrangement pages: an
+    arrangement reads Completed as soon as it is paid, Broken once an
+    instalment is ``broken_after_days`` late). Broken first, then active,
+    completed, cancelled; newest first within each.
+
+    Per arrangement: amount it covers, instalments (count and amount),
+    paid so far, still to pay, next instalment date, missed instalments
+    (instalments whose date has passed and that are not fully paid; for a
+    cancelled arrangement, those that had passed by the day it was
+    cancelled). Cancel reasons and notes are never returned."""
+    from app.models.billing_plan import BillingPaymentPlan, PlanStatus
+    from app.services import billing_plan_service as plans
+
+    tid, tenant, tz = await _school(db)
+    today = school_today(tz)
+    P = BillingPaymentPlan
+    agreed = cast(func.timezone(tz.key, P.created_at), Date)
+    conds = [*_learner_conds(P.student_id, f, tid)]
+    if f.date_from:
+        conds.append(agreed >= f.date_from)
+    if f.date_to:
+        conds.append(agreed <= f.date_to)
+    # Today's status can only move ACTIVE -> BROKEN / COMPLETED and
+    # BROKEN -> COMPLETED, so narrow by the stored status first.
+    could_be = {
+        PlanStatus.ACTIVE.value: (PlanStatus.ACTIVE.value,),
+        PlanStatus.BROKEN.value: (PlanStatus.ACTIVE.value, PlanStatus.BROKEN.value),
+        PlanStatus.COMPLETED.value: (PlanStatus.ACTIVE.value, PlanStatus.BROKEN.value,
+                                     PlanStatus.COMPLETED.value),
+        PlanStatus.CANCELLED.value: (PlanStatus.CANCELLED.value,),
+    }
+    if f.plan_status:
+        conds.append(P.status.in_(could_be[f.plan_status]))
+    loaded = await plans._load(db, *conds)
+    views = await plans.views(db, loaded, today=today, tenant=tenant)
+    if f.plan_status:
+        views = [v for v in views if v.status == f.plan_status]
+
+    student_ids = {v.plan.student_id for v in views}
+    learners = {}
+    if student_ids:
+        learners = {r.id: r for r in (await db.execute(
+            select(Student.id, Student.first_name, Student.last_name,
+                   SchoolClass.name.label("class_name"))
+            .outerjoin(SchoolClass, and_(SchoolClass.id == Student.class_id,
+                                         SchoolClass.tenant_id == tid))
+            .where(Student.tenant_id == tid, Student.id.in_(list(student_ids)))
+        )).all()}
+
+    order = {s: n for n, s in enumerate(PLAN_STATUSES)}
+    rows = []
+    for v in views:
+        plan = v.plan
+        who = learners.get(plan.student_id)
+        is_open = v.status in (PlanStatus.ACTIVE.value, PlanStatus.BROKEN.value)
+        if v.status == PlanStatus.CANCELLED.value:
+            cut = plan.cancelled_at.astimezone(tz).date() if plan.cancelled_at else today
+            missed = sum(1 for i in v.instalments if i.remaining > 0 and i.due_date < cut)
+        elif is_open:
+            missed = sum(1 for i in v.instalments if i.state == "OVERDUE")
+        else:
+            missed = 0
+        nxt = v.next_instalment if is_open else None
+        amounts = [i.amount for i in sorted(v.instalments, key=lambda i: i.sequence)]
+        rows.append({
+            "id": plan.id,
+            "student_id": plan.student_id,
+            "student_name": f"{who.first_name} {who.last_name}" if who else "",
+            "class_name": (who.class_name or "") if who else "",
+            "agreed_on": plan.created_at.astimezone(tz).date(),
+            "total": v.total,
+            "instalment_count": v.count,
+            "instalment_amount": _regular_amount(amounts),
+            "frequency": v.frequency_words,
+            "paid": v.paid,
+            "remaining": ZERO if v.status == PlanStatus.CANCELLED.value else v.remaining,
+            "next_due": nxt.due_date if nxt else None,
+            "next_amount": nxt.remaining if nxt else None,
+            "missed": missed,
+            "status": v.status,
+            "status_words": plans.STATUS_WORDS.get(v.status, v.status),
+        })
+    rows.sort(key=lambda r: (order.get(r["status"], 9), -r["agreed_on"].toordinal(),
+                             r["student_name"]))
+
+    by_status: dict[str, dict] = {}
+    totals = {"count": 0, "total": ZERO, "paid": ZERO, "remaining": ZERO, "missed": 0}
+    for r in rows:
+        s = by_status.setdefault(r["status"], {"count": 0, "total": ZERO, "paid": ZERO})
+        s["count"] += 1
+        s["total"] += r["total"]
+        s["paid"] += r["paid"]
+        totals["count"] += 1
+        totals["total"] += r["total"]
+        totals["paid"] += r["paid"]
+        totals["remaining"] += r["remaining"]
+        totals["missed"] += r["missed"]
+    return {
+        "today": today,
+        "rows": rows[:limit] if limit else rows,
+        "more": bool(limit) and len(rows) > limit,
+        "by_status": by_status,
+        "totals": totals,
+        "broken_after_days": plans.broken_after_days(tenant),
+    }

@@ -31,10 +31,13 @@ def report_filters(
     category_id: uuid.UUID | None = None,
     status: str | None = Query(None, description="Invoice status (invoices register)"),
     method: str | None = Query(None, description="Payment method (payments register)"),
+    plan_status: str | None = Query(
+        None, description="Arrangement status: ACTIVE, BROKEN, COMPLETED or CANCELLED"),
 ) -> ReportFilters:
     return ReportFilters(date_from=date_from, date_to=date_to, class_id=class_id,
                          grade_level_id=grade_level_id, category_id=category_id,
-                         status=(status or "").upper() or None, method=(method or "").upper() or None)
+                         status=(status or "").upper() or None, method=(method or "").upper() or None,
+                         plan_status=(plan_status or "").upper() or None)
 
 
 def parse_month(month: str | None) -> tuple[int | None, int | None]:
@@ -127,3 +130,13 @@ async def monthly(f: ReportFilters = Depends(report_filters),
                   db: AsyncSession = Depends(get_db)):
     """Per month: billed, collected, credit notes, refunds, closing owed."""
     return APIResponse(data=await reports.monthly_summary(db, f))
+
+
+@router.get("/arrangements", response_model=APIResponse[dict])
+@require_role(Role.SCHOOL_ADMIN)
+async def arrangements(f: ReportFilters = Depends(report_filters),
+                       db: AsyncSession = Depends(get_db)):
+    """Payment arrangements agreed in the date range: amount covered,
+    instalments, paid so far, next instalment, missed instalments and
+    today's status (no cancel reasons or notes)."""
+    return APIResponse(data=await reports.arrangements(db, f))

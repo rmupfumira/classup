@@ -3,13 +3,15 @@
 {% from "billing/_status.html" import invoice_status %}
 
 {% block filter_note %}
-<p class="mt-3 text-xs text-navy-500">Dates pick invoices by the day they were issued (a draft: the day it was made). Fees billed leaves out drafts and cancelled invoices.</p>
+<p class="mt-3 text-xs text-navy-500">Dates pick invoices by the day they were issued (a draft: the day it was made). Fees billed leaves out drafts and cancelled invoices. Type of fee lists every invoice with at least one fee of that type on it; an invoice can mix types, so the extra column shows how much of each invoice is that type.</p>
 {% endblock %}
 
 {% block report %}
 {% set t = report.totals %}
+{% set cat = report.category_name %}
 <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
     {{ money_tile('Fees billed', t.billed, currency, t.billed_count ~ ' invoice' ~ ('s' if t.billed_count != 1 else '') ~ ' issued') }}
+    {% if cat %}{{ money_tile(cat ~ ' fees on these invoices', t.category_amount, currency, 'Only the ' ~ cat ~ ' lines, less their discounts') }}{% endif %}
     {{ money_tile('Paid on these invoices', t.paid, currency, ('Credit notes ' ~ currency ~ ' ' ~ m(t.credited)) if t.credited else '') }}
     {{ money_tile('Still owed', t.outstanding, currency) }}
 </section>
@@ -37,6 +39,7 @@
                     <th>Status</th>
                     <th class="whitespace-nowrap">Due date</th>
                     <th style="text-align:right">Amount</th>
+                    {% if cat %}<th style="text-align:right">{{ cat }} fees</th>{% endif %}
                     <th style="text-align:right">Credit notes</th>
                     <th style="text-align:right">Paid</th>
                     <th style="text-align:right">Still owed</th>
@@ -52,6 +55,7 @@
                     <td>{{ invoice_status(r.status) }}</td>
                     <td class="whitespace-nowrap text-navy-600">{{ r.due_date.strftime('%d %b %Y') if r.due_date else '' }}</td>
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums {% if r.status == 'CANCELLED' %}line-through text-navy-400{% endif %}">{{ m(r.total) }}</td>
+                    {% if cat %}<td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(r.category_amount) }}</td>{% endif %}
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums">{% if r.credited %}{{ m(r.credited) }}{% else %}—{% endif %}</td>
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums text-emerald-700">{% if r.paid %}{{ m(r.paid) }}{% else %}—{% endif %}</td>
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums font-semibold">{% if r.balance %}{{ m(r.balance) }}{% else %}—{% endif %}</td>
@@ -62,6 +66,7 @@
                 <tr class="font-bold text-sm">
                     <td class="cu-sticky-col" colspan="6">Fees billed (not drafts or cancelled)</td>
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.billed) }}</td>
+                    {% if cat %}<td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.category_amount) }}</td>{% endif %}
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.credited) }}</td>
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.paid) }}</td>
                     <td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(t.outstanding) }}</td>

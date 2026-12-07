@@ -28,10 +28,12 @@ from tests.test_services import billing_scenario_support as bs
 
 TODAY = date.today()
 REPORTS = f"{API}/reports"
-PAGES = ("", "/outstanding", "/invoices", "/payments", "/credits", "/discounts", "/monthly")
-CSV = ("overview", "outstanding", "invoices", "payments", "credits", "discounts", "monthly")
+PAGES = ("", "/outstanding", "/invoices", "/payments", "/credits", "/discounts", "/monthly",
+         "/arrangements")
+CSV = ("overview", "outstanding", "invoices", "payments", "credits", "discounts", "monthly",
+       "arrangements")
 JSON = ("overview", "expected-income", "outstanding", "invoices", "payments", "credits",
-        "discounts", "monthly")
+        "discounts", "monthly", "arrangements")
 
 
 @pytest_asyncio.fixture
@@ -178,6 +180,7 @@ BUDGET = {
     "/billing/reports/credits": 12,
     "/billing/reports/discounts": 10,
     "/billing/reports/monthly": 9,
+    "/billing/reports/arrangements": 9,
 }
 # The overview with fees set up runs the fee engine for expected income
 # (today 17).
