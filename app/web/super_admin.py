@@ -609,18 +609,63 @@ async def whatsapp_settings_page(request: Request, db: AsyncSession = Depends(ge
     )
 
 
+async def _conversation_schools(db: AsyncSession) -> list[dict]:
+    """Schools for the conversation picker, A-Z (deleted schools left out)."""
+    from app.models import Tenant
+
+    rows = (await db.execute(
+        select(Tenant.id, Tenant.name, Tenant.slug)
+        .where(Tenant.deleted_at.is_(None))
+        .order_by(Tenant.name)
+    )).all()
+    # Labels must be unique for the type-to-find box: two schools with the
+    # same name are told apart by their slug.
+    seen: dict[str, int] = {}
+    for r in rows:
+        seen[r.name] = seen.get(r.name, 0) + 1
+    return [
+        {"id": str(r.id), "name": r.name,
+         "label": f"{r.name} ({r.slug})" if seen[r.name] > 1 else r.name}
+        for r in rows
+    ]
+
+
+async def _busiest_recent_school(db: AsyncSession) -> str | None:
+    """The school with the latest WhatsApp message, so the page opens on
+    something useful. Reads one row off each table's created_at order."""
+    from app.models import WhatsAppInboundMessage as In, WhatsAppOutboundMessage as Out
+
+    best = None
+    for model in (In, Out):
+        row = (await db.execute(
+            select(model.tenant_id, model.created_at)
+            .where(model.tenant_id.is_not(None))
+            .order_by(model.created_at.desc())
+            .limit(1)
+        )).first()
+        if row and (best is None or row.created_at > best.created_at):
+            best = row
+    return str(best.tenant_id) if best else None
+
+
 @router.get("/whatsapp-conversations", response_class=HTMLResponse)
-async def whatsapp_conversations_page(request: Request, db: AsyncSession = Depends(get_db)):
-    """Super admin: conversation log — every WhatsApp thread between
-    the platform and a parent, grouped by phone."""
+async def whatsapp_conversations_page(
+    request: Request, tenant: str | None = None, db: AsyncSession = Depends(get_db),
+):
+    """Super admin: one school's WhatsApp conversations, grouped by phone.
+    Always filtered by school so the page scales with the platform."""
+    next_url = "/admin/whatsapp-conversations"
     user_id = get_current_user_id_or_none()
     if not user_id:
-        return RedirectResponse(url="/login", status_code=302)
+        return RedirectResponse(url=f"/login?next={next_url}", status_code=302)
     user = await _get_current_user(db)
     if not user:
-        return RedirectResponse(url="/login", status_code=302)
+        return RedirectResponse(url=f"/login?next={next_url}", status_code=302)
     _require_super_admin()
 
+    schools = await _conversation_schools(db)
+    known = {s["id"] for s in schools} | {"none"}
+    selected = tenant if tenant in known else None
     return templates.TemplateResponse(
         "super_admin/whatsapp_conversations.html",
         {
@@ -628,6 +673,10 @@ async def whatsapp_conversations_page(request: Request, db: AsyncSession = Depen
             "user": user,
             "current_language": get_current_language(),
             "permissions": PermissionChecker(user.role),
+            "schools": schools,
+            "selected_tenant": selected,
+            # No school has WhatsApp traffic yet: open on unknown numbers.
+            "default_tenant": selected or await _busiest_recent_school(db) or "none",
         },
     )
 
@@ -668,9 +717,10 @@ async def whatsapp_health_page(request: Request, db: AsyncSession = Depends(get_
 
 @router.get("/whatsapp-conversations/{phone}", response_class=HTMLResponse)
 async def whatsapp_conversation_thread_page(
-    phone: str, request: Request, db: AsyncSession = Depends(get_db),
+    phone: str, request: Request, tenant: str | None = None,
+    db: AsyncSession = Depends(get_db),
 ):
-    """Super admin: single-conversation thread view."""
+    """Super admin: one phone's thread with one school."""
     user_id = get_current_user_id_or_none()
     if not user_id:
         return RedirectResponse(url="/login", status_code=302)
@@ -679,12 +729,17 @@ async def whatsapp_conversation_thread_page(
         return RedirectResponse(url="/login", status_code=302)
     _require_super_admin()
 
+    # No school picked (an old bookmark): back to the list, which asks.
+    if not tenant:
+        return RedirectResponse(url="/admin/whatsapp-conversations", status_code=302)
+
     return templates.TemplateResponse(
         "super_admin/whatsapp_conversation_thread.html",
         {
             "request": request,
             "user": user,
             "phone": phone,
+            "tenant": tenant,
             "current_language": get_current_language(),
             "permissions": PermissionChecker(user.role),
         },

@@ -8,7 +8,7 @@
     <!-- Header (title/subtitle filled in by the script below) -->
     <section class="cu-hero !py-6 md:!py-7">
         <div class="relative min-w-0">
-            <a href="/admin/whatsapp-conversations" class="inline-flex items-center gap-1 min-h-[2.75rem] -mt-3 md:min-h-0 md:mt-0 md:mb-3 text-xs font-medium text-white/70 hover:text-white">
+            <a href="/admin/whatsapp-conversations?tenant={{ tenant|urlencode }}" class="inline-flex items-center gap-1 min-h-[2.75rem] -mt-3 md:min-h-0 md:mt-0 md:mb-3 text-xs font-medium text-white/70 hover:text-white">
                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/></svg>
                 All conversations
             </a><br>
@@ -35,14 +35,15 @@
 {% block scripts %}
 <script nonce="{{ csp_nonce() }}">
 document.addEventListener('DOMContentLoaded', async function() {
-    const phone = "{{ phone }}";
+    const phone = {{ phone|tojson }};
+    const tenant = {{ tenant|tojson }};
     const titleEl = document.getElementById('conv-title');
     const subtitleEl = document.getElementById('conv-subtitle');
     const threadEl = document.getElementById('thread');
 
     try {
-        const res = await ClassUp.fetch(`/api/v1/admin/whatsapp-conversations/${encodeURIComponent(phone)}`);
-        const {matched_user, tenant, messages} = res.data;
+        const res = await ClassUp.fetch(`/api/v1/admin/whatsapp-conversations/${encodeURIComponent(phone)}?tenant=${encodeURIComponent(tenant)}`);
+        const {matched_user, tenant: school, messages} = res.data;
 
         titleEl.textContent = matched_user
             ? matched_user.name
@@ -50,13 +51,13 @@ document.addEventListener('DOMContentLoaded', async function() {
         const subtitle = [
             matched_user ? `+${phone}` : 'Unknown sender',
             matched_user ? matched_user.email : null,
-            tenant ? tenant.name : null,
+            school ? school.name : 'No school',
             matched_user && !matched_user.whatsapp_opted_in ? '⚠ WhatsApp not opted in' : null,
         ].filter(Boolean).join(' · ');
         subtitleEl.textContent = subtitle;
 
         if (!messages.length) {
-            threadEl.innerHTML = '<p class="text-sm text-navy-500 text-center py-8">No messages found for this phone.</p>';
+            threadEl.innerHTML = '<p class="text-sm text-navy-500 text-center py-8">No messages between this phone and this school.</p>';
             return;
         }
 

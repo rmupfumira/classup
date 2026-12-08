@@ -78,6 +78,8 @@ class WhatsAppInboundMessage(Base):
         ),
         Index("idx_whatsapp_inbound_created_at", "created_at"),
         Index("idx_whatsapp_inbound_from_phone", "from_phone"),
+        # Super admin conversations: one school's threads, by phone.
+        Index("ix_wa_inbound_tenant_phone_created", "tenant_id", "from_phone", "created_at"),
         # Head-of-line claim: the oldest unfinished message per sender.
         Index(
             "ix_wa_inbound_pending_sender",

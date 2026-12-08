@@ -113,6 +113,8 @@ class WhatsAppOutboundMessage(Base):
         ),
         # Receipt matching by wamid.
         Index("ix_wa_outbound_meta_id", "meta_message_id"),
+        # Super admin conversations: one school's threads, by phone.
+        Index("ix_wa_outbound_tenant_phone_created", "tenant_id", "to_phone", "created_at"),
         # Per-sender ordering of parts still to send.
         Index(
             "ix_wa_outbound_pending",

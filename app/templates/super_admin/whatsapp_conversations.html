@@ -6,10 +6,23 @@
 {% from "super_admin/_hero.html" import platform_hero %}
 <div class="space-y-6">
 
-    {{ platform_hero('WhatsApp Conversations', 'Every WhatsApp thread between the platform and a parent, grouped by phone — bot replies, app notifications and inbound messages.', eyebrow='Messaging') }}
+    {{ platform_hero('WhatsApp Conversations', 'One school at a time: every WhatsApp thread between that school and its parents, grouped by phone — bot replies, notifications and inbound messages.', eyebrow='Messaging') }}
 
     <!-- Filter bar -->
-    <form id="conv-filter" class="flex flex-col sm:flex-row gap-3">
+    <form id="conv-filter" class="flex flex-col sm:flex-row sm:items-end gap-3"
+          data-default-tenant="{{ default_tenant }}" data-selected-tenant="{{ selected_tenant or '' }}">
+        <label class="flex flex-col gap-1 sm:w-80">
+            <span class="text-xs font-semibold text-navy-600">School</span>
+            <input type="text" id="tenant-name" list="school-list" class="cu-input"
+                   placeholder="Type a school name…" autocomplete="off" aria-label="School">
+            <input type="hidden" id="tenant">
+            <datalist id="school-list">
+                {% for s in schools %}
+                <option value="{{ s.label }}" data-id="{{ s.id }}"></option>
+                {% endfor %}
+                <option value="Unknown numbers (no school)" data-id="none"></option>
+            </datalist>
+        </label>
         <div class="cu-search flex-1 sm:max-w-md">
             <svg class="cu-search-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
             <input type="text" id="q" placeholder="Search by phone number…" class="cu-input">
@@ -39,11 +52,36 @@ document.addEventListener('DOMContentLoaded', function() {
     let currentPage = 1;
     const pageSize = 25;
     let currentSearch = '';
+    const form = document.getElementById('conv-filter');
+    const tenantSel = document.getElementById('tenant');
+    const nameBox = document.getElementById('tenant-name');
+    const STORE_KEY = 'classup.waConvTenant';
+    const byId = new Map(), byLabel = new Map();
+    for (const o of document.querySelectorAll('#school-list option')) {
+        byId.set(o.dataset.id, o.value);
+        byLabel.set(o.value.toLowerCase(), o.dataset.id);
+    }
+    let stored = null;
+    try { stored = localStorage.getItem(STORE_KEY); } catch (e) {}
+    // The link's school wins, then the last one picked here, then the
+    // school with the latest WhatsApp activity.
+    tenantSel.value = [form.dataset.selectedTenant, stored, form.dataset.defaultTenant]
+        .find(v => v && byId.has(v)) || 'none';
+    nameBox.value = byId.get(tenantSel.value);
+    const schoolName = () => byId.get(tenantSel.value);
+
+    function rememberTenant() {
+        try { localStorage.setItem(STORE_KEY, tenantSel.value); } catch (e) {}
+        const url = new URL(window.location.href);
+        url.searchParams.set('tenant', tenantSel.value);
+        history.replaceState(null, '', url);
+    }
 
     async function loadConversations() {
         const params = new URLSearchParams({
             page: currentPage,
             page_size: pageSize,
+            tenant: tenantSel.value,
         });
         if (currentSearch) params.set('q', currentSearch);
 
@@ -54,13 +92,13 @@ document.addEventListener('DOMContentLoaded', function() {
             const res = await ClassUp.fetch(`/api/v1/admin/whatsapp-conversations?${params}`);
             const {conversations, total} = res.data;
             document.getElementById('conv-count').textContent =
-                `${total} conversation${total === 1 ? '' : 's'}`;
+                `${total} conversation${total === 1 ? '' : 's'} · ${schoolName()}`;
 
             if (!conversations.length) {
                 wrap.innerHTML = `
                     <div class="cu-card p-12 text-center">
                         <p class="text-sm text-navy-500">
-                            ${currentSearch ? 'No conversations match that search.' : 'No WhatsApp conversations yet.'}
+                            ${currentSearch ? 'No conversations at this school match that search.' : 'No WhatsApp conversations for this school yet.'}
                         </p>
                     </div>`;
                 document.getElementById('conv-pagination').classList.add('hidden');
@@ -94,18 +132,14 @@ document.addEventListener('DOMContentLoaded', function() {
                <span class="text-navy-400 text-xs ml-1">${escapeHtml(c.phone)}</span>`
             : `<span class="font-medium text-navy-900">+${escapeHtml(c.phone)}</span>
                <span class="text-navy-400 text-xs ml-1">unknown sender</span>`;
-        const tenantLine = c.tenant
-            ? `<p class="text-xs text-navy-500">${escapeHtml(c.tenant.name)}</p>`
-            : '';
         return `
-            <a href="/admin/whatsapp-conversations/${encodeURIComponent(c.phone)}"
+            <a href="/admin/whatsapp-conversations/${encodeURIComponent(c.phone)}?tenant=${encodeURIComponent(tenantSel.value)}"
                class="block cu-card cu-card-hover p-4 md:p-5">
                 <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0 flex-1">
                         <div class="flex items-center gap-2 flex-wrap">
                             ${nameOrPhone}
                         </div>
-                        ${tenantLine}
                         <div class="mt-1 flex items-start gap-2">
                             ${dirBadge}
                             <p class="text-sm text-navy-600 truncate flex-1">${escapeHtml(c.preview || '(no preview)')}</p>
@@ -126,6 +160,26 @@ document.addEventListener('DOMContentLoaded', function() {
         })[ch]);
     }
 
+    // Switch school only on an exact pick from the list; anything else
+    // snaps back to the current school when the box loses focus.
+    function pickSchool() {
+        const id = byLabel.get(nameBox.value.trim().toLowerCase());
+        if (!id) return false;
+        nameBox.value = byId.get(id);
+        if (id !== tenantSel.value) {
+            tenantSel.value = id;
+            currentPage = 1;
+            rememberTenant();
+            loadConversations();
+        }
+        return true;
+    }
+    nameBox.addEventListener('input', pickSchool);
+    nameBox.addEventListener('focus', () => nameBox.select());
+    nameBox.addEventListener('blur', () => { if (!pickSchool()) nameBox.value = schoolName(); });
+    nameBox.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); if (!pickSchool()) ClassUp.toast('Pick a school from the list', 'warning'); }
+    });
     document.getElementById('conv-filter').addEventListener('submit', e => {
         e.preventDefault();
         currentSearch = document.getElementById('q').value.trim();
@@ -139,6 +193,7 @@ document.addEventListener('DOMContentLoaded', function() {
         currentPage += 1; loadConversations(); window.scrollTo(0, 0);
     });
 
+    rememberTenant();
     loadConversations();
 });
 </script>
