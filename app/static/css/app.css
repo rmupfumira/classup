@@ -1062,6 +1062,14 @@ mark.search-hit {
 }
 .cu-table tbody tr:last-child td { border-bottom: 0; }
 .cu-table tbody tr:hover td { background: #f8fafc; }
+/* Total rows: same padding as the body so amounts line up and never touch
+   the card edge. :where keeps it weaker than a page's own colour/weight. */
+:where(.cu-table tfoot) :is(td, th) {
+    padding: 0.875rem 1rem;
+    font-size: 0.875rem;
+    background: #f8fafc;
+    border-top: 1px solid #e3ebf5;
+}
 
 /* ---------- Empty state ---------- */
 

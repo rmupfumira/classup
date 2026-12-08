@@ -47,11 +47,11 @@
                 <thead><tr><th>Fee category</th><th style="text-align:right">Fees billed ({{ currency }})</th></tr></thead>
                 <tbody>
                     {% for c in ov.by_category %}
-                    <tr><td>{{ c.category }}</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(c.billed) }}</td></tr>
+                    <tr><td class="cu-wrap">{{ c.category }}</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(c.billed) }}</td></tr>
                     {% endfor %}
                 </tbody>
                 <tfoot>
-                    <tr class="font-bold"><td>Total</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(ov.billed) }}</td></tr>
+                    <tr class="font-bold"><td class="cu-wrap">Total</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(ov.billed) }}</td></tr>
                 </tfoot>
             </table>
         </div>
@@ -75,15 +75,15 @@
                 <thead><tr><th>Fee category</th><th style="text-align:right">Expected ({{ currency }})</th></tr></thead>
                 <tbody>
                     {% for c in expected.by_category %}
-                    <tr><td>{{ c.category }}</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(c.amount) }}</td></tr>
+                    <tr><td class="cu-wrap">{{ c.category }}</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(c.amount) }}</td></tr>
                     {% endfor %}
                 </tbody>
                 <tfoot>
                     {% if expected.discounts %}
-                    <tr><td>Fees before discounts and bursaries</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(expected.fees) }}</td></tr>
-                    <tr><td>Discounts and bursaries</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">&minus;{{ m(expected.discounts) }}</td></tr>
+                    <tr><td class="cu-wrap">Fees before discounts and bursaries</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(expected.fees) }}</td></tr>
+                    <tr><td class="cu-wrap">Discounts and bursaries</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">&minus;{{ m(expected.discounts) }}</td></tr>
                     {% endif %}
-                    <tr class="font-bold"><td>Expected income</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(expected.total) }}</td></tr>
+                    <tr class="font-bold"><td class="cu-wrap">Expected income</td><td style="text-align:right" class="whitespace-nowrap tabular-nums">{{ m(expected.total) }}</td></tr>
                 </tfoot>
             </table>
         </div>
