@@ -1222,9 +1222,12 @@ async def create_payment_plan(student_id: uuid.UUID, data: PaymentPlanCreate,
         instalments=[i.model_dump() for i in data.instalments] if data.instalments else None,
         notes=data.notes,
     )
+    from app.services import notification_outbox_service as outbox
+
     view = await plan_service.get_view(db, plan.id)
     response = _plan_response(view)
     await db.commit()
+    await outbox.kick_pending(db)  # the family's "arrangement agreed" notice
     return APIResponse(data=response, message=(
         f"Payment arrangement saved: {view.count} instalment{'s' if view.count != 1 else ''} "
         f"of {view.total:,.2f} in total."))
@@ -1249,8 +1252,11 @@ async def get_payment_plan(plan_id: uuid.UUID, db: AsyncSession = Depends(get_db
 async def cancel_payment_plan(plan_id: uuid.UUID, data: PaymentPlanCancel,
                               db: AsyncSession = Depends(get_db)):
     """Stop an arrangement. Its invoices get their normal reminders again."""
+    from app.services import notification_outbox_service as outbox
+
     await plan_service.cancel_plan(db, plan_id, data.reason)
     response = _plan_response(await plan_service.get_view(db, plan_id))
     await db.commit()
+    await outbox.kick_pending(db)  # the family's "arrangement ended" notice
     return APIResponse(data=response, message=(
         "Arrangement cancelled. The invoices are unchanged and get the normal reminders again."))

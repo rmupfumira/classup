@@ -385,7 +385,8 @@ async def test_reminders_follow_instalments_while_active(db, school, providers):
     assert await run(s, at(due1 - timedelta(days=3), 14)) is None      # re-run
     assert await run(s, at(due1 - timedelta(days=2))) is None
     await drain(s["tenant_id"])
-    [email] = [e for e in providers.email if e[1] == s["parents"][0].email]
+    [email] = [e for e in providers.email if e[1] == s["parents"][0].email
+               and str(e[2]).startswith("Instalment")]  # not the "agreed" notice
     assert email[2] == f"Instalment 1 of 2 for Kid00 Moyo due {due1.strftime('%d %b %Y')}"
     [note] = await in_app(db, s["tenant_id"], "PAYMENT_PLAN_REMINDER")
     assert "Instalment 1 of 2" in note.body and "R300.00" in note.body.replace(" ", "")
@@ -404,7 +405,7 @@ async def test_reminders_follow_instalments_while_active(db, school, providers):
     rows = await outbox_rows(db, s["tenant_id"], "instalment_reminder")
     assert {(r.channel, r.status) for r in rows} == {("EMAIL", "SENT"), ("WHATSAPP", "SENT")}
     # The approved announcement template only (no new Meta templates).
-    [wa] = [w for w in providers.wa if "instalment" in str(w)]
+    [wa] = [w for w in providers.wa if "reminder" in str(w).lower()]  # not the "agreed" notice
     assert wa[0] == "announcement" and "instalment 2 of 2" in wa[2] and "was due" in wa[2]
     logs = await log_rows(db, s["tenant_id"])
     assert all(r.invoice_id is None and r.instalment_id in (inst1.id, inst2.id) for r in logs)
@@ -425,7 +426,7 @@ async def test_reminder_dropped_if_the_instalment_is_paid_before_it_goes(db, sch
     rows = await outbox_rows(db, s["tenant_id"], "instalment_reminder")
     assert rows and {r.status for r in rows} == {"SKIPPED"}
     assert "Instalment paid" in rows[0].last_error
-    assert not [w for w in providers.wa if "instalment" in str(w).lower()]
+    assert not [w for w in providers.wa if "reminder" in str(w).lower()]
     assert not [e for e in providers.email if "Instalment" in str(e[2])]
 
 

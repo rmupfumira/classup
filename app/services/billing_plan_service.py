@@ -48,6 +48,11 @@ policy steps relative to each instalment's date, same log and outbox; see
 ``billing_reminder_service``). BROKEN or CANCELLED: invoice reminders
 come back.
 
+Notices to the family (``payment_plan_notices``): agreed (with every
+instalment's date and amount), cancelled and broken (ACTIVE -> BROKEN in
+``mark_plans``), each once, written in the same transaction as the change.
+Staff notes and cancel reasons are never in them.
+
 One ACTIVE arrangement per learner at a time (unique index); an invoice
 can be on a new arrangement once the old one is broken, cancelled or
 completed.
@@ -701,6 +706,11 @@ async def create_plan(db: AsyncSession, student_id: uuid.UUID, *, notes: str | N
                "instalments": [f"{d.isoformat()}: {money(a)}" for d, a in t["instalments"]],
                "invoice_number": ", ".join(inv.invoice_number for inv in t["invoices"])},
     )
+    # Tell the family (in-app now; email / WhatsApp through the outbox
+    # once the caller commits). Never the staff notes.
+    from app.services import payment_plan_notices
+
+    await payment_plan_notices.safely(db, payment_plan_notices.queue_agreed, plan, t["instalments"])
     return plan
 
 
@@ -744,6 +754,15 @@ async def cancel_plan(db: AsyncSession, plan_id: uuid.UUID, reason: str) -> Bill
         before={"status": before, "cancel_reason": None},
         after={"status": plan.status, "cancel_reason": reason},
     )
+    # Tell the family it has ended (never the reason). A broken
+    # arrangement's family was already told when it broke.
+    if before == PlanStatus.ACTIVE.value:
+        from app.services import payment_plan_notices
+
+        [v] = await views(db, await _load(db, BillingPaymentPlan.id == plan.id))
+        await payment_plan_notices.safely(
+            db, payment_plan_notices.queue_ended, [(plan, v.still_owed_on_invoices)],
+            payment_plan_notices.CANCELLED)
     return plan
 
 
@@ -784,6 +803,18 @@ async def mark_plans(db: AsyncSession, today: date | None = None) -> dict:
                 before={"status": old, "paid": None},
                 after={"status": plan.status, "paid": v.paid},
             )
+        # ACTIVE -> BROKEN: tell the family, once. This transaction holds
+        # the row lock and made the change; a parallel or later run skips
+        # the row or finds it already BROKEN (and the outbox dedupe key is
+        # one per arrangement and event anyway). Sent as the system.
+        broken = [(plan, v.still_owed_on_invoices) for plan, old, v in changed
+                  if old == PlanStatus.ACTIVE.value and plan.status == PlanStatus.BROKEN.value]
+        if broken:
+            from app.services import payment_plan_notices
+
+            await payment_plan_notices.safely(
+                db, payment_plan_notices.queue_ended, broken, payment_plan_notices.BROKEN,
+                system=True)
     return stats
 
 

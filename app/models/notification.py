@@ -67,6 +67,8 @@ class NotificationType(str, Enum):
     INVOICE_REMINDER = "INVOICE_REMINDER"  # friendly reminder before / on the due date
     PAYMENT_RECEIVED = "PAYMENT_RECEIVED"
     PAYMENT_PLAN_REMINDER = "PAYMENT_PLAN_REMINDER"  # payment arrangement instalment
+    PAYMENT_PLAN_AGREED = "PAYMENT_PLAN_AGREED"  # arrangement set up (instalment dates)
+    PAYMENT_PLAN_ENDED = "PAYMENT_PLAN_ENDED"  # cancelled, or broken by a missed instalment
 
     # System
     SETTINGS_CHANGED = "SETTINGS_CHANGED"
@@ -238,6 +240,8 @@ class Notification(Base, TimestampMixin):
             "message": "/messages",
             "message_thread": f"/messages/thread/{rid}",
             "invoice": f"/billing/invoices/{rid}",
+            # reference_id is the student: that child's fees statement.
+            "fee_statement": f"/billing/statement?child_id={rid}",
             "event": f"/events/{rid}",
             "knowledge_article": f"/settings/knowledge/{rid}",
             "knowledge_document": f"/settings/knowledge/{rid}",
