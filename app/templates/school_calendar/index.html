@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+
+{% block title %}School calendar - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-6 max-w-3xl">
+    <div>
+        <h1 class="cu-page-title">School calendar</h1>
+        <p class="mt-1 text-sm text-navy-600">{% if tenant %}{{ tenant.name }}: {% endif %}terms, school holidays and days off.</p>
+    </div>
+
+    {% if not view %}
+    <section class="cu-card p-6 text-center">
+        <p class="font-semibold text-navy-900">The school hasn't published its term dates yet.</p>
+        <p class="mt-1 text-sm text-navy-600">Check again soon, or ask the school office.</p>
+    </section>
+    {% else %}
+    {% set _holiday = summary.tone in ['HOLIDAYS', 'DAY_OFF'] %}
+    <section class="cu-card p-5 {{ 'bg-amber-50 border border-amber-200' if _holiday else '' }}" aria-labelledby="now-h">
+        <p class="text-[11px] font-bold uppercase tracking-wider {{ 'text-amber-800' if _holiday else 'text-navy-500' }}">Now</p>
+        <h2 id="now-h" class="mt-0.5 text-xl font-bold text-navy-900">{{ summary.headline }}</h2>
+        {% for line in summary.lines %}
+        <p class="mt-1 text-sm {{ 'text-navy-800 font-semibold' if loop.first else 'text-navy-600' }}">{{ line }}</p>
+        {% endfor %}
+    </section>
+
+    {% if view.upcoming %}
+    <section class="space-y-3" aria-labelledby="upcoming-h">
+        <h2 id="upcoming-h" class="text-lg font-bold text-navy-900">Coming up: no school</h2>
+        <ul class="cu-card divide-y divide-neutral-100">
+            {% for o in view.upcoming %}
+            <li class="p-4 flex items-center justify-between gap-3">
+                <span>
+                    <span class="block text-sm font-semibold text-navy-900">{{ o.name or o.kind_label }}</span>
+                    <span class="block text-xs text-navy-500">{{ o.kind_label }}</span>
+                </span>
+                <span class="text-sm text-navy-700 text-right">{{ fmt_span(o.start, o.end, view.today) }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+
+    <section class="space-y-3" aria-labelledby="year-h">
+        <h2 id="year-h" class="text-lg font-bold text-navy-900">The year at a glance</h2>
+        <ol class="cu-card divide-y divide-neutral-100">
+            {% for r in view.year_rows %}
+            {% set _tone = {'TERM': 'bg-navy-50 text-navy-700', 'BREAK': 'bg-amber-100 text-amber-800', 'DAY_OFF': 'bg-sky-50 text-sky-700'}[r.kind] %}
+            {% set _label = {'TERM': 'Term', 'BREAK': 'Holidays', 'DAY_OFF': 'Day off'}[r.kind] %}
+            <li class="p-4 flex items-center gap-3 {{ 'opacity-60' if r.is_past else '' }} {{ 'ring-2 ring-inset ring-gold-400' if r.is_now else '' }}" {% if r.is_now %}aria-current="date"{% endif %}>
+                <span class="shrink-0 w-20 text-center rounded-full px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide {{ _tone }}">{{ _label }}</span>
+                <span class="flex-1 min-w-0 {{ 'pl-3' if r.kind == 'DAY_OFF' else '' }}">
+                    <span class="block text-sm font-semibold text-navy-900">{{ r.name }}{% if r.is_now %} <span class="text-gold-700">&middot; now</span>{% endif %}</span>
+                    <span class="block text-sm text-navy-600">{{ fmt_span(r.start, r.end, view.today) }}</span>
+                </span>
+            </li>
+            {% endfor %}
+        </ol>
+        {% if view.source == 'SCHOOL' %}
+        <p class="text-xs text-navy-500">Term dates set by the school.</p>
+        {% else %}
+        <p class="text-xs text-navy-500">Term dates and public holidays from the national school calendar.</p>
+        {% endif %}
+    </section>
+    {% endif %}
+</div>
+{% endblock %}

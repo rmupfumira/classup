@@ -230,13 +230,57 @@ async def _get_parent_dashboard_data(db: AsyncSession, user_id, request: Request
     # The tenant is already in the session, so this is no extra query.
     from app.models import Tenant
     from app.utils.tenant_dates import tenant_today
-    today = tenant_today(await db.get(Tenant, tenant_id))
+    tenant = await db.get(Tenant, tenant_id)
+    today = tenant_today(tenant)
 
     return {
         "parent_dashboard": dashboard,
         "today": today,
+        "school_year": await _school_year_card(db, tenant, dashboard),
         **child_ctx,
     }
+
+
+async def _school_year_card(db: AsyncSession, tenant, dashboard) -> dict | None:
+    """Term or holidays, when school opens, and the selected child's next
+    fee payment. Fails soft: the dashboard never breaks over it."""
+    from app.services import school_year_view as syv
+
+    try:
+        view = await syv.load_view(db, tenant)
+    except Exception:
+        logger.exception("school year view failed")
+        return None
+    if view is None:
+        return None
+    card = {"view": view, "summary": syv.summarise(view), "fees": None}
+
+    child = dashboard.selected_child
+    features = ((tenant.settings if tenant else None) or {}).get("features") or {}
+    if child is None or not features.get("billing"):
+        return card
+    try:
+        from app.services import parent_fee_answers
+        from app.web._parent_context import money
+
+        nxt = await parent_fee_answers.next_payment(db, child.id)
+    except Exception:
+        logger.exception("school year card: fees lookup failed")
+        return card
+    if not nxt.has_activity:
+        return card
+    if nxt.due_date:
+        text = (f"Next payment: {money(nxt.due_amount, nxt.currency)} "
+                f"due {syv.fmt_date(nxt.due_date, view.today)}")
+    elif nxt.balance > 0:
+        text = f"Fees: {money(nxt.balance, nxt.currency)} outstanding"
+    elif nxt.balance < 0:
+        text = f"Fees: paid up ({money(-nxt.balance, nxt.currency)} in credit)"
+    else:
+        text = "Fees: all paid up"
+    card["fees"] = {"text": text, "url": f"/billing/statement?child_id={child.id}",
+                    "child": child.first_name}
+    return card
 
 
 async def _get_teacher_dashboard_data(db: AsyncSession, user_id, selected_class=None):

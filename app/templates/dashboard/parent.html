@@ -61,6 +61,9 @@
     {% set switcher_label = 'Showing' %}
     {% include "components/_child_switcher.html" %}
 
+    {# ------ School calendar: holidays first, ahead of Today ------ #}
+    {% if school_year and school_year.summary.tone != 'TERM' %}{% include "components/_school_year_card.html" %}{% endif %}
+
     {# ------ Today (P-DASH-04) ------ #}
     {% if _sc and pd.today_status %}
     {% set ts = pd.today_status %}
@@ -107,6 +110,9 @@
         </div>
     </a>
     {% endif %}
+
+    {# ------ School calendar in term: under Today ------ #}
+    {% if school_year and school_year.summary.tone == 'TERM' %}{% include "components/_school_year_card.html" %}{% endif %}
 
     {# ------ Needs your attention (P-DASH-01/02/03, P-MULTI-03) ------
        Family-wide: fees for every child show here, each labelled with the

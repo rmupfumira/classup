@@ -28,6 +28,7 @@ from app.web import (
     parents,
     photos,
     reports,
+    school_calendar,
     search,
     settings,
     students,
@@ -64,6 +65,7 @@ web_router.include_router(subscription.router)
 web_router.include_router(super_admin.router)
 web_router.include_router(help_web.router)
 web_router.include_router(events.router)  # School events + parent RSVPs — always available
+web_router.include_router(school_calendar.router)  # /school-calendar: terms + holidays
 web_router.include_router(unsubscribe.router)  # Public List-Unsubscribe handler (no auth)
 web_router.include_router(search.router)  # Global search results page — role-scoped
 

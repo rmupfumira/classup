@@ -1,0 +1,30 @@
+{# School year at a glance on the parent dashboard (school_year_view).
+   Context: school_year = {view, summary, fees}. Holidays and days off
+   stand out; in term it is a quiet card. #}
+{% set _sy = school_year.summary %}
+{% set _holiday = _sy.tone in ['HOLIDAYS', 'DAY_OFF'] %}
+<section class="cu-card p-4 sm:p-5 {{ 'bg-amber-50 border border-amber-200' if _holiday else '' }}" aria-labelledby="school-year-h">
+    <div class="flex items-start gap-3">
+        <span class="w-11 h-11 shrink-0 rounded-xl flex items-center justify-center {{ 'bg-amber-100 text-amber-700' if _holiday else 'bg-navy-50 text-navy-600' }}" aria-hidden="true">
+            {% if _holiday %}
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v2.25m6.364.386l-1.591 1.591M21 12h-2.25m-.386 6.364l-1.591-1.591M12 18.75V21m-4.773-4.227l-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0z"/></svg>
+            {% else %}
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5"/></svg>
+            {% endif %}
+        </span>
+        <div class="flex-1 min-w-0">
+            <p class="text-[11px] font-bold uppercase tracking-wider {{ 'text-amber-800' if _holiday else 'text-navy-500' }}">School calendar</p>
+            <h2 id="school-year-h" class="mt-0.5 {{ 'text-xl' if _holiday else 'text-base' }} font-bold text-navy-900">{{ _sy.headline }}</h2>
+            {% for line in _sy.lines %}
+            <p class="mt-1 text-sm {{ 'text-navy-800 font-semibold' if loop.first and _holiday else 'text-navy-600' }}">{{ line }}</p>
+            {% endfor %}
+            {% if school_year.fees %}
+            <a href="{{ school_year.fees.url }}" class="mt-2 inline-flex items-center gap-1 text-sm font-semibold text-navy-700 hover:text-navy-900 min-h-[44px]">
+                {% if parent_dashboard.children|length > 1 %}{{ school_year.fees.child }} &middot; {% endif %}{{ school_year.fees.text }}
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
+            </a>
+            {% endif %}
+            <p class="mt-1"><a href="/school-calendar" class="inline-flex items-center min-h-[44px] text-sm font-semibold text-gold-700 hover:text-gold-800">See the school year</a></p>
+        </div>
+    </div>
+</section>
