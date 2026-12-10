@@ -19,14 +19,23 @@
     {%- endmacro %}
     <title>{% block title %}{{ app_name }}{% endblock %}</title>
 
-    {# Anti-FOUC: apply the user's saved sidebar-collapsed state before Tailwind
-       paints, so the sidebar doesn't visibly jump from 224px → 56px on load. #}
+    {# Anti-FOUC: pick the sidebar's initial state before Tailwind paints so
+       it doesn't jump from 14rem → 4.5rem on load. Rule:
+         - User's explicit choice wins (localStorage value "1" or "0").
+         - Otherwise tuck the sidebar on anything below xl (<1280px) —
+           tablets, small laptops, split screens — and open it on big
+           displays. Mobile (<md) hides the sidebar entirely via CSS. #}
     <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
       (function() {
         try {
-          if (localStorage.getItem('cu.sidebar.collapsed') === '1') {
-            document.documentElement.classList.add('sidebar-collapsed');
+          var pref = localStorage.getItem('cu.sidebar.collapsed');
+          var collapsed;
+          if (pref === '1' || pref === '0') {
+            collapsed = (pref === '1');
+          } else {
+            collapsed = !window.matchMedia('(min-width: 1280px)').matches;
           }
+          if (collapsed) document.documentElement.classList.add('sidebar-collapsed');
         } catch (e) { /* localStorage blocked — fall back to the default */ }
       })();
     </script>
