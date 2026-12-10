@@ -1,5 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
-  <rect width="40" height="40" rx="10" fill="#1B3A6B"/>
-  <path d="M25 11a11 11 0 1 0 0 18" stroke="#C9A92A" stroke-width="3.5" stroke-linecap="round" fill="none"/>
-  <path d="M25 25V15m0 0l-4 4m4-4l4 4" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="64" height="64" viewBox="0 0 64 64">
+  <!-- Navy tile with rounded corners (matches iOS/Android app icon radius) -->
+  <rect x="0" y="0" width="64" height="64"
+        rx="14.08" ry="14.08" fill="#1B3A6B"/>
+  <!-- Subtle top-left highlight so the tile has depth, not a flat slab -->
+  <defs>
+    <radialGradient id="g" cx="25%" cy="20%" r="60%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="0" y="0" width="64" height="64"
+        rx="14.08" ry="14.08" fill="url(#g)"/>
+  <!-- Gold card -->
+  <rect x="8.96" y="8.96"
+        width="46.08" height="46.08"
+        rx="10.137599999999999" ry="10.137599999999999" fill="#C9962A"/>
+  <!-- Open-book glyph, centered inside the gold card -->
+  <g transform="translate(19.0976 19.0976) scale(1.0752)">
+    <path d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"
+          fill="none" stroke="#ffffff" stroke-width="1.8601190476190477"
+          stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
 </svg>
