@@ -13,8 +13,9 @@ import { defineRailway, github, project, service } from "railway/iac";
 // Africa (about half the round trip of us-west2). Staging moved on
 // 2026-12-10 together with its Postgres and Redis (dashboard); keep the
 // database services in the same region as these two, or every query
-// crosses the Atlantic. Production is still us-west2 until it is moved
-// the same way: do not apply this file to production before that.
+// crosses the Atlantic. Railway hosts staging only: the Railway
+// production environment was deleted on 2026-12-10 (no live schools);
+// production is moving to Azure.
 export const partial = "app";
 
 export default defineRailway(() => {
