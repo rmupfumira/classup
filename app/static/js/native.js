@@ -291,9 +291,110 @@
         window.location.replace(link.getAttribute('href'));
     }, true);
 
+    // ---------- files (PDF / CSV) inside the app ----------
+    //
+    // The app's web view can't open a download as a page: iOS cancels the
+    // load and the app shows its "Can't reach ClassUp" screen. So in the
+    // app a tap on a file link fetches the file and hands it to the phone's
+    // share sheet (Save to Files, WhatsApp, Mail, ...), the same rule as
+    // PDF sharing everywhere else: the actual file, never a link.
+
+    function inApp() {
+        const cap = window.Capacitor;
+        return !!(cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform());
+    }
+
+    const FILE_PATH = /(\.(pdf|csv|xlsx)$)|(\/(pdf|csv|xlsx)$)|(\/export(\/|\.|$))/i;
+
+    function fileLink(a) {
+        if (!a || !a.getAttribute('href')) return null;
+        let url;
+        try { url = new URL(a.getAttribute('href'), window.location.href); } catch (_) { return null; }
+        if (url.origin !== window.location.origin) return null;
+        if (!a.hasAttribute('download') && !a.hasAttribute('data-pdf-download') && !FILE_PATH.test(url.pathname)) {
+            return null;
+        }
+        if (a.dataset.pdfUrl) url = new URL(a.dataset.pdfUrl, window.location.href);
+        return url;
+    }
+
+    function nameFrom(resp, url) {
+        const cd = resp.headers.get('Content-Disposition') || '';
+        const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+        const plain = /filename="?([^";]+)"?/i.exec(cd);
+        let name = '';
+        try { name = star ? decodeURIComponent(star[1].trim()) : (plain ? plain[1].trim() : ''); } catch (_) { /* ignore */ }
+        if (!name) name = url.pathname.split('/').filter(Boolean).pop() || 'document';
+        return name.replace(/[^A-Za-z0-9._-]+/g, '-') || 'document';
+    }
+
+    async function shareFile(file) {
+        try {
+            await navigator.share({ files: [file], title: file.name });
+            return;
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            if (!(err && err.name === 'NotAllowedError')) throw err;
+        }
+        // The fetch used up the tap; one more tap opens the share sheet.
+        const ok = await ClassUp.confirm(file.name + ' is ready.', {
+            title: 'Your file is ready', confirmText: 'Share or save', cancelText: 'Close',
+        });
+        if (ok) {
+            try { await navigator.share({ files: [file], title: file.name }); }
+            catch (err) { if (!(err && err.name === 'AbortError')) throw err; }
+        }
+    }
+
+    async function openFileInApp(url, link) {
+        if (link.dataset.appBusy === '1') return;
+        link.dataset.appBusy = '1';
+        link.setAttribute('aria-busy', 'true');
+        try {
+            if (url.pathname.match(/pdf/i) && !url.searchParams.has('intent')) url.searchParams.set('intent', 'download');
+            const resp = await fetch(url.pathname + url.search, { credentials: 'same-origin' });
+            const type = (resp.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+            if (!resp.ok || type === 'text/html') {
+                // Not a file after all (signed out, not allowed, an error page): show it.
+                window.location.href = resp.redirected ? resp.url : url.href;
+                return;
+            }
+            const blob = await resp.blob();
+            const file = new File([blob], nameFrom(resp, url), { type: type || blob.type });
+            if (!(navigator.canShare && navigator.canShare({ files: [file] }))) {
+                ClassUp.toast("This phone can't save files from the app yet. Open ClassUp in Safari to download it.", 'warning');
+                return;
+            }
+            await shareFile(file);
+        } catch (_) {
+            ClassUp.toast("We couldn't get the file. Please try again.", 'error');
+        } finally {
+            delete link.dataset.appBusy;
+            link.removeAttribute('aria-busy');
+        }
+    }
+
+    function setUpFiles() {
+        if (!inApp()) return;
+        // Capture phase: runs before share.js's download handler and the
+        // page loader, which would otherwise navigate to the file.
+        document.addEventListener('click', (e) => {
+            if (e.defaultPrevented || e.button > 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+            const a = e.target.closest && e.target.closest('a[href]');
+            const url = fileLink(a);
+            if (!url) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            openFileInApp(url, a);
+        }, true);
+    }
+
+    window.ClassUpApp.isFileLink = (a) => !!fileLink(a);
+
     function setUp() {
         setUpAppLogin();
         setUpPush();
+        setUpFiles();
     }
 
     if (document.readyState === 'loading') {
