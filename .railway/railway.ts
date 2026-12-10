@@ -9,6 +9,12 @@ import { defineRailway, github, project, service } from "railway/iac";
 // railway config plan and railway config apply (see docs/deploy-checklist.md).
 // Applied to staging on 2026-12-03 (healthcheck /health/ready, 120 s:
 // 30 s failed the first deploy of this branch before migrations finished).
+// Region: EU West (Amsterdam), the closest Railway region to Southern
+// Africa (about half the round trip of us-west2). Staging moved on
+// 2026-12-10 together with its Postgres and Redis (dashboard); keep the
+// database services in the same region as these two, or every query
+// crosses the Atlantic. Production is still us-west2 until it is moved
+// the same way: do not apply this file to production before that.
 export const partial = "app";
 
 export default defineRailway(() => {
@@ -21,7 +27,7 @@ export default defineRailway(() => {
     healthcheck: "/health/ready", // 503 while Postgres/Redis do not answer
     healthcheckTimeout: 120, // migrations + super admin run before uvicorn listens
     deploy: { restartPolicyType: "ON_FAILURE", restartPolicyMaxRetries: 3 },
-    replicas: { "us-west2": 1 },
+    replicas: { "europe-west4-drams3a": 1 },
   });
 
   // Background worker: arq (scheduled + queued jobs). No HTTP, so no
@@ -30,7 +36,7 @@ export default defineRailway(() => {
     source: repo,
     start: "python scripts/startup.py worker",
     deploy: { restartPolicyType: "ALWAYS" },
-    replicas: { "us-west2": 1 },
+    replicas: { "europe-west4-drams3a": 1 },
   });
 
   return project("classup", {
