@@ -9,8 +9,7 @@
     body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
            font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #F5F3FF; color: #1F2937; }
     main { max-width: 22rem; padding: 2rem 1.5rem; text-align: center; }
-    .logo { width: 64px; height: 64px; border-radius: 16px; background: #7C3AED; color: #fff;
-            display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 28px; }
+    .logo { width: 64px; height: 64px; display: inline-block; }
     h1 { font-size: 1.25rem; margin: 1.25rem 0 .5rem; }
     p { margin: 0 0 1.5rem; color: #4B5563; line-height: 1.5; }
     button { min-height: 44px; min-width: 160px; border: 0; border-radius: 6px; background: #7C3AED; color: #fff;
@@ -19,7 +18,11 @@
 </head>
 <body>
   <main>
-    <div class="logo" aria-hidden="true">C</div>
+    <svg class="logo" aria-hidden="true" viewBox="0 0 40 40" fill="none">
+      <rect width="40" height="40" rx="10" fill="#1B3A6B"/>
+      <path d="M25 11a11 11 0 1 0 0 18" stroke="#C9A92A" stroke-width="3.5" stroke-linecap="round"/>
+      <path d="M25 25V15m0 0l-4 4m4-4l4 4" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
     <h1>Can't reach ClassUp</h1>
     <p>Check your internet connection, then try again. Anything you were filling in on the attendance page is kept and will send when you're back online.</p>
     <button type="button" id="retry">Try again</button>

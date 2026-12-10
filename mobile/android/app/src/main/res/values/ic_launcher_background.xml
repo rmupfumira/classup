@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#FFFFFF</color>
+    <!-- ClassUp navy (logo.svg background) -->
+    <color name="ic_launcher_background">#1B3A6B</color>
+    <color name="classup_navy">#1B3A6B</color>
 </resources>
