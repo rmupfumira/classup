@@ -140,6 +140,9 @@ class Settings(BaseSettings):
     app_log_level: str = "INFO"
     # Page fade + prefetch-on-touch (speed plan rollback switch)
     ui_speculation_enabled: bool = True
+    # Parent screens swap only the page content on a tap (app-like, no
+    # reload of header / tab bar). Rollback switch: UI_PAGE_SWAP_ENABLED=false
+    ui_page_swap_enabled: bool = True
     # Styles: "built" = prebuilt, hashed app/static/css/tailwind.css (falls
     # back to the CDN if the file was not built); "cdn" = the old in-browser
     # Tailwind build. Rollback switch for one release (speed plan WP4).

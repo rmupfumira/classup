@@ -376,8 +376,16 @@
     {# Android/iOS app bridge; inert in a browser (ClassUpApp.available is false). #}
     {% if user and user.tenant_id %}<meta name="cu-signed-in" content="1">{% endif %}
     <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/native.js', 5) }}"></script>
+    {# Parent screens: a tap swaps only the page content (static/js/page-swap.js).
+       Loaded in <head> so it is in place before the page's own scripts run.
+       Rollback switch UI_PAGE_SWAP_ENABLED. #}
+    {% set page_swap = user and user.role == 'PARENT' and settings is defined
+                       and (settings.ui_page_swap_enabled if settings.ui_page_swap_enabled is defined else false) %}
+    {% if page_swap %}
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/page-swap.js', 1) }}"></script>
+    {% endif %}
 
-    {% block head %}{% endblock %}
+    <!--cu:head-->{% block head %}{% endblock %}<!--/cu:head-->
     {% if tw_built %}
     <link rel="stylesheet" href="{{ asset_url('css/tailwind.css') }}">
     {% endif %}
@@ -385,7 +393,7 @@
 {# Parents get the native-app layer (app.css "Parent portal: native app
    layer", every rule scoped to .cu-parent); staff markup is unchanged.
    Pages can add classes with {% block body_class %}. #}
-<body class="cu-app-bg text-neutral-800 antialiased text-sm{% if user and user.role == 'PARENT' %} cu-parent{% endif %}{% block body_class %}{% endblock %}">
+<body class="cu-app-bg text-neutral-800 antialiased text-sm{% if user and user.role == 'PARENT' %} cu-parent{% endif %}{% block body_class %}{% endblock %}"{% if page_swap %} data-cu-swap="{{ user.id }}|{{ user.tenant_id }}|{{ user.language or '' }}"{% endif %}>
     {# Global page loader — thin top progress bar shown during same-origin
        navigations. Rendered BEFORE the layout branches so auth, public
        and PWA installs all get it. Hidden by default; static/js/loader.js
@@ -409,9 +417,11 @@
         <div class="cu-shell flex gap-6 xl:gap-8 pt-6 pb-24 md:pb-10">
             {% include 'components/_sidebar.html' %}
 
+            {% if page_swap %}<script nonce="{{ csp_nonce() if csp_nonce is defined }}">window.CUSwap && CUSwap.begin();</script>{% endif %}
             <main class="flex-1 min-w-0 pb-safe">
                 {% block content %}{% endblock %}
             </main>
+            {% if page_swap %}<script nonce="{{ csp_nonce() if csp_nonce is defined }}">window.CUSwap && CUSwap.end();</script>{% endif %}
         </div>
 
         <!-- Mobile Navigation -->
@@ -470,7 +480,7 @@
     {# Global page loader — progress bar + pressed link on same-origin
        navigations, speculation rules, standalone refresh button. Loaded
        everywhere (auth + public) so login submits get it too. #}
-    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/loader.js', 2) }}" defer></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/loader.js', 3) }}" defer></script>
     {# Global navbar search — depends on ClassUp.fetch, which the head-
        loaded app.js has already defined. Safe to defer-load. #}
     {% if user %}
@@ -557,6 +567,8 @@
     </script>
     {% endif %}
 
-    {% block scripts %}{% endblock %}
+    {% if page_swap %}<script nonce="{{ csp_nonce() if csp_nonce is defined }}">window.CUSwap && CUSwap.begin();</script>{% endif %}
+    <!--cu:scripts-->{% block scripts %}{% endblock %}<!--/cu:scripts-->
+    {% if page_swap %}<script nonce="{{ csp_nonce() if csp_nonce is defined }}">window.CUSwap && CUSwap.end();</script>{% endif %}
 </body>
 </html>

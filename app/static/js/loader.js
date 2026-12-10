@@ -124,6 +124,9 @@
     window.addEventListener('pageshow', hide);
     window.addEventListener('DOMContentLoaded', hide);
 
+    // For page-swap.js, which replaces only the content on parent screens.
+    window.ClassUpLoader = { start, hide };
+
     // ---- Standalone (installed app) refresh button --------------------
     document.addEventListener('click', (ev) => {
         const btn = ev.target instanceof Element ? ev.target.closest('[data-cu-refresh]') : null;

@@ -68,8 +68,12 @@
 </section>
 <script nonce="{{ csp_nonce() if csp_nonce is defined }}">
 (function () {
-    if (window.__cuCopyBound) return;
-    window.__cuCopyBound = true;
+    // Once per page content (several cards can include this). The parent
+    // app swaps <main> on navigation and removes the old listener, so the
+    // guard is tied to the <main> it was bound for.
+    const host = document.querySelector('main');
+    if (window.__cuCopyBound && window.__cuCopyBound === host) return;
+    window.__cuCopyBound = host;
     document.addEventListener('click', async function (ev) {
         const btn = ev.target.closest('[data-copy-btn]');
         if (!btn) return;
