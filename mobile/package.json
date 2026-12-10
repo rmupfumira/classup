@@ -1,0 +1,23 @@
+{
+  "name": "classup-mobile",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ClassUp Android/iOS shell (Capacitor). Loads the server-rendered app; see docs/mobile-architecture-assessment.md.",
+  "scripts": {
+    "sync": "cap sync",
+    "android:debug": "cd android && gradlew.bat assembleDebug",
+    "android:install": "cd android && gradlew.bat installDebug"
+  },
+  "dependencies": {
+    "@capacitor/android": "9.1.1",
+    "@capacitor/app": "^9.0.0",
+    "@capacitor/browser": "^9.0.0",
+    "@capacitor/core": "9.1.1",
+    "@capacitor/network": "^9.0.0",
+    "@capacitor/splash-screen": "^9.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "9.1.1",
+    "typescript": "^5.6.0"
+  }
+}

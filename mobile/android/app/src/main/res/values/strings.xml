@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">ClassUp Staging</string>
+    <string name="title_activity_main">ClassUp Staging</string>
+    <string name="package_name">za.co.classup.app.staging</string>
+    <string name="custom_url_scheme">za.co.classup.app.staging</string>
+</resources>
