@@ -450,3 +450,92 @@ async def test_device_sessions_are_tenant_scoped(db, test_tenant, app_on):
 
 
 from app.services.security_store import store  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# The iPhone client (mobile/ios/App/App/ClassUpNative.swift), byte for byte
+# ---------------------------------------------------------------------------
+
+# Fixed P-256 SubjectPublicKeyInfo header the Swift code puts before the
+# 65-byte X9.63 point it gets from SecKeyCopyExternalRepresentation.
+SPKI_P256_HEADER = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+
+
+class IPhone(Device):
+    """Signs like ClassUpNative.swift: SPKI built from the raw point, a
+    32-hex-digit nonce, compact JSON bodies and an EMPTY body for the code
+    call (``body: nil``)."""
+
+    @property
+    def public_key(self) -> str:
+        point = self.key.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint,
+        )
+        assert len(point) == 65
+        return base64.b64encode(SPKI_P256_HEADER + point).decode()
+
+    async def register(self, c) -> str:
+        resp = await c.post("/api/v1/app/installations", json={
+            "platform": "IOS", "public_key": self.public_key,
+            "app_version": "0.2.0", "os_version": "18.2",
+        })
+        assert resp.status_code == 201, resp.text
+        self.id = resp.json()["data"]["installation_id"]
+        return self.id
+
+    async def call(self, c, path: str, payload: dict | None, bearer: str | None = None):
+        import json
+
+        body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+        h = self.headers("POST", path, body, nonce=secrets.token_hex(16))
+        if bearer:
+            h["Authorization"] = f"Bearer {bearer}"
+        return await c.post(path, content=body, headers=h)
+
+
+def test_swift_spki_matches_the_standard_encoding():
+    phone = IPhone()
+    assert phone.public_key == Device.public_key.fget(phone)
+
+
+async def test_iphone_stays_signed_in_after_the_app_is_closed(db, test_tenant, app_on):
+    """Parent signs in once; iOS drops the web view cookies (app closed);
+    the next launch renews natively and the page loads with no password."""
+    parent = await make_user(db, test_tenant, role=Role.PARENT.value)
+    phone = IPhone()
+    async with client() as c:
+        await phone.register(c)
+        resp = await phone.call(c, "/api/v1/auth/login",
+                                {"email": parent.email, "password": PASSWORD, "remember_me": False})
+        assert resp.status_code == 200, resp.text
+        assert "set-cookie" not in resp.headers  # tokens stay native
+        tokens = resp.json()["data"]
+        # Parents: the refresh token lasts 90 days even without "remember me".
+        assert tokens["refresh_expires_in"] >= 89 * 24 * 3600
+
+        resp = await phone.call(c, "/api/v1/auth/app-session/code", None, bearer=tokens["access_token"])
+        assert resp.status_code == 200, resp.text
+        assert (await _exchange(c, resp.json()["data"]["code"])).status_code == 204
+        assert (await c.get("/dashboard")).status_code == 200
+
+        # App closed: the web view lost every cookie, the Keychain kept the refresh token.
+        c.cookies.clear()
+        resp = await c.get("/dashboard")
+        assert resp.status_code in (302, 303, 307)
+        assert resp.headers["location"].startswith("/login")
+
+        # Login page: native.js sees ClassUpNative.status() == signedIn and renews.
+        resp = await phone.call(c, "/api/v1/auth/refresh", {"refresh_token": tokens["refresh_token"]})
+        assert resp.status_code == 200, resp.text
+        renewed = resp.json()["data"]
+        resp = await phone.call(c, "/api/v1/auth/app-session/code", None, bearer=renewed["access_token"])
+        assert resp.status_code == 200, resp.text
+        assert (await _exchange(c, resp.json()["data"]["code"])).status_code == 204
+        assert (await c.get("/dashboard")).status_code == 200
+
+        # Sign out from the app: the Keychain token is dead on the server too.
+        resp = await phone.call(c, "/api/v1/auth/logout", {"refresh_token": renewed["refresh_token"]},
+                                bearer=renewed["access_token"])
+        assert resp.status_code == 200, resp.text
+        resp = await phone.call(c, "/api/v1/auth/refresh", {"refresh_token": renewed["refresh_token"]})
+        assert resp.status_code == 401

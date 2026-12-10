@@ -86,3 +86,14 @@ Builds expire after 90 days.
 - Icon and launch image: `python scripts/ios_assets.py` (from `mobile/`).
 - With a Mac on macOS 15+ and Xcode 26 (and Node 24) you can also build by hand: `npm ci && npx cap
   sync ios`, open `ios/App/App.xcodeproj`, set the Team, then Run or Product → Archive.
+- **Staying signed in** (`App/ClassUpNative.swift`): the app keeps the sign-in itself. A
+  Secure Enclave key identifies the install, the refresh token sits in the Keychain (this
+  device only) and every auth call is signed. The web view only gets a 60-minute access
+  cookie through a one-time code, so closing the app or opening it from a notification
+  never asks for the password again. It needs `MOBILE_APP_ENABLED=true` on the server.
+  With it off, the login form falls back to the plain web sign-in (cookies only, which
+  iOS can lose when the app is closed). Sign-out in the app ends the native session too.
+- **Xcode 27 before April 2027**: Apple will refuse uploads built with an older SDK
+  (warning ITMS-90725). Xcode 27 is expected on GitHub's `macos-26` runners only, so
+  switch the workflow's default runner from `macos-15` back to `macos-26` (or pick it per
+  run under Run workflow).

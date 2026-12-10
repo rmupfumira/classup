@@ -48,12 +48,12 @@
             return renewing;
         },
 
-        /** Sign out: native ends the session on the server, wipes its
-         *  tokens and the web view's cookies, and shows the login screen. */
-        logout() {
+        /** Sign out: native ends the session on the server and wipes its
+         *  tokens and the web view's cookies; then the login page. */
+        async logout() {
             const N = plugin();
-            if (!N) { window.location.href = '/logout'; return Promise.resolve(); }
-            return N.logout();
+            if (N) { try { await N.logout(); } catch (_) { /* local wipe done */ } }
+            window.location.href = '/logout';
         },
     };
 
@@ -125,23 +125,180 @@
         }
     }
 
-    // Sign-out from the web view: this phone stops getting this person's
-    // pushes before the session ends.
-    document.addEventListener('click', (e) => {
-        const link = e.target.closest && e.target.closest('a[href="/logout"], a[href^="/logout?"]');
-        const token = localStorage.getItem(TOKEN_KEY);
-        if (!link || !token || !pushPlugin()) return;
-        localStorage.removeItem(TOKEN_KEY);
-        fetch('/api/v1/push/app-token/remove', {
-            method: 'POST', credentials: 'same-origin', keepalive: true,
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ token }),
+    // ------------------------------------------------------------------
+    // Sign-in held by the app (ClassUpNative; iPhone today). The login
+    // form posts through native, which keeps the refresh token in the
+    // Keychain; the page only gets a one-time code for an access cookie.
+    // Without the plugin, or with app sign-in off on the server, the form
+    // works exactly as in a browser.
+    // ------------------------------------------------------------------
+
+    function safeNext(value) {
+        const v = value || '';
+        return v.startsWith('/') && !v.startsWith('//') && !v.startsWith('/\\') ? v : '/';
+    }
+
+    function showLoginMessage(form, text, kind) {
+        let box = document.getElementById('cu-login-message');
+        if (!box) {
+            box = document.createElement('div');
+            box.id = 'cu-login-message';
+            box.setAttribute('role', 'alert');
+            form.parentNode.insertBefore(box, form);
+        }
+        box.className = kind === 'info'
+            ? 'mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900'
+            : 'mb-6 p-4 bg-red-50 border border-red-200 rounded-lg text-red-700';
+        box.textContent = text;
+    }
+
+    function showSchoolChooser(form, button, tenants) {
+        const wrap = document.createElement('div');
+        const label = document.createElement('label');
+        label.htmlFor = 'cu-tenant';
+        label.className = 'block text-sm font-medium text-navy-700 mb-1';
+        label.textContent = 'School';
+        const select = document.createElement('select');
+        select.id = 'cu-tenant';
+        select.className = 'cu-select';
+        tenants.forEach((t) => {
+            const o = document.createElement('option');
+            o.value = t.slug;
+            o.textContent = t.name;
+            select.appendChild(o);
+        });
+        wrap.append(label, select);
+        button.parentNode.insertBefore(wrap, button);
+        showLoginMessage(form, 'This email is registered at ' + tenants.length
+            + ' schools. Pick the school, then sign in again.', 'info');
+        return select;
+    }
+
+    function showMfaStep(form, button) {
+        ['email', 'password'].forEach((id) => {
+            const el = form.querySelector('#' + id);
+            if (el && el.parentElement) el.parentElement.hidden = true;
+        });
+        const remember = form.querySelector('#remember_me');
+        const row = remember && remember.closest('.justify-between');
+        if (row) row.hidden = true;
+        const wrap = document.createElement('div');
+        const label = document.createElement('label');
+        label.htmlFor = 'cu-mfa-code';
+        label.className = 'block text-sm font-medium text-navy-700 mb-1';
+        label.textContent = 'Code from your authenticator app (or a backup code)';
+        const input = document.createElement('input');
+        input.id = 'cu-mfa-code';
+        input.className = 'cu-input';
+        input.required = true;
+        input.autocomplete = 'one-time-code';
+        input.inputMode = 'numeric';
+        wrap.append(label, input);
+        button.parentNode.insertBefore(wrap, button);
+        showLoginMessage(form, 'Enter the 6-digit code from your authenticator app.', 'info');
+        input.focus();
+        return input;
+    }
+
+    function setUpAppLogin() {
+        const N = plugin();
+        const form = document.querySelector('form[action="/login"]');
+        if (!N || !form) return;
+        const nextInput = form.querySelector('input[name="next"]');
+        const next = safeNext((nextInput && nextInput.value)
+            || new URLSearchParams(window.location.search).get('next'));
+
+        // Still signed in on this phone (the web view only lost its
+        // cookie, e.g. after the app was closed): carry on, no password.
+        N.status().then(({ signedIn }) => {
+            if (!signedIn) return;
+            form.classList.add('opacity-50', 'pointer-events-none');
+            form.setAttribute('aria-busy', 'true');
+            window.ClassUpApp.renewSession()
+                .then(() => window.location.replace(next))
+                .catch(() => {
+                    form.classList.remove('opacity-50', 'pointer-events-none');
+                    form.removeAttribute('aria-busy');
+                });
         }).catch(() => {});
+
+        const password = form.querySelector('#password');
+        const button = form.querySelector('button[type="submit"]');
+        if (!password || !button) return; // the web school chooser: unchanged
+
+        let mfaToken = null;
+        let mfaInput = null;
+        let school = null;
+        let busy = false;
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (busy) return;
+            busy = true;
+            button.disabled = true;
+            try {
+                const result = mfaToken
+                    ? await N.loginMfa({ mfa_token: mfaToken, code: mfaInput.value.trim() })
+                    : await N.login({
+                        email: form.querySelector('#email').value.trim(),
+                        password: password.value,
+                        remember: !!(form.querySelector('#remember_me') || {}).checked,
+                        tenant_slug: school ? school.value : '',
+                    });
+                if (result.status === 'ok') {
+                    await exchange(result.code);
+                    window.location.replace(next);
+                    return;
+                }
+                if (result.status === 'choose_tenant' && !school) {
+                    school = showSchoolChooser(form, button, result.tenants || []);
+                } else if (result.status === 'mfa_required') {
+                    mfaToken = result.mfa_token;
+                    mfaInput = mfaInput || showMfaStep(form, button);
+                }
+            } catch (err) {
+                if (err && err.code === 'UNAVAILABLE') {
+                    form.submit(); // app sign-in is off on the server: the web way
+                    return;
+                }
+                showLoginMessage(form, (err && err.message) || 'Sign-in failed. Please try again.');
+            } finally {
+                busy = false;
+                button.disabled = false;
+            }
+        });
+    }
+
+    // Sign-out from the web view: this phone stops getting this person's
+    // pushes, and in the app the native sign-in ends too, before the
+    // server session ends.
+    document.addEventListener('click', async (e) => {
+        const link = e.target.closest && e.target.closest('a[href="/logout"], a[href^="/logout?"]');
+        if (!link) return;
+        const token = localStorage.getItem(TOKEN_KEY);
+        const N = plugin();
+        if (N) e.preventDefault();
+        if (token && pushPlugin()) {
+            localStorage.removeItem(TOKEN_KEY);
+            const removal = fetch('/api/v1/push/app-token/remove', {
+                method: 'POST', credentials: 'same-origin', keepalive: true,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token }),
+            }).catch(() => {});
+            if (N) await removal;
+        }
+        if (!N) return;
+        try { await N.logout(); } catch (_) { /* signed out locally anyway */ }
+        window.location.replace(link.getAttribute('href'));
     }, true);
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', setUpPush);
-    } else {
+    function setUp() {
+        setUpAppLogin();
         setUpPush();
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', setUp);
+    } else {
+        setUp();
     }
 })();
