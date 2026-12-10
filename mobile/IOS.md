@@ -84,5 +84,5 @@ Builds expire after 90 days.
 - `WKAppBoundDomains` in Info.plist lists the staging and production hosts. Any other
   site opens outside the app.
 - Icon and launch image: `python scripts/ios_assets.py` (from `mobile/`).
-- With a Mac on macOS 15+ and Xcode 26 you can also build by hand: `npm ci && npx cap
+- With a Mac on macOS 15+ and Xcode 26 (and Node 24) you can also build by hand: `npm ci && npx cap
   sync ios`, open `ios/App/App.xcodeproj`, set the Team, then Run or Product → Archive.
