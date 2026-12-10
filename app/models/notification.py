@@ -62,6 +62,9 @@ class NotificationType(str, Enum):
     EVENT_REMINDER = "EVENT_REMINDER"
     EVENT_CANCELLED = "EVENT_CANCELLED"
 
+    # School calendar
+    TERM_OPENING = "TERM_OPENING"  # "school opens tomorrow" (parents)
+
     # Billing
     INVOICE_SENT = "INVOICE_SENT"
     INVOICE_OVERDUE = "INVOICE_OVERDUE"
@@ -112,6 +115,7 @@ _CATEGORY_PREFIXES: tuple[tuple[str, str], ...] = (
     ("EVENT_", "event"),
     ("MESSAGE_", "message"),
     ("ANNOUNCEMENT", "announcement"),
+    ("TERM_", "announcement"),
     ("PHOTO_", "photo"),
     ("DOCUMENT_", "document"),
 )
@@ -246,6 +250,8 @@ class Notification(Base, TimestampMixin):
             # reference_id is the student: that child's fees statement.
             "fee_statement": f"/billing/statement?child_id={rid}",
             "event": f"/events/{rid}",
+            # reference_id is the reminder's own id: the calendar page.
+            "school_calendar": "/school-calendar",
             "knowledge_article": f"/settings/knowledge/{rid}",
             "knowledge_document": f"/settings/knowledge/{rid}",
         }

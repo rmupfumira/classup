@@ -103,6 +103,26 @@ async def billing_reminders(ctx) -> dict:
     return await for_each_tenant("billing_reminders", one, feature="billing")
 
 
+@scheduled("term_opening_reminders", minute={20},
+           description="\"School opens tomorrow\" to parents, the afternoon before a term starts")
+async def term_opening_reminders(ctx) -> dict:
+    # Hourly; each school acts once its own clock reaches the send hour on
+    # the day before a term starts after the holidays. Once per term
+    # (marker in tenant.settings, row lock). Email / WhatsApp are outbox
+    # rows, sent after this school commits; the in-app rows push.
+    from app.services import notification_outbox_service as outbox
+    from app.services.school_opening_reminders import run_for_school
+
+    async def one(db: AsyncSession, tenant_id: uuid.UUID):
+        stats = await run_for_school(db, tenant_id)
+        if stats is not None:
+            await db.commit()
+            await outbox.kick_pending(db)
+        return stats
+
+    return await for_each_tenant("term_opening_reminders", one)
+
+
 @scheduled("notifications_archive", hour={3}, minute={30},
            description="Archive in-app notifications older than 12 months")
 async def notifications_archive(ctx) -> dict:
