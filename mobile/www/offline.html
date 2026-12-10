@@ -27,11 +27,18 @@
     <p>Check your internet connection, then try again. Anything you were filling in on the attendance page is kept and will send when you're back online.</p>
     <button type="button" id="retry">Try again</button>
   </main>
+  <script src="server.js"></script>
   <script>
     document.getElementById('retry').addEventListener('click', function () {
-      // The configured server URL is the app's home; reloading it retries the network.
-      var home = (window.Capacitor && window.Capacitor.getServerUrl && window.Capacitor.getServerUrl()) || '/';
-      window.location.replace(home);
+      // Back to the page the person was on when a load failed; from a
+      // failed start, the ClassUp server's home. Never "/", which is the
+      // app's empty bundled placeholder (the old white screen).
+      var server = window.CLASSUP_SERVER || 'https://app.classup.co.za';
+      if (window.history.length > 1) {
+        window.history.back();
+      } else {
+        window.location.replace(server + '/dashboard');
+      }
     });
   </script>
 </body>

@@ -12,3 +12,6 @@ google-services.json
 # Built apps handed to testers
 *.apk
 *.aab
+
+# Written by capacitor.config.ts on every cap sync
+www/server.js

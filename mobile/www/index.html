@@ -1,5 +1,10 @@
 <!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>ClassUp</title></head>
-<body><!-- Not used: server.url points at the ClassUp server. Required by Capacitor's webDir. --></body>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ClassUp</title></head>
+<body style="margin:0;background:#1B3A6B">
+<!-- Required by Capacitor's webDir; server.url points at the ClassUp server.
+     If the app ever lands here, send it to the server instead of a blank page. -->
+<script src="server.js"></script>
+<script>window.location.replace((window.CLASSUP_SERVER || 'https://app.classup.co.za') + '/dashboard');</script>
+</body>
 </html>

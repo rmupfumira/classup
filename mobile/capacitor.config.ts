@@ -1,4 +1,6 @@
 import type { CapacitorConfig } from '@capacitor/cli';
+import { writeFileSync } from 'fs';
+import { join } from 'path';
 
 // One config, two variants. CLASSUP_ENV=production switches host + app id.
 // Staging is the default so a local build can never point at real schools by accident.
@@ -8,6 +10,14 @@ const HOSTS = {
   staging: 'https://classup-staging.up.railway.app',
   production: 'https://app.classup.co.za',
 } as const;
+
+// The bundled pages (offline / error screen, placeholder index) need the
+// server address to send the person back. cap sync reads this config, so
+// write it next to them here: one source for the host.
+writeFileSync(
+  join(__dirname, 'www', 'server.js'),
+  `window.CLASSUP_SERVER = ${JSON.stringify(HOSTS[env])};\n`,
+);
 
 const config: CapacitorConfig = {
   appId: env === 'production' ? 'za.co.classup.app' : 'za.co.classup.app.staging',
