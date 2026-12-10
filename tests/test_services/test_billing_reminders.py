@@ -574,8 +574,10 @@ async def test_payment_receipt_goes_through_the_outbox(db, school, providers):
     rows = await outbox_rows(db, s["tenant_id"], "payment_received")
     assert {(r.channel, r.status) for r in rows} == {("EMAIL", "SKIPPED"), ("WHATSAPP", "SENT")}
     assert rows[0].payload["remaining_balance"].endswith("300.00")
-    [n] = await in_app(db, s["tenant_id"], "PAYMENT_RECEIVED")
-    assert n.user_id == s["parents"][0].id
+    # The parent's receipt; admins get their own "payment recorded" row
+    # (push parity: they are emailed it too).
+    got = await in_app(db, s["tenant_id"], "PAYMENT_RECEIVED")
+    assert [n.user_id for n in got if n.user_id != s["admin"].id] == [s["parents"][0].id]
     with acting(s["admin"]):
         async with async_session_factory() as session:
             entries = await reminders.invoice_timeline(session, await session.get(BillingInvoice, inv.id))

@@ -93,6 +93,17 @@ DEFAULT_STEPS: tuple[tuple[int, tuple[str, ...]], ...] = (
 # Policy
 # ---------------------------------------------------------------------------
 
+
+def with_in_app(channels) -> list:
+    """A step that emails or WhatsApps also writes the in-app notification
+    (and so a push): owner rule, everything external is also a push."""
+    chans = list(channels)
+    if ReminderChannel.IN_APP not in chans and any(
+        c in (ReminderChannel.EMAIL, ReminderChannel.WHATSAPP) for c in chans
+    ):
+        chans.insert(0, ReminderChannel.IN_APP)
+    return chans
+
 def step_key(offset: int) -> str:
     """"d-3", "d0", "d+7": stable name of a step in the reminder log."""
     return "d0" if offset == 0 else f"d{offset:+d}"
@@ -510,7 +521,7 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
         due_str = inv.due_date.strftime("%d %b %Y")
         balance_str = money(currency, inv.balance)
         acted = False
-        for channel in step["channels"]:
+        for channel in with_in_app(step["channels"]):
             if (inv.id, key, channel) in logged:
                 continue
             targets = targets_for(parents, channel)
@@ -594,7 +605,7 @@ async def run_due_reminders(db: AsyncSession, tenant_id: uuid.UUID,
             "invoice_number": ", ".join(c.invoice_number for c in pv.covered),
         }
         acted = False
-        for channel in step["channels"]:
+        for channel in with_in_app(step["channels"]):
             if (inst.id, key, channel) in inst_logged:
                 continue
             targets = targets_for(parents, channel)

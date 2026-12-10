@@ -381,6 +381,7 @@ async def assign_teacher(
             teacher_name=f"{teacher.first_name} {teacher.last_name}",
             class_name=school_class.name,
             class_id=class_id,
+            teacher_id=teacher.id,
         ))
 
     return APIResponse(
@@ -389,6 +390,26 @@ async def assign_teacher(
     )
 
 
+
+async def _teacher_in_app(db, tenant_id, teacher_id, class_id, class_name: str,
+                          assigned: bool) -> None:
+    """The teacher's in-app copy (and so a push) of the email above."""
+    if teacher_id is None:
+        return
+    from app.services.notification_service import get_notification_service
+
+    await get_notification_service().create_notification(
+        db, user_id=teacher_id,
+        title=(f"You've been assigned to {class_name}" if assigned
+               else f"You've been removed from {class_name}")[:255],
+        body=(f"You can now take attendance, write reports and message parents for {class_name}."
+              if assigned else f"You no longer have access to {class_name}."),
+        notification_type="CLASS_ASSIGNED" if assigned else "CLASS_REMOVED",
+        reference_type="class" if assigned else None,
+        reference_id=class_id if assigned else None,
+        tenant_id=tenant_id,
+    )
+
 async def _notify_teacher_assignment(
     tenant_id: uuid.UUID,
     teacher_email: str,
@@ -396,6 +417,7 @@ async def _notify_teacher_assignment(
     teacher_name: str,
     class_name: str,
     class_id: uuid.UUID,
+    teacher_id: uuid.UUID | None = None,
 ):
     """Background task to send teacher assignment notifications."""
     try:
@@ -432,6 +454,7 @@ async def _notify_teacher_assignment(
                 tenant_name=tenant_name,
                 action_url=f"{settings.app_base_url}/dashboard",
             )
+            await _teacher_in_app(db, tenant_id, teacher_id, class_id, class_name, True)
     except Exception:
         logger.exception("Failed to send notifications for teacher assignment")
 
@@ -468,6 +491,7 @@ async def remove_teacher(
             teacher_name=f"{teacher.first_name} {teacher.last_name}",
             class_name=school_class.name,
             class_id=class_id,
+            teacher_id=teacher.id,
         ))
 
     return APIResponse(message="Teacher removed from class")
@@ -480,6 +504,7 @@ async def _notify_teacher_removal(
     teacher_name: str,
     class_name: str,
     class_id: uuid.UUID,
+    teacher_id: uuid.UUID | None = None,
 ):
     """Background task to send teacher removal notifications."""
     try:
@@ -516,6 +541,7 @@ async def _notify_teacher_removal(
                 tenant_name=tenant_name,
                 action_url=f"{settings.app_base_url}/dashboard",
             )
+            await _teacher_in_app(db, tenant_id, teacher_id, class_id, class_name, False)
     except Exception:
         logger.exception("Failed to send notifications for teacher removal")
 

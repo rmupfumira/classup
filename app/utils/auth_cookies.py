@@ -18,6 +18,10 @@ from app.config import settings
 
 ACCESS_COOKIE = "access_token"
 REFRESH_COOKIE = "refresh_token"
+# Set (with the access cookie, never a refresh cookie) inside the Android/iOS
+# app's web view by the exchange endpoint. Tells AuthMiddleware to send an
+# expired page load to /app/renew instead of the login form.
+APP_COOKIE = "cu_app"
 MFA_COOKIE = "mfa_challenge"
 MFA_COOKIE_PATH = "/login"
 
@@ -63,6 +67,23 @@ def set_auth_cookies(response: Response, tokens, remember: bool) -> None:
         path="/",
         **_common(),
     )
+
+
+def set_app_session_cookies(response: Response, access_token: str) -> None:
+    """The app web view's session: an access cookie plus the app marker.
+    Deliberately no refresh cookie: only the native layer refreshes."""
+    response.set_cookie(
+        key=ACCESS_COOKIE,
+        value=access_token,
+        max_age=settings.jwt_access_token_expire_minutes * 60,
+        path="/",
+        **_common(),
+    )
+    response.set_cookie(key=APP_COOKIE, value="1", path="/", **_common())
+
+
+def clear_app_cookie(response: Response) -> None:
+    response.delete_cookie(key=APP_COOKIE, path="/", **_common())
 
 
 def clear_auth_cookies(response: Response) -> None:

@@ -72,6 +72,7 @@ def create_access_token(
     name: str = "",
     expires_delta: timedelta | None = None,
     token_version: int | None = None,
+    extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """Create a JWT access token.
 
@@ -83,6 +84,8 @@ def create_access_token(
         expires_delta: Custom expiration time
         token_version: ``users.token_version`` at issue time (``tv``).
             AuthMiddleware rejects the token once the user's version moves on.
+        extra_claims: App sessions only: ``sid`` (device session) and
+            ``iid`` (installation). Cannot override the standard claims.
 
     Returns:
         Encoded JWT token string
@@ -94,6 +97,7 @@ def create_access_token(
     expire = now + expires_delta
 
     payload = {
+        **_app_claims(extra_claims),
         "sub": str(user_id),
         "tenant_id": str(tenant_id) if tenant_id else None,
         "role": role,
@@ -109,11 +113,22 @@ def create_access_token(
     return _encode(payload)
 
 
+_APP_CLAIMS = ("sid", "iid")
+
+
+def _app_claims(extra: dict[str, Any] | None) -> dict[str, str]:
+    """Only the app session claims, as strings."""
+    if not extra:
+        return {}
+    return {k: str(extra[k]) for k in _APP_CLAIMS if extra.get(k)}
+
+
 def create_refresh_token(
     user_id: uuid.UUID,
     expires_delta: timedelta | None = None,
     token_version: int | None = None,
     remember: bool = True,
+    extra_claims: dict[str, Any] | None = None,
 ) -> str:
     """Create a JWT refresh token.
 
@@ -133,6 +148,9 @@ def create_refresh_token(
     expire = now + expires_delta
 
     payload = {
+        # App sessions: ``iid`` makes the token useless without the
+        # installation's hardware-bound signing key (mobile_session_service).
+        **_app_claims(extra_claims),
         "sub": str(user_id),
         "exp": expire,
         "iat": now,

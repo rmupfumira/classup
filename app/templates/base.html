@@ -363,7 +363,10 @@
     {# data-onclick / data-onchange / data-onsubmit handlers (the CSP blocks
        inline onclick= attributes). Blocking, before any content renders. #}
     <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/csp-actions.js', 1) }}"></script>
-    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/app.js', 6) }}"></script>
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/app.js', 7) }}"></script>
+    {# Android/iOS app bridge; inert in a browser (ClassUpApp.available is false). #}
+    {% if user and user.tenant_id %}<meta name="cu-signed-in" content="1">{% endif %}
+    <script nonce="{{ csp_nonce() if csp_nonce is defined }}" src="{{ static_url('js/native.js', 3) }}"></script>
 
     {% block head %}{% endblock %}
     {% if tw_built %}

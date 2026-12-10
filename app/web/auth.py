@@ -693,8 +693,24 @@ async def logout(request: Request, next: str | None = None):
         await get_auth_service().revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
     except Exception:  # noqa: BLE001 - logging out must always work
         logger.exception("Could not revoke refresh token on logout")
+    from app.utils.auth_cookies import ACCESS_COOKIE, clear_app_cookie
+    from app.utils.security import decode_access_token
+
+    # Inside the Android/iOS app: end the device session too, so the app's
+    # own (native) refresh token stops working as well.
+    sid = (decode_access_token(request.cookies.get(ACCESS_COOKIE) or "") or {}).get("sid")
+    if sid:
+        try:
+            from app.database import get_db_context
+            from app.services import mobile_session_service as mobile
+
+            async with get_db_context() as db:
+                await mobile.revoke_session(db, sid, "signed_out")
+        except Exception:  # noqa: BLE001 - logging out must always work
+            logger.exception("Could not end the app session on logout")
     redirect = RedirectResponse(url=safe_next_path(next, default="/login"), status_code=302)
     clear_auth_cookies(redirect)
+    clear_app_cookie(redirect)
     # Wipe the browser's HTTP cache for this site so the next person on a
     # shared phone can't go Back into the previous user's pages.
     redirect.headers["Clear-Site-Data"] = '"cache"'

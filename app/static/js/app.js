@@ -50,6 +50,14 @@ const ClassUp = {
 
             // Handle 401 Unauthorized - redirect to login
             if (response.status === 401) {
+                // Inside the Android/iOS app the native layer renews the
+                // session (signed refresh + exchange); retry once.
+                if (window.ClassUpApp?.available && !options._renewed) {
+                    try {
+                        await window.ClassUpApp.renewSession();
+                        return ClassUp.fetch(url, { ...options, _renewed: true, rawBody: isRawBody });
+                    } catch (_) { /* fall through to the login page */ }
+                }
                 window.location.href = '/login?message=session_expired';
                 return;
             }

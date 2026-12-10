@@ -5,10 +5,12 @@ import uuid
 from typing import Callable
 
 from fastapi import Request, Response
+from fastapi.responses import RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.utils.auth_cookies import (
     ACCESS_COOKIE,
+    APP_COOKIE,
     REFRESH_COOKIE,
     clear_auth_cookies,
     set_auth_cookies,
@@ -89,6 +91,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         "/api/v1/paynow/webhook",
         "/api/v1/plans",
         "/api/v1/auth/trial-signup",
+        # Android/iOS app: authorised by an installation signature or a
+        # one-time exchange code (mobile_session_service), not a JWT.
+        "/api/v1/app/installations",
+        "/api/v1/auth/app-session/exchange",
+        "/app/renew",
         # Public List-Unsubscribe endpoint — Gmail / Yahoo POST here
         # on one-click unsubscribe. Authorised by the signed
         # ``?u=<user_id>&sig=<hmac>`` query string; no cookie or JWT.
@@ -124,12 +131,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        from app.services import token_version
-
         bearer = self._bearer(request)
         token = bearer or request.cookies.get(ACCESS_COOKIE)
         payload = decode_access_token(token) if token else None
-        if payload is not None and not await token_version.token_is_current(payload):
+        if payload is not None and not await self._token_is_live(payload):
             payload = None
             if bearer is None:
                 # Revoked cookie: make the handler see no token at all.
@@ -154,6 +159,19 @@ class AuthMiddleware(BaseHTTPMiddleware):
             # Expired / invalid access cookie and no way to refresh it.
             clear_cookies = True
             _rewrite_cookie_header(request, {ACCESS_COOKIE: None})
+
+        if payload is None and bearer is None and self._needs_app_renewal(request):
+            # Inside the Android/iOS app the web view has no refresh cookie:
+            # the app renews natively and hands back a new exchange code.
+            from urllib.parse import quote
+
+            target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+            redirect = RedirectResponse(
+                url=f"/app/renew?next={quote(target, safe='')}", status_code=302,
+            )
+            clear_auth_cookies(redirect)
+            clear_all_context()
+            return redirect
 
         if payload:
             # Set context variables
@@ -194,6 +212,38 @@ class AuthMiddleware(BaseHTTPMiddleware):
         clear_all_context()
 
         return response
+
+    def _needs_app_renewal(self, request: Request) -> bool:
+        """A page load in the app's web view with no usable session.
+
+        Public pages (``/``, ``/login``, ``/register``) never redirect, so a
+        failed renewal can always fall back to the login page.
+        """
+        from app.config import settings
+
+        path = request.url.path
+        return (
+            settings.mobile_app_enabled
+            and request.method == "GET"
+            and request.cookies.get(APP_COOKIE) == "1"
+            and not request.cookies.get(REFRESH_COOKIE)
+            and not path.startswith("/api/")
+            and not self._is_exempt_path(path)
+        )
+
+    @staticmethod
+    async def _token_is_live(payload: dict) -> bool:
+        """Token version still current and, for app tokens (``sid``), the
+        device session not revoked."""
+        from app.services import token_version
+
+        if not await token_version.token_is_current(payload):
+            return False
+        if payload.get("sid"):
+            from app.services import mobile_session_service
+
+            return await mobile_session_service.session_is_active(payload["sid"])
+        return True
 
     async def _silent_refresh(self, refresh_cookie: str):
         """Rotate the refresh cookie. Returns (LoginResponse, remember) or None."""

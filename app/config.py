@@ -264,6 +264,27 @@ class Settings(BaseSettings):
     # How long AuthMiddleware trusts a cached users.token_version.
     token_version_cache_seconds: int = 60
 
+    # Android / iOS app (docs/mobile-architecture-assessment.md §4). Off by
+    # default: with it off the app endpoints 404 and login behaves exactly
+    # as for the browser.
+    mobile_app_enabled: bool = False
+    # Installation signatures: allowed clock skew; nonces are kept for 2x.
+    mobile_signature_skew_seconds: int = 120
+    # One-time code the app hands its web view to start a cookie session.
+    mobile_exchange_code_ttl_seconds: int = 30
+    # How long AuthMiddleware trusts a cached "device session still active".
+    mobile_session_cache_seconds: int = 60
+    # Firebase service account (the whole JSON file) for app push. Empty =
+    # no app pushes. Set only in Railway variables, never in the repo.
+    fcm_service_account_json: str = ""
+
+    # Apple push (APNs, token auth) for the iPhone app. Empty key = no
+    # iPhone pushes. The .p8 key text lives only in Railway variables.
+    apns_key_p8: str = ""
+    apns_key_id: str = ""
+    apns_team_id: str = ""
+    apns_topic: str = "za.co.classup.app.staging"  # the app's bundle id
+
     # Login throttling (F-10): this many failed passwords (or MFA codes)
     # for one account inside the window locks it for lock_seconds.
     login_lockout_threshold: int = 10

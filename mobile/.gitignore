@@ -8,3 +8,7 @@ android/capacitor-cordova-android-plugins/build/
 *.keystore
 *.jks
 google-services.json
+
+# Built apps handed to testers
+*.apk
+*.aab

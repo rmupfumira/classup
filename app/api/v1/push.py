@@ -258,3 +258,71 @@ async def my_subscriptions(db: AsyncSession = Depends(get_db)):
             for s in subs
         ]
     )
+
+
+# ============================================================================
+# Android / iOS app (Firebase / APNs tokens)
+# ============================================================================
+
+class AppTokenIn(BaseModel):
+    token: str = Field(..., min_length=20, max_length=4096)
+    platform: str = Field("ANDROID", pattern="^(ANDROID|IOS)$")
+
+
+class AppTokenOut(BaseModel):
+    token: str = Field(..., min_length=20, max_length=4096)
+
+
+@router.post("/app-token", response_model=APIResponse[dict])
+async def register_app_token(body: AppTokenIn, db: AsyncSession = Depends(get_db)):
+    """The app (signed in) registers its push token. A token already held
+    by someone else moves to this user: whoever signed in last on a phone
+    gets that phone's pushes."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy import select
+
+    from app.models.mobile_app import AppPushToken
+    from app.utils.rls import rls_bypass
+
+    user = await _current_user(db)
+    tenant_id = get_tenant_id_or_none()
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Cannot register without a school.")
+
+    with rls_bypass("push: claim app token by value"):
+        row = (await db.execute(
+            select(AppPushToken).where(AppPushToken.token == body.token)
+        )).scalar_one_or_none()
+        now = datetime.now(timezone.utc)
+        # iPhone tokens are raw APNs tokens (sent to Apple directly);
+        # Android tokens are Firebase tokens.
+        provider = "APNS" if body.platform == "IOS" else "FCM"
+        if row is None:
+            row = AppPushToken(tenant_id=tenant_id, user_id=user.id,
+                               platform=body.platform, provider=provider, token=body.token)
+            db.add(row)
+        else:
+            row.tenant_id, row.user_id, row.platform = tenant_id, user.id, body.platform
+            row.provider = provider
+            row.deleted_at, row.last_failed_at, row.last_error = None, None, None
+            row.last_seen_at = now
+        await db.commit()
+    return APIResponse(data={"registered": True}, message="Notifications on for this phone.")
+
+
+@router.post("/app-token/remove", response_model=APIResponse[dict])
+async def remove_app_token(body: AppTokenOut, db: AsyncSession = Depends(get_db)):
+    """Sign-out on the app: this phone stops getting this user's pushes."""
+    from sqlalchemy import delete
+
+    from app.models.mobile_app import AppPushToken
+
+    user = await _current_user(db)
+    result = await db.execute(
+        delete(AppPushToken).where(AppPushToken.tenant_id == get_tenant_id_or_none(),
+                                   AppPushToken.token == body.token,
+                                   AppPushToken.user_id == user.id)
+    )
+    await db.commit()
+    return APIResponse(data={"removed": bool(result.rowcount)})

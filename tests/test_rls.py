@@ -466,6 +466,22 @@ async def test_whatsapp_pipeline_matches_sender_and_scopes_the_bot(
 # known (or is cross-school by design), it is as narrow as possible, and
 # the work after it is scoped with tenant_scope().
 ALLOWED_BYPASSES = {
+    # Android/iOS app sessions: single rows by an id taken from a verified
+    # one-time code or token, before the tenant is known (or to revoke).
+    ("app/api/v1/mobile_app.py", "app: load user for web view session"),
+    # Push: a phone's token moves to whoever signs in on it (any school);
+    # the push job reads the notification rows its own commit hook queued.
+    ("app/api/v1/push.py", "push: claim app token by value"),
+    ("app/services/push_dispatch.py", "push: deliver notifications by id"),
+    # Platform notices for super admins (NULL tenant), also emailed.
+    ("app/api/v1/auth.py", "trial signup: notify super admins in-app"),
+    ("app/services/wa_bot/health.py", "whatsapp health: notify super admins in-app"),
+    ("app/services/mobile_session_service.py", "app: start device session"),
+    ("app/services/mobile_session_service.py", "app: device session check"),
+    ("app/services/mobile_session_service.py", "app: load device session by id"),
+    ("app/services/mobile_session_service.py", "app: device session refreshed"),
+    ("app/services/mobile_session_service.py", "app: revoke device session by id"),
+    ("app/services/mobile_session_service.py", "app: list my devices"),
     ("app/api/v1/auth.py", "auth: forgot password by email"),
     ("app/api/v1/auth.py", "auth: load user for password reset"),
     ("app/api/v1/auth.py", "auth: super admin password reset"),

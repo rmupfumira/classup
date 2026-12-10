@@ -695,6 +695,7 @@ class AbsenceService:
             await email.notify_admins(
                 db=db, tenant_id=student.tenant_id, notification_type="ABSENCE_REPORTED",
                 title=f"Absence reported: {summary}", body=body,
+                in_app=False,  # office already has its ABSENCE_REPORTED row above
             )
         except Exception:
             logger.exception("absence: admin email failed")

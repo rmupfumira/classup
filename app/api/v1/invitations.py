@@ -143,32 +143,19 @@ async def create_invitation(
             db.add(parent_student)
             await db.commit()
 
-            # Send "child linked" notification email
+            # In-app (so push) + email + WhatsApp "child linked", the same
+            # helper the student pages use.
             student = await db.get(Student, data.student_id)
             tenant = await db.get(Tenant, tenant_id)
             if student and tenant:
-                try:
-                    await email_service.send(
-                        to=existing_parent.email,
-                        subject=f"A new child has been linked to your {tenant.name} account",
-                        template_name="parent_link_child.html",
-                        context={
-                            "parent_name": existing_parent.first_name,
-                            "student_name": f"{student.first_name} {student.last_name}",
-                            "tenant_name": tenant.name,
-                            "login_url": f"{settings.app_base_url}/login",
-                            "app_name": settings.app_name,
-                        },
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to send child-linked email: {e}")
-                # WhatsApp mirror
-                from app.services import parent_notifier
-                await parent_notifier.notify_parent_link_child(
-                    db, existing_parent,
-                    tenant_name=tenant.name,
-                    student_name=f"{student.first_name} {student.last_name}",
+                from app.services.student_service import get_student_service
+
+                await get_student_service()._notify_parent_new_child(
+                    db, existing_parent, tenant.name,
+                    f"{student.first_name} {student.last_name}",
+                    email_service, settings, student_id=student.id,
                 )
+                await db.commit()
 
             return APIResponse(
                 status="success",

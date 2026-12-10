@@ -35,6 +35,19 @@ from app.utils.tenant_context import (
 
 
 @pytest.fixture(autouse=True)
+def _no_background_push(monkeypatch):
+    """Committed notifications queue a push job; without Redis that would run
+    inside the test's event loop (extra queries, stray sends). Tests that
+    cover push replace ``_enqueue`` themselves or call ``deliver`` directly."""
+    from app.services import push_dispatch
+
+    async def _skip(ids):
+        return None
+
+    monkeypatch.setattr(push_dispatch, "_enqueue", _skip)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_auth_rate_state():
     """Every test starts with empty rate-limit counters and auth state.
 

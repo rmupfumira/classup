@@ -7,6 +7,7 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.jobs import background, for_each_tenant, scheduled
+from app.services import push_dispatch  # noqa: F401,E402  (push-on-notification ORM hooks in the worker)
 
 
 @scheduled("year_end", hour={2}, minute={0},
@@ -322,3 +323,13 @@ async def notification_outbox_school(ctx, tenant_id: str) -> dict:
         async with async_session_factory() as db:
             channels = await has_due(db, tid)
     return {ch: await dispatch_until_idle(tid, ch) for ch in channels}
+
+
+@background("push_notifications", timeout=120, max_attempts=1,
+            description="Push new in-app notifications to the recipients' phones and browsers")
+async def push_notifications(ctx, notification_ids: list[str]) -> dict:
+    # Queued by push_dispatch's after-commit hook. One attempt: a retry
+    # could push the same thing twice, which is worse than missing one.
+    from app.services.push_dispatch import deliver
+
+    return await deliver(notification_ids)

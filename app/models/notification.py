@@ -58,6 +58,7 @@ class NotificationType(str, Enum):
     # Events
     EVENT_INVITED = "EVENT_INVITED"
     EVENT_UPDATED = "EVENT_UPDATED"
+    EVENT_RSVP_CONFIRMED = "EVENT_RSVP_CONFIRMED"
     EVENT_REMINDER = "EVENT_REMINDER"
     EVENT_CANCELLED = "EVENT_CANCELLED"
 
@@ -87,6 +88,8 @@ QUIET_TYPES: frozenset[str] = frozenset({
     NotificationType.DOCUMENT_SHARED.value,
     NotificationType.ANNOUNCEMENT.value,
     NotificationType.CHILD_LINKED.value,
+    # The parent's own RSVP echoed back.
+    NotificationType.EVENT_RSVP_CONFIRMED.value,
     # The parent's own action echoed back — a record, not news.
     NotificationType.ABSENCE_REPORT_RECEIPT.value,
 })

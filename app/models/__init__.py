@@ -98,6 +98,7 @@ from app.models.accounting import (
     Vendor,
 )
 from app.models.push_subscription import PushSubscription
+from app.models.mobile_app import AppInstallation, AppPushToken, DeviceSession
 from app.models.whatsapp_inbound import WhatsAppInboundMessage
 from app.models.whatsapp_outbound import WhatsAppOutboundMessage
 from app.models.whatsapp_link_code import WhatsAppLinkCode
@@ -273,6 +274,9 @@ __all__ = [
     "Vendor",
     # Push notifications
     "PushSubscription",
+    "AppInstallation",
+    "AppPushToken",
+    "DeviceSession",
     "WhatsAppInboundMessage",
     "WhatsAppOutboundMessage",
     "WhatsAppLinkCode",

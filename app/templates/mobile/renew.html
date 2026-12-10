@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+
+{% block title %}ClassUp{% endblock %}
+
+{% block auth_content %}
+<div class="min-h-screen flex flex-col items-center justify-center px-6 text-center" role="status" aria-live="polite">
+    <svg class="h-12 w-12 animate-spin text-primary-600" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"></circle>
+        <path d="M22 12a10 10 0 0 0-10-10" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path>
+    </svg>
+    <p class="mt-4 text-neutral-600">Reconnecting&hellip;</p>
+</div>
+<script nonce="{{ csp_nonce() if csp_nonce is defined }}">
+(function () {
+    const next = {{ next|tojson }};
+    const toLogin = () => window.location.replace('/login?next=' + encodeURIComponent(next));
+    if (!window.ClassUpApp || !window.ClassUpApp.available) return toLogin();
+    window.ClassUpApp.renewSession()
+        .then(() => window.location.replace(next))
+        .catch(toLogin);
+})();
+</script>
+{% endblock %}

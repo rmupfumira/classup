@@ -657,6 +657,20 @@ async def rsvp_event(
         tenant_row = await db.get(Tenant, tenant_id) if tenant_id else None
         if user_row is not None:
             event_when = event.starts_at.strftime("%A, %d %B %Y %H:%M") if event.starts_at else ""
+            # In-app record (and so a push) of what went by WhatsApp.
+            from app.services.notification_service import get_notification_service
+
+            answer = {"YES": "going", "NO": "not going", "MAYBE": "maybe going"}.get(
+                str(rsvp.response).upper(), str(rsvp.response).lower())
+            await get_notification_service().create_notification(
+                db, user_id=user_row.id,
+                title=f"RSVP saved: {event.title}"[:255],
+                body=f"We've noted you as {answer} for {event.title}"
+                     + (f" on {event_when}." if event_when else "."),
+                notification_type="EVENT_RSVP_CONFIRMED",
+                reference_type="event", reference_id=event.id,
+                tenant_id=tenant_id,
+            )
             await parent_notifier.notify_event_rsvp_confirmed(
                 db, user_row,
                 tenant_name=(tenant_row.name if tenant_row else "your school"),

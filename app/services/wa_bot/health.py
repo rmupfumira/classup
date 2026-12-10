@@ -497,13 +497,13 @@ async def _save_state(db: AsyncSession, state: dict) -> None:
     ), {"v": json.dumps(state), "k": STATE_KEY})
 
 
-async def _super_admin_recipients(db: AsyncSession) -> list[tuple[str, str]]:
+async def _super_admin_recipients(db: AsyncSession) -> list[tuple[str, str, str]]:
     rows = (await db.execute(text("""
-        SELECT email, coalesce(nullif(first_name, ''), 'there') AS name FROM users
+        SELECT email, coalesce(nullif(first_name, ''), 'there') AS name, id FROM users
          WHERE role = 'SUPER_ADMIN' AND is_active AND deleted_at IS NULL
            AND tenant_id IS NULL AND email IS NOT NULL
     """))).all()
-    return [(r[0], r[1]) for r in rows]
+    return [(r[0], r[1], r[2]) for r in rows]
 
 
 async def send_alert_email(db: AsyncSession, alerts: list[Alert]) -> int:
@@ -522,13 +522,26 @@ async def send_alert_email(db: AsyncSession, alerts: list[Alert]) -> int:
     url = f"{settings.app_base_url.rstrip('/')}{HEALTH_PATH}"
     svc = get_email_service()
     sent = 0
-    for email, name in recipients:
+    for email, name, _uid in recipients:
         if await svc.send_admin_notification(
             to=email, admin_name=name, notification_type="WHATSAPP_HEALTH",
             title=title, body=body, tenant_name=f"{settings.app_name} platform",
             action_url=url,
         ):
             sent += 1
+    # In-app (and so push) for the same people.
+    try:
+        from app.services.notification_service import get_notification_service
+
+        from app.utils.rls import rls_bypass
+
+        with rls_bypass("whatsapp health: notify super admins in-app"):
+            await get_notification_service().create_bulk_notifications(
+                db, [uid for _, _, uid in recipients], title[:255], body[:4000],
+                "WHATSAPP_HEALTH", tenant_id=None, commit=False,
+            )
+    except Exception:
+        logger.exception("WhatsApp health: in-app notification failed")
     return sent
 
 

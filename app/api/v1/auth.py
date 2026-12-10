@@ -65,6 +65,27 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+async def _app_binding(db: AsyncSession, request: Request):
+    """The signed Android/iOS installation behind this request, or None
+    for a browser. A request carrying the installation header must be
+    correctly signed (and the app feature on), or it is refused."""
+    from app.services import mobile_session_service as mobile
+
+    inst = await mobile.binding_for(db, request)
+    if inst is None:
+        return None
+    return mobile.AppBinding(installation=inst, capabilities=mobile.capabilities_from(request))
+
+
+def _bearer_payload(request: Request) -> dict:
+    from app.utils.security import decode_access_token
+
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return {}
+    return decode_access_token(auth.removeprefix("Bearer ").strip()) or {}
+
+
 @router.post("/login", response_model=APIResponse[LoginResponse])
 @limiter.limit(LOGIN_LIMIT)
 async def login(
@@ -89,8 +110,9 @@ async def login(
     "mfa_token": ...}`` and no tokens; finish at ``/auth/login/mfa``.
     """
     auth_service = get_auth_service()
+    binding = await _app_binding(db, request)
     try:
-        result = await auth_service.login(db, body)
+        result = await auth_service.login(db, body, app_binding=binding)
     except MultipleTenantsException as e:
         # Return 300 Multiple Choices with the tenant list. API callers
         # should present a chooser and re-POST with tenant_slug.
@@ -116,7 +138,9 @@ async def login(
             },
         )
 
-    set_auth_cookies(response, result.tokens, remember=body.remember_me)
+    if binding is None:
+        # The app keeps its tokens natively; only browsers get cookies.
+        set_auth_cookies(response, result.tokens, remember=body.remember_me)
 
     return APIResponse(
         data=result.tokens,
@@ -138,11 +162,20 @@ async def login_mfa(
     are one-use — consumed on success. Limited per IP and per account
     (10 wrong codes in 15 minutes lock the account for 15 minutes).
     """
-    result = await get_auth_service().complete_mfa(db, body.mfa_token, body.code)
+    binding = await _app_binding(db, request)
+    result = await get_auth_service().complete_mfa(
+        db, body.mfa_token, body.code, app_binding=binding,
+    )
     if result.switched_from is not None:
         # A school switch finished: the session being left ends now.
         await get_auth_service().revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
-    set_auth_cookies(response, result.tokens, remember=result.remember)
+        old = _bearer_payload(request)
+        if binding is not None and old.get("sid") and old.get("sub") == str(result.switched_from):
+            from app.services import mobile_session_service as mobile
+
+            await mobile.revoke_session(db, old["sid"], "switched_school")
+    if binding is None:
+        set_auth_cookies(response, result.tokens, remember=result.remember)
 
     return APIResponse(
         data=result.tokens,
@@ -182,31 +215,61 @@ async def refresh_token(
     """
     from app.utils.security import decode_refresh_token
 
-    raw = (body.refresh_token if body else None) or request.cookies.get(REFRESH_COOKIE)
+    binding = await _app_binding(db, request)
+    if binding is not None:
+        # The app sends its refresh token in the body, signed.
+        raw = body.refresh_token if body else None
+    else:
+        raw = (body.refresh_token if body else None) or request.cookies.get(REFRESH_COOKIE)
     if not raw:
         raise UnauthorizedException("Invalid or expired refresh token")
     auth_service = get_auth_service()
     try:
-        login_response = await auth_service.refresh_token(db, raw)
+        login_response = await auth_service.refresh_token(
+            db, raw, installation=binding.installation if binding else None,
+        )
     except UnauthorizedException:
-        clear_auth_cookies(response)
+        if binding is None:
+            clear_auth_cookies(response)
         raise
 
-    payload = decode_refresh_token(login_response.refresh_token) or {}
-    set_auth_cookies(response, login_response, remember=bool(payload.get("rm", True)))
+    if binding is None:
+        payload = decode_refresh_token(login_response.refresh_token) or {}
+        set_auth_cookies(response, login_response, remember=bool(payload.get("rm", True)))
 
     return APIResponse(data=login_response)
 
 
 @router.post("/logout", response_model=APIResponse[None])
-async def logout(request: Request, response: Response):
+async def logout(
+    request: Request,
+    response: Response,
+    body: RefreshTokenRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
     """Clear the session cookies and burn this session's refresh token.
 
-    The (≤60 min) access token itself stays valid until it expires; use
-    ``/auth/logout-all`` to revoke every session immediately.
+    The (≤60 min) browser access token itself stays valid until it expires;
+    use ``/auth/logout-all`` to revoke every session immediately. An app
+    session (``sid`` in the access or refresh token) ends at once, on the
+    app and in its web view.
     """
-    await get_auth_service().revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
+    from app.utils.auth_cookies import ACCESS_COOKIE, clear_app_cookie
+    from app.utils.security import decode_access_token, decode_refresh_token
+
+    refresh = (body.refresh_token if body else None) or request.cookies.get(REFRESH_COOKIE)
+    await get_auth_service().revoke_refresh_token(refresh)
+
+    access = _bearer_payload(request) or decode_access_token(
+        request.cookies.get(ACCESS_COOKIE) or ""
+    ) or {}
+    sid = access.get("sid") or (decode_refresh_token(refresh or "") or {}).get("sid")
+    if sid:
+        from app.services import mobile_session_service as mobile
+
+        await mobile.revoke_session(db, sid, "signed_out")
     clear_auth_cookies(response)
+    clear_app_cookie(response)
 
     return APIResponse(message="Logged out successfully")
 
@@ -727,6 +790,20 @@ async def trial_signup(
             )
         except Exception:
             logger.exception("Failed to send trial signup notification to admin")
+    # In-app (and so push) for the platform admins too.
+    try:
+        from app.services.notification_service import get_notification_service
+
+        if super_admins:
+            with rls_bypass("trial signup: notify super admins in-app"):
+                await get_notification_service().create_bulk_notifications(
+                    db, [sa.id for sa in super_admins],
+                    f"New trial signup: {_plain(body.school_name)}"[:255],
+                    f"{_plain(body.school_name)} asked for a trial.",
+                    "TRIAL_SIGNUP", tenant_id=None,
+                )
+    except Exception:
+        logger.exception("Failed to add in-app trial signup notification")
 
     # Send confirmation to applicant
     confirmation_html = f"""
@@ -803,7 +880,18 @@ async def switch_school(
     current = await auth_service.get_current_user(db, user_id)
     old_refresh = decode_refresh_token(request.cookies.get(REFRESH_COOKIE) or "") or {}
     remember = bool(old_refresh.get("rm", False))
-    result = await auth_service.switch_school(db, current, body.tenant_id, remember)
+
+    # From the app: the current session's installation must sign the switch.
+    old_access = _bearer_payload(request)
+    binding = await _app_binding(db, request)
+    if old_access.get("sid") and (
+        binding is None or str(binding.installation.id) != str(old_access.get("iid"))
+    ):
+        raise UnauthorizedException("This app couldn't be verified. Please sign in again.")
+
+    result = await auth_service.switch_school(
+        db, current, body.tenant_id, remember, app_binding=binding,
+    )
     if result.mfa_required:
         return JSONResponse(
             status_code=200,
@@ -815,5 +903,11 @@ async def switch_school(
         )
     # The session being left can't mint new tokens any more.
     await auth_service.revoke_refresh_token(request.cookies.get(REFRESH_COOKIE))
+    if binding is not None:
+        if old_access.get("sid"):
+            from app.services import mobile_session_service as mobile
+
+            await mobile.revoke_session(db, old_access["sid"], "switched_school")
+        return APIResponse(data=result.tokens, message="Switched school.")
     set_auth_cookies(response, result.tokens, remember=remember)
     return APIResponse(data=result.tokens, message="Switched school.")

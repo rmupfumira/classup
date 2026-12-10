@@ -36,6 +36,10 @@ const config: CapacitorConfig = {
       launchAutoHide: true,
       backgroundColor: '#1B3A6B',
     },
+    // Show pushes that arrive while the app is open, too.
+    PushNotifications: {
+      presentationOptions: ['badge', 'sound', 'alert'],
+    },
   },
 };
 

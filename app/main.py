@@ -17,6 +17,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import settings
 from app.database import close_db, start_db_stats, stop_db_stats
+from app.services import push_dispatch  # noqa: F401  (registers the push-on-notification ORM hooks)
 from app.exceptions import (
     create_exception_handlers,
 )

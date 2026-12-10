@@ -166,6 +166,35 @@ def _list_unsubscribe_headers(
     return headers
 
 
+async def _in_app_for_admins(db, tenant_id, admin_ids, notification_type: str,
+                             title: str, body: str) -> int:
+    """In-app rows for admins emailed by ``notify_admins`` who don't already
+    have the same one from the last 10 minutes. Returns rows written."""
+    from datetime import timedelta
+
+    from app.models.notification import Notification
+    from app.services.notification_service import get_notification_service
+
+    if not admin_ids:
+        return 0
+    since = datetime.now(timezone.utc) - timedelta(minutes=10)
+    have = set((await db.execute(
+        select(Notification.user_id).where(
+            Notification.tenant_id == tenant_id,
+            Notification.user_id.in_(admin_ids),
+            Notification.notification_type == notification_type,
+            Notification.title == title[:255],
+            Notification.created_at >= since,
+        )
+    )).scalars().all())
+    todo = [uid for uid in admin_ids if uid not in have]
+    if todo:
+        await get_notification_service().create_bulk_notifications(
+            db, todo, title[:255], body, notification_type, tenant_id=tenant_id,
+        )
+    return len(todo)
+
+
 async def _resolve_unsubscribe_user_id(email: str) -> "_uuid.UUID | None":
     """Best-effort: the user an outgoing mail is addressed to.
 
@@ -778,8 +807,11 @@ class EmailService:
         title: str,
         body: str,
         action_url: str | None = None,
+        in_app: bool = True,
     ) -> None:
-        """Send a notification email to all SCHOOL_ADMIN users in a tenant."""
+        """Send a notification email to all SCHOOL_ADMIN users in a tenant.
+        ``in_app=False`` when the caller already wrote the admins' in-app
+        rows itself (with its own wording / links)."""
         from app.models import Tenant, User
         from app.models.user import Role
 
@@ -813,6 +845,16 @@ class EmailService:
                 logger.exception(
                     f"Failed to send admin notification to {admin.email}"
                 )
+
+        # Whatever is emailed is also an in-app notification (and so a
+        # push). Callers that already wrote one for some admins are skipped.
+        if not in_app:
+            return
+        try:
+            await _in_app_for_admins(db, tenant_id, [a.id for a in admins],
+                                     notification_type, title, body)
+        except Exception:
+            logger.exception("Failed to add in-app admin notification %s", notification_type)
 
     async def send_invoice_notification(
         self,

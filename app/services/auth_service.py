@@ -103,7 +103,9 @@ class AuthService:
     # Login — the ONE code path used by the web form and the JSON API.
     # ------------------------------------------------------------------
 
-    async def login(self, db: AsyncSession, request: LoginRequest) -> LoginResult:
+    async def login(
+        self, db: AsyncSession, request: LoginRequest, app_binding=None,
+    ) -> LoginResult:
         """Password step of sign-in (web form and ``/api/v1/auth/login``).
 
         Owner directive 2026-10-06: the same email can be registered at
@@ -170,7 +172,7 @@ class AuthService:
             raise await self._choose_tenant(db, request.email, matches, request.remember_me)
 
         await login_throttle.record_success(keys)
-        return await self._after_password(db, matches[0], request.remember_me)
+        return await self._after_password(db, matches[0], request.remember_me, app_binding)
 
     async def login_with_preauth(
         self, db: AsyncSession, preauth_token: str, tenant_slug: str,
@@ -241,7 +243,7 @@ class AuthService:
         return await self._after_password(db, user, remember)
 
     async def _after_password(
-        self, db: AsyncSession, user: User, remember: bool,
+        self, db: AsyncSession, user: User, remember: bool, app_binding=None,
     ) -> LoginResult:
         """Password verified for ``user`` — enforce active + MFA, or issue tokens."""
         if not user.is_active:
@@ -254,11 +256,11 @@ class AuthService:
             )
             return LoginResult(user=user, mfa_token=challenge, remember=remember)
 
-        tokens = await self.issue_tokens(db, user, remember=remember)
+        tokens = await self.issue_tokens(db, user, remember=remember, app_binding=app_binding)
         return LoginResult(user=user, tokens=tokens, remember=remember)
 
     async def complete_mfa(
-        self, db: AsyncSession, mfa_token: str, code: str,
+        self, db: AsyncSession, mfa_token: str, code: str, app_binding=None,
     ) -> LoginResult:
         """Second step of a 2FA login (web ``/login/mfa`` and API
         ``/auth/login/mfa``). Accepts a 6-digit TOTP or a one-use backup
@@ -331,12 +333,13 @@ class AuthService:
             except (TypeError, ValueError):
                 switched_from = None
             await school_join_service.record_switch(db, None, user)
-        tokens = await self.issue_tokens(db, user, remember=remember)
+        tokens = await self.issue_tokens(db, user, remember=remember, app_binding=app_binding)
         return LoginResult(user=user, tokens=tokens, remember=remember,
                            joined=joined, switched_from=switched_from)
 
     async def switch_school(
         self, db: AsyncSession, current: User, tenant_id: uuid.UUID, remember: bool,
+        app_binding=None,
     ) -> LoginResult:
         """Sign the same person in at another of their schools (rows linked
         by ``person_id`` only). A target that needs two-factor the current
@@ -354,22 +357,39 @@ class AuthService:
             )
             return LoginResult(user=target, mfa_token=challenge, remember=remember,
                                switched_from=current.id)
-        tokens = await self.issue_tokens(db, target, remember=remember)
+        tokens = await self.issue_tokens(db, target, remember=remember, app_binding=app_binding)
         await school_join_service.record_switch(db, current, target)
         return LoginResult(user=target, tokens=tokens, remember=remember,
                            switched_from=current.id)
 
     async def issue_tokens(
-        self, db: AsyncSession, user: User, remember: bool = False,
+        self, db: AsyncSession, user: User, remember: bool = False, app_binding=None,
     ) -> LoginResponse:
-        """Mint an access + refresh pair for a fully authenticated user."""
+        """Mint an access + refresh pair for a fully authenticated user.
+
+        ``app_binding`` (a signed Android/iOS installation): also start a
+        device session and put its ``sid`` and the installation ``iid`` in
+        both tokens. The app always stays signed in ("remember"); its
+        biometric lock covers the shared-device case.
+        """
         with account_scope(user.tenant_id, "auth: record super admin sign-in"):
             user.last_login_at = datetime.utcnow()
             await db.commit()
-        return self._token_pair(user, remember)
+        if app_binding is None:
+            return self._token_pair(user, remember)
+
+        from app.services import mobile_session_service as mobile
+
+        lifetime = refresh_lifetime(user.role, True)
+        sess = await mobile.create_session(
+            db, user, app_binding, expires_at=datetime.utcnow() + lifetime,
+        )
+        return self._token_pair(
+            user, True, extra={"sid": sess.id, "iid": app_binding.installation.id},
+        )
 
     @staticmethod
-    def _token_pair(user: User, remember: bool) -> LoginResponse:
+    def _token_pair(user: User, remember: bool, extra: dict | None = None) -> LoginResponse:
         tv = int(user.token_version or 0)
         access_token = create_access_token(
             user_id=user.id,
@@ -377,11 +397,12 @@ class AuthService:
             role=user.role,
             name=user.full_name,
             token_version=tv,
+            extra_claims=extra,
         )
         lifetime = refresh_lifetime(user.role, remember)
         refresh_token = create_refresh_token(
             user_id=user.id, token_version=tv, remember=remember or user.role == "PARENT",
-            expires_delta=lifetime,
+            expires_delta=lifetime, extra_claims=extra,
         )
         return LoginResponse(
             access_token=access_token,
@@ -754,7 +775,7 @@ class AuthService:
         )
 
     async def refresh_token(
-        self, db: AsyncSession, refresh_token: str
+        self, db: AsyncSession, refresh_token: str, installation=None,
     ) -> LoginResponse:
         """Rotate a refresh token: returns a new access + refresh pair.
 
@@ -794,6 +815,21 @@ class AuthService:
         if "tv" in payload and int(payload["tv"]) != int(user.token_version or 0):
             raise UnauthorizedException("Your session has ended. Please sign in again.")
 
+        # App refresh tokens work only with their installation's signature
+        # (``installation`` is set by the API after checking it) and only
+        # while their device session is live.
+        app_session = None
+        extra = None
+        if payload.get("iid"):
+            if installation is None or str(installation.id) != str(payload["iid"]):
+                raise UnauthorizedException("Your session has ended. Please sign in again.")
+            from app.services import mobile_session_service as mobile
+
+            app_session = await mobile.get_active_session(
+                db, payload.get("sid"), user_id=user.id, installation_id=installation.id,
+            )
+            extra = {"sid": app_session.id, "iid": installation.id}
+
         jti = payload["jti"]
         remaining = max(1, int(payload["exp"]) - int(time.time()))
         grace = settings.jwt_refresh_reuse_grace_seconds
@@ -823,8 +859,15 @@ class AuthService:
                 "This sign-in was ended for your security. Please sign in again."
             )
 
-        tokens = self._token_pair(user, remember=bool(payload.get("rm", True)))
+        tokens = self._token_pair(user, remember=bool(payload.get("rm", True)), extra=extra)
         await _security_store.set(f"rt_grace:{jti}", tokens.model_dump_json(), ttl=grace)
+        if app_session is not None:
+            from app.services import mobile_session_service as mobile
+
+            await mobile.touch_session(
+                db, app_session,
+                expires_at=datetime.utcnow() + refresh_lifetime(user.role, True),
+            )
         return tokens
 
     async def revoke_refresh_token(self, refresh_token: str | None) -> None:

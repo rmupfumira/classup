@@ -39,6 +39,7 @@ from app.models.notification import (
     types_for_category,
 )
 from app.utils.tenant_context import get_tenant_id, get_tenant_id_or_none
+from app.services import push_dispatch  # noqa: F401,E402  (push-on-notification ORM hooks)
 
 # Sentinel so callers can pass tenant_id=None explicitly to mean
 # "this is a super-admin notification" (legitimate NULL in DB),
