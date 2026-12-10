@@ -72,12 +72,16 @@ def decorate_conversations(convs: Iterable[dict], tz: ZoneInfo, today: date) -> 
     return out
 
 
-def thread_items(messages: Iterable[Any], user_id: Any, tz: ZoneInfo, today: date) -> list[dict]:
+def thread_items(messages: Iterable[Any], user_id: Any, tz: ZoneInfo, today: date,
+                 read_ids: set | None = None) -> list[dict]:
     """Chat items in order: ``{"kind": "day", "label"}`` separators and
     ``{"kind": "msg", "msg", "own", "time", "receipt"}`` rows.
 
     ``receipt`` is set on the parent's own LAST message only: "seen"
-    when any recipient has read it, else "sent".
+    when any recipient has read it, else "sent". ``read_ids``: ids of the
+    messages someone has read, queried by the caller (the thread's message
+    rows are loaded without their recipients, so reading
+    ``message.recipients`` here would be a lazy load in sync code).
     """
     items: list[dict] = []
     last_day: date | None = None
@@ -99,8 +103,10 @@ def thread_items(messages: Iterable[Any], user_id: Any, tz: ZoneInfo, today: dat
     # Only when the parent's message is the newest one in the thread.
     if own_last_idx is not None and own_last_idx == len(items) - 1:
         m = items[own_last_idx]["msg"]
-        recipients = getattr(m, "recipients", None) or []
-        items[own_last_idx]["receipt"] = (
-            "seen" if any(getattr(r, "is_read", False) for r in recipients) else "sent"
-        )
+        if read_ids is not None:
+            seen = m.id in read_ids
+        else:
+            recipients = m.__dict__.get("recipients") or []  # only if already loaded
+            seen = any(getattr(r, "is_read", False) for r in recipients)
+        items[own_last_idx]["receipt"] = "seen" if seen else "sent"
     return items

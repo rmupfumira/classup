@@ -267,7 +267,13 @@ async def messages_thread(
         # receipt on their last message. Same data and JS as staff.
         from app.web._parent_messages import initials, thread_items
         tz, today = await _school_clock(db)
-        context["chat_items"] = thread_items(messages_list, user.id, tz, today)
+        from app.models.message import MessageRecipient
+        own_ids = [m.id for m in messages_list if m.sender_id == user.id]
+        read_ids = set((await db.execute(
+            select(MessageRecipient.message_id).where(
+                MessageRecipient.message_id.in_(own_ids), MessageRecipient.is_read.is_(True))
+        )).scalars()) if own_ids else set()
+        context["chat_items"] = thread_items(messages_list, user.id, tz, today, read_ids)
         context["other_initials"] = initials(other_user_name)
         context["is_office"] = bool(contact) and other_user_name == "School office"
         return templates.TemplateResponse("messages/parent_thread.html", context)
