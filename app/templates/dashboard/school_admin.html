@@ -66,7 +66,7 @@
             Update Payment
         </a>
     </div>
-    {% elif subscription.status == 'ACTIVE' %}
+    {% elif subscription.status == 'ACTIVE' and subscription.recently_changed %}
     <div class="bg-emerald-50 ring-1 ring-emerald-200 rounded-3xl p-3 md:px-5 flex items-center justify-between gap-3">
         <div class="flex items-center gap-3">
             <div class="w-8 h-8 bg-green-100 rounded-lg flex items-center justify-center flex-shrink-0">
@@ -194,7 +194,7 @@
             {% endfor %}
         </div>
     </div>
-    {% elif setup_status and setup_status.is_complete %}
+    {% elif show_setup_complete %}
     <!-- Setup Complete Banner (dismissable) -->
     <div id="setup-complete-banner" class="bg-emerald-50 ring-1 ring-emerald-200 rounded-3xl p-4 md:px-5 flex items-center justify-between gap-3">
         <div class="flex items-center gap-3">

@@ -241,6 +241,29 @@ async def _get_parent_dashboard_data(db: AsyncSession, user_id, request: Request
     }
 
 
+RECENT_PLAN_CHANGE_DAYS = 7
+
+
+async def _first_time_setup_complete(db: AsyncSession) -> bool:
+    """True the first time only: records on the school that the "setup
+    complete" banner has been shown."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from app.models import Tenant
+
+    tenant = await db.get(Tenant, get_tenant_id())
+    if tenant is None:
+        return False
+    settings = dict(tenant.settings or {})
+    if settings.get("setup_complete_shown_at"):
+        return False
+    settings["setup_complete_shown_at"] = date.today().isoformat()
+    tenant.settings = settings
+    flag_modified(tenant, "settings")
+    await db.commit()
+    return True
+
+
 async def _school_year_card(db: AsyncSession, tenant, dashboard) -> dict | None:
     """Term or holidays, when school opens, and the selected child's next
     fee payment. Fails soft: the dashboard never breaks over it."""
@@ -480,6 +503,15 @@ async def dashboard(
         academic_service = get_academic_service()
         setup_status = await academic_service.get_setup_status(db)
         context["setup_status"] = setup_status
+        # "School setup complete!" is shown once, the first time the
+        # dashboard sees setup finished; after that it is never shown again.
+        if setup_status and setup_status.get("is_complete") and not _is_prefetch(request):
+            try:
+                context["show_setup_complete"] = await _first_time_setup_complete(db)
+                if context["show_setup_complete"]:
+                    await db.refresh(user)  # the commit expires the session
+            except Exception:
+                logger.exception("Could not record the setup-complete banner")
 
         # Add dashboard stats (real data from database)
         stats = await _get_school_admin_dashboard_data(db)
@@ -507,6 +539,13 @@ async def dashboard(
                     "trial_end": subscription.trial_end,
                     "current_period_end": subscription.current_period_end,
                     "plan_name": None,
+                    # An active plan is only worth a banner for a week after
+                    # it started, renewed, was upgraded or switched (every one
+                    # of those sets current_period_start); warnings always show.
+                    "recently_changed": bool(
+                        subscription.current_period_start
+                        and 0 <= (date.today() - subscription.current_period_start).days <= RECENT_PLAN_CHANGE_DAYS
+                    ),
                 }
                 if subscription.plan_id:
                     plan = subscription.plan
