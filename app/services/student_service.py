@@ -164,6 +164,25 @@ class StudentService:
 
         return student
 
+    async def _free_admission_number(
+        self, db: AsyncSession, value: str | None, *, exclude_id: uuid.UUID | None = None,
+    ) -> str | None:
+        """Normalise an admission number and refuse one another live learner
+        of this school already has (409)."""
+        value = (value or "").strip() or None
+        if value is None:
+            return None
+        stmt = select(Student.id).where(
+            Student.tenant_id == get_tenant_id(),
+            Student.deleted_at.is_(None),
+            func.lower(Student.admission_number) == value.lower(),
+        )
+        if exclude_id is not None:
+            stmt = stmt.where(Student.id != exclude_id)
+        if (await db.execute(stmt)).first() is not None:
+            raise ConflictException(f"Another learner already has admission number {value}.")
+        return value
+
     async def create_student(
         self,
         db: AsyncSession,
@@ -199,6 +218,7 @@ class StudentService:
             emergency_contacts=[c.model_dump() for c in data.emergency_contacts],
             notes=data.notes,
             national_id=(data.national_id or "").strip() or None,
+            admission_number=await self._free_admission_number(db, data.admission_number),
             medical_aid=(data.medical_aid.model_dump() if data.medical_aid else None),
             # Residence is nullable in the schema + DB. For a MIXED
             # tenant the UI should enforce this; for a pure
@@ -629,6 +649,10 @@ class StudentService:
         if "national_id" in update_data:
             v = update_data["national_id"]
             update_data["national_id"] = (v or "").strip() or None if isinstance(v, str) else v
+        if "admission_number" in update_data:
+            update_data["admission_number"] = await self._free_admission_number(
+                db, update_data["admission_number"], exclude_id=student.id,
+            )
 
         for field, value in update_data.items():
             setattr(student, field, value)

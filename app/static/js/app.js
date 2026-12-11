@@ -99,6 +99,27 @@ const ClassUp = {
     },
 
     /**
+     * Grade letter for a percentage — the same rule as the server
+     * (app/services/assessment_maths.band_for): bands inclusive, the last
+     * overlapping band wins, a value in a gap takes the band below, outside
+     * the scale → ''.
+     */
+    gradeFor(pct, bands) {
+        const p = Number(pct);
+        if (pct === null || pct === undefined || pct === '' || Number.isNaN(p)) return '';
+        const scale = (bands || [])
+            .map(b => ({ min: Number(b.min), max: Number(b.max), grade: b.grade }))
+            .filter(b => !Number.isNaN(b.min) && !Number.isNaN(b.max) && b.grade !== undefined && b.grade !== null && b.grade !== '');
+        if (!scale.length) return '';
+        let hit = null;
+        for (const b of scale) if (b.min <= p && p <= b.max) hit = b;
+        if (hit) return String(hit.grade);
+        if (p < Math.min(...scale.map(b => b.min)) || p > Math.max(...scale.map(b => b.max))) return '';
+        const below = scale.filter(b => b.max < p).sort((a, b) => a.max - b.max);
+        return below.length ? String(below[below.length - 1].grade) : '';
+    },
+
+    /**
      * Display a toast notification
      * @param {string} message - The message to display
      * @param {string} type - Type: 'success', 'error', 'warning', 'info'

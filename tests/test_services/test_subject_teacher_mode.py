@@ -253,6 +253,35 @@ class TestGradingPermissionGate:
         assert allowed is True
 
     @pytest.mark.asyncio
+    async def test_class_teacher_loses_a_subject_once_someone_teaches_it(self, db, world):
+        """Owner decision D3 (2026-12-11): with subject teachers on, the
+        class teacher marks only the subjects no one else is assigned to;
+        with the setting off they keep every subject."""
+        svc = get_academic_service()
+        from app.utils.tenant_context import _tenant_id
+
+        tok = _tenant_id.set(world["tid"])
+        try:
+            await svc.assign_subject_teacher(
+                db, class_id=world["cls"].id, subject_id=world["subj"].id,
+                teacher_id=world["subject_teacher"].id,
+            )
+        finally:
+            _tenant_id.reset(tok)
+
+        args = dict(teacher_id=world["class_teacher"].id, class_id=world["cls"].id,
+                    subject_id=world["subj"].id)
+        assert await svc.can_teacher_grade_subject(db, **args, subject_teacher_mode=True) is False
+        assert await svc.can_teacher_grade_subject(db, **args, subject_teacher_mode=False) is True
+        # A subject nobody is assigned to stays with the class teacher.
+        assert await svc.can_teacher_grade_subject(
+            db, teacher_id=world["class_teacher"].id, class_id=world["cls"].id,
+            subject_id=world["other_subj"].id, subject_teacher_mode=True,
+        ) is True
+        # The school's own setting is used when no mode is passed (on here).
+        assert await svc.can_teacher_grade_subject(db, **args) is False
+
+    @pytest.mark.asyncio
     async def test_mode_off_subject_teacher_table_ignored(self, db, world):
         """Feature OFF: the specialist assignment exists in the DB
         but the gate pretends it's not there. Only teacher_classes

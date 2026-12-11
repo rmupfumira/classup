@@ -59,6 +59,21 @@ async def settings_general(
 
     tenant = await current_tenant(request, db)
 
+    from sqlalchemy import select as _select
+
+    from app.models.user import User as _User
+    from app.services import staff_responsibility_service as _resp
+
+    leadership = [_resp.to_dict(r) for r in await _resp.list_live(db)]
+    staff = (await db.execute(
+        _select(_User).where(
+            _User.tenant_id == get_tenant_id(),
+            _User.role.in_(_resp.STAFF_ROLES),
+            _User.is_active.is_(True),
+            _User.deleted_at.is_(None),
+        ).order_by(_User.last_name, _User.first_name)
+    )).scalars().all()
+
     return templates.TemplateResponse(
         "settings/general.html",
         {
@@ -66,6 +81,8 @@ async def settings_general(
             "user": current_user,
             "tenant": tenant,
             "active_tab": "general",
+            "leadership": leadership,
+            "staff": staff,
         },
     )
 

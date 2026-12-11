@@ -20,6 +20,8 @@ from app.web import (
     help as help_web,
     imports,
     invitations,
+    marking,
+    report_cards,
     knowledge,
     messages,
     mis,
@@ -112,6 +114,8 @@ web_router.include_router(mis.router)
 # when the feature's off, so we register unconditionally rather than
 # wrapping with require_feature here.
 web_router.include_router(exams.router)
+web_router.include_router(marking.router)  # My marking + assessment series (not exam-gated)
+web_router.include_router(report_cards.router)  # term report cards: class teacher, head, parents
 
 # Must be registered LAST — /{slug} is a catch-all that matches any
 # top-level path not claimed by another route. Keep it at the bottom.

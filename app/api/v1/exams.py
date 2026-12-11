@@ -52,7 +52,10 @@ class AddPaperRequest(BaseModel):
 class ResultRow(BaseModel):
     student_id: uuid.UUID
     marks_obtained: float | None = None
+    # ENTERED | ABSENT | EXEMPT (or the older is_absent / is_exempt flags).
+    status: str | None = None
     is_absent: bool = False
+    is_exempt: bool = False
     remarks: str | None = None
 
 
@@ -129,6 +132,7 @@ def _result_dict(r) -> dict:
         "percentage": float(r.percentage) if r.percentage is not None else None,
         "grade_letter": r.grade_letter,
         "is_absent": r.is_absent,
+        "status": r.status,
         "remarks": r.remarks,
         "marked_by_name": (
             f"{r.marker.first_name} {r.marker.last_name}"
@@ -266,6 +270,8 @@ async def finalize_exam(
         status="success",
         data=summary,
         message=(
+            "Finalised. This exam is part of an assessment series: its results go on the term "
+            "report cards (Class reports)." if summary.get("series") else
             f"Finalised. {summary['reports_created']} new report cards drafted, "
             f"{summary['reports_updated']} existing drafts updated, "
             f"{summary['reports_skipped_finalized']} skipped (already finalised)."

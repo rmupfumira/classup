@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+
+{% block title %}Positions - {{ series.name }} - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <nav class="flex items-center gap-1.5 text-xs text-navy-500" aria-label="Breadcrumb">
+        <a href="/assessment/series" class="hover:text-navy-700">Assessment series</a>
+        <span aria-hidden="true">›</span><a href="/assessment/series/{{ series.id }}" class="hover:text-navy-700">{{ series.name }}</a>
+        <span aria-hidden="true">›</span><span>Positions</span>
+    </nav>
+
+    <section class="cu-card p-4 flex flex-wrap items-center gap-3">
+        <div class="flex-1 min-w-0">
+            <h1 class="text-lg font-bold text-navy-900">Positions</h1>
+            <p class="text-xs text-navy-500">
+                {% if not ranking.class_positions and not ranking.grade_positions %}Positions are switched off in <a class="underline" href="/assessment/settings">Assessment settings</a>.
+                {% else %}Provisional positions use every mark entered so far; final positions (on publication) use accepted subjects only.{% endif %}
+            </p>
+        </div>
+        {% if ranking.class_positions or ranking.grade_positions %}
+        <button type="button" class="cu-btn-gold" data-onclick="calculate()">Calculate provisional positions</button>
+        {% endif %}
+    </section>
+
+    {% if not tables %}
+    <div class="cu-card cu-empty"><p class="cu-empty-title">No positions yet</p><p class="cu-empty-text">Calculate them once marks are in.</p></div>
+    {% endif %}
+
+    {% for t in tables %}
+    <section class="cu-card p-0 overflow-hidden" aria-labelledby="t-{{ loop.index }}">
+        <div class="px-4 pt-4 pb-2 flex flex-wrap items-baseline gap-2">
+            <h2 id="t-{{ loop.index }}" class="flex-1 text-sm font-bold text-navy-800">{{ t.title }}</h2>
+            <span class="{{ 'cu-chip-emerald' if t.kind == 'FINAL' else 'cu-chip-gold' }}">{{ 'Final' if t.kind == 'FINAL' else 'Provisional' }}</span>
+            <span class="text-xs text-navy-500">{{ t.when }}</span>
+        </div>
+        <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+                <thead class="text-left text-xs uppercase text-navy-500"><tr>
+                    <th scope="col" class="px-4 py-2">Position</th><th scope="col" class="px-4 py-2">Learner</th><th scope="col" class="px-4 py-2 text-right">{{ basis_label }}</th>
+                </tr></thead>
+                <tbody class="divide-y divide-navy-50">
+                    {% for row in t.rows %}
+                    <tr>
+                        <td class="px-4 py-2 font-semibold text-navy-900">{% if row.position %}{{ row.position }} <span class="font-normal text-navy-500">of {{ row.population }}</span>{% else %}—{% endif %}</td>
+                        <td class="px-4 py-2">{{ row.name }}{% if not row.complete %} <span class="cu-chip-neutral">Marks missing</span>{% endif %}</td>
+                        <td class="px-4 py-2 text-right tabular-nums">{{ row.basis or '—' }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </section>
+    {% endfor %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+async function calculate() {
+    try {
+        const r = await ClassUp.fetch({{ ('/api/v1/assessment-series/' ~ series.id ~ '/rankings')|tojson }}, { method: 'POST', body: JSON.stringify({ kind: 'PROVISIONAL' }) });
+        ClassUp.toast(r.message || 'Done', 'success');
+        setTimeout(() => window.location.reload(), 400);
+    } catch (e) { /* toast shown */ }
+}
+</script>
+{% endblock %}

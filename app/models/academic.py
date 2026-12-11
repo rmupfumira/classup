@@ -353,9 +353,17 @@ class GradingSystem(TenantScopedModel):
     tenant = relationship("Tenant", back_populates="grading_systems", lazy="select")  # loaded on access only; nothing reads it per page
 
     def get_grade_for_percentage(self, percentage: float) -> dict | None:
-        """Get the grade info for a given percentage."""
-        for grade_info in self.grades:
-            if grade_info.get("min", 0) <= percentage <= grade_info.get("max", 100):
+        """The grade band for a percentage (``assessment_maths.band_for``:
+        inclusive, last overlap wins, a gap takes the band below)."""
+        from app.services.assessment_maths import band_for
+
+        hit = band_for(percentage, self.grades)
+        if hit is None:
+            return None
+        for grade_info in reversed(self.grades or []):
+            if (str(grade_info.get("grade")) == hit.grade
+                    and float(grade_info.get("min", 0)) == float(hit.min)
+                    and float(grade_info.get("max", 100)) == float(hit.max)):
                 return grade_info
         return None
 

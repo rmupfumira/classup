@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+
+{% block title %}{{ b.class.name }} reports - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <nav class="flex items-center gap-1.5 text-xs text-navy-500" aria-label="Breadcrumb">
+        <a href="/class-reports" class="hover:text-navy-700">Class reports</a>
+        <span aria-hidden="true">›</span><span>{{ b.series.name }} · {{ b.class.name }}</span>
+    </nav>
+
+    <section class="cu-card p-4 flex flex-wrap items-center gap-3">
+        <div class="flex-1 min-w-0">
+            <h1 class="text-lg font-bold text-navy-900">{{ b.class.name }} — term reports</h1>
+            <p class="text-xs text-navy-500">Write each learner's remark, then send the reports to the head. A report can go once every subject is accepted and the remark is written.</p>
+        </div>
+        <button type="button" class="cu-btn-gold" data-onclick="submitAll()" {% if not b.ready %}disabled{% endif %}>Send {{ b.ready }} ready report{{ '' if b.ready == 1 else 's' }} to the head</button>
+    </section>
+
+    <section class="cu-card p-4" aria-labelledby="subj-h">
+        <h2 id="subj-h" class="text-sm font-bold text-navy-800 mb-2">Subjects</h2>
+        <ul class="flex flex-wrap gap-2">
+            {% for s in b.subjects %}
+            <li><a href="/marking/{{ b.exam_id }}/{{ s.id }}" class="{{ {'ACCEPTED': 'cu-chip-emerald', 'SUBMITTED': 'cu-chip-gold', 'RETURNED': 'cu-chip-red'}.get(s.state, 'cu-chip-neutral') }} min-h-[44px] inline-flex items-center" title="Open the mark sheet (accept or return it there)">{{ s.name }} · {{ {'ACCEPTED': 'Accepted', 'SUBMITTED': 'Submitted', 'RETURNED': 'Returned', 'DRAFT': 'Marking'}.get(s.state, s.state) }} ({{ s.marked }}/{{ s.roster }})</a></li>
+            {% endfor %}
+        </ul>
+    </section>
+
+    <section class="space-y-3" aria-label="Learners">
+        {% for l in b.learners %}
+        <article class="cu-card p-4 space-y-2" id="card-{{ l.card_id }}">
+            <div class="flex flex-wrap items-baseline gap-2">
+                <h3 class="flex-1 font-semibold text-navy-900">{{ l.name }}</h3>
+                {% if l.percentage is not none %}<span class="text-sm tabular-nums">{{ l.percentage }}%</span>{% endif %}
+                {% if l.position %}<span class="text-xs text-navy-500">Position {{ l.position }} of {{ l.population }} (provisional)</span>{% endif %}
+                <span class="{{ {'PUBLISHED': 'cu-chip-emerald', 'APPROVED': 'cu-chip-emerald', 'CLASS_SUBMITTED': 'cu-chip-gold', 'RETURNED': 'cu-chip-red'}.get(l.status, 'cu-chip-neutral') }}">{{ l.status_label }}</span>
+                <a class="text-xs underline text-navy-600" href="/report-cards/{{ l.card_id }}">Preview</a>
+            </div>
+            {% if l.return_reason %}<p class="text-sm text-red-700">Head: {{ l.return_reason }}</p>{% endif %}
+            {% if l.amendment_reason %}<p class="text-sm text-red-700">Amendment (published v{{ l.version }}): {{ l.amendment_reason }}</p>{% endif %}
+            {% if l.status in ('IN_PROGRESS', 'RETURNED') %}
+            <form data-onsubmit="saveRemark(event, '{{ l.card_id }}')" class="space-y-2">
+                <label class="block text-xs font-semibold text-navy-600" for="r-{{ l.card_id }}">Class teacher remark</label>
+                <textarea id="r-{{ l.card_id }}" name="class_remark" rows="2" maxlength="1000" class="cu-input w-full" data-remark>{{ l.class_remark }}</textarea>
+                {% if b.extras %}
+                <div class="grid sm:grid-cols-3 gap-2">
+                    {% for ex in b.extras %}
+                    <label class="text-xs text-navy-600">{{ ex }}<input class="cu-input w-full" name="extra:{{ ex }}" maxlength="200" value="{{ l.extras.get(ex, '') }}"></label>
+                    {% endfor %}
+                </div>
+                {% endif %}
+                <div class="flex flex-wrap items-center gap-2">
+                    <button type="submit" class="cu-btn-secondary text-sm">Save</button>
+                    {% for p in l.problems %}<span class="cu-chip-neutral text-xs">{{ p.message }}</span>{% endfor %}
+                </div>
+            </form>
+            {% elif l.class_remark %}
+            <p class="text-sm text-navy-700 whitespace-pre-line"><span class="text-xs font-semibold text-navy-500">Remark:</span> {{ l.class_remark }}</p>
+            {% endif %}
+        </article>
+        {% endfor %}
+    </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+const BOARD = {{ {'series': b.series.id, 'klass': b.class.id}|tojson }};
+async function saveRemark(event, cardId) {
+    event.preventDefault();
+    const form = event.target;
+    const extras = {};
+    form.querySelectorAll('[name^="extra:"]').forEach(el => { extras[el.name.slice(6)] = el.value; });
+    try {
+        const r = await ClassUp.fetch('/api/v1/report-cards/' + cardId + '/remark', {
+            method: 'PUT', body: JSON.stringify({ class_remark: form.class_remark.value, extras: extras }) });
+        ClassUp.toast(r.message || 'Saved', 'success');
+        setTimeout(() => window.location.reload(), 400);
+    } catch (e) { /* toast shown */ }
+}
+async function submitAll() {
+    if (!(await ClassUp.confirm('Send every ready report to the head?'))) return;
+    try {
+        const r = await ClassUp.fetch('/api/v1/assessment-series/' + BOARD.series + '/classes/' + BOARD.klass + '/report-cards/submit', {
+            method: 'POST', body: JSON.stringify({}) });
+        ClassUp.toast(r.message || 'Sent', 'success');
+        setTimeout(() => window.location.reload(), 400);
+    } catch (e) { /* toast shown */ }
+}
+</script>
+{% endblock %}

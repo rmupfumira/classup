@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+
+{% block title %}Assessment series - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <section class="cu-hero">
+        <div>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Marks</span>
+            <h1 class="cu-page-title leading-tight text-white">Assessment series</h1>
+            <p class="mt-2 text-sm text-white/80">A term's marking for one or more grades: papers per subject, who marks, deadlines.</p>
+            <a href="/assessment/settings" class="cu-btn-soft mt-3 inline-flex">Assessment settings</a>
+        </div>
+    </section>
+
+    <section class="cu-card p-4" aria-labelledby="new-series">
+        <h2 id="new-series" class="text-sm font-bold text-navy-800 mb-3">New series</h2>
+        {% if not grades %}
+        <p class="text-sm text-navy-600">Add grade levels first (Settings → Grade Levels) and put each class in a grade.</p>
+        {% else %}
+        <form id="series-form" class="grid gap-3 sm:grid-cols-2" data-onsubmit="createSeries(event)">
+            <label class="block text-sm font-semibold text-navy-800">Name
+                <input name="name" class="cu-input mt-1 w-full" maxlength="200" required placeholder="End of Term 3">
+            </label>
+            <div class="grid grid-cols-2 gap-3">
+                <label class="block text-sm font-semibold text-navy-800">Year
+                    <input name="academic_year" class="cu-input mt-1 w-full" inputmode="numeric" maxlength="4" required value="{{ (series[0].academic_year if series else '') }}">
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Term
+                    <select name="term" class="cu-select mt-1 w-full">{% for tn in (1, 2, 3, 4) %}<option value="{{ tn }}">Term {{ tn }}</option>{% endfor %}</select>
+                </label>
+            </div>
+            <label class="block text-sm font-semibold text-navy-800">Type
+                <select name="kind" class="cu-select mt-1 w-full">
+                    <option value="END_OF_TERM">End of term</option>
+                    <option value="MID_TERM">Mid-term</option>
+                    <option value="CONTINUOUS">Continuous assessment</option>
+                </select>
+            </label>
+            <label class="block text-sm font-semibold text-navy-800">Marks due
+                <input name="submission_deadline" type="date" class="cu-input mt-1 w-full">
+            </label>
+            <fieldset class="sm:col-span-2">
+                <legend class="text-sm font-semibold text-navy-800">Grades</legend>
+                <div class="mt-1 flex flex-wrap gap-2">
+                    {% for g in grades %}
+                    <label class="inline-flex items-center gap-2 rounded-xl border border-navy-100 px-3 min-h-[44px] cursor-pointer has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+                        <input type="checkbox" name="grade" value="{{ g.id }}" class="h-5 w-5"> <span class="text-sm">{{ g.name }}</span>
+                    </label>
+                    {% endfor %}
+                </div>
+            </fieldset>
+            <div class="sm:col-span-2"><button type="submit" class="cu-btn-gold">Create series</button></div>
+        </form>
+        {% endif %}
+    </section>
+
+    {% if series %}
+    <section class="cu-card p-0 overflow-hidden" aria-label="Series">
+        <ul class="divide-y divide-navy-50" id="series-list">
+            {% for s in series %}
+            <li>
+                <a href="/assessment/series/{{ s.id }}" class="cu-tap-row flex items-center gap-3 px-4 py-3 min-h-[56px] hover:bg-navy-50/60">
+                    <span class="flex-1 min-w-0">
+                        <span class="block text-sm font-semibold text-navy-900">{{ s.name }}</span>
+                        <span class="block text-xs text-navy-500">Term {{ s.term }} {{ s.academic_year }} · {{ s.grades|join(', ') }}{% if s.submission_deadline %} · due {{ s.submission_deadline }}{% endif %}</span>
+                    </span>
+                    <span class="{{ {'OPEN': 'cu-chip-emerald', 'CLOSED': 'cu-chip-neutral'}.get(s.status, 'cu-chip-gold') }}">{{ {'OPEN': 'Open', 'CLOSED': 'Closed'}.get(s.status, 'Draft') }}</span>
+                </a>
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+async function createSeries(event) {
+    event.preventDefault();
+    const f = event.target;
+    const grades = [...f.querySelectorAll('input[name="grade"]:checked')].map(x => x.value);
+    if (!grades.length) { ClassUp.toast('Choose at least one grade.', 'error'); return; }
+    const payload = {
+        name: f.name.value, academic_year: f.academic_year.value, term: Number(f.term.value),
+        kind: f.kind.value, grade_level_ids: grades,
+        submission_deadline: f.submission_deadline.value || null,
+    };
+    try {
+        const r = await ClassUp.fetch('/api/v1/assessment-series', { method: 'POST', body: JSON.stringify(payload) });
+        window.location.href = '/assessment/series/' + r.data.id;
+    } catch (err) { ClassUp.toast(err.message || 'Could not create the series', 'error'); }
+}
+</script>
+{% endblock %}

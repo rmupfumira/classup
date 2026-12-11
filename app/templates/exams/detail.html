@@ -405,7 +405,7 @@ const EXAM_STATUS = {{ exam.status | tojson }};
         try {
             const r = await ClassUp.fetch(`/api/v1/exams/subjects/${pid}/results`);
             const rows = r.data || [];
-            const marked = rows.filter(x => x.marks_obtained != null || x.is_absent).length;
+            const marked = rows.filter(x => x.marks_obtained != null || x.is_absent || x.status).length;
             const el = document.getElementById(`paper-progress-${pid}`);
             if (el) el.textContent = `${marked} marked`;
         } catch (_) {}

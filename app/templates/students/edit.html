@@ -57,6 +57,13 @@
                         <option value="OTHER" {% if student.gender == 'OTHER' %}selected{% endif %}>Other</option>
                     </select>
                 </div>
+                <div>
+                    <label for="admission_number" class="block text-sm font-medium text-neutral-700 mb-1">
+                        Admission number <span class="text-xs text-neutral-500">(optional)</span>
+                    </label>
+                    <input type="text" id="admission_number" name="admission_number" maxlength="50"
+                           value="{{ student.admission_number or '' }}" class="cu-input" autocomplete="off">
+                </div>
             </div>
         </div>
 
@@ -356,6 +363,7 @@ document.addEventListener('DOMContentLoaded', function() {
             allergies: formData.get('allergies') || null,
             medical_info: formData.get('medical_info') || null,
             notes: formData.get('notes') || null,
+            admission_number: (formData.get('admission_number') || '').trim() || null,
             is_active: formData.get('is_active') === 'true',
             emergency_contacts: []
         };

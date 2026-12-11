@@ -120,6 +120,12 @@
                         </div>
 
                         <dl class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+                            {% if student.admission_number %}
+                            <div>
+                                <dt class="text-navy-500">Admission number</dt>
+                                <dd class="text-navy-900 font-medium">{{ student.admission_number }}</dd>
+                            </div>
+                            {% endif %}
                             <div>
                                 <dt class="text-navy-500">Date of Birth</dt>
                                 <dd class="text-navy-900 font-medium">

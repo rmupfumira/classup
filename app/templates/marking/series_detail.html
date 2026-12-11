@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+
+{% block title %}{{ series.name }} - Assessment series - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <nav class="flex items-center gap-1.5 text-xs text-navy-500" aria-label="Breadcrumb">
+        <a href="/assessment/series" class="hover:text-navy-700">Assessment series</a>
+        <span aria-hidden="true">›</span><span>{{ series.name }}</span>
+    </nav>
+
+    <section class="cu-card p-4 flex flex-wrap items-start gap-3">
+        <div class="flex-1 min-w-0">
+            <h1 class="text-lg font-bold text-navy-900">{{ series.name }}</h1>
+            <p class="text-xs text-navy-500">Term {{ series.term }} {{ series.academic_year }}{% if series.submission_deadline %} · marks due {{ series.submission_deadline }}{% endif %}</p>
+        </div>
+        <span id="series-status" class="{{ {'OPEN': 'cu-chip-emerald', 'CLOSED': 'cu-chip-neutral'}.get(series.status, 'cu-chip-gold') }}">{{ {'OPEN': 'Open for marking', 'CLOSED': 'Closed'}.get(series.status, 'Draft') }}</span>
+        <div class="w-full flex flex-wrap gap-2">
+            {% if series.status == 'DRAFT' %}<button type="button" class="cu-btn-gold" data-onclick="setStatus('OPEN')">Open for marking</button>{% endif %}
+            {% if series.status == 'OPEN' %}<button type="button" class="cu-btn-soft" data-onclick="setStatus('CLOSED')">Close marking</button>{% endif %}
+            {% if series.status == 'CLOSED' %}<button type="button" class="cu-btn-soft" data-onclick="setStatus('OPEN')">Reopen marking</button>{% endif %}
+            <a href="/marking?academic_year={{ series.academic_year }}&term={{ series.term }}" class="cu-btn-soft">Marking progress</a>
+            <a href="/assessment/series/{{ series.id }}/positions" class="cu-btn-soft">Positions</a>
+        </div>
+    </section>
+
+    <p class="text-sm text-navy-600">Papers per subject. "Add up" totals the marks (54/60 + 32/40 = 86%); "Weighted" counts each paper by its weight. Papers can change until the first mark is entered.</p>
+
+    {% for grade, rows in by_grade.items() %}
+    <section class="cu-card p-0 overflow-hidden" aria-labelledby="g-{{ loop.index }}">
+        <h2 id="g-{{ loop.index }}" class="px-4 pt-4 pb-2 text-sm font-bold text-navy-800">{{ grade }}</h2>
+        <ul class="divide-y divide-navy-50">
+            {% for st in rows %}
+            <li class="px-4 py-3" data-structure="{{ st.id }}">
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="flex-1 min-w-0 text-sm font-semibold text-navy-900">{{ st.subject_name }}</span>
+                    <span class="text-xs text-navy-500" data-summary>{% for c in st.components %}{{ c.name }} /{{ c.possible }}{% if st.aggregation == 'WEIGHTED' %} ({{ c.weight|round(0)|int }}){% endif %}{% if not loop.last %} + {% endif %}{% endfor %}</span>
+                    {% if st.locked %}<span class="cu-chip-neutral">Marked</span>{% else %}
+                    <button type="button" class="cu-btn-soft !min-h-[44px]" data-onclick="toggleEdit('{{ st.id }}')">Edit papers</button>{% endif %}
+                </div>
+                {% if not st.locked %}
+                <form class="hidden mt-3 space-y-2" data-edit data-onsubmit="saveStructure(event, '{{ st.id }}')">
+                    <label class="block text-xs font-semibold text-navy-700">How papers add up
+                        <select name="aggregation" class="cu-select mt-1">
+                            <option value="SUM" {% if st.aggregation == 'SUM' %}selected{% endif %}>Add up the marks</option>
+                            <option value="WEIGHTED" {% if st.aggregation == 'WEIGHTED' %}selected{% endif %}>Weighted</option>
+                        </select>
+                    </label>
+                    <div data-rows class="space-y-2">
+                        {% for c in st.components %}
+                        <div class="flex flex-wrap gap-2" data-row>
+                            <input name="cname" class="cu-input w-36" value="{{ c.name }}" maxlength="100" aria-label="Paper name">
+                            <input name="possible" class="cu-input w-24" type="number" min="1" max="1000" value="{{ c.possible }}" aria-label="Out of">
+                            <input name="weight" class="cu-input w-24" type="number" min="0" step="any" value="{{ c.weight|round(2) }}" aria-label="Weight">
+                            <button type="button" class="cu-icon-btn" data-onclick="removeRow(this)" aria-label="Remove paper">✕</button>
+                        </div>
+                        {% endfor %}
+                    </div>
+                    <div class="flex gap-2">
+                        <button type="button" class="cu-btn-soft" data-onclick="addRow(this)">Add paper</button>
+                        <button type="submit" class="cu-btn-gold">Save papers</button>
+                    </div>
+                </form>
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% else %}
+    <div class="cu-card cu-empty"><p class="cu-empty-title">No subjects</p>
+        <p class="cu-empty-text">Give the classes of these grades their subjects (Classes → Subjects), then reopen this page.</p></div>
+    {% endfor %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+const SERIES_ID = {{ series.id|tojson }};
+async function setStatus(status) {
+    try {
+        const r = await ClassUp.fetch(`/api/v1/assessment-series/${SERIES_ID}/status`, { method: 'POST', body: JSON.stringify({ status }) });
+        ClassUp.toast(r.message || 'Saved', 'success');
+        setTimeout(() => window.location.reload(), 500);
+    } catch (err) { ClassUp.toast(err.message || 'Not saved', 'error'); }
+}
+function toggleEdit(id) {
+    document.querySelector(`[data-structure="${id}"] [data-edit]`).classList.toggle('hidden');
+}
+function addRow(btn) {
+    const rows = btn.closest('form').querySelector('[data-rows]');
+    const last = rows.querySelector('[data-row]:last-child');
+    const row = last.cloneNode(true);
+    row.querySelector('[name="cname"]').value = 'Paper ' + (rows.children.length + 1);
+    rows.appendChild(row);
+}
+function removeRow(btn) {
+    const rows = btn.closest('[data-rows]');
+    if (rows.children.length > 1) btn.closest('[data-row]').remove();
+}
+async function saveStructure(event, id) {
+    event.preventDefault();
+    const f = event.target;
+    const components = [...f.querySelectorAll('[data-row]')].map(r => ({
+        name: r.querySelector('[name="cname"]').value,
+        possible: Number(r.querySelector('[name="possible"]').value),
+        weight: r.querySelector('[name="weight"]').value === '' ? null : Number(r.querySelector('[name="weight"]').value),
+    }));
+    try {
+        const r = await ClassUp.fetch(`/api/v1/assessment-series/structures/${id}`, {
+            method: 'PUT', body: JSON.stringify({ aggregation: f.aggregation.value, components }),
+        });
+        ClassUp.toast(r.message || 'Saved', 'success');
+        setTimeout(() => window.location.reload(), 500);
+    } catch (err) { ClassUp.toast(err.message || 'Not saved', 'error'); }
+}
+</script>
+{% endblock %}

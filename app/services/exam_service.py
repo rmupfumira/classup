@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import exists, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -33,6 +33,7 @@ from app.models.exam import Exam, ExamResult, ExamStatus, ExamSubject
 from app.models.report import DailyReport, ReportTemplate
 from app.models.school_class import SchoolClass
 from app.models.student import Student
+from app.services import assessment_maths as maths
 from app.services.mis_service import classify_percentage
 from app.models.user import Role
 from app.utils.access_scope import subject_teacher_pairs, teacher_class_ids
@@ -60,8 +61,10 @@ def _scope_exams_to_teacher(stmt):
 
 
 def _scope_papers_to_teacher(stmt):
-    """Teachers mark every paper of their own classes, but only their
-    assigned subject's papers in classes they teach as a subject teacher."""
+    """Papers a teacher may SEE: every paper of a class they are the class
+    teacher of (they oversee its results) plus their own subject's papers
+    where they teach as a subject teacher. Marking is narrower — see
+    ``_scope_papers_to_marker``."""
     if get_current_user_role() == Role.TEACHER.value:
         uid = get_current_user_id()
         pairs = subject_teacher_pairs(uid).subquery()
@@ -73,6 +76,57 @@ def _scope_papers_to_teacher(stmt):
             ),
         ))
     return stmt
+
+
+async def _scope_papers_to_marker(db: AsyncSession, stmt):
+    """Papers the viewer may MARK (``assessment_access`` rule): a class
+    teacher no longer marks a subject another teacher is assigned to."""
+    from app.services import assessment_access
+
+    role = get_current_user_role()
+    if role in assessment_access.ADMIN_ROLES:
+        return stmt
+    uid = get_current_user_id_or_none()
+    if uid is None:
+        return stmt.where(false())
+    return stmt.where(await assessment_access.marking_filter(
+        db, uid, role, Exam.class_id, ExamSubject.subject_id,
+    ))
+
+
+async def _absent_policy(db: AsyncSession, tenant_id: uuid.UUID) -> str:
+    """What an absent paper counts as: ``tenant.settings.academics.
+    absent_counts_as`` = ZERO (default) | INCOMPLETE."""
+    from app.models.tenant import Tenant
+
+    settings = (await db.execute(
+        select(Tenant.settings).where(Tenant.id == tenant_id)
+    )).scalar_one_or_none() or {}
+    value = ((settings.get("academics") or {}).get("absent_counts_as") or maths.ABSENT_ZERO).upper()
+    return value if value in (maths.ABSENT_ZERO, maths.ABSENT_INCOMPLETE) else maths.ABSENT_ZERO
+
+
+async def subject_methods(db: AsyncSession, exam: Exam) -> dict[uuid.UUID, str]:
+    """How each subject's papers add up in this class exam: the series'
+    subject structure (SUM / WEIGHTED) when the exam belongs to a series;
+    stand-alone exams weight papers by ``weight_percent``."""
+    if exam.series_id is None:
+        return {}
+    from app.models.assessment import SubjectStructure
+    from app.models.school_class import SchoolClass as _Class
+
+    grade_id = (await db.execute(
+        select(_Class.grade_level_id).where(_Class.id == exam.class_id)
+    )).scalar_one_or_none()
+    rows = (await db.execute(
+        select(SubjectStructure.subject_id, SubjectStructure.aggregation).where(
+            SubjectStructure.series_id == exam.series_id,
+            SubjectStructure.tenant_id == exam.tenant_id,
+            SubjectStructure.grade_level_id == grade_id,
+            SubjectStructure.deleted_at.is_(None),
+        )
+    )).all()
+    return {sid: (maths.SUM if agg == "SUM" else maths.WEIGHTED) for sid, agg in rows}
 
 
 class ExamService:
@@ -139,10 +193,11 @@ class ExamService:
         return row
 
     async def _get_visible_exam_subject(
-        self, db: AsyncSession, exam_subject_id: uuid.UUID,
+        self, db: AsyncSession, exam_subject_id: uuid.UUID, *, for_marking: bool = False,
     ) -> ExamSubject:
-        """Exam paper on this tenant whose exam the viewer can reach."""
-        es = (await db.execute(_scope_papers_to_teacher(
+        """Exam paper on this tenant whose exam the viewer can reach
+        (``for_marking``: that the viewer may mark)."""
+        stmt = (
             select(ExamSubject)
             .join(Exam, Exam.id == ExamSubject.exam_id)
             .where(
@@ -150,15 +205,19 @@ class ExamService:
                 ExamSubject.tenant_id == get_tenant_id(),
                 Exam.deleted_at.is_(None),
             )
-        ))).scalar_one_or_none()
+        )
+        stmt = (await _scope_papers_to_marker(db, stmt) if for_marking
+                else _scope_papers_to_teacher(stmt))
+        es = (await db.execute(stmt)).scalar_one_or_none()
         if not es:
             raise NotFoundException("Exam subject")
         return es
 
     async def markable_paper_ids(self, db: AsyncSession, exam: Exam) -> set[uuid.UUID]:
-        """Papers of ``exam`` the viewer may mark (all of them for admins
-        and class teachers; only their subject for subject teachers)."""
-        rows = (await db.execute(_scope_papers_to_teacher(
+        """Papers of ``exam`` the viewer may mark (``assessment_access``:
+        admins all; a teacher their assigned subjects, plus — as class
+        teacher — the subjects no one else is assigned)."""
+        rows = (await db.execute(await _scope_papers_to_marker(db,
             select(ExamSubject.id)
             .join(Exam, Exam.id == ExamSubject.exam_id)
             .where(ExamSubject.exam_id == exam.id, ExamSubject.tenant_id == get_tenant_id())
@@ -574,6 +633,22 @@ class ExamService:
                     "field": "weight_percent", "message": "Must be 0..100.",
                 }])
             row.weight_percent = weight_percent
+            # With exactly two papers the other one takes the rest, so the
+            # subject's weights keep adding up to 100.
+            siblings = (await db.execute(
+                select(ExamSubject).where(
+                    ExamSubject.exam_id == row.exam_id,
+                    ExamSubject.subject_id == row.subject_id,
+                    ExamSubject.id != row.id,
+                    ExamSubject.tenant_id == tenant_id,
+                )
+            )).scalars().all()
+            if len(siblings) == 1:
+                siblings[0].weight_percent = 100 - weight_percent
+            elif siblings and weight_percent + sum(x.weight_percent for x in siblings) <= 0:
+                raise ValidationException([{
+                    "field": "weight_percent", "message": "At least one paper must count.",
+                }])
 
         # Bump exam status to SCHEDULED when the first paper gets a date
         if scheduled_at is not None and row.exam.status == ExamStatus.DRAFT:
@@ -593,13 +668,14 @@ class ExamService:
         exam_subject_id: uuid.UUID,
         rows: list[dict],
     ) -> list[ExamResult]:
-        """Upsert a batch of (student_id, marks_obtained, is_absent,
-        remarks) rows. Computes percentage + grade_letter at write
+        """Upsert a batch of (student_id, marks_obtained, status
+        ENTERED|ABSENT|EXEMPT — or the older is_absent / is_exempt flags —,
+        remarks) rows. Learners not on the exam's roster are refused. Computes percentage + grade_letter at write
         time against the exam's grading scale, so later readers don't
         have to recompute.
         """
         tenant_id = get_tenant_id()
-        es = await self._get_visible_exam_subject(db, exam_subject_id)
+        es = await self._get_visible_exam_subject(db, exam_subject_id, for_marking=True)
 
         exam = es.exam
         if exam.status == ExamStatus.FINALIZED:
@@ -638,6 +714,22 @@ class ExamService:
             )
         )).scalars().all())
 
+        # Only learners who sat this exam (the class as it was that year).
+        roster = set((await db.execute(
+            select(Student.id).where(
+                Student.tenant_id == tenant_id,
+                Student.id.in_(tenant_student_ids),
+                Student.deleted_at.is_(None),
+                *await self.roster_conditions(db, exam),
+            )
+        )).scalars().all())
+        not_on_roster = tenant_student_ids - roster
+        if not_on_roster:
+            raise ValidationException([{
+                "field": f"student:{sid}",
+                "message": "This learner is not in the exam's class.",
+            } for sid in sorted(not_on_roster, key=str)])
+
         out: list[ExamResult] = []
         for row in rows:
             try:
@@ -648,29 +740,43 @@ class ExamService:
                 continue
 
             marks_raw = row.get("marks_obtained")
-            is_absent = bool(row.get("is_absent"))
+            status = (row.get("status") or "").upper() or None
+            if status is None and row.get("is_absent"):
+                status = maths.ABSENT
+            if status is None and row.get("is_exempt"):
+                status = maths.EXEMPT
+            if status not in (None, *maths.STATUSES):
+                raise ValidationException([{
+                    "field": f"status:{sid}",
+                    "message": "Status must be a mark, absent or exempt.",
+                }])
             remarks = (row.get("remarks") or None)
 
             marks: Decimal | None = None
-            if not is_absent and marks_raw not in (None, ""):
-                try:
-                    marks = Decimal(str(marks_raw))
-                except Exception:
+            if status not in (maths.ABSENT, maths.EXEMPT) and marks_raw not in (None, ""):
+                marks = maths.dec(marks_raw)
+                if marks is None:
                     raise ValidationException([{
                         "field": f"marks:{sid}",
                         "message": f"Marks must be numeric (got '{marks_raw}').",
                     }])
-                if marks < 0 or marks > total_marks:
+                try:
+                    maths.validate_component(maths.Component(total_marks, marks))
+                except ValueError:
                     raise ValidationException([{
                         "field": f"marks:{sid}",
                         "message": f"Marks must be 0..{total_marks}.",
                     }])
+            if status is None and marks is not None:
+                status = maths.ENTERED
+            if status == maths.ENTERED and marks is None:
+                status = None
 
-            # Compute percentage + grade
+            # Compute percentage + grade (assessment_maths rules)
             pct: Decimal | None = None
             grade: str | None = None
             if marks is not None and total_marks > 0:
-                pct = (marks / Decimal(total_marks) * Decimal(100)).quantize(Decimal("0.01"))
+                pct = maths.round_half_up(maths.percent(marks, Decimal(total_marks)), 2)
                 cls = classify_percentage(float(pct), bands)
                 grade = cls.get("grade")
 
@@ -686,8 +792,10 @@ class ExamService:
             er.marks_obtained = marks
             er.percentage = pct
             er.grade_letter = grade
-            er.remarks = remarks
-            er.is_absent = is_absent
+            if "remarks" in row:  # the marking grid leaves paper remarks alone
+                er.remarks = remarks
+            er.status = status
+            er.is_absent = status == maths.ABSENT
             er.marked_by = marker_id
             er.marked_at = now
             out.append(er)
@@ -740,6 +848,16 @@ class ExamService:
                 "field": "status",
                 "message": "Already finalised.",
             }])
+
+        # Design §6.4: an exam of an assessment series reports through term
+        # report cards (report_card_service) — no copy into daily_reports
+        # (it would double the results in the parent list and MIS).
+        if exam.series_id is not None:
+            exam.status = ExamStatus.FINALIZED
+            exam.finalized_at = datetime.now(timezone.utc)
+            await db.flush()
+            return {"exam_id": str(exam.id), "reports_created": 0, "reports_updated": 0,
+                    "reports_skipped_finalized": 0, "students_in_class": 0, "series": True}
 
         tenant_id = get_tenant_id()
 
@@ -803,33 +921,35 @@ class ExamService:
             (r.student_id, r.exam_subject_id): r for r in all_results
         }
 
+        absent_policy = await _absent_policy(db, tenant_id)
+        methods = await subject_methods(db, exam)
+
         def _subject_total_for_student(
             subject_id: uuid.UUID, student_id: uuid.UUID,
         ) -> tuple[float | None, int]:
-            """Weighted-average marks on a /100 scale across every paper
-            the subject has in this exam. Papers with no result (or an
-            absent flag + no mark) are skipped from the denominator,
-            so a student who sat 2 of 3 papers still gets a sensible
-            score rather than a zero.
-            Returns (final_on_100, total_weight_used).
-            """
+            """The subject's % (out of 100) from its papers, by the one rule
+            in ``assessment_maths`` (papers weighted by ``weight_percent``).
+            Exempt papers leave the subject; absent papers count by the
+            school's policy (0 by default); a paper with nothing entered
+            makes the subject incomplete — no mark is written rather than
+            an inflated one. Returns (final_on_100, papers_counted)."""
             papers = papers_by_subject.get(subject_id, [])
-            if not papers:
-                return None, 0
-            weighted_sum = 0.0
-            weight_used = 0
+            comps = []
             for p in papers:
                 r = results_by_pair.get((student_id, p.id))
-                if r is None or r.marks_obtained is None:
-                    continue
-                if p.total_marks <= 0:
-                    continue
-                paper_pct = float(r.marks_obtained) / p.total_marks * 100.0
-                weighted_sum += paper_pct * p.weight_percent
-                weight_used += p.weight_percent
-            if weight_used <= 0:
+                comps.append(maths.Component(
+                    possible=p.total_marks,
+                    obtained=None if r is None else r.marks_obtained,
+                    status=None if r is None else (r.status or (maths.ABSENT if r.is_absent else None)),
+                    weight=p.weight_percent,
+                ))
+            if not comps:
                 return None, 0
-            return weighted_sum / weight_used, weight_used
+            res = maths.subject_result(comps, method=methods.get(subject_id, maths.WEIGHTED),
+                                       absent_counts_as=absent_policy)
+            if not res.counts:
+                return None, 0
+            return float(res.percentage), len(comps)
 
         from datetime import date as _date
         report_date = _date(int(exam.academic_year),
@@ -902,6 +1022,8 @@ class ExamService:
                         row["marks_obtained"] = float(r.marks_obtained)
                         row["percentage"] = round(pct, 2)
                         row["grade_letter"] = r.grade_letter
+                    elif r is not None and r.status == maths.EXEMPT:
+                        row["is_exempt"] = True
                     elif r is not None and r.is_absent:
                         row["is_absent"] = True
                     paper_rows.append(row)

@@ -74,11 +74,7 @@
                         {% set ns = namespace(grade='') %}
                         {% if marks_obtained != '' and marks_obtained is not none %}
                             {% set percentage = (marks_obtained | float / total_marks * 100) | round(0) | int %}
-                            {% for g in grades_config %}
-                                {% if percentage >= g.min and percentage <= g.max %}
-                                    {% set ns.grade = g.grade %}
-                                {% endif %}
-                            {% endfor %}
+                            {% set ns.grade = grade_for(percentage, grades_config) if grade_for is defined else '' %}
                             {% set totals.marks = totals.marks + total_marks %}
                             {% set totals.obtained = totals.obtained + (marks_obtained | float) %}
                         {% endif %}

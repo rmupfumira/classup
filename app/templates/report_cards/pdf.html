@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Report card</title>
+<style>
+  @page { size: A4; margin: 14mm 13mm 14mm 13mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Inter", "Helvetica", sans-serif; font-size: 9.5pt; color: #0e1b34; margin: 0; }
+  .band { background: #1B3A6B; color: #fff; padding: 10px 14px; display: flex; align-items: center; gap: 12px; border-bottom: 3px solid #C9962A; }
+  .band img { height: 44px; width: 44px; object-fit: contain; background: #fff; border-radius: 6px; }
+  .band .org { flex: 1; font-size: 15pt; font-weight: 700; }
+  .band .doc { text-align: right; color: #C9962A; font-weight: 700; font-size: 10pt; letter-spacing: .06em; }
+  .band .doc small { display: block; color: #c2d2e7; font-weight: 400; letter-spacing: 0; }
+  .who { display: flex; justify-content: space-between; margin: 12px 0 8px; gap: 12px; }
+  .who h1 { font-size: 15pt; margin: 0 0 2px; }
+  .muted { color: #3a5f96; }
+  .facts { font-size: 9pt; text-align: right; }
+  .facts b { color: #0e1b34; }
+  table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+  th { background: #f4f7fb; text-align: left; font-size: 8pt; text-transform: uppercase; letter-spacing: .04em; color: #3a5f96; padding: 5px 6px; }
+  td { padding: 5px 6px; border-bottom: 1px solid #e3ebf5; vertical-align: top; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  .papers { color: #3a5f96; font-size: 8pt; }
+  tfoot td { font-weight: 700; background: #f4f7fb; border-bottom: none; }
+  .row { display: flex; gap: 12px; margin-top: 10px; }
+  .box { flex: 1; border: 1px solid #e3ebf5; border-radius: 6px; padding: 8px 10px; }
+  .box h2 { font-size: 8pt; text-transform: uppercase; letter-spacing: .05em; color: #3a5f96; margin: 0 0 4px; }
+  .remark { white-space: pre-wrap; }
+  .by { font-size: 8pt; color: #3a5f96; margin-top: 3px; }
+  .fees { background: #fdf9ec; border-color: #f2e3b8; }
+  .sign { margin-top: 12px; font-size: 8pt; color: #3a5f96; }
+</style>
+</head>
+<body>
+<div class="band">
+  {% if logo_uri %}<img src="{{ logo_uri }}" alt="">{% endif %}
+  <div class="org">{{ c.school.name }}</div>
+  <div class="doc">REPORT CARD<small>{{ c.series.name }} · Term {{ c.series.term }} {{ c.series.academic_year }}</small></div>
+</div>
+
+<div class="who">
+  <div>
+    <h1>{{ c.learner.first_name }} {{ c.learner.last_name }}</h1>
+    <div class="muted">{{ c.class.name }}{% if c.grade %} · {{ c.grade }}{% endif %}{% if c.learner.admission_number %} · Adm. no. {{ c.learner.admission_number }}{% endif %}</div>
+  </div>
+  <div class="facts">
+    {% if c.positions and c.positions.class %}<div>Position in class <b>{{ c.positions.class.position }}</b> of {{ c.positions.class.population }}</div>{% endif %}
+    {% if c.positions and c.positions.grade %}<div>Position in grade <b>{{ c.positions.grade.position }}</b> of {{ c.positions.grade.population }}</div>{% endif %}
+    {% if c.series.term_ends_on %}<div>Term ends {{ c.series.term_ends_on }}</div>{% endif %}
+  </div>
+</div>
+
+<table>
+  <thead><tr><th>Subject</th><th>Marks</th><th class="num">%</th><th>Grade</th>{% if c.layout.show_units %}<th class="num">Units</th>{% endif %}<th>Comment</th></tr></thead>
+  <tbody>
+  {% for s in c.subjects %}
+    <tr>
+      <td><b>{{ s.name }}</b></td>
+      <td class="papers">{% for p in s.components %}{% if p.status == 'ABSENT' %}Absent{% elif p.status == 'EXEMPT' %}Exempt{% else %}{{ fmt(p.obtained) }}{% endif %}/{{ fmt(p.possible) }}{% if not loop.last %} + {% endif %}{% endfor %}</td>
+      {% if s.state == 'DONE' %}
+      <td class="num">{{ fmt(s.percentage) }}</td><td>{{ s.grade }}</td>{% if c.layout.show_units %}<td class="num">{{ fmt(s.units) }}</td>{% endif %}
+      {% else %}
+      <td class="num" colspan="{{ 3 if c.layout.show_units else 2 }}">{{ {'EXEMPT': 'Exempt', 'NOT_ASSESSED': 'Not assessed'}.get(s.state, '—') }}</td>
+      {% endif %}
+      <td>{{ s.comment or '' }}{% if s.comment_by %}<div class="by">{{ s.comment_by }}</div>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+  <tfoot><tr>
+    <td>Total</td><td>{{ fmt(c.totals.obtained) }}{% if c.totals.possible %} / {{ fmt(c.totals.possible) }}{% endif %}</td>
+    <td class="num">{{ fmt(c.totals.percentage) }}</td><td></td>{% if c.layout.show_units %}<td class="num">{{ fmt(c.totals.units) }}</td>{% endif %}
+    <td>{{ c.outcome or '' }}</td>
+  </tr></tfoot>
+</table>
+
+<div class="row">
+  {% if c.attendance %}
+  <div class="box"><h2>Attendance</h2>Present {{ c.attendance.present }} · Late {{ c.attendance.late }} · Absent {{ c.attendance.absent }} · Excused {{ c.attendance.excused }}</div>
+  {% endif %}
+  {% set extras = c.extras|selectattr('value')|list %}
+  {% if extras %}
+  <div class="box"><h2>Activities</h2>{% for e in extras %}<div><b>{{ e.label }}:</b> {{ e.value }}</div>{% endfor %}</div>
+  {% endif %}
+</div>
+
+<div class="row">
+  <div class="box"><h2>Class teacher</h2><div class="remark">{{ c.class_remark.text or '' }}</div>{% if c.class_remark.by %}<div class="by">{{ c.class_remark.by }}</div>{% endif %}</div>
+  {% if c.head_comment.text %}<div class="box"><h2>Head</h2><div class="remark">{{ c.head_comment.text }}</div>{% if c.head_comment.by %}<div class="by">{{ c.head_comment.by }}</div>{% endif %}</div>{% endif %}
+</div>
+
+{% if c.fees %}
+<div class="row"><div class="box fees"><h2>School fees</h2>
+  {% if c.fees.owing is not none %}<div>Fees owing: <b>{{ c.fees.owing_label }}</b></div>{% endif %}
+  {% if c.fees.next_term is not none %}<div>Next term fees: <b>{{ c.fees.next_term_label }}</b></div>{% endif %}
+</div></div>
+{% endif %}
+
+{% if c.approved.by %}<div class="sign">Approved by {{ c.approved.by }} on {{ (c.approved.at or '')[:10] }}{% if c.version and c.version > 1 %} · version {{ c.version }}{% endif %}</div>{% endif %}
+</body>
+</html>

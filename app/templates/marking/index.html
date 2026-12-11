@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+
+{% block title %}My marking - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <section class="cu-hero">
+        <div>
+            <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Marks</span>
+            <h1 class="cu-page-title leading-tight text-white">My marking</h1>
+            <p class="mt-2 text-sm text-white/80">
+                {% if total %}{{ done }} of {{ total }} subject{{ 's' if total != 1 }} submitted{% else %}Subjects you mark{% endif %}
+                {% if academic_year %} · Term {{ sel_term }} {{ academic_year }}{% endif %}
+            </p>
+        </div>
+    </section>
+
+    {% if terms|length > 1 %}
+    <div class="cu-filter-row cu-filter-row--scroll" role="tablist" aria-label="Term">
+        {% for y, tn in terms %}
+        <a href="/marking?academic_year={{ y }}&term={{ tn }}"
+           class="cu-pill{% if y == academic_year and tn == sel_term %} cu-pill-active{% endif %}"
+           {% if y == academic_year and tn == sel_term %}aria-current="page"{% endif %}>Term {{ tn }} {{ y }}</a>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if not groups %}
+    <div class="cu-card cu-empty">
+        <p class="cu-empty-title">Nothing to mark yet</p>
+        <p class="cu-empty-text">Subjects appear here once the school sets up a term's assessment for your classes.</p>
+    </div>
+    {% endif %}
+
+    {% set chip = {'NOT_STARTED': 'cu-chip-neutral', 'IN_PROGRESS': 'cu-chip-gold', 'READY': 'cu-chip-navy',
+                   'SUBMITTED': 'cu-chip-navy', 'ACCEPTED': 'cu-chip-emerald', 'RETURNED': 'cu-chip-rose'} %}
+    {% for exam_name, rows in groups.items() %}
+    <section class="cu-card p-0 overflow-hidden" aria-labelledby="grp-{{ loop.index }}">
+        <h2 id="grp-{{ loop.index }}" class="px-4 pt-4 pb-2 text-sm font-bold text-navy-800">{{ exam_name }}</h2>
+        <ul class="divide-y divide-navy-50" id="marking-list">
+            {% for r in rows %}
+            <li>
+                <a href="/marking/{{ r.exam_id }}/{{ r.subject_id }}" class="cu-tap-row flex items-center gap-3 px-4 py-3 min-h-[56px] hover:bg-navy-50/60">
+                    <span class="flex-1 min-w-0">
+                        <span class="block text-sm font-semibold text-navy-900 truncate">{{ r.subject_name }} · {{ r.class_name }}</span>
+                        <span class="block text-xs text-navy-500">
+                            {{ r.entered }} of {{ r.learners }} learner{{ 's' if r.learners != 1 }} done
+                            {% if r.papers > 1 %} · {{ r.papers }} papers{% endif %}
+                            {% if r.finalised %} · finalised{% endif %}
+                        </span>
+                        <span class="cu-progress mt-1.5 block max-w-[14rem]"><span class="cu-progress-fill block" style="width: {{ (r.entered * 100 // r.learners) if r.learners else 0 }}%"></span></span>
+                    </span>
+                    <span class="{{ chip.get(r.status.state, 'cu-chip-neutral') }} shrink-0">{{ r.status.label }}</span>
+                    <svg class="cu-tap-row-chevron w-4 h-4 text-navy-300 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
+                </a>
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endfor %}
+</div>
+{% endblock %}

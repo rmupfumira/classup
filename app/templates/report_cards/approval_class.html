@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+
+{% block title %}{{ d.class.name }} approval - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <nav class="flex items-center gap-1.5 text-xs text-navy-500" aria-label="Breadcrumb">
+        <a href="/report-approval/{{ d.series.id }}" class="hover:text-navy-700">{{ d.series.name }} · approval</a>
+        <span aria-hidden="true">›</span><span>{{ d.class.name }}</span>
+    </nav>
+    <section class="cu-card p-4 space-y-3">
+        <h1 class="text-lg font-bold text-navy-900">{{ d.class.name }}</h1>
+        <div class="flex flex-wrap gap-2">
+            {% for s in d.subjects %}<span class="{{ 'cu-chip-emerald' if s.state == 'ACCEPTED' else 'cu-chip-neutral' }}">{{ s.name }}</span>{% endfor %}
+        </div>
+        <form data-onsubmit="headComment(event)" class="space-y-2">
+            <label class="block text-xs font-semibold text-navy-600" for="hc">Head's comment for the ticked learners</label>
+            <textarea id="hc" name="comment" rows="2" maxlength="1000" class="cu-input w-full"></textarea>
+            <div class="flex flex-wrap gap-2">
+                <button type="submit" class="cu-btn-secondary text-sm">Save comment</button>
+                <button type="button" class="cu-btn-secondary text-sm" data-onclick="approve()">Approve ticked</button>
+                <button type="button" class="cu-btn-gold text-sm" data-onclick="publishClass()">Publish approved</button>
+            </div>
+        </form>
+    </section>
+    <section class="cu-card p-0 overflow-hidden">
+        <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+            <thead class="text-left text-xs uppercase text-navy-500"><tr>
+                <th class="px-3 py-2"><input type="checkbox" aria-label="Tick all" data-onchange="tickAll(this)"></th>
+                <th scope="col" class="px-3 py-2">Learner</th><th scope="col" class="px-3 py-2 text-right">%</th>
+                <th scope="col" class="px-3 py-2">Remarks</th><th scope="col" class="px-3 py-2">Status</th><th></th>
+            </tr></thead>
+            <tbody class="divide-y divide-navy-50">
+            {% for c in d.cards %}
+            <tr>
+                <td class="px-3 py-2"><input type="checkbox" class="pick" value="{{ c.card_id }}" aria-label="Tick {{ c.name }}"></td>
+                <td class="px-3 py-2 font-semibold"><a class="underline" href="/report-cards/{{ c.card_id }}">{{ c.name }}</a></td>
+                <td class="px-3 py-2 text-right tabular-nums">{{ c.percentage if c.percentage is not none else '—' }}</td>
+                <td class="px-3 py-2 text-xs max-w-md">{{ c.class_remark or '' }}{% if c.head_comment %}<div class="text-navy-500">Head: {{ c.head_comment }}</div>{% endif %}
+                    {% for p in c.problems %}<span class="cu-chip-neutral">{{ p.message }}</span>{% endfor %}</td>
+                <td class="px-3 py-2">{{ c.status_label }}{% if c.version %}<div class="text-xs text-navy-500">v{{ c.version }} published</div>{% endif %}{% if c.amendment_reason %}<div class="text-xs text-red-700">Amending: {{ c.amendment_reason }}</div>{% endif %}</td>
+                <td class="px-3 py-2 whitespace-nowrap">
+                    {% if c.status in ('CLASS_SUBMITTED', 'APPROVED') %}<button type="button" class="text-xs underline text-red-700" data-onclick="returnCard('{{ c.card_id }}')">Return</button>{% endif %}
+                    {% if c.status in ('IN_PROGRESS', 'RETURNED') and c.problems %}<button type="button" class="text-xs underline" data-onclick="exception('{{ c.card_id }}')">Allow anyway</button>{% endif %}
+                    {% if c.status == 'PUBLISHED' %}<button type="button" class="text-xs underline" data-onclick="amend('{{ c.card_id }}')">Amend</button>{% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </section>
+    <dialog id="reason-dlg" class="cu-card p-4 w-[min(28rem,92vw)]">
+        <form method="dialog" class="space-y-3">
+            <label for="reason" class="block text-sm font-semibold text-navy-800" id="reason-label">Reason</label>
+            <textarea id="reason" rows="3" maxlength="1000" class="cu-input w-full"></textarea>
+            <div id="subject-wrap" hidden>
+                <label for="amend-subject" class="block text-xs font-semibold text-navy-600">Subject to send back to its teacher (optional)</label>
+                <select id="amend-subject" class="cu-input w-full">
+                    <option value="">None — only remarks or comments change</option>
+                    {% for s in d.subjects %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}
+                </select>
+            </div>
+            <div class="flex justify-end gap-2"><button value="cancel" class="cu-btn-secondary">Cancel</button><button value="ok" class="cu-btn-gold">OK</button></div>
+        </form>
+    </dialog>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+const D = {{ {'series': d.series.id, 'klass': d.class.id}|tojson }};
+function picked() { return Array.from(document.querySelectorAll('.pick:checked')).map(el => el.value); }
+function tickAll(box) { document.querySelectorAll('.pick').forEach(el => { el.checked = box.checked; }); }
+function done(r) { ClassUp.toast(r.message || 'Done', 'success'); setTimeout(() => window.location.reload(), 400); }
+function askReason(label, withSubject) {
+    const dlg = document.getElementById('reason-dlg');
+    document.getElementById('subject-wrap').hidden = !withSubject;
+    document.getElementById('amend-subject').value = '';
+    document.getElementById('reason-label').textContent = label;
+    document.getElementById('reason').value = '';
+    return new Promise(resolve => {
+        dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok' ? document.getElementById('reason').value.trim() : ''), { once: true });
+        dlg.showModal();
+    });
+}
+async function headComment(event) {
+    event.preventDefault();
+    const ids = picked();
+    if (!ids.length) { ClassUp.toast('Tick at least one learner.', 'warning'); return; }
+    try { done(await ClassUp.fetch('/api/v1/report-cards/head-comment', { method: 'PUT', body: JSON.stringify({ card_ids: ids, comment: event.target.comment.value }) })); } catch (e) {}
+}
+async function approve() {
+    const ids = picked();
+    if (!ids.length) { ClassUp.toast('Tick at least one learner.', 'warning'); return; }
+    try { done(await ClassUp.fetch('/api/v1/report-cards/approve', { method: 'POST', body: JSON.stringify({ card_ids: ids }) })); } catch (e) {}
+}
+async function publishClass() {
+    if (!(await ClassUp.confirm('Publish this class\'s approved reports? Parents are told straight away.'))) return;
+    try { done(await ClassUp.fetch('/api/v1/assessment-series/' + D.series + '/publish', { method: 'POST', body: JSON.stringify({ class_id: D.klass }) })); } catch (e) {}
+}
+async function returnCard(id) {
+    const reason = await askReason('What needs changing?');
+    if (!reason) return;
+    try { done(await ClassUp.fetch('/api/v1/report-cards/' + id + '/return', { method: 'POST', body: JSON.stringify({ reason: reason }) })); } catch (e) {}
+}
+async function amend(id) {
+    const reason = await askReason('Why does this published report need changing? Parents keep the current version until you publish again.', true);
+    if (!reason) return;
+    const subject = document.getElementById('amend-subject').value || null;
+    try { done(await ClassUp.fetch('/api/v1/report-cards/amend', { method: 'POST', body: JSON.stringify({ card_ids: [id], reason: reason, subject_id: subject }) })); } catch (e) {}
+}
+async function exception(id) {
+    const reason = await askReason('Why may this report go ahead with something missing?');
+    if (!reason) return;
+    try { done(await ClassUp.fetch('/api/v1/report-cards/' + id + '/exception', { method: 'POST', body: JSON.stringify({ reason: reason }) })); } catch (e) {}
+}
+</script>
+{% endblock %}

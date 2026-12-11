@@ -240,6 +240,9 @@ class Notification(Base, TimestampMixin):
         rid = self.reference_id
         url_map = {
             "report": f"/reports/{rid}",
+            "report_card": f"/report-cards/{rid}",
+            # reference_id is the assessment series: the head's approval page.
+            "report_approval": f"/report-approval/{rid}",
             # reference_id is the student: that child's attendance page.
             "attendance": f"/attendance/student/{rid}",
             "student": f"/students/{rid}",

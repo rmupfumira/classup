@@ -100,6 +100,15 @@ from app.models.accounting import (
 from app.models.push_subscription import PushSubscription
 from app.models.mobile_app import AppInstallation, AppPushToken, DeviceSession
 from app.models.school_calendar import Automation, AutomationRun, CalendarItem
+from app.models.staff_responsibility import StaffResponsibility
+from app.models.assessment import (
+    AssessmentSeries,
+    RankingRun,
+    SubjectComment,
+    SubjectStructure,
+    SubjectSubmission,
+)
+from app.models.report_card import ReportCard, ReportCardVersion
 from app.models.whatsapp_inbound import WhatsAppInboundMessage
 from app.models.whatsapp_outbound import WhatsAppOutboundMessage
 from app.models.whatsapp_link_code import WhatsAppLinkCode
@@ -281,6 +290,14 @@ __all__ = [
     "CalendarItem",
     "Automation",
     "AutomationRun",
+    "StaffResponsibility",
+    "AssessmentSeries",
+    "SubjectStructure",
+    "SubjectSubmission",
+    "RankingRun",
+    "ReportCard",
+    "ReportCardVersion",
+    "SubjectComment",
     "WhatsAppInboundMessage",
     "WhatsAppOutboundMessage",
     "WhatsAppLinkCode",

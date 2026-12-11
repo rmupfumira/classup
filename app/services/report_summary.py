@@ -86,24 +86,12 @@ def _bands(grades: Iterable[Any] | None) -> list[tuple[float, float, str]]:
 
 
 def grade_for(pct: float | None, grades: Iterable[Any] | None) -> str:
-    """The band ``pct`` falls in (inclusive; the last match wins, as the
-    card always did). A value in a gap between bands takes the band
-    below the gap. '' when there is no scale or no value."""
-    if pct is None:
-        return ""
-    bands = _bands(grades)
-    hit = ""
-    for lo, hi, grade in bands:
-        if lo <= pct <= hi:
-            hit = grade
-    if hit or not bands:
-        return hit
-    lowest = min(lo for lo, _, _ in bands)
-    highest = max(hi for _, hi, _ in bands)
-    if pct < lowest or pct > highest:
-        return ""
-    below = [b for b in bands if b[1] < pct]
-    return max(below, key=lambda b: b[1])[2] if below else ""
+    """The band ``pct`` falls in — the one rule in ``assessment_maths``
+    (inclusive; overlaps: last match wins; a gap takes the band below).
+    '' when there is no scale or no value."""
+    from app.services.assessment_maths import grade_for as _grade_for
+
+    return _grade_for(pct, grades)
 
 
 def subject_grade(pct: float | None, grades) -> str:

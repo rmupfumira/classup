@@ -212,7 +212,14 @@ async def reports_list(
         )
         trend = await load_trend(db, student_id, rows=card_rows, term_info=term_info)
 
+    # Term report cards (assessment series, phase 6): published only.
+    term_cards: list = []
+    if child_ctx and student_id:
+        from app.services.report_card_service import get_report_card_service
+        term_cards = await get_report_card_service().parent_term_cards(db, user.id, student_id)
+
     context = {
+        "term_cards": term_cards,
         "trend": trend,
         "request": request,
         "user": user,

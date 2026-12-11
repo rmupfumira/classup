@@ -5,6 +5,8 @@ from fastapi import APIRouter, Depends
 from app.api.v1 import (
     academic,
     accounting,
+    assessment,
+    report_cards,
     admin,
     announcements,
     attendance,
@@ -32,6 +34,7 @@ from app.api.v1 import (
     reports,
     school_calendar,
     search,
+    staff_responsibilities,
     students,
     subscriptions,
     timetable,
@@ -71,6 +74,9 @@ api_router.include_router(whatsapp_link.router)  # Profile → WhatsApp → Conn
 api_router.include_router(push.router)  # Web Push — platform capability, not plan-gated
 api_router.include_router(automations.router)  # calendar automations + runs (admins)
 api_router.include_router(school_calendar.router)  # term dates + holidays (all roles)
+api_router.include_router(staff_responsibilities.router)  # head / deputy head (admins)
+api_router.include_router(assessment.router)  # assessment series + subject marking
+api_router.include_router(report_cards.router)  # term report cards (class teacher, head, parents)
 # Android/iOS app (404 unless MOBILE_APP_ENABLED).
 api_router.include_router(mobile_app.router)
 api_router.include_router(payment_webhooks.router)  # Public webhooks for payment providers

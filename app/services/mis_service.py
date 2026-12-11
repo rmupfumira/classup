@@ -72,10 +72,20 @@ def classify_percentage(pct: float, bands: list[dict] | None) -> dict:
     # Order high → low by the max boundary — matches how admins read
     # the scale. Stable sort so same-max bands keep their order.
     ordered = sorted(bands, key=lambda b: b.get("max", 0), reverse=True)
-    match = next(
-        (b for b in ordered if b.get("min", 0) <= pct <= b.get("max", 100)),
-        ordered[-1],  # below the lowest band's min → treat as last band
-    )
+    # The one grade-band rule (assessment_maths.band_for): a value in a gap
+    # takes the band below it. Below the whole scale → the bottom band,
+    # above it → the top band.
+    from app.services.assessment_maths import band_for
+
+    hit = band_for(pct, bands)
+    match = None
+    if hit is not None:
+        match = next((b for b in reversed(ordered)
+                      if str(b.get("grade")) == hit.grade
+                      and float(b.get("min", 0)) == float(hit.min)
+                      and float(b.get("max", 100)) == float(hit.max)), None)
+    if match is None:
+        match = ordered[0] if pct > float(ordered[0].get("max", 100)) else ordered[-1]
     # Bucket by POSITION in the ordered list — robust across naming
     # conventions ("Distinction" in ZIMSEC vs "Outstanding" in Cambridge).
     try:
@@ -183,6 +193,33 @@ class MisService:
 
         return list((await db.execute(stmt)).scalars().all())
 
+    async def _published_term_cards(
+        self,
+        db: AsyncSession,
+        from_date: date,
+        to_date: date,
+        class_id: uuid.UUID | None = None,
+    ) -> list[tuple[uuid.UUID, dict]]:
+        """(student_id, published snapshot) of every term report card whose
+        latest publication falls in the window (an amended card counts once,
+        with its corrected results)."""
+        from datetime import datetime, time, timezone
+
+        from app.models.report_card import ReportCard
+
+        start = datetime.combine(from_date, time.min, tzinfo=timezone.utc)
+        end = datetime.combine(to_date, time.max, tzinfo=timezone.utc)
+        stmt = select(ReportCard.student_id, ReportCard.published_snapshot).where(
+            ReportCard.tenant_id == get_tenant_id(),
+            ReportCard.version >= 1,
+            ReportCard.published_snapshot.is_not(None),
+            ReportCard.published_at >= start,
+            ReportCard.published_at <= end,
+        )
+        if class_id:
+            stmt = stmt.where(ReportCard.class_id == class_id)
+        return [(sid, snap) for sid, snap in (await db.execute(stmt)).all()]
+
     async def _subjects_by_id(
         self, db: AsyncSession, subject_ids: Iterable[uuid.UUID],
     ) -> dict[uuid.UUID, Subject]:
@@ -257,7 +294,8 @@ class MisService:
         reuse the same walk without re-querying.
         """
         reports = await self._finalized_report_cards(db, from_date, to_date, class_id)
-        if not reports:
+        term_cards = await self._published_term_cards(db, from_date, to_date, class_id)
+        if not reports and not term_cards:
             return [], {}
 
         # Pre-cache templates so we can locate each report's ACADEMIC_GRADES section
@@ -330,6 +368,29 @@ class MisService:
                 per_subject[subj_uuid]["student_percentages"].append(
                     (r.student_id, marks_f / total * 100.0)
                 )
+                subject_ids_seen.add(subj_uuid)
+
+        # Term report cards (assessment series): the published snapshot's
+        # subject percentages, each subject out of 100 (the card's own
+        # sum-of-percentages rule). Exempt / incomplete subjects count for
+        # nothing, as on the card.
+        for card_student, snap in term_cards:
+            student_ids_seen.add(card_student)
+            for subj in snap.get("subjects") or []:
+                pct = subj.get("percentage")
+                if subj.get("state") != "DONE" or pct is None:
+                    continue
+                pct = float(pct)
+                per_student_total[card_student]["obtained"] += pct
+                per_student_total[card_student]["possible"] += 100.0
+                try:
+                    subj_uuid = uuid.UUID(str(subj.get("id")))
+                except ValueError:
+                    continue
+                per_subject[subj_uuid]["obtained"] += pct
+                per_subject[subj_uuid]["possible"] += 100.0
+                per_subject[subj_uuid]["students"].add(card_student)
+                per_subject[subj_uuid]["student_percentages"].append((card_student, pct))
                 subject_ids_seen.add(subj_uuid)
 
         meta = await self._students_meta(db, student_ids_seen)

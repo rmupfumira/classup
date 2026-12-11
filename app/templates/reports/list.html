@@ -23,6 +23,32 @@
     {% include "reports/_progress_card.html" %}
     {% endif %}
 
+    {% if term_cards is defined and term_cards %}
+    <section class="space-y-2" aria-labelledby="term-reports-h">
+        <h2 id="term-reports-h" class="text-sm font-bold uppercase tracking-wider text-navy-500 px-1">Term reports</h2>
+        <ul class="cu-card overflow-hidden divide-y divide-navy-100/60">
+            {% for tc in term_cards %}
+            <li class="flex items-stretch">
+                <a href="/report-cards/{{ tc.card_id }}" class="flex-1 min-w-0 flex items-center gap-3 p-4 hover:bg-navy-50/40 transition-colors">
+                    <span class="w-10 h-10 rounded-xl bg-gold-50 text-gold-600 flex items-center justify-center flex-shrink-0" aria-hidden="true">
+                        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="1.75"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+                    </span>
+                    <span class="flex-1 min-w-0">
+                        <span class="block text-sm font-semibold text-navy-900 truncate">{{ tc.title }}</span>
+                        <span class="block text-xs text-navy-500 mt-0.5"><span class="font-medium text-navy-600">{{ tc.series_name }}</span>{% if tc.published_at %} &middot; Published {{ tc.published_at.strftime('%d %b') }}{% endif %}{% if tc.version > 1 %} &middot; Updated{% endif %}</span>
+                    </span>
+                    <svg class="cu-tap-row-chevron w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
+                </a>
+                {{ pdf_actions('/report-cards/' ~ tc.card_id ~ '/pdf', variant='icon',
+                               title=(_c.full_name ~ ' - ' if _c else '') ~ tc.title,
+                               text=((_c.first_name ~ "'s ") if _c else '') ~ 'term report',
+                               label='term report (' ~ tc.title ~ ')') }}
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+
     {% if reports %}
     {% for year, items in report_years %}
     <section class="space-y-2" aria-labelledby="reports-year-{{ year }}">
@@ -63,7 +89,7 @@
         </ul>
     </section>
     {% endfor %}
-    {% else %}
+    {% elif not (term_cards is defined and term_cards) %}
     <div class="cu-card cu-empty">
         <div class="cu-empty-icon">
             <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>

@@ -3,7 +3,7 @@
 import uuid
 from typing import List, Tuple
 
-from sqlalchemy import select, func, and_, or_
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import lazyload, selectinload
 
@@ -16,7 +16,7 @@ from app.models.academic import (
     StudentSubjectOverride,
 )
 from app.models.grade_level import GradeLevel
-from app.models.school_class import SchoolClass, TeacherClass
+from app.models.school_class import SchoolClass
 from app.models.student import Student
 from app.models.user import User
 from app.utils.tenant_context import get_tenant_id
@@ -1500,49 +1500,36 @@ class AcademicService:
         teacher_id: uuid.UUID,
         class_id: uuid.UUID,
         subject_id: uuid.UUID,
-        subject_teacher_mode: bool,
+        subject_teacher_mode: bool | None = None,
     ) -> bool:
-        """Centralised permission gate for subject-level writes
-        (grading, subject comments, subject-scoped parent messaging).
+        """May this teacher mark / comment on ``subject_id`` in ``class_id``?
 
-        Logic:
-          - Subject-teacher mode OFF: any teacher assigned to the
-            class via ``teacher_classes`` (general class teacher)
-            can grade every subject — original behaviour.
-          - Subject-teacher mode ON: either
-              a) the teacher is the general class teacher for this
-                 class (``teacher_classes`` row present), OR
-              b) the teacher is explicitly assigned to this subject
-                 in this class (``class_subject_teachers`` row).
-
-        School admins (SUPER_ADMIN / SCHOOL_ADMIN) always pass; this
-        helper is scoped to the TEACHER role. Callers that already
-        branch on role should skip calling this.
+        Thin wrapper over the single rule in ``assessment_access``
+        (owner decision D3, 2026-12-11): with subject teachers off the
+        class teacher marks everything; with them on, the assigned
+        subject teachers do, and the class teacher only the subjects no
+        active teacher is assigned to. ``subject_teacher_mode`` overrides
+        the school's setting (tests, previews).
         """
-        # Shortcut: general class teacher always qualifies.
-        general = (await db.execute(
-            select(TeacherClass).where(
-                TeacherClass.teacher_id == teacher_id,
-                TeacherClass.class_id == class_id,
-            )
-        )).scalar_one_or_none()
-        if general is not None:
-            return True
+        from app.services import assessment_access
+        from app.utils.tenant_context import get_tenant_id_or_none
 
-        if not subject_teacher_mode:
-            # Pre-feature behaviour: without a teacher_classes row the
-            # teacher can't grade. The subject-specialist table isn't
-            # consulted at all when the feature flag is off.
+        cls = (await db.execute(
+            select(SchoolClass.id, SchoolClass.tenant_id).where(SchoolClass.id == class_id)
+        )).first()
+        tid = get_tenant_id_or_none()
+        if cls is None or (tid is not None and cls.tenant_id != tid):
             return False
-
-        subject_teacher = (await db.execute(
-            select(ClassSubjectTeacher).where(
-                ClassSubjectTeacher.teacher_id == teacher_id,
-                ClassSubjectTeacher.class_id == class_id,
-                ClassSubjectTeacher.subject_id == subject_id,
-            )
-        )).scalar_one_or_none()
-        return subject_teacher is not None
+        mode = (await assessment_access.subject_mode(db, cls.tenant_id)
+                if subject_teacher_mode is None else subject_teacher_mode)
+        cond = assessment_access.marking_condition(
+            teacher_id, SchoolClass.id, assessment_access.subject_id_literal(subject_id),
+            mode_on=mode,
+        )
+        row = (await db.execute(
+            select(SchoolClass.id).where(SchoolClass.id == class_id, cond)
+        )).first()
+        return row is not None
 
 
     # ==================== STUDENT SUBJECT OVERRIDES ====================

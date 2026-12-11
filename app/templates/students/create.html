@@ -111,6 +111,14 @@
                         <option value="OTHER">Other</option>
                     </select>
                 </div>
+                <div>
+                    <label for="admission_number" class="block text-sm font-medium text-neutral-700 mb-1">
+                        Admission number <span class="text-xs text-neutral-500">(optional)</span>
+                    </label>
+                    <input type="text" id="admission_number" name="admission_number" maxlength="50"
+                           class="cu-input" autocomplete="off">
+                    <p class="text-xs text-neutral-500 mt-1">The school's own learner number; shown on term reports.</p>
+                </div>
                 <div class="sm:col-span-2">
                     <label for="national_id" class="block text-sm font-medium text-neutral-700 mb-1">
                         National ID <span class="text-xs text-neutral-500">(optional)</span>
@@ -832,6 +840,7 @@ document.addEventListener('DOMContentLoaded', function() {
             medical_info: formData.get('medical_info') || null,
             notes: formData.get('notes') || null,
             national_id: (formData.get('national_id') || '').trim() || null,
+            admission_number: (formData.get('admission_number') || '').trim() || null,
             // Residence is only on the form for MIXED tenants; on other
             // school types the field doesn't render and formData.get()
             // returns null — the API tolerates that and derives

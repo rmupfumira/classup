@@ -67,6 +67,8 @@ class StudentBase(BaseModel):
     # Optional government / national identifier — captured but not
     # validated or required (owner directive 2026-10-06).
     national_id: str | None = Field(None, max_length=50)
+    # The school's admission / learner number (unique per school).
+    admission_number: str | None = Field(None, max_length=50)
     # Medical aid blob; see MedicalAidInfo above.
     medical_aid: MedicalAidInfo | None = None
     # Residence (DAY / FULL_BOARDER / WEEKLY_BOARDER). Only required
@@ -156,6 +158,7 @@ class StudentUpdate(BaseModel):
     notes: str | None = None
     is_active: bool | None = None
     national_id: str | None = Field(None, max_length=50)
+    admission_number: str | None = Field(None, max_length=50)
     medical_aid: MedicalAidInfo | None = None
     residence: str | None = Field(None, max_length=20)
     # Why the class changed, for the class history (ClassChangeReason).

@@ -160,8 +160,9 @@
                             </span>
                             <span class="block text-xs text-neutral-500 mt-0.5">
                                 Secondary-school pattern — assign a specific teacher to each
-                                subject in a class. Default is one general class teacher who
-                                grades every subject.
+                                subject in a class. That teacher enters the subject's marks; the
+                                class teacher keeps only subjects nobody else is assigned to.
+                                Off: one class teacher enters marks for every subject.
                             </span>
                         </span>
                     </label>
@@ -175,5 +176,68 @@
             </button>
         </div>
     </form>
+
+    <section class="bg-white rounded-lg shadow-sm border border-neutral-200 p-6 mt-6" aria-labelledby="leadership-title">
+        <h2 id="leadership-title" class="text-lg font-semibold text-neutral-900">School leadership</h2>
+        <p class="text-sm text-neutral-500 mt-1">
+            The head and deputy heads review, comment on, approve and publish term reports for the
+            whole school. School admins can always do this too.
+        </p>
+        <ul class="mt-4 divide-y divide-neutral-100" id="leadership-list">
+            {% for r in leadership %}
+            <li class="flex items-center justify-between py-3">
+                <span class="text-sm">
+                    <span class="font-medium text-neutral-900">{{ r.name }}</span>
+                    <span class="ml-2 inline-flex items-center rounded-full bg-primary-50 px-2 py-0.5 text-xs font-medium text-primary-700">{{ r.label }}</span>
+                </span>
+                <button type="button" class="cu-btn-secondary min-h-[44px]"
+                        data-onclick="leadershipRemove('{{ r.id }}', '{{ r.name|e }}', '{{ r.label|e }}')">Remove</button>
+            </li>
+            {% else %}
+            <li class="py-3 text-sm text-neutral-500">No head or deputy head yet.</li>
+            {% endfor %}
+        </ul>
+        <form class="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end" data-onsubmit="leadershipAdd(event)">
+            <div>
+                <label for="leadership-user" class="block text-sm font-medium text-neutral-700 mb-1">Staff member</label>
+                <select id="leadership-user" name="user_id" class="cu-select" required>
+                    <option value="">Choose…</option>
+                    {% for s in staff %}
+                    <option value="{{ s.id }}">{{ s.first_name }} {{ s.last_name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label for="leadership-kind" class="block text-sm font-medium text-neutral-700 mb-1">Responsibility</label>
+                <select id="leadership-kind" name="responsibility" class="cu-select">
+                    <option value="HEAD">Head</option>
+                    <option value="DEPUTY_HEAD">Deputy head</option>
+                </select>
+            </div>
+            <button type="submit" class="cu-btn-primary min-h-[44px]">Add</button>
+        </form>
+    </section>
 </div>
+<script nonce="{{ csp_nonce() }}">
+async function leadershipAdd(event) {
+    event.preventDefault();
+    const form = event.target;
+    try {
+        const res = await ClassUp.fetch('/api/v1/staff-responsibilities', {
+            method: 'POST',
+            body: { user_id: form.user_id.value, responsibility: form.responsibility.value },
+        });
+        ClassUp.toast(res.message || 'Saved.', 'success');
+        window.location.reload();
+    } catch (_) { /* toast already shown */ }
+}
+async function leadershipRemove(id, name, label) {
+    const ok = await ClassUp.confirm(`Remove ${name} as ${label.toLowerCase()}?`, { confirmText: 'Remove' });
+    if (!ok) return;
+    try {
+        await ClassUp.fetch(`/api/v1/staff-responsibilities/${id}`, { method: 'DELETE' });
+        window.location.reload();
+    } catch (_) { /* toast already shown */ }
+}
+</script>
 {% endblock %}

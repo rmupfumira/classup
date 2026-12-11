@@ -17,6 +17,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -93,6 +94,13 @@ class Exam(Base, TimestampMixin):
         nullable=True,
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The assessment series this class exam belongs to (phase 4); NULL for
+    # stand-alone exams made on the exams page.
+    series_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("assessment_series.id", ondelete="SET NULL"),
+        nullable=True, index=True,
+    )
     finalized_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True,
     )
@@ -153,6 +161,8 @@ class ExamSubject(Base, TimestampMixin):
         nullable=True,
     )
     paper_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # PAPER | PRACTICAL | COURSEWORK | CA (assessment series structure).
+    component_kind: Mapped[str | None] = mapped_column(String(20), nullable=True)
     total_marks: Mapped[int] = mapped_column(Integer, nullable=False)
     pass_mark: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -204,6 +214,10 @@ class ExamResult(Base, TimestampMixin):
             "exam_subject_id", "student_id",
             name="uq_exam_results_subject_student",
         ),
+        CheckConstraint(
+            "status IS NULL OR status IN ('ENTERED','ABSENT','EXEMPT')",
+            name="ck_exam_results_status",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -235,6 +249,10 @@ class ExamResult(Base, TimestampMixin):
     is_absent: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false"),
     )
+    # ENTERED (a mark) | ABSENT | EXEMPT; NULL = nothing entered yet.
+    # ``is_absent`` mirrors ABSENT for older readers. Exempt components leave
+    # the subject's totals (assessment_maths.subject_result).
+    status: Mapped[str | None] = mapped_column(String(10), nullable=True)
     marked_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

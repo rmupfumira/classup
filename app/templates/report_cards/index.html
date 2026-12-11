@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+
+{% block title %}Class reports - {{ app_name }}{% endblock %}
+
+{% block content %}
+<div class="space-y-5">
+    <section class="cu-card p-4">
+        <h1 class="text-lg font-bold text-navy-900">Class reports</h1>
+        <p class="text-xs text-navy-500">Term report cards for {{ 'every class' if is_head else 'the classes you are class teacher of' }}: remarks, checks and sending to the head.</p>
+    </section>
+
+    {% if not groups %}
+    <div class="cu-card cu-empty"><p class="cu-empty-title">No report cards yet</p><p class="cu-empty-text">They appear once an assessment series includes your class.</p></div>
+    {% endif %}
+
+    {% for g in groups %}
+    <section class="cu-card p-4 space-y-3" aria-labelledby="s-{{ loop.index }}">
+        <div class="flex flex-wrap items-baseline gap-2">
+            <h2 id="s-{{ loop.index }}" class="flex-1 text-sm font-bold text-navy-800">{{ g.series.name }} <span class="font-normal text-navy-500">· Term {{ g.series.term }} {{ g.series.academic_year }}</span></h2>
+            {% if is_head %}<a href="/report-approval/{{ g.series.id }}" class="cu-btn-secondary text-xs">Approval &amp; publishing</a>{% endif %}
+        </div>
+        <div class="flex flex-wrap gap-2">
+            {% for c in g.classes %}
+            <a href="/class-reports/{{ g.series.id }}/{{ c.id }}" class="cu-chip-neutral min-h-[44px] inline-flex items-center px-4">{{ c.name }}</a>
+            {% endfor %}
+        </div>
+    </section>
+    {% endfor %}
+</div>
+{% endblock %}

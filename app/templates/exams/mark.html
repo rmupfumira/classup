@@ -79,7 +79,7 @@
                     <th class="w-10 mark-idx">#</th>
                     <th class="cu-sticky-col">Student</th>
                     <th style="text-align:right" class="w-32">Marks / {{ exam_subject.total_marks }}</th>
-                    <th style="text-align:center" class="w-20">Absent</th>
+                    <th style="text-align:center" class="w-28">Sat?</th>
                     <th style="text-align:right" class="w-20 mark-pct">%</th>
                     <th style="text-align:center" class="w-20">Grade</th>
                     <th>Remarks</th>
@@ -97,10 +97,12 @@
                                class="cu-input !rounded-xl !h-11 md:!h-10 !px-3 text-right font-semibold tabular-nums">
                     </td>
                     <td style="text-align:center">
-                        <label class="mark-absent-hit">
-                            <input type="checkbox" data-field="absent" class="h-5 w-5 accent-navy-600"
-                                   aria-label="{{ s.first_name }} {{ s.last_name }} absent">
-                        </label>
+                        <select data-field="status" class="cu-select !h-11 md:!h-10 !py-0 text-xs"
+                                aria-label="{{ s.first_name }} {{ s.last_name }}: sat, absent or exempt">
+                            <option value="">Sat</option>
+                            <option value="ABSENT">Absent</option>
+                            <option value="EXEMPT">Exempt</option>
+                        </select>
                     </td>
                     <td style="text-align:right" class="text-xs text-navy-500 tabular-nums mark-pct" data-field="pct">—</td>
                     <td style="text-align:center" class="text-sm font-bold text-navy-700" data-field="grade">—</td>
@@ -123,11 +125,7 @@ const TOTAL_MARKS = {{ exam_subject.total_marks }};
 const BANDS = {{ (exam.grading_system.grades if exam.grading_system and exam.grading_system.grades else []) | tojson }};
 
 function gradeFor(pct) {
-    if (pct == null || Number.isNaN(pct)) return '—';
-    for (const b of BANDS) {
-        if (pct >= b.min && pct <= b.max) return b.grade;
-    }
-    return '—';
+    return ClassUp.gradeFor(pct, BANDS) || '—';
 }
 
 // "X of N captured" — a row counts once it has marks or is marked absent.
@@ -136,7 +134,7 @@ function updateProgress() {
     let done = 0;
     rows.forEach(tr => {
         const has = tr.querySelector('[data-field="marks"]').value !== '' ||
-                    tr.querySelector('[data-field="absent"]').checked;
+                    tr.querySelector('[data-field="status"]').value !== '';
         if (has) done += 1;
     });
     document.getElementById('mark-count').textContent = done;
@@ -166,7 +164,9 @@ document.getElementById('mark-tbody').addEventListener('keydown', (e) => {
             if (d.marks_obtained != null) {
                 tr.querySelector('[data-field="marks"]').value = d.marks_obtained;
             }
-            tr.querySelector('[data-field="absent"]').checked = !!d.is_absent;
+            tr.querySelector('[data-field="status"]').value =
+                d.status === 'EXEMPT' ? 'EXEMPT' : ((d.status === 'ABSENT' || d.is_absent) ? 'ABSENT' : '');
+            tr.querySelector('[data-field="marks"]').disabled = tr.querySelector('[data-field="status"]').value !== '';
             tr.querySelector('[data-field="remarks"]').value = d.remarks || '';
             if (d.percentage != null) {
                 tr.querySelector('[data-field="pct"]').textContent = d.percentage.toFixed(1) + '%';
@@ -187,7 +187,7 @@ document.getElementById('mark-tbody').addEventListener('input', (e) => {
     const tr = e.target.closest('tr');
     if (!tr) return;
     const marksInput = tr.querySelector('[data-field="marks"]');
-    const absent = tr.querySelector('[data-field="absent"]').checked;
+    const absent = tr.querySelector('[data-field="status"]').value !== '';
     const pctEl = tr.querySelector('[data-field="pct"]');
     const gradeEl = tr.querySelector('[data-field="grade"]');
     if (absent) {
@@ -217,14 +217,15 @@ async function saveAll() {
     document.querySelectorAll('[data-student-id]').forEach(tr => {
         const sid = tr.dataset.studentId;
         const marksStr = tr.querySelector('[data-field="marks"]').value;
-        const absent = tr.querySelector('[data-field="absent"]').checked;
+        const status = tr.querySelector('[data-field="status"]').value;
         const remarks = tr.querySelector('[data-field="remarks"]').value;
         // Skip rows with no entry at all
-        if (!absent && (marksStr === '' || marksStr == null) && !remarks) return;
+        if (!status && (marksStr === '' || marksStr == null) && !remarks) return;
         rows.push({
             student_id: sid,
-            marks_obtained: absent ? null : (marksStr === '' ? null : parseFloat(marksStr)),
-            is_absent: absent,
+            marks_obtained: status ? null : (marksStr === '' ? null : parseFloat(marksStr)),
+            status: status || (marksStr === '' ? null : 'ENTERED'),
+            is_absent: status === 'ABSENT',
             remarks: remarks || null,
         });
     });

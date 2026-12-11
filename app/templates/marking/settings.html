@@ -1,0 +1,182 @@
+{% extends "base.html" %}
+
+{% block title %}Assessment settings - {{ app_name }}{% endblock %}
+
+{% macro check(name, label, on, hint='') %}
+<label class="flex items-start gap-3 py-2 min-h-[44px]">
+    <input type="checkbox" name="{{ name }}" class="mt-1 h-5 w-5 rounded border-navy-200 text-navy-700" {% if on %}checked{% endif %}>
+    <span><span class="block text-sm font-semibold text-navy-800">{{ label }}</span>{% if hint %}<span class="block text-xs text-navy-500">{{ hint }}</span>{% endif %}</span>
+</label>
+{% endmacro %}
+
+{% block content %}
+<div class="space-y-5">
+    <nav class="flex items-center gap-1.5 text-xs text-navy-500" aria-label="Breadcrumb">
+        <a href="/assessment/series" class="hover:text-navy-700">Assessment series</a>
+        <span aria-hidden="true">›</span><span>Settings</span>
+    </nav>
+    <h1 class="text-xl font-bold text-navy-900">Assessment settings</h1>
+
+    <form id="policy-form" class="space-y-5" data-onsubmit="savePolicy(event)">
+        <section class="cu-card p-4 space-y-3" aria-labelledby="h-marks">
+            <h2 id="h-marks" class="text-sm font-bold text-navy-800">Marks and totals</h2>
+            <div class="grid gap-3 sm:grid-cols-3">
+                <label class="block text-sm font-semibold text-navy-800">Subject % rounded to
+                    <select name="subject_dp" class="cu-select mt-1 w-full">
+                        <option value="0" {% if p.subject_dp == 0 %}selected{% endif %}>Whole numbers</option>
+                        <option value="1" {% if p.subject_dp == 1 %}selected{% endif %}>1 decimal place</option>
+                    </select>
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">An absent paper counts as
+                    <select name="absent_counts_as" class="cu-select mt-1 w-full">
+                        <option value="ZERO" {% if p.absent_counts_as == 'ZERO' %}selected{% endif %}>Zero</option>
+                        <option value="INCOMPLETE" {% if p.absent_counts_as == 'INCOMPLETE' %}selected{% endif %}>Incomplete (no subject mark)</option>
+                    </select>
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Grand total
+                    <select name="total_mode" class="cu-select mt-1 w-full">
+                        <option value="SUM_OF_PERCENTAGES" {% if p.total_mode == 'SUM_OF_PERCENTAGES' %}selected{% endif %}>Add subject % (e.g. 541 / 600)</option>
+                        <option value="SUM_OF_RAW" {% if p.total_mode == 'SUM_OF_RAW' %}selected{% endif %}>Add raw marks</option>
+                    </select>
+                </label>
+            </div>
+            {{ check('class_teacher_accepts', 'Class teacher accepts submitted subjects', p.class_teacher_accepts, 'Off: a complete submission is accepted at once.') }}
+            {{ check('comments_required', 'A subject comment is needed for every learner', p.comments_required) }}
+        </section>
+
+        <section class="cu-card p-4 space-y-3" aria-labelledby="h-outcome">
+            <h2 id="h-outcome" class="text-sm font-bold text-navy-800">Pass rule <span class="font-normal text-navy-500">(leave empty for no outcome on the card)</span></h2>
+            <div class="grid gap-3 sm:grid-cols-3">
+                <label class="block text-sm font-semibold text-navy-800">Minimum overall %
+                    <input name="min_overall_pct" type="number" min="0" max="100" step="0.1" class="cu-input mt-1 w-full" value="{{ p.outcome.min_overall_pct if p.outcome.min_overall_pct is not none else '' }}">
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Maximum total units
+                    <input name="max_total_units" type="number" min="0" max="1000" class="cu-input mt-1 w-full" value="{{ p.outcome.max_total_units if p.outcome.max_total_units is not none else '' }}">
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Minimum subjects passed
+                    <input name="min_subjects_passed" type="number" min="0" max="30" class="cu-input mt-1 w-full" value="{{ p.outcome.min_subjects_passed if p.outcome.min_subjects_passed is not none else '' }}">
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">A subject is passed from (%)
+                    <input name="subject_pass_pct" type="number" min="0" max="100" class="cu-input mt-1 w-full" value="{{ p.outcome.subject_pass_pct or 50 }}">
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Word for pass
+                    <input name="pass_word" maxlength="30" class="cu-input mt-1 w-full" value="{{ p.outcome.pass_word or 'Pass' }}">
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Word for fail
+                    <input name="fail_word" maxlength="30" class="cu-input mt-1 w-full" value="{{ p.outcome.fail_word or 'Fail' }}">
+                </label>
+            </div>
+            {% if subjects %}
+            <fieldset>
+                <legend class="text-sm font-semibold text-navy-800">Subjects that must be passed</legend>
+                <div class="mt-1 flex flex-wrap gap-x-4">
+                    {% for s in subjects %}
+                    <label class="flex items-center gap-2 min-h-[44px] text-sm"><input type="checkbox" name="required_subjects" value="{{ s.id }}" class="h-5 w-5 rounded border-navy-200" {% if s.id|string in (p.outcome.required_subjects or []) %}checked{% endif %}> {{ s.name }}</label>
+                    {% endfor %}
+                </div>
+            </fieldset>
+            {% endif %}
+        </section>
+
+        <section class="cu-card p-4 space-y-3" aria-labelledby="h-rank">
+            <h2 id="h-rank" class="text-sm font-bold text-navy-800">Positions</h2>
+            {{ check('class_positions', 'Position in class', p.ranking.class_positions) }}
+            {{ check('grade_positions', 'Position in grade', p.ranking.grade_positions) }}
+            <div class="grid gap-3 sm:grid-cols-3">
+                <label class="block text-sm font-semibold text-navy-800">Based on
+                    <select name="basis" class="cu-select mt-1 w-full">
+                        <option value="OVERALL_PCT" {% if p.ranking.basis == 'OVERALL_PCT' %}selected{% endif %}>Overall %</option>
+                        <option value="GRAND_TOTAL" {% if p.ranking.basis == 'GRAND_TOTAL' %}selected{% endif %}>Grand total</option>
+                        <option value="UNITS" {% if p.ranking.basis == 'UNITS' %}selected{% endif %}>Total units (fewer is better)</option>
+                    </select>
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Subjects that count
+                    <select name="subjects" class="cu-select mt-1 w-full">
+                        <option value="ALL" {% if p.ranking.subjects == 'ALL' %}selected{% endif %}>All subjects</option>
+                        <option value="COMPULSORY" {% if p.ranking.subjects == 'COMPULSORY' %}selected{% endif %}>Compulsory only</option>
+                        <option value="BEST_N" {% if p.ranking.subjects == 'BEST_N' %}selected{% endif %}>Best subjects</option>
+                    </select>
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">How many best subjects
+                    <input name="best_n" type="number" min="1" max="30" class="cu-input mt-1 w-full" value="{{ p.ranking.best_n or '' }}">
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Ties
+                    <select name="ties" class="cu-select mt-1 w-full">
+                        <option value="STANDARD" {% if p.ranking.ties == 'STANDARD' %}selected{% endif %}>1, 1, 3</option>
+                        <option value="DENSE" {% if p.ranking.ties == 'DENSE' %}selected{% endif %}>1, 1, 2</option>
+                        <option value="MODIFIED" {% if p.ranking.ties == 'MODIFIED' %}selected{% endif %}>1, 2, 2, 4</option>
+                    </select>
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">Learners with missing marks
+                    <select name="incomplete" class="cu-select mt-1 w-full">
+                        <option value="NOT_RANKED" {% if p.ranking.incomplete == 'NOT_RANKED' %}selected{% endif %}>No position</option>
+                        <option value="LAST" {% if p.ranking.incomplete == 'LAST' %}selected{% endif %}>Placed last</option>
+                        <option value="ZERO" {% if p.ranking.incomplete == 'ZERO' %}selected{% endif %}>Missing counts as 0</option>
+                    </select>
+                </label>
+                <label class="block text-sm font-semibold text-navy-800">"Out of" counts
+                    <select name="population" class="cu-select mt-1 w-full">
+                        <option value="ROSTER" {% if p.ranking.population == 'ROSTER' %}selected{% endif %}>Every learner in the class</option>
+                        <option value="RANKED" {% if p.ranking.population == 'RANKED' %}selected{% endif %}>Learners with a position</option>
+                    </select>
+                </label>
+            </div>
+            {{ check('rank_absent_all', 'Give a position to a learner absent from every paper', p.ranking.rank_absent_all) }}
+            {{ check('show_to_parents', 'Parents see positions', p.ranking.show_to_parents) }}
+        </section>
+
+        <section class="cu-card p-4 space-y-3" aria-labelledby="h-card">
+            <h2 id="h-card" class="text-sm font-bold text-navy-800">Report card</h2>
+            {{ check('show_positions', 'Show positions', p.report.show_positions) }}
+            {{ check('show_units', 'Show units', p.report.show_units) }}
+            {{ check('show_attendance', 'Show attendance', p.report.show_attendance) }}
+            {{ check('show_fees_owing', 'Show fees owing (parents only)', p.report.show_fees_owing) }}
+            {{ check('show_next_term_fees', 'Show next term fees (parents only)', p.report.show_next_term_fees) }}
+            <label class="block text-sm font-semibold text-navy-800">Extra fields the class teacher fills in (one per line)
+                <textarea name="extras" rows="3" class="cu-input mt-1 w-full">{{ p.report.extras|join('\n') }}</textarea>
+            </label>
+        </section>
+
+        <div class="flex justify-end"><button type="submit" class="cu-btn-gold">Save settings</button></div>
+    </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+async function savePolicy(event) {
+    event.preventDefault();
+    const f = event.target;
+    const on = n => f.elements[n].checked;
+    const val = n => f.elements[n].value;
+    const body = {
+        subject_dp: Number(val('subject_dp')),
+        absent_counts_as: val('absent_counts_as'),
+        total_mode: val('total_mode'),
+        class_teacher_accepts: on('class_teacher_accepts'),
+        comments_required: on('comments_required'),
+        outcome: {
+            min_overall_pct: val('min_overall_pct'), max_total_units: val('max_total_units'),
+            min_subjects_passed: val('min_subjects_passed'), subject_pass_pct: val('subject_pass_pct'),
+            pass_word: val('pass_word'), fail_word: val('fail_word'),
+            required_subjects: [...f.querySelectorAll('[name=required_subjects]:checked')].map(i => i.value),
+        },
+        ranking: {
+            class_positions: on('class_positions'), grade_positions: on('grade_positions'),
+            basis: val('basis'), subjects: val('subjects'), best_n: val('best_n') || null,
+            ties: val('ties'), incomplete: val('incomplete'), population: val('population'),
+            rank_absent_all: on('rank_absent_all'), show_to_parents: on('show_to_parents'),
+        },
+        report: {
+            show_positions: on('show_positions'), show_units: on('show_units'), show_attendance: on('show_attendance'),
+            show_fees_owing: on('show_fees_owing'), show_next_term_fees: on('show_next_term_fees'),
+            extras: val('extras').split('\n').map(s => s.trim()).filter(Boolean),
+        },
+    };
+    try {
+        const r = await ClassUp.fetch('/api/v1/assessment-settings', { method: 'PUT', body: JSON.stringify(body) });
+        ClassUp.toast(r.message || 'Saved.', 'success');
+    } catch (e) { /* ClassUp.fetch shows the error */ }
+}
+</script>
+{% endblock %}

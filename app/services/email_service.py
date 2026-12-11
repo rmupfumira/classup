@@ -290,6 +290,10 @@ class EmailService:
             loader=FileSystemLoader(str(templates_path)),
             autoescape=select_autoescape(["html", "xml"]),
         )
+        from app.services.assessment_maths import grade_for
+
+        # The one grade-band rule, for report emails.
+        self.jinja_env.globals["grade_for"] = grade_for
 
     def _render_template(self, template_name: str, context: dict[str, Any]) -> str:
         """Render an email template with the given context."""

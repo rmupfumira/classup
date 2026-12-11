@@ -678,13 +678,8 @@ function updateSubjectGrade(input, totalMarks) {
         ? LIVE_GRADING_SCALE
         : (section ? (section.grading_system || []) : []);
 
-    let grade = '-';
-    for (const g of gradingSystem) {
-        if (percentage >= g.min && percentage <= g.max) {
-            grade = g.grade;
-            break;
-        }
-    }
+    // Subject grade on the whole-number %, as the report card does.
+    const grade = ClassUp.gradeFor(Math.round(percentage), gradingSystem) || '-';
 
     gradeSpan.textContent = grade;
 

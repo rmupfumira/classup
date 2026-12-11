@@ -100,7 +100,8 @@ async def exams_list(request: Request, db: AsyncSession = Depends(get_db)):
         .join(ExamResult, ExamResult.exam_subject_id == ExamSubject.id)
         .where(
             ExamSubject.tenant_id == tenant_id,
-            or_(ExamResult.marks_obtained.is_not(None), ExamResult.is_absent.is_(True)),
+            or_(ExamResult.marks_obtained.is_not(None), ExamResult.is_absent.is_(True),
+                ExamResult.status.is_not(None)),
         )
         .group_by(ExamSubject.exam_id)
     )).all()
@@ -188,8 +189,8 @@ async def mark_paper(
     )
     if exam_subject is None:
         raise ForbiddenException("Paper not in this exam.")
-    # Subject teachers only mark their own subject's papers.
-    await get_exam_service()._get_visible_exam_subject(db, exam_subject_id)
+    # Only the paper's marker (assessment_access) opens the mark sheet.
+    await get_exam_service()._get_visible_exam_subject(db, exam_subject_id, for_marking=True)
 
     students = (await db.execute(
         select(Student).where(

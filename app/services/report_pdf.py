@@ -774,18 +774,13 @@ def _fmt_field_value(field: dict, value: Any) -> str:
 
 
 def _grade_for(marks: float | None, total: float | int, grading: list[dict]) -> str:
+    """Grade for marks out of ``total`` (``assessment_maths`` band rule)."""
+    from app.services.assessment_maths import grade_for
+
     if marks is None or not grading:
         return ""
     try:
-        pct = (marks / float(total)) * 100 if total else 0
+        pct = (float(marks) / float(total)) * 100 if total else 0
     except Exception:
         return ""
-    for band in grading:
-        try:
-            lo = float(band.get("min", 0))
-            hi = float(band.get("max", 100))
-        except Exception:
-            continue
-        if lo <= pct <= hi:
-            return str(band.get("grade") or "")
-    return ""
+    return grade_for(pct, grading)

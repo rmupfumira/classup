@@ -77,6 +77,10 @@ class Student(TenantScopedModel):
     __tablename__ = "students"
     __table_args__ = (
         Index(
+            "uq_students_admission_number", "tenant_id", "admission_number", unique=True,
+            postgresql_where=text("deleted_at IS NULL AND admission_number IS NOT NULL"),
+        ),
+        Index(
             "idx_students_tenant_class",
             "tenant_id",
             "class_id",
@@ -116,6 +120,11 @@ class Student(TenantScopedModel):
     # validated — the admin can leave it blank or paste what they have
     # (owner directive 2026-10-06: capture but don't block).
     national_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
+
+    # The school's own admission / learner number, printed on term reports.
+    # Optional; unique per school among live learners (2026-12-11,
+    # docs/assessment-reporting-design.md §6.1).
+    admission_number: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # Residence status (DAY / FULL_BOARDER / WEEKLY_BOARDER). Nullable
     # — only required when the tenant's school_type is MIXED. For a

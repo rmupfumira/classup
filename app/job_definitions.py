@@ -367,3 +367,14 @@ async def automation_run_retry(ctx, run_id: str) -> bool:
     from app.services.automation_engine import requeue
 
     return await requeue(uuid.UUID(run_id))
+
+
+@background("report_card_published", timeout=300, max_attempts=3, retry_delays=(30.0, 120.0),
+            description="Email (with the PDF) + WhatsApp the parents of one published report card")
+async def report_card_published(ctx, card_id: str, tenant_id: str, version: int) -> dict:
+    # Queued after the publication commits (in-app notices are already in
+    # that transaction). Idempotent per version: skipped once the card has
+    # moved on; a retry after a partial send may repeat an email.
+    from app.services.report_card_sources import send_published_notices
+
+    return await send_published_notices(card_id, tenant_id, version)
