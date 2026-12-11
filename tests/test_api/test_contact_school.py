@@ -497,6 +497,20 @@ class TestWebPages:
         parent_html = (await call(cschool["parent"], "GET", "/messages?tab=school")).text
         assert 'id="contact-inbox"' not in parent_html and 'id="tab-school-contact"' not in parent_html
 
+    async def test_staff_thread_composer_clears_the_tab_bar(self, cschool):
+        """Android tablet report (2026-12-11): the composer sat under the
+        floating tab bar. Below md the staff thread is a full-screen chat
+        (tab bar hidden); from md up it is sized from the real header."""
+        r = await contact(cschool["parent"], student=cschool["leo"])
+        tid = r.json()["data"]["id"]
+        html = (await call(cschool["teacher"], "GET", f"/messages/thread/{tid}")).text
+        assert "cu-thread-screen" in html and 'class="cu-thread flex flex-col"' in html
+        assert "cu-thread-composer" in html and "100vh-48px" not in html
+        from pathlib import Path
+        css = Path("app/static/css/app.css").read_text(encoding="utf-8")
+        assert "body.cu-thread-screen .cu-tabbar" in css
+        assert "calc(100dvh - 7rem)" in css
+
     async def test_deep_link_preserves_next(self, cschool):
         r = await contact(cschool["parent"], student=cschool["leo"])
         tid = r.json()["data"]["id"]

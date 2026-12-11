@@ -1957,3 +1957,25 @@ html[data-share-icon="apple"] .cu-share-icon--generic { display: none; }
     body.cu-chat-screen .cu-chat-bar { padding-top: max(0.5rem, env(safe-area-inset-top)); }
     body.cu-chat-screen .cu-chat-composer { padding-bottom: max(0.5rem, env(safe-area-inset-bottom)); }
 }
+
+/* Staff thread (messages/thread.html). From md up it fills the window under
+   the floating header (main starts 6rem down) with a small gap at the
+   bottom, so the composer is always on screen. Below md it is the same
+   full-screen chat as the parent thread, so
+   the floating tab bar can never cover the composer (phones and narrow
+   tablets, e.g. Android tablets in portrait). */
+@media (max-width: 767.98px) {
+    body.cu-thread-screen > header,
+    body.cu-thread-screen .cu-tabbar,
+    body.cu-thread-screen .cu-refresh-btn { display: none !important; }
+    body.cu-thread-screen .cu-thread {
+        position: fixed; inset: 0; z-index: 45;
+        height: 100vh; height: 100dvh; min-height: 0;
+        background: #ffffff;
+    }
+    body.cu-thread-screen .cu-thread-bar { padding-top: max(0.75rem, env(safe-area-inset-top)); }
+    body.cu-thread-screen .cu-thread-composer { padding-bottom: max(0.5rem, env(safe-area-inset-bottom)); }
+}
+@media (min-width: 768px) {
+    .cu-thread { height: calc(100vh - 7rem); height: calc(100dvh - 7rem); min-height: 22rem; }
+}
