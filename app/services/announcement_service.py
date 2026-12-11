@@ -28,7 +28,6 @@ class AnnouncementService:
         data: dict,
     ) -> Announcement:
         """Create a new announcement."""
-        tenant_id = get_tenant_id()
         user_id = get_current_user_id()
         role = get_current_user_role()
 
@@ -49,8 +48,29 @@ class AnnouncementService:
                 from app.exceptions import ForbiddenException
                 raise ForbiddenException("You are not assigned to this class")
 
+        announcement = await self.insert_announcement(db, data, created_by=user_id)
+
+        from app.services import notification_outbox_service as outbox
+
+        await db.commit()
+        await outbox.kick_pending(db)
+        return announcement
+
+    async def insert_announcement(
+        self,
+        db: AsyncSession,
+        data: dict,
+        *,
+        created_by: uuid.UUID,
+        automation_run_id: uuid.UUID | None = None,
+    ) -> Announcement:
+        """Write the announcement and queue its notifications in the
+        caller's transaction (no permission check, no commit). Used by
+        ``create_announcement`` and by calendar automations."""
+        from app.services import notification_outbox_service as outbox
+
         announcement = Announcement(
-            tenant_id=tenant_id,
+            tenant_id=get_tenant_id(),
             title=data["title"],
             body=data["body"],
             level=data["level"],
@@ -58,9 +78,9 @@ class AnnouncementService:
             class_id=data.get("class_id"),
             expires_at=data.get("expires_at"),
             is_pinned=data.get("is_pinned", False),
-            created_by=user_id,
+            created_by=created_by,
+            automation_run_id=automation_run_id,
         )
-
         db.add(announcement)
         await db.flush()
         await db.refresh(announcement)
@@ -69,17 +89,12 @@ class AnnouncementService:
         # the same transaction as the announcement (sent after commit by the
         # outbox job). A failure here never fails the create: the savepoint
         # undoes only the notifications.
-        from app.services import notification_outbox_service as outbox
-
         try:
             async with db.begin_nested():
                 await self._send_notifications(db, announcement)
         except Exception as e:
             outbox.forget_pending(db)
             logger.error(f"Failed to queue announcement notifications: {e}")
-
-        await db.commit()
-        await outbox.kick_pending(db)
         return announcement
 
     async def get_announcement(

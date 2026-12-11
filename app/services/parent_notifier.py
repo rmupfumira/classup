@@ -614,7 +614,7 @@ async def notify_message_received(
 async def notify_event_reminder(
     db: AsyncSession, user: User,
     *, tenant_name: str, event_title: str, event_when: str, label: str,
-    event_id: str | None = None,
+    event_id: str | None = None, when_words: str | None = None,
 ) -> bool:
     """WhatsApp reminder — fires 24h and again 1h before an event.
     Bespoke ``event_reminder`` template first; falls back to the
@@ -628,7 +628,7 @@ async def notify_event_reminder(
         )
         if ok:
             return True
-    when_clause = "tomorrow" if label == "24h" else "in about an hour"
+    when_clause = when_words or ("tomorrow" if label == "24h" else "in about an hour")
     subject = f"Reminder: {event_title} is {when_clause} ({event_when}). See email for details."
     return await _send_template(
         db, user, "send_announcement", tenant_name, subject[:120],

@@ -9,6 +9,7 @@ from app.web import (
     announcements,
     attendance,
     auth,
+    automations,
     billing,
     billing_reports,
     classes,
@@ -54,6 +55,7 @@ web_router.include_router(announcements.router)
 web_router.include_router(attendance.router)
 web_router.include_router(reports.router)
 web_router.include_router(onboarding.router)
+web_router.include_router(automations.router)  # /settings/automations (before /settings/*)
 web_router.include_router(settings.router)
 web_router.include_router(imports.router)
 web_router.include_router(invitations.router)

@@ -1,6 +1,6 @@
 # School calendar → academic lifecycle and automation engine
 
-Status: **approved 2026-12-11 — building phases A–E** (owner decisions in §10).
+Status: **approved 2026-12-11 — phases A–E built** (owner decisions in §10).
 Branch: `mobile-poc`.
 
 The goal: a school sets up its year once (terms, holidays, exam weeks,
@@ -375,6 +375,32 @@ refused. UI: page tests for calendar, automation editor, activity.
 
 Each phase: migration (if any) + tests green + CLAUDE.md updated + pushed to
 staging.
+
+**Progress (2026-12-11)**
+
+- A, B — built: `academic_calendar`, `calendar_items` (+ School dates on
+  `/school-calendar`), migration `20261211_000101`, `automation_engine`
+  (jobs `automations_plan` hourly :10, `automations_run` every 5 min,
+  `automation_run_retry`), actions `comms.announce` / `staff.notify`, API.
+- C — built: `billing.invoice_term` (termly fees for this / the next term,
+  drafts by default, same period guard as the monthly schedule),
+  `billing.balance_notice` (in-app + outbox kind `fee_notice`, own children
+  only, dropped at send time when nothing is owed). Deleted drafts now
+  release their billing periods (`delete_invoice`; the migration repairs
+  older ones).
+- D — built: `/settings/automations` (list, ideas, coming-up dates),
+  editor with live preview, `/settings/automations/activity` (run now /
+  try again / skip).
+- E — built: `academics.outstanding_marks` (class teachers + admin list,
+  REPORT_CARD cards in the term or up to 6 weeks after), `billing.send_statements`
+  (outbox kind `fee_statement`: email with a statement PDF per child drawn at
+  send time as the parent sees it), `comms.school_opens` + **built-in
+  automations** (the planner creates `school_opens_tomorrow` for every school
+  once; archived stays archived) — the `term_opening_reminders` job is gone.
+  Event reminders were **not** moved onto `automation_runs`: they belong to a
+  school event, not a calendar date, and already have once-only markers. The
+  real problem (an outage skipped them) is fixed in `event_service`: a missed
+  reminder is sent late while it still makes sense, worded with the real day.
 
 ## 9. Risks
 

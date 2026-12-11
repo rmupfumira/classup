@@ -421,7 +421,7 @@ async def expected_income(db: AsyncSession, year: int | None = None, month: int 
     month's end), pro rata, arrangements, discounts and bursaries — less
     any learner / fee / period already billed. Weekly and once-off fees
     are billed by hand, so they are not counted. Nothing is saved."""
-    from app.services import calendar_service, fee_engine
+    from app.services import academic_calendar, fee_engine
     from app.services.billing_service import get_billing_service
 
     tid, tenant, tz = await _school(db)
@@ -445,11 +445,10 @@ async def expected_income(db: AsyncSession, year: int | None = None, month: int 
     if not month_fees and not term_fees:
         return out
 
-    country = str(settings_.get("country") or "ZA").upper()
     runs: list[tuple[list, fee_engine.Period]] = []
     term_now = None
     try:
-        term_now = await calendar_service.get_term_for_date(db, country, start)
+        term_now = await academic_calendar.term_for_date(db, tenant, start)
     except Exception:
         term_now = None
     if month_fees:
@@ -461,7 +460,7 @@ async def expected_income(db: AsyncSession, year: int | None = None, month: int 
         )))
     if term_fees:
         try:
-            cal = await calendar_service.get_calendar(db, country, year)
+            cal = await academic_calendar.year_calendar(db, tenant, year)
         except Exception:
             cal = None
         for term in sorted(cal.terms if cal else (), key=lambda t: t.start):

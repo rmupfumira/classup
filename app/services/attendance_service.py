@@ -58,9 +58,8 @@ async def term_range(db: AsyncSession, tenant: Tenant | None, today: date) -> tu
     dashboard so both count the same days. One read (the calendar row).
     """
     try:
-        from app.services import calendar_service
-        country = str(((tenant.settings if tenant else None) or {}).get("country") or "ZA").upper()
-        cal = await calendar_service.get_calendar(db, country, today.year)
+        from app.services import academic_calendar
+        cal = await academic_calendar.year_calendar(db, tenant, today.year)
         if cal is not None and cal.terms:
             current = cal.term_for(today)
             if current is None:

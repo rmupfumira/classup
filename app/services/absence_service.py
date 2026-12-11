@@ -135,24 +135,15 @@ class SchoolCalendar:
 async def load_school_calendar(db: AsyncSession, tenant: Tenant | None, years: Iterable[int]) -> SchoolCalendar:
     """One read per year of the jurisdiction calendar (tenant terms come
     from the already-loaded tenant)."""
-    from app.services import calendar_service
+    from app.services import academic_calendar
 
-    settings = (tenant.settings if tenant else None) or {}
-    country = str(settings.get("country") or "ZA").upper()
-    cals = {}
-    for y in sorted(set(years)):
-        try:
-            cals[y] = await calendar_service.get_calendar(db, country, y)
-        except Exception:
-            logger.debug("absence: calendar lookup failed", exc_info=True)
-            cals[y] = None
-    terms = []
-    for t in settings.get("academic_terms") or []:
-        try:
-            terms.append((date.fromisoformat(t["start"]), date.fromisoformat(t["end"])))
-        except (KeyError, TypeError, ValueError):
-            continue
-    return SchoolCalendar(calendars=cals, tenant_terms=terms)
+    # The school's own terms are already folded in per year (they win).
+    try:
+        cals = await academic_calendar.year_calendars(db, tenant, years)
+    except Exception:
+        logger.debug("absence: calendar lookup failed", exc_info=True)
+        cals = {}
+    return SchoolCalendar(calendars=cals, tenant_terms=[])
 
 
 def _years(start: date, end: date) -> range:

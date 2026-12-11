@@ -78,6 +78,10 @@ class NotificationType(str, Enum):
     SETTINGS_CHANGED = "SETTINGS_CHANGED"
     IMPORT_COMPLETED = "IMPORT_COMPLETED"
     WHATSAPP_MESSAGE = "WHATSAPP_MESSAGE"
+    # Calendar automations (staff): a reminder an automation sends, and
+    # "an automation could not run" for school admins.
+    STAFF_REMINDER = "STAFF_REMINDER"
+    AUTOMATION_FAILED = "AUTOMATION_FAILED"
 
 
 # Quiet rows show in the inbox but never raise the unread badge (owner
@@ -252,6 +256,9 @@ class Notification(Base, TimestampMixin):
             "event": f"/events/{rid}",
             # reference_id is the reminder's own id: the calendar page.
             "school_calendar": "/school-calendar",
+            # Calendar automations: what ran (admins) / the reports to finish.
+            "automation_run": "/settings/automations/activity",
+            "reports_list": "/reports",
             "knowledge_article": f"/settings/knowledge/{rid}",
             "knowledge_document": f"/settings/knowledge/{rid}",
         }

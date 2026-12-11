@@ -18,7 +18,7 @@ import hashlib
 import hmac
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from sqlalchemy import and_, or_, select
@@ -537,9 +537,15 @@ async def send_due_reminders(
     that are due but not yet sent. ``tenant_id`` limits the scan to one
     school (the worker runs it school by school).
 
-    Two windows:
-      - 24h: starts_at is between now+22h and now+26h (2h grace band)
-      - 1h:  starts_at is between now+45min and now+1h15min (30min grace)
+    Two reminders, each sent once:
+      - 24h: from 26 h before the start until 1 h 15 min before it, for
+        an event that already existed 22 h before its start;
+      - 1h: from 1 h 15 min before the start until it starts, for an
+        event that already existed 45 min before its start.
+    So a worker that was down catches up when it comes back (it used to
+    skip a reminder once its 2 h / 30 min window had passed), and an
+    event added at the last minute still gets no reminder it didn't
+    need. The wording says when the event really is (``reminder_words``).
 
     Idempotency guaranteed by reminder_{Xh}_sent_at columns — a second
     concurrent scan re-selects only events with those columns still
@@ -553,15 +559,15 @@ async def send_due_reminders(
     now = datetime.now(timezone.utc)
     stats = {"24h_sent": 0, "1h_sent": 0}
 
-    async def _scan(window_hours: int, grace_hours: float, flag_attr: str, label: str) -> int:
-        window_start = now + timedelta(hours=window_hours - grace_hours)
-        window_end = now + timedelta(hours=window_hours + grace_hours)
+    async def _scan(after: timedelta, until: timedelta, existed: timedelta,
+                    flag_attr: str, label: str) -> int:
         flag_col = getattr(SchoolEvent, flag_attr)
         stmt = select(SchoolEvent).where(
             SchoolEvent.deleted_at.is_(None),
             SchoolEvent.cancelled_at.is_(None),
-            SchoolEvent.starts_at >= window_start,
-            SchoolEvent.starts_at <= window_end,
+            SchoolEvent.starts_at > now + after,
+            SchoolEvent.starts_at <= now + until,
+            SchoolEvent.created_at <= SchoolEvent.starts_at - existed,
             flag_col.is_(None),
         )
         if tenant_id is not None:
@@ -588,8 +594,10 @@ async def send_due_reminders(
             await db.flush()
         return sent
 
-    stats["24h_sent"] = await _scan(24, 2.0, "reminder_24h_sent_at", "24h")
-    stats["1h_sent"] = await _scan(1, 0.25, "reminder_1h_sent_at", "1h")
+    stats["24h_sent"] = await _scan(timedelta(minutes=75), timedelta(hours=26), timedelta(hours=22),
+                                    "reminder_24h_sent_at", "24h")
+    stats["1h_sent"] = await _scan(timedelta(0), timedelta(minutes=75), timedelta(minutes=45),
+                                   "reminder_1h_sent_at", "1h")
     if stats["24h_sent"] or stats["1h_sent"]:
         logger.info(
             "Event reminders sent: 24h=%d, 1h=%d",
@@ -619,3 +627,20 @@ def format_event_when(event: SchoolEvent, tz_name: str | None = None) -> str:
     if event.ends_at:
         return f"{date_str}, {time_str}–{event.ends_at.strftime('%H:%M')}"
     return f"{date_str} at {time_str}"
+
+
+def reminder_words(starts_at: datetime, tz_name: str | None, label: str,
+                   now: datetime | None = None) -> str:
+    """When the event is, for a reminder: "tomorrow" / "today" (24h one,
+    by the school's local dates) or "in about an hour" / "shortly"."""
+    from zoneinfo import ZoneInfo
+
+    now = now or datetime.now(timezone.utc)
+    if label == "1h":
+        return "in about an hour" if starts_at - now >= timedelta(minutes=30) else "shortly"
+    try:
+        tz = ZoneInfo(tz_name or "UTC")
+    except Exception:
+        tz = timezone.utc
+    days = (starts_at.astimezone(tz).date() - now.astimezone(tz).date()).days
+    return "today" if days <= 0 else "tomorrow" if days == 1 else "in two days"

@@ -41,6 +41,7 @@ class Announcement(TenantScopedModel):
 
     __tablename__ = "announcements"
     __table_args__ = (
+        UniqueConstraint("automation_run_id", name="uq_announcements_automation_run"),
         Index(
             "idx_announcements_tenant_active",
             "tenant_id",
@@ -73,6 +74,13 @@ class Announcement(TenantScopedModel):
         nullable=True,
     )
     is_pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Published by a calendar automation run (unique: a run publishes once,
+    # however often it is retried). docs/school-calendar-automation-design.md
+    automation_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("automation_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_by: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="CASCADE"),

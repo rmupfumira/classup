@@ -415,16 +415,16 @@ async def _billing_runs(db: AsyncSession, tenant: Tenant, due: Due) -> list:
 
 
 async def _terms_in_month(db: AsyncSession, tenant: Tenant, due: Due) -> list:
-    """The school terms running during this month, from the country
-    calendar (none in a holiday month, two when one ends and the next
-    starts). Each term is billed once (period key), in its first month."""
-    from app.services import calendar_service
+    """The school terms running during this month (none in a holiday
+    month, two when one ends and the next starts), from the school's
+    calendar (its own terms win; country calendar otherwise). Each term is
+    billed once (period key), in its first month."""
+    from app.services import academic_calendar
 
-    country = str((tenant.settings or {}).get("country") or "ZA").upper()
     try:
-        cal = await calendar_service.get_calendar(db, country, due.year)
+        cal = await academic_calendar.year_calendar(db, tenant, due.year)
     except Exception:
-        logger.exception("billing_recurring: no calendar for %s %s", country, due.year)
+        logger.exception("billing_recurring: no calendar for %s", due.year)
         return []
     if cal is None:
         return []

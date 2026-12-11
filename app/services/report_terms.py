@@ -101,7 +101,8 @@ def resolve_term_labels(
             continue
         cal = calendars.get(d.year)
         cal_spans = [_Span(t.name, t.start, t.end) for t in (cal.terms if cal else ())]
-        hit, source = _match(cal_spans, d), "calendar"
+        hit = _match(cal_spans, d)
+        source = "school" if cal is not None and cal.source == "SCHOOL" else "calendar"
         if hit is None:
             hit, source = _match(school_spans, d), "school"
         if hit is not None:
@@ -137,8 +138,7 @@ async def term_label_info(db: AsyncSession, reports: list[dict], tenant=None) ->
     (one read) and the tenant's own terms, then applies the rules."""
     try:
         from app.models import Tenant
-        from app.services import calendar_service
-        from app.services.academic_terms import AcademicTerm
+        from app.services import academic_calendar
         from app.utils.tenant_context import get_tenant_id
 
         wanted = [r for r in reports
@@ -147,17 +147,12 @@ async def term_label_info(db: AsyncSession, reports: list[dict], tenant=None) ->
             return {}
         if tenant is None:
             tenant = await db.get(Tenant, get_tenant_id())
-        settings = (tenant.settings if tenant else None) or {}
-        country = str(settings.get("country") or "ZA").upper()
-        # One read for every year in play (a trend spans several years).
-        calendars: dict[int, Any] = await calendar_service.get_calendars(
-            db, country, {r["report_date"].year for r in wanted},
+        # The school's calendar for every year in play (a trend spans
+        # several years); its own terms are already folded in per year.
+        calendars: dict[int, Any] = await academic_calendar.year_calendars(
+            db, tenant, {r["report_date"].year for r in wanted}, items=[],
         )
-        school_terms = [
-            AcademicTerm.from_dict(t) for t in (settings.get("academic_terms") or [])
-            if isinstance(t, dict)
-        ]
-        return resolve_term_labels(reports, calendars, school_terms)
+        return resolve_term_labels(reports, calendars, [])
     except Exception:
         logger.exception("term labels: resolution failed; showing dates only")
         return {}

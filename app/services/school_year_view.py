@@ -164,44 +164,35 @@ def _year_rows(today: date, terms: list[TermSpan], offs: list[DayOff]) -> list[Y
 
 
 async def load_view(db: AsyncSession, tenant, today: date | None = None) -> SchoolYearView | None:
-    """The view for one school, on the school's own date (or ``today``)."""
-    from app.services import calendar_service
-    from app.services.academic_terms import AcademicTerm
+    """The view for one school, on the school's own date (or ``today``).
+
+    Terms and days off come from ``academic_calendar`` (the school's own
+    terms win for a year they cover; country calendar otherwise; school
+    closures on top)."""
+    from app.services import academic_calendar
     from app.utils.tenant_dates import tenant_today
 
     today = today or tenant_today(tenant)
-    settings = (tenant.settings if tenant else None) or {}
-    country = str(settings.get("country") or "ZA").upper()
     years = [today.year - 1, today.year, today.year + 1]
-    # get_calendar is cached process-wide (60 s): the dashboard reads no
-    # settings row on a repeat render.
-    calendars = {}
-    for y in years:
-        try:
-            calendars[y] = await calendar_service.get_calendar(db, country, y)
-        except Exception:
-            calendars[y] = None
+    calendars = await academic_calendar.year_calendars(db, tenant, years)
 
     terms: list[TermSpan] = []
     offs: list[DayOff] = []
-    covered: set[int] = set()
-    for year, cal in sorted(calendars.items()):
+    seen: set[tuple] = set()
+    own_years = 0
+    for _year, cal in sorted(calendars.items()):
         if cal is None:
             continue
-        covered.add(year)
+        own_years += cal.source == academic_calendar.SOURCE_SCHOOL
         terms += [TermSpan(t.name, t.start, t.end) for t in cal.terms]
-        offs += [DayOff(h.name, h.start, h.end, h.type) for h in cal.holidays]
+        for h in cal.holidays:
+            key = (h.name, h.start, h.end, h.type)
+            if key not in seen:   # a closure spanning New Year is in both years
+                seen.add(key)
+                offs.append(DayOff(h.name, h.start, h.end, h.type))
 
-    # The school's own terms fill only the years the country calendar lacks.
-    for raw in settings.get("academic_terms") or []:
-        if not isinstance(raw, dict):
-            continue
-        t = AcademicTerm.from_dict(raw)
-        if t.start and t.end and t.start.year not in covered:
-            name = f"Term {t.number}" if t.number else t.label
-            terms.append(TermSpan(name, t.start, t.end))
-
-    source = "COUNTRY" if covered else "SCHOOL"
+    covered = [c for c in calendars.values() if c is not None]
+    source = "SCHOOL" if covered and own_years == len(covered) else "COUNTRY"
     return build_view(today, terms, offs, source=source)
 
 

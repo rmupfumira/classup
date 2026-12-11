@@ -101,6 +101,11 @@ KIND_PREFS: dict[str, tuple[str | None, str]] = {
     "instalment_reminder": ("invoices", "invoices"),
     "payment_plan_agreed": ("invoices", "invoices"),
     "payment_plan_ended": ("invoices", "invoices"),
+    # Calendar automation "balance notice": an announcement-style message
+    # under the parent's invoices preference (sent only if still owing).
+    "fee_notice": ("invoices", "invoices"),
+    # Calendar automation "email fees statements": PDFs attached at send time.
+    "fee_statement": ("invoices", "invoices"),
 }
 
 
@@ -206,9 +211,11 @@ async def _send_email(row: NotificationOutbox, user, factory=None) -> SendOutcom
         return await _send_receipt_email(row, user, _session_factory(factory))
     if row.kind in ("payment_plan_agreed", "payment_plan_ended"):
         return await _send_plan_notice_email(row, user, _session_factory(factory))
+    if row.kind == "fee_statement":
+        return await _send_statement_email(row, user, _session_factory(factory))
     svc = get_email_service()
     try:
-        if row.kind == "announcement":
+        if row.kind in ("announcement", "fee_notice"):
             msg_id = await svc.send(
                 to=user.email, subject=p["subject"], template_name="announcement_alert.html",
                 context=p["context"], from_name=p.get("tenant_name") or None, raise_errors=True,
@@ -284,7 +291,7 @@ async def _source_gone(row: NotificationOutbox, factory) -> SendOutcome | None:
     receipt for a payment that was removed. Fills in the live outstanding
     amount on a reminder. None = still send."""
     if row.kind not in ("fee_reminder", "payment_received", "instalment_reminder",
-                        "payment_plan_agreed", "payment_plan_ended"):
+                        "payment_plan_agreed", "payment_plan_ended", "fee_notice"):
         return None
     from app.models import BillingInvoice, BillingPayment
     from app.utils.rls import tenant_scope
@@ -292,6 +299,15 @@ async def _source_gone(row: NotificationOutbox, factory) -> SendOutcome | None:
     p = row.payload or {}
     with tenant_scope(row.tenant_id):
         async with factory() as db:
+            if row.kind == "fee_notice":
+                from app.services.billing_service import get_billing_service
+
+                ids = [uuid.UUID(str(i)) for i in p.get("student_ids") or []]
+                balances = await get_billing_service()._balances_for(
+                    db, ids, hide_drafts=True, tenant_id=row.tenant_id)
+                if not any(b.balance > 0 for b in balances.values()):
+                    return SendOutcome(False, skipped=True, error="Nothing owed any more")
+                return None
             if row.kind in ("payment_plan_agreed", "payment_plan_ended"):
                 from app.services import payment_plan_notices
 
@@ -465,6 +481,54 @@ async def _send_receipt_email(row: NotificationOutbox, user, factory) -> SendOut
     return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
 
 
+async def _send_statement_email(row: NotificationOutbox, user, factory) -> SendOutcome:
+    """Fees statements (calendar automation): one PDF per child, drawn now
+    as this parent sees it (their own children, no drafts). A child the
+    parent is no longer linked to is left out; none left = skipped."""
+    from app.services.email_service import get_email_service
+    from app.utils.rls import tenant_scope
+    from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
+    from app.exceptions import NotFoundException
+    from app.web.billing import statement_pdf_document
+
+    p = row.payload or {}
+    attachments = []
+    tokens = (_tenant_id.set(row.tenant_id), _current_user_id.set(user.id),
+              _current_user_role.set("PARENT"))
+    try:
+        with tenant_scope(row.tenant_id):
+            async with factory() as db:
+                for sid in p.get("student_ids") or []:
+                    try:
+                        filename, pdf, _student, _data = await statement_pdf_document(db, uuid.UUID(str(sid)))
+                    except NotFoundException:
+                        continue
+                    attachments.append({"filename": filename, "content": pdf, "student_id": str(sid)})
+    except Exception as exc:  # a statement that can't be drawn now may work on the retry
+        logger.exception("outbox %s: statement PDF failed", row.id)
+        return SendOutcome(False, retryable=True, error=f"Statement PDF failed: {type(exc).__name__}")
+    finally:
+        _current_user_role.reset(tokens[2])
+        _current_user_id.reset(tokens[1])
+        _tenant_id.reset(tokens[0])
+    if not attachments:
+        return SendOutcome(False, skipped=True, error="No child to send a statement for")
+    try:
+        msg_id = await get_email_service().send(
+            to=user.email, subject=p["subject"], template_name="announcement_alert.html",
+            context=p["context"], from_name=p.get("tenant_name") or None,
+            attachments=[{"filename": a["filename"], "content": a["content"]} for a in attachments],
+            raise_errors=True,
+        )
+    except Exception as exc:
+        return classify_email_error(exc)
+    if msg_id is not None:
+        for a in attachments:
+            await _audit_invoice_pdf(row, user, a["filename"], factory, document_type="fees_statement",
+                                     document_id=a["student_id"])
+    return SendOutcome(True, provider_id=str(msg_id) if msg_id else None)
+
+
 async def _school(row: NotificationOutbox, factory):
     """The school record (for its fee message wording), or None: the
     email then uses the default wording."""
@@ -548,7 +612,7 @@ def _whatsapp_attempts(row: NotificationOutbox, user, svc, language: str) -> lis
         return [("announcement",
                  lambda: svc.send_announcement(phone, tenant_name, subject[:120], language=language),
                  None)]
-    if row.kind == "announcement":
+    if row.kind in ("announcement", "fee_notice", "fee_statement"):
         return [announcement(p["subject"])]
     if row.kind == "event_invite":
         kw = dict(event_title=p["event_title"], event_when=p["event_when"],

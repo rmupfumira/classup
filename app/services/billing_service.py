@@ -932,6 +932,17 @@ class BillingService:
         if invoice.status != InvoiceStatus.DRAFT.value:
             raise ValidationException("Only draft invoices can be deleted")
         invoice.deleted_at = datetime.now(timezone.utc)
+        # Like a cancelled invoice, a deleted draft no longer holds its
+        # billing periods: the learner can be invoiced for them again
+        # (otherwise a re-run after deleting drafts skips them for good).
+        await db.execute(
+            update(BillingInvoiceItem)
+            .where(
+                BillingInvoiceItem.invoice_id == invoice.id,
+                BillingInvoiceItem.tenant_id == invoice.tenant_id,
+            )
+            .values(period_key=None)
+        )
         await db.flush()
         await finance_audit.record(
             db, "billing.invoices.delete", resource_type="billing_invoice",
@@ -1274,19 +1285,17 @@ class BillingService:
         )
 
     async def _billing_period(self, db: AsyncSession, tenant, data) -> "fee_engine.Period":
-        """The period being billed, with its school term (country calendar)
-        for term-pinned fees and "Term N YYYY" labels."""
-        from app.services import calendar_service, fee_engine
+        """The period being billed, with its school term for term-pinned
+        fees and "Term N YYYY" labels (``academic_calendar``: the school's
+        own terms win; country calendar otherwise)."""
+        from app.services import academic_calendar, fee_engine
 
         start = data.billing_period_start or data.billing_period_end or data.due_date
-        country_code = str(
-            ((tenant.settings if tenant else None) or {}).get("country") or "ZA"
-        ).upper()
         term = None
         try:
-            term = await calendar_service.get_term_for_date(db, country_code, start)
+            term = await academic_calendar.term_for_date(db, tenant, start)
         except Exception:
-            logger.exception("Could not resolve term for %s on %s", country_code, start)
+            logger.exception("Could not resolve the school term on %s", start)
         return fee_engine.Period(
             start=start,
             end=data.billing_period_end,

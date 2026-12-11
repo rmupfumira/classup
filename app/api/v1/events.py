@@ -193,7 +193,7 @@ async def _audience_children(
 
 async def _write_event_rows(
     db: AsyncSession, event: SchoolEvent, audience: list[User], *,
-    kind: str, when_display: str, commit: bool,
+    kind: str, when_display: str, commit: bool, prefix: str | None = None,
 ) -> None:
     """One in-app row per audience parent, whatever their email /
     WhatsApp preferences (the inbox is the record of truth)."""
@@ -201,7 +201,8 @@ async def _write_event_rows(
 
     if not audience or kind not in _EVENT_ROW:
         return
-    ntype, prefix = _EVENT_ROW[kind]
+    ntype, default_prefix = _EVENT_ROW[kind]
+    prefix = prefix or default_prefix
     parent_ids = [p.id for p in audience]
     body = when_display + (f" · {event.location}" if event.location else "")
     try:
@@ -245,13 +246,14 @@ async def _send_reminders(
     base = app_settings.app_base_url.rstrip("/")
     view_url = f"{base}/events/{event.id}"
 
-    subject_prefix = "Reminder — tomorrow" if label == "24h" else "Reminder — in an hour"
-    subject = f"{subject_prefix}: {event.title}"
+    # The real day, so a reminder sent late after an outage says "today".
+    words = es.reminder_words(event.starts_at, tz_name, label)
+    subject = f"Reminder — {words}: {event.title}"
 
     # In-app rows first; the caller (scan) commits with the sent-at flag.
     await _write_event_rows(
         db, event, audience, kind=f"reminder_{label}",
-        when_display=when_display, commit=False,
+        when_display=when_display, commit=False, prefix=words[:1].upper() + words[1:],
     )
 
     for parent in audience:
@@ -267,7 +269,7 @@ async def _send_reminders(
                     "event_when": when_display,
                     "event_location": event.location,
                     "view_url": view_url,
-                    "label": "tomorrow" if label == "24h" else "in about an hour",
+                    "label": words,
                     "app_name": app_settings.app_name,
                 },
                 from_name=tenant_name,
@@ -286,6 +288,7 @@ async def _send_reminders(
                 event_when=when_display,
                 label=label,
                 event_id=str(event.id),
+                when_words=words,
             )
         except Exception:
             logger.exception(

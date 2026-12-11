@@ -466,6 +466,11 @@ async def test_whatsapp_pipeline_matches_sender_and_scopes_the_bot(
 # known (or is cross-school by design), it is as narrow as possible, and
 # the work after it is scoped with tenant_scope().
 ALLOWED_BYPASSES = {
+    # Calendar automations: which schools have due runs (ids only; each
+    # school's runs are then claimed and run in its own tenant scope), and
+    # the platform re-run of one dead-lettered run by id.
+    ("app/services/automation_engine.py", "automations: schools with due runs"),
+    ("app/services/automation_engine.py", "automations: requeue a dead-lettered run"),
     # Android/iOS app sessions: single rows by an id taken from a verified
     # one-time code or token, before the tenant is known (or to revoke).
     ("app/api/v1/mobile_app.py", "app: load user for web view session"),

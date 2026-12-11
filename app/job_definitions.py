@@ -103,26 +103,6 @@ async def billing_reminders(ctx) -> dict:
     return await for_each_tenant("billing_reminders", one, feature="billing")
 
 
-@scheduled("term_opening_reminders", minute={20},
-           description="\"School opens tomorrow\" to parents, the afternoon before a term starts")
-async def term_opening_reminders(ctx) -> dict:
-    # Hourly; each school acts once its own clock reaches the send hour on
-    # the day before a term starts after the holidays. Once per term
-    # (marker in tenant.settings, row lock). Email / WhatsApp are outbox
-    # rows, sent after this school commits; the in-app rows push.
-    from app.services import notification_outbox_service as outbox
-    from app.services.school_opening_reminders import run_for_school
-
-    async def one(db: AsyncSession, tenant_id: uuid.UUID):
-        stats = await run_for_school(db, tenant_id)
-        if stats is not None:
-            await db.commit()
-            await outbox.kick_pending(db)
-        return stats
-
-    return await for_each_tenant("term_opening_reminders", one)
-
-
 @scheduled("notifications_archive", hour={3}, minute={30},
            description="Archive in-app notifications older than 12 months")
 async def notifications_archive(ctx) -> dict:
@@ -353,3 +333,37 @@ async def push_notifications(ctx, notification_ids: list[str]) -> dict:
     from app.services.push_dispatch import deliver
 
     return await deliver(notification_ids)
+
+
+# ---------------------------------------------------------------------------
+# Calendar automations (docs/school-calendar-automation-design.md)
+# ---------------------------------------------------------------------------
+
+@scheduled("automations_plan", minute={10},
+           description="Plan each school's calendar automations for the next 60 days")
+async def automations_plan(ctx) -> dict:
+    # Hourly. Idempotent: one run row per automation × date occurrence
+    # (unique); moved dates move open runs, removed dates cancel them.
+    from app.services.automation_engine import plan_school
+
+    return await for_each_tenant("automations_plan", plan_school)
+
+
+@scheduled("automations_run", minute=set(range(0, 60, 5)),
+           description="Run calendar automations that are due (leases, retries, late limits)")
+async def automations_run(ctx) -> dict:
+    # Every 5 minutes. Runs are claimed with SKIP LOCKED and a 15-minute
+    # lease, so two workers (or a restarted one) never run a run twice.
+    from app.services.automation_engine import execute_due
+
+    return await execute_due()
+
+
+@background("automation_run_retry", timeout=120, max_attempts=1,
+            description="Put a failed calendar automation run back in the queue (due now)")
+async def automation_run_retry(ctx, run_id: str) -> bool:
+    # A FAILED run's dead-letter row names this job; "Re-run" on /admin/jobs
+    # queues it. Idempotent: only a FAILED / MISSED run is touched.
+    from app.services.automation_engine import requeue
+
+    return await requeue(uuid.UUID(run_id))

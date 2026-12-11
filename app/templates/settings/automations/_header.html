@@ -1,0 +1,30 @@
+<section class="cu-hero">
+    <div>
+        <span class="cu-eyebrow cu-eyebrow-on-dark mb-3">Configuration</span>
+        <h1 class="cu-page-title leading-tight text-white">Settings</h1>
+        <p class="mt-2 text-sm text-white/80">Things the school does by itself around the dates on its calendar.</p>
+    </div>
+</section>
+
+<div class="border-b border-navy-100">
+    <nav class="-mb-px flex space-x-6 overflow-x-auto" aria-label="Settings">
+        {% set inactive = 'border-transparent text-navy-500 hover:border-navy-200 hover:text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold' %}
+        <a href="/settings/general" class="{{ inactive }}">General</a>
+        <a href="/settings/features" class="{{ inactive }}">Features</a>
+        <a href="/settings/grade-levels" class="{{ inactive }}">Grade Levels</a>
+        <a href="/settings/terminology" class="{{ inactive }}">Terminology</a>
+        <a href="/settings/billing" class="{{ inactive }}">Billing</a>
+        <a href="/settings/fee-messages" class="{{ inactive }}">Fee messages</a>
+        <a href="/settings/year-end" class="{{ inactive }}">Year End</a>
+        <a href="/settings/automations" class="border-gold-500 text-navy-700 whitespace-nowrap border-b-2 py-3 px-1 text-sm font-semibold" aria-current="page">Automations</a>
+        <a href="/settings/messaging" class="{{ inactive }}">Messaging</a>
+        <a href="/settings/webhooks" class="{{ inactive }}">Webhooks</a>
+    </nav>
+</div>
+
+<nav class="flex gap-2" aria-label="Automations">
+    {% set pill = 'inline-flex items-center min-h-[44px] rounded-full px-4 text-sm font-semibold' %}
+    <a href="/settings/automations" class="{{ pill }} {% if sub == 'list' %}bg-navy-700 text-white{% else %}bg-navy-50 text-navy-700 hover:bg-navy-100{% endif %}" {% if sub == 'list' %}aria-current="page"{% endif %}>Automations</a>
+    <a href="/settings/automations/activity" class="{{ pill }} {% if sub == 'activity' %}bg-navy-700 text-white{% else %}bg-navy-50 text-navy-700 hover:bg-navy-100{% endif %}" {% if sub == 'activity' %}aria-current="page"{% endif %}>Activity</a>
+    <a href="/school-calendar" class="{{ pill }} bg-navy-50 text-navy-700 hover:bg-navy-100">School calendar</a>
+</nav>

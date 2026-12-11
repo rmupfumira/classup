@@ -63,5 +63,87 @@
         {% endif %}
     </section>
     {% endif %}
+
+    <section class="space-y-3" aria-labelledby="dates-h">
+        <div class="flex items-center justify-between gap-3">
+            <h2 id="dates-h" class="text-lg font-bold text-navy-900">School dates</h2>
+            {% if is_admin %}
+            <button type="button" class="cu-btn-primary min-h-[44px]" data-onclick="calItemOpen()">Add a date</button>
+            {% endif %}
+        </div>
+        {% if items %}
+        <ul class="cu-card divide-y divide-neutral-100" id="cal-items">
+            {% for i in items %}
+            <li class="p-4 flex items-center gap-3 {{ 'opacity-60' if i.end_date < today else '' }}">
+                <span class="shrink-0 w-28 text-center rounded-full px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide {{ 'bg-amber-100 text-amber-800' if i.closes_school else 'bg-navy-50 text-navy-700' }}">{{ kind_labels.get(i.kind, i.kind) }}</span>
+                <span class="flex-1 min-w-0">
+                    <span class="block text-sm font-semibold text-navy-900">{{ i.title }}</span>
+                    <span class="block text-sm text-navy-600">{{ fmt_span(i.start_date, i.end_date, today) }}{% if is_admin and not i.visible_to_parents %} &middot; staff only{% endif %}</span>
+                    {% if i.description %}<span class="block text-xs text-navy-500 mt-0.5">{{ i.description }}</span>{% endif %}
+                </span>
+                {% if is_admin %}
+                <span class="shrink-0 flex gap-1">
+                    <button type="button" class="cu-btn-ghost-dark min-h-[44px]" aria-label="Change {{ i.title }}"
+                            data-onclick="calItemOpen(this)" data-item='{{ {"id": i.id|string, "kind": i.kind, "title": i.title, "description": i.description or "", "start_date": i.start_date.isoformat(), "end_date": i.end_date.isoformat(), "closes_school": i.closes_school, "visible_to_parents": i.visible_to_parents}|tojson|forceescape }}'>Change</button>
+                    <button type="button" class="cu-btn-ghost-dark min-h-[44px] text-red-700" aria-label="Remove {{ i.title }}"
+                            data-onclick="calItemRemove('{{ i.id }}')">Remove</button>
+                </span>
+                {% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p class="cu-card p-4 text-sm text-navy-600">{% if is_admin %}No dates yet. Add exam weeks, closures, registration and fee deadlines so families and automations can use them.{% else %}No other school dates yet.{% endif %}</p>
+        {% endif %}
+    </section>
+
+    {% if is_admin %}
+    <dialog id="cal-item-dialog" class="rounded-2xl shadow-2xl border-0 p-0 w-full max-w-lg backdrop:bg-black/60" aria-labelledby="cal-item-h">
+        <form class="p-6 space-y-4" data-onsubmit="calItemSave(event)">
+            <h3 id="cal-item-h" class="text-lg font-semibold text-neutral-800">Add a date</h3>
+            <input type="hidden" name="id">
+            <div>
+                <label for="cal-kind" class="block text-sm font-medium text-neutral-700 mb-1">What is it?</label>
+                <select id="cal-kind" name="kind" class="cu-select w-full" data-onchange="calItemKind(this)">
+                    {% for k, label in kind_labels.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}
+                </select>
+            </div>
+            <div>
+                <label for="cal-title" class="block text-sm font-medium text-neutral-700 mb-1">Name</label>
+                <input id="cal-title" name="title" class="cu-input w-full" maxlength="160" required>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+                <div>
+                    <label for="cal-start" class="block text-sm font-medium text-neutral-700 mb-1">First day</label>
+                    <input id="cal-start" name="start_date" type="date" class="cu-input w-full" required>
+                </div>
+                <div>
+                    <label for="cal-end" class="block text-sm font-medium text-neutral-700 mb-1">Last day</label>
+                    <input id="cal-end" name="end_date" type="date" class="cu-input w-full">
+                </div>
+            </div>
+            <div>
+                <label for="cal-desc" class="block text-sm font-medium text-neutral-700 mb-1">Note (optional)</label>
+                <textarea id="cal-desc" name="description" rows="2" maxlength="2000" class="cu-input w-full"></textarea>
+            </div>
+            <label class="flex items-center gap-2 text-sm text-neutral-700 min-h-[44px]">
+                <input type="checkbox" name="closes_school"> No school on these days
+            </label>
+            <label class="flex items-center gap-2 text-sm text-neutral-700 min-h-[44px]">
+                <input type="checkbox" name="visible_to_parents" checked> Show to families
+            </label>
+            <div class="flex justify-end gap-2 pt-2">
+                <button type="button" class="cu-btn-ghost-dark min-h-[44px]" data-onclick="document.getElementById('cal-item-dialog').close()">Cancel</button>
+                <button type="submit" class="cu-btn-primary min-h-[44px]">Save</button>
+            </div>
+        </form>
+    </dialog>
+    {% endif %}
 </div>
+{% endblock %}
+
+{% block scripts %}
+{% if is_admin %}
+<script src="{{ asset_url('js/school-calendar.js') }}" nonce="{{ csp_nonce() }}"></script>
+{% endif %}
 {% endblock %}

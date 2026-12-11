@@ -1,0 +1,179 @@
+{% extends "base.html" %}
+
+{% block title %}{{ automation.name if automation else 'New automation' }} - {{ app_name }}{% endblock %}
+
+{% block content %}
+{% set p = values.params or {} %}
+{% set field = 'mt-1 block w-full rounded-md border border-navy-200 px-3 py-2 min-h-[44px] text-sm focus:border-gold-500 focus:ring-gold-500' %}
+{% set label = 'block text-sm font-semibold text-navy-900' %}
+<div class="space-y-6">
+    {% set sub = 'list' %}
+    {% include "settings/automations/_header.html" %}
+
+    <form id="automation-form" class="grid gap-6 lg:grid-cols-3" data-onsubmit="autoSave(event)"
+          data-id="{{ automation.id if automation else '' }}"
+          data-status="{{ automation.status if automation else 'DRAFT' }}">
+        <input type="hidden" name="template_key" value="{{ values.template_key or '' }}">
+        <div class="space-y-6 lg:col-span-2">
+            <div class="cu-card p-6 space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h2 class="text-lg font-medium text-navy-900">{{ 'Change automation' if automation else 'New automation' }}</h2>
+                    {% if automation %}<span class="inline-flex rounded-full px-2 py-0.5 text-xs font-semibold
+                        {% if automation.status == 'ACTIVE' %}bg-emerald-50 text-emerald-800{% elif automation.status == 'PAUSED' %}bg-amber-100 text-amber-800{% else %}bg-neutral-100 text-neutral-600{% endif %}">{{ status_words.get(automation.status) }}</span>{% endif %}
+                </div>
+                <div>
+                    <label for="a-name" class="{{ label }}">Name</label>
+                    <input id="a-name" name="name" required maxlength="120" class="{{ field }}" value="{{ values.name or '' }}" data-oninput="autoPreviewSoon()">
+                </div>
+            </div>
+
+            <fieldset class="cu-card p-6 space-y-4">
+                <legend class="text-lg font-medium text-navy-900">When</legend>
+                <div class="grid gap-4 sm:grid-cols-3">
+                    <div>
+                        <label for="a-days" class="{{ label }}">Days</label>
+                        <input id="a-days" name="days" type="number" min="0" max="180" class="{{ field }}" value="{{ (values.offset_days or 0)|abs }}" data-oninput="autoPreviewSoon()">
+                    </div>
+                    <div>
+                        <label for="a-dir" class="{{ label }}">Before or after</label>
+                        <select id="a-dir" name="direction" class="{{ field }}" data-onchange="autoPreviewSoon()">
+                            <option value="before" {% if (values.offset_days or 0) < 0 %}selected{% endif %}>before</option>
+                            <option value="on" {% if (values.offset_days or 0) == 0 %}selected{% endif %}>on the day</option>
+                            <option value="after" {% if (values.offset_days or 0) > 0 %}selected{% endif %}>after</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="a-time" class="{{ label }}">At (school time)</label>
+                        <input id="a-time" name="run_at_local" type="time" required class="{{ field }}" value="{{ values.run_at_local or '07:00' }}" data-onchange="autoPreviewSoon()">
+                    </div>
+                </div>
+                <div>
+                    <label for="a-event" class="{{ label }}">The date on the calendar</label>
+                    <select id="a-event" name="trigger_event" class="{{ field }}" data-onchange="autoPreviewSoon()">
+                        {% for group, evs in events|groupby('group') %}
+                        <optgroup label="{{ group }}">
+                            {% for e in evs %}<option value="{{ e.key }}" {% if e.key == values.trigger_event %}selected{% endif %}>{{ e.label }}</option>{% endfor %}
+                        </optgroup>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div>
+                    <span class="{{ label }}">Only for these terms <span class="font-normal text-navy-500">(leave all empty for every term)</span></span>
+                    <div class="mt-1 flex flex-wrap gap-2">
+                        {% set chosen = (values.milestone_filter or {}).get('term_numbers') or [] %}
+                        {% for n in range(1, 5) %}
+                        <label class="inline-flex items-center gap-2 rounded-full border border-navy-100 px-3 min-h-[44px] text-sm has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+                            <input type="checkbox" name="term_numbers" value="{{ n }}" class="h-5 w-5" {% if n in chosen %}checked{% endif %} data-onchange="autoPreviewSoon()"> Term {{ n }}
+                        </label>
+                        {% endfor %}
+                    </div>
+                </div>
+                <label class="flex items-center gap-3 min-h-[44px] text-sm">
+                    {% set conds = (values.conditions or [])|map(attribute='type')|list %}
+                    <input type="checkbox" name="school_day" class="h-5 w-5" {% if 'school_day' in conds %}checked{% endif %} data-onchange="autoPreviewSoon()">
+                    {{ conditions['school_day'] }} <span class="text-navy-500">(skipped on weekends and holidays)</span>
+                </label>
+            </fieldset>
+
+            <fieldset class="cu-card p-6 space-y-4">
+                <legend class="text-lg font-medium text-navy-900">What happens</legend>
+                <div>
+                    <label for="a-action" class="{{ label }}">Action</label>
+                    <select id="a-action" name="action" class="{{ field }}" data-onchange="autoActionChanged(this)">
+                        {% for a in actions %}<option value="{{ a.key }}" {% if a.key == values.action %}selected{% endif %}>{{ a.label }}{% if a.financial %} (fees){% endif %}</option>{% endfor %}
+                        {% if values.action and values.action not in all_actions %}<option value="{{ values.action }}" selected>{{ values.action }}</option>{% endif %}
+                    </select>
+                    {% for a in actions %}<p class="mt-1 text-sm text-navy-500 {% if a.key != values.action %}hidden{% endif %}" data-action-help="{{ a.key }}">{{ a.description }}</p>{% endfor %}
+                </div>
+                <p class="text-sm text-navy-500">You can use <code>{title}</code> (e.g. "Term 2 2027"), <code>{start}</code>, <code>{end}</code>, <code>{on}</code> and <code>{school}</code> in titles and messages.</p>
+
+                {# comms.announce / staff.notify / billing.balance_notice share a title and a message #}
+                <div data-params="comms.announce staff.notify billing.balance_notice" class="space-y-4">
+                    <div>
+                        <label for="p-title" class="{{ label }}">Title</label>
+                        <input id="p-title" name="p_title" maxlength="200" class="{{ field }}" value="{{ p.get('title', '') }}" data-oninput="autoPreviewSoon()">
+                    </div>
+                    <div>
+                        <label for="p-body" class="{{ label }}">Message</label>
+                        <textarea id="p-body" name="p_body" rows="4" maxlength="2000" class="{{ field }}" data-oninput="autoPreviewSoon()">{{ p.get('body', '') }}</textarea>
+                    </div>
+                </div>
+                <div data-params="comms.announce">
+                    <label for="p-sev" class="{{ label }}">How important</label>
+                    <select id="p-sev" name="p_severity" class="{{ field }}" data-onchange="autoPreviewSoon()">
+                        {% for v, w in [('INFO', 'For information (in the app)'), ('WARNING', 'Important (in the app)'), ('URGENT', 'Urgent (also email and WhatsApp)')] %}
+                        <option value="{{ v }}" {% if p.get('severity', 'INFO') == v %}selected{% endif %}>{{ w }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div data-params="staff.notify">
+                    <span class="{{ label }}">Who</span>
+                    {% set roles = p.get('roles') or ['SCHOOL_ADMIN'] %}
+                    <div class="mt-1 flex flex-wrap gap-2">
+                        {% for v, w in [('SCHOOL_ADMIN', 'Administrators'), ('TEACHER', 'Teachers')] %}
+                        <label class="inline-flex items-center gap-2 rounded-full border border-navy-100 px-3 min-h-[44px] text-sm has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+                            <input type="checkbox" name="p_roles" value="{{ v }}" class="h-5 w-5" {% if v in roles %}checked{% endif %} data-onchange="autoPreviewSoon()"> {{ w }}
+                        </label>
+                        {% endfor %}
+                    </div>
+                </div>
+                <div data-params="billing.balance_notice">
+                    <label for="p-min" class="{{ label }}">Only families owing at least</label>
+                    <input id="p-min" name="p_min_amount" inputmode="decimal" class="{{ field }}" value="{{ p.get('min_amount', '0.01') }}" data-oninput="autoPreviewSoon()">
+                    <p class="mt-1 text-sm text-navy-500">The message can also use <code>{children}</code> (each child and what they owe) and <code>{amount}</code> (the family total). Families only ever see their own children.</p>
+                </div>
+                <div data-params="billing.invoice_term" class="space-y-4">
+                    <div>
+                        <label for="p-which" class="{{ label }}">Which term</label>
+                        <select id="p-which" name="p_which" class="{{ field }}" data-onchange="autoPreviewSoon()">
+                            <option value="next" {% if p.get('which', 'next') == 'next' %}selected{% endif %}>The next term</option>
+                            <option value="this" {% if p.get('which') == 'this' %}selected{% endif %}>This term (the one on the calendar date)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="p-due" class="{{ label }}">Due date: days after the term starts</label>
+                        <input id="p-due" name="p_due_days" type="number" min="-90" max="90" class="{{ field }}" value="{{ p.get('due_days', 0) }}" data-oninput="autoPreviewSoon()">
+                    </div>
+                    <label class="flex items-start gap-3 rounded-xl border border-navy-100 p-3 min-h-[44px] text-sm has-[:checked]:border-gold-500 has-[:checked]:bg-gold-50">
+                        <input type="checkbox" name="p_send" class="mt-1 h-5 w-5" {% if p.get('send') %}checked{% endif %} data-onchange="autoPreviewSoon()">
+                        <span><span class="block font-semibold text-navy-900">Send to families straight away</span>
+                        <span class="block text-navy-600">Off: the invoices wait as drafts for you to check and send.</span></span>
+                    </label>
+                    <input type="hidden" name="p_fee_item_ids" value="{{ (p.get('fee_item_ids') or [])|join(',') }}">
+                    <p class="text-sm text-navy-500">All termly fees are invoiced (fees and discounts as set up under Billing). A learner already invoiced for that term is never invoiced twice.</p>
+                </div>
+            </fieldset>
+        </div>
+
+        <aside class="space-y-6">
+            <div class="cu-card p-6" aria-live="polite">
+                <h2 class="text-lg font-medium text-navy-900">Preview</h2>
+                <p class="text-sm text-navy-500">Nothing is sent or created by the preview.</p>
+                <div id="auto-preview" class="mt-3 space-y-3 text-sm text-navy-700">Loading…</div>
+            </div>
+            <div class="cu-card p-6 space-y-3">
+                {% if not automation or automation.status != 'ARCHIVED' %}
+                <button type="submit" name="intent" value="save" class="cu-btn cu-btn-secondary w-full min-h-[44px]">{{ 'Save changes' if automation else 'Save as draft' }}</button>
+                {% if not automation or automation.status != 'ACTIVE' %}
+                <button type="submit" name="intent" value="activate" class="cu-btn cu-btn-primary w-full min-h-[44px]">Save and turn on</button>
+                {% endif %}
+                {% if automation and automation.status == 'ACTIVE' %}
+                <button type="button" class="cu-btn cu-btn-secondary w-full min-h-[44px]" data-onclick="autoPause()">Pause</button>
+                {% endif %}
+                {% if automation %}
+                <button type="button" class="cu-btn w-full min-h-[44px] text-red-700 hover:bg-red-50" data-onclick="autoArchive()">Archive</button>
+                <a href="/settings/automations/activity?automation_id={{ automation.id }}" class="inline-flex w-full items-center justify-center min-h-[44px] text-sm font-semibold text-navy-700 underline">See what it did</a>
+                {% endif %}
+                {% else %}
+                <p class="text-sm text-navy-600">This automation is archived. It no longer runs.</p>
+                {% endif %}
+                <a href="/settings/automations" class="inline-flex w-full items-center justify-center min-h-[44px] text-sm font-semibold text-navy-700">Back</a>
+            </div>
+        </aside>
+    </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ asset_url('js/automations.js') }}" nonce="{{ csp_nonce() }}" defer></script>
+{% endblock %}

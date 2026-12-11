@@ -37,7 +37,6 @@ from app.models.parent_access import ACCESS_DAYS, OWING
 from app.models.school_class import TeacherClass
 from app.models.student import ParentStudent
 from app.models.timetable import Timetable
-from app.services.academic_terms import list_terms
 from app.services.audit_service import get_audit_service
 from app.utils.access_scope import scope_to_viewer
 from app.utils.tenant_context import (
@@ -303,10 +302,21 @@ class YearEndService:
         return tenant
 
     async def year_start(self, db: AsyncSession, year: int) -> date:
-        """First day of an academic year: the earliest term start, else 1 January."""
-        starts = [t.start for t in await list_terms(db, get_tenant_id())
-                  if t.year == year and t.start]
+        """First day of an academic year: the earliest term start in the
+        school's calendar (its own terms win; country calendar otherwise),
+        else 1 January."""
+        from app.services import academic_calendar
+
+        tenant = await db.get(Tenant, get_tenant_id())
+        cal = await academic_calendar.year_calendar(db, tenant, year)
+        starts = [t.start for t in (cal.terms if cal else ())]
         return min(starts) if starts else date(year, 1, 1)
+
+    async def _today(self, db: AsyncSession) -> date:
+        """Today in the school's timezone."""
+        from app.utils.tenant_dates import tenant_today
+
+        return tenant_today(await db.get(Tenant, get_tenant_id()))
 
     async def defaults(self, db: AsyncSession, today: date | None = None) -> dict:
         """The year a "Run now" would move everyone into, and when it starts."""
@@ -316,7 +326,7 @@ class YearEndService:
                 YearRollover.status == RolloverStatus.APPLIED,
             )
         )).scalar()
-        today = today or date.today()
+        today = today or await self._today(db)
         # From July we are planning next year; before that, a school that
         # hasn't rolled over yet is catching up on this one.
         to_year = last + 1 if last else today.year + (1 if today.month >= 7 else 0)
@@ -342,7 +352,7 @@ class YearEndService:
         # Turning auto on only counts from today: a year that has already
         # started is never rolled over by itself.
         if new["students"] == AUTO:
-            new["auto_from"] = current["auto_from"] or date.today().isoformat()
+            new["auto_from"] = current["auto_from"] or (await self._today(db)).isoformat()
         else:
             new["auto_from"] = None
         tenant.settings = {**(tenant.settings or {}), "year_end": new}
@@ -358,7 +368,7 @@ class YearEndService:
         """
         tenant = await self._tenant(db)
         cfg = read_settings(tenant)
-        today = today or date.today()
+        today = today or await self._today(db)
         planned = await self.defaults(db, today)
         to_year, start = planned["to_year"], planned["effective_date"]
         if cfg["students"] != AUTO:
@@ -376,7 +386,7 @@ class YearEndService:
 
     async def due(self, db: AsyncSession, today: date | None = None) -> dict | None:
         """The automatic run to do now, if any."""
-        today = today or date.today()
+        today = today or await self._today(db)
         nxt = await self.next_run(db, today)
         if not nxt["auto"] or nxt["date"] > today:
             return None
@@ -395,7 +405,8 @@ class YearEndService:
             select(Tenant).where(Tenant.id == tenant_id).with_for_update()
         )).scalar_one()
         cfg = read_settings(tenant)
-        today = date.today()
+        from app.utils.tenant_dates import tenant_today
+        today = tenant_today(tenant)
         if to_year is None:
             to_year = (await self.defaults(db, today))["to_year"]
         if effective_date is None:
@@ -1345,7 +1356,7 @@ async def run_due_year_ends(
     from app.utils.tenant_context import _current_user_id, _current_user_role, _tenant_id
 
     factory = session_factory or async_session_factory
-    today = today or date.today()
+    # today=None: each school uses its own date (its timezone).
     query = select(Tenant.id).where(
         Tenant.is_active.is_(True), Tenant.deleted_at.is_(None),
         Tenant.settings["year_end"]["students"].astext == AUTO,
@@ -1376,7 +1387,7 @@ async def run_due_year_ends(
     return results
 
 
-async def _run_one(factory, today: date) -> list[dict] | None:
+async def _run_one(factory, today: date | None) -> list[dict] | None:
     svc = get_year_end_service()
     async with factory() as db:
         try:

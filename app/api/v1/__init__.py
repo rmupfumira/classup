@@ -10,6 +10,7 @@ from app.api.v1 import (
     attendance,
     audit,
     auth,
+    automations,
     billing,
     billing_reports,
     classes,
@@ -68,6 +69,7 @@ api_router.include_router(websocket.router)
 api_router.include_router(whatsapp.router)  # Public webhook inside — individual /send endpoint gated below
 api_router.include_router(whatsapp_link.router)  # Profile → WhatsApp → Connect (own user only)
 api_router.include_router(push.router)  # Web Push — platform capability, not plan-gated
+api_router.include_router(automations.router)  # calendar automations + runs (admins)
 api_router.include_router(school_calendar.router)  # term dates + holidays (all roles)
 # Android/iOS app (404 unless MOBILE_APP_ENABLED).
 api_router.include_router(mobile_app.router)
