@@ -322,13 +322,13 @@ _ZIMSEC_O_LEVEL_GRADING = GradingSystemDef(
     ),
 )
 
-# ZIMSEC Grade 7 national assessment uses a Unit scale: 1 is best,
-# 9 is a fail. A student's aggregate is the sum of their four subject
-# units (English, Maths, Shona/Ndebele, General Paper); a lower
-# aggregate is better. 4 is a theoretical perfect score (1 per paper).
+# Zimbabwean primary schools grade in Units: 1 is best, 9 is a fail
+# (the ZIMSEC Grade 7 scale, used through the primary years). A
+# learner's aggregate is the sum of their subject units; a lower
+# aggregate is better. High schools (Forms) grade with letters instead.
 _ZIMSEC_GRADE_7_GRADING = GradingSystemDef(
-    name="ZIMSEC Grade 7 Units",
-    description="Zimbabwe ZIMSEC Grade 7 unit scale — 1 is best, 9 is fail.",
+    name="ZIMSEC Primary Units",
+    description="Zimbabwe primary unit scale (ZIMSEC Grade 7) — 1 is best, 9 is a fail.",
     bands=(
         GradeBand(90, 100, "1", "Outstanding",         1.0),
         GradeBand(80, 89,  "2", "Excellent",           2.0),
@@ -505,3 +505,39 @@ def get_pack(pack_code: str) -> CurriculumPack | None:
         if pack_code in country_packs:
             return country_packs[pack_code]
     return None
+
+
+# ---------------------------------------------------------------------------
+# Zimbabwe: primary grades in Units, high school in letters
+# ---------------------------------------------------------------------------
+
+ZIMSEC_PRIMARY_UNITS = _ZIMSEC_GRADE_7_GRADING
+ZIMSEC_O_LEVEL = _ZIMSEC_O_LEVEL_GRADING
+_ZIMSEC_PACKS = ("ZW_ZIMSEC", "ZW_COMBINED")
+
+
+def is_primary_level(code: str | None = None, name: str | None = None) -> bool:
+    """A Zimbabwean primary level (ECD A/B, Grade 1-7), by grade-level code
+    or name. Forms (1-6) are high school."""
+    code = (code or "").strip().upper()
+    if code:
+        return code.startswith(("GRADE_", "ECD_"))
+    name = (name or "").strip().lower()
+    return name.startswith(("grade", "ecd"))
+
+
+def zimsec_scales_for(pack_code: str, education_type: str | None) -> list[GradingSystemDef]:
+    """The ZIMSEC scales a school gets, first = the school default.
+
+    Primary schools grade in Units; high schools in letters (O-Level);
+    a school with both gets both, letters first (classes pick theirs by
+    level, see ``academic_service._infer_class_grading_system``).
+    """
+    et = str(getattr(education_type, "value", education_type) or "").upper()
+    if pack_code not in _ZIMSEC_PACKS:
+        return []
+    if et in ("PRIMARY_SCHOOL", "DAYCARE"):
+        return [ZIMSEC_PRIMARY_UNITS]
+    if et in ("K12", "COMBINED"):
+        return [ZIMSEC_O_LEVEL, ZIMSEC_PRIMARY_UNITS]
+    return [ZIMSEC_O_LEVEL]

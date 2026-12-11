@@ -106,9 +106,35 @@ class TestStructureMaths:
         assert [c["name"] for c in out] == ["P1", "Paper 2"] and out[0]["weight"] == 60
         for bad, agg in (([], "SUM"), ([{"possible": 0}], "SUM"), ([{"name": "a", "possible": 5},
                          {"name": "A", "possible": 5}], "SUM"), ([{"possible": 5, "kind": "X"}], "SUM"),
-                         ([{"possible": 5, "weight": 0}], "WEIGHTED"), ([{"possible": 5}], "AVG")):
+                         ([{"possible": 5, "weight": 0}, {"possible": 5, "weight": 0}], "WEIGHTED"),
+                         ([{"possible": 5}], "AVG")):
             with pytest.raises(ValidationException):
                 clean_components(bad, agg)
+
+    def test_several_papers_default_to_equal_weights(self):
+        out = clean_components([{"name": "P1", "possible": 60}, {"name": "P2", "possible": 40}], "WEIGHTED")
+        assert [c["weight"] for c in out] == [50.0, 50.0]
+        assert paper_weights(out) == [50, 50]
+        three = clean_components([{"possible": 40}, {"possible": 60}, {"possible": 100}], "WEIGHTED")
+        assert sum(paper_weights(three)) == 100 and max(paper_weights(three)) - min(paper_weights(three)) <= 1
+
+    def test_school_weights_are_kept(self):
+        out = clean_components([{"possible": 60, "weight": 70}, {"possible": 40, "weight": 30}], "WEIGHTED")
+        assert paper_weights(out) == [70, 30]
+
+    def test_some_weights_missing_is_refused(self):
+        with pytest.raises(ValidationException) as err:
+            clean_components([{"possible": 60, "weight": 70}, {"possible": 40}], "WEIGHTED")
+        assert "every paper" in err.value.errors[0]["message"]
+
+    def test_single_paper_counts_100(self):
+        assert clean_components([{"possible": 80}], "WEIGHTED")[0]["weight"] == 100.0
+        assert clean_components([{"possible": 80, "weight": 0}], "WEIGHTED")[0]["weight"] == 100.0
+        assert clean_components([{"possible": 80}], "SUM")[0]["weight"] == 80.0
+
+    def test_add_up_follows_possible_marks(self):
+        out = clean_components([{"possible": 60, "weight": 10}, {"possible": 40, "weight": 90}], "SUM")
+        assert paper_weights(out) == [60, 40]
 
 
 class TestSeries:
@@ -119,6 +145,22 @@ class TestSeries:
         assert all(e.name == "End of Term 3" and e.term == 3 for e in exams)
         st = await _structure(db, s, school["english"])
         assert st.components == [{"name": "Paper 1", "kind": "PAPER", "possible": 100, "weight": 100.0}]
+
+    async def test_curriculum_papers_start_with_equal_weights(self, db, school, test_tenant):
+        """ZIMSEC English has two papers: they count equally until the school sets weights."""
+        eng = await db.get(Subject, school["english"])
+        eng.code = "ZS-ENG-O"
+        test_tenant.settings = {**(test_tenant.settings or {}), "curriculum_pack": "ZW_ZIMSEC"}
+        await db.commit()
+        s = await _series(db, school)
+        st = await _structure(db, s, school["english"])
+        assert st.aggregation == "WEIGHTED" and len(st.components) == 2
+        assert [c["weight"] for c in st.components] == [50.0, 50.0]
+        exam_a = await _exam_for(db, s, school["class_a"])
+        papers = (await db.execute(select(ExamSubject).where(
+            ExamSubject.exam_id == exam_a.id, ExamSubject.subject_id == school["english"],
+        ).order_by(ExamSubject.display_order))).scalars().all()
+        assert [p.weight_percent for p in papers] == [50, 50]
 
     async def test_structure_change_rebuilds_papers_and_locks_after_marks(self, db, school):
         s = await _series(db, school)

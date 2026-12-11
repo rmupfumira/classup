@@ -82,7 +82,11 @@ def structure_dict(st: SubjectStructure, subject_name: str = "", grade_name: str
 def clean_components(components: list[dict] | None, aggregation: str) -> list[dict]:
     """Validated ``[{name, kind, possible, weight}]``. Weights are relative
     (normalised to 100 when papers are made); with SUM they follow the
-    possible marks."""
+    possible marks.
+
+    Every paper has a weight. WEIGHTED with no weights given = equal
+    weights (the default until the school sets its own); some weights
+    given but not all is refused. A single paper always counts 100."""
     if aggregation not in AGGREGATIONS:
         raise ValidationException([{"field": "aggregation", "message": "Choose add up or weighted."}])
     comps = list(components or [])
@@ -110,14 +114,28 @@ def clean_components(components: list[dict] | None, aggregation: str) -> list[di
             }])
         weight = c.get("weight")
         try:
-            weight = Decimal(str(weight)) if weight not in (None, "") else Decimal(possible)
+            weight = Decimal(str(weight)) if weight not in (None, "") else None
         except Exception:
             raise ValidationException([{"field": f"components.{i}.weight", "message": "Weight must be a number."}])
-        if weight < 0:
+        if weight is not None and weight < 0:
             raise ValidationException([{"field": f"components.{i}.weight", "message": "Weight can't be negative."}])
         if aggregation == "SUM":
             weight = Decimal(possible)
-        out.append({"name": name, "kind": kind, "possible": possible, "weight": float(weight)})
+        out.append({"name": name, "kind": kind, "possible": possible, "weight": weight})
+    if len(out) == 1:
+        out[0]["weight"] = Decimal(out[0]["possible"]) if aggregation == "SUM" else Decimal(100)
+    elif aggregation == "WEIGHTED":
+        given = [c["weight"] is not None for c in out]
+        if not any(given):
+            for c in out:            # equal weights until the school sets its own
+                c["weight"] = Decimal(100) / len(out)
+        elif not all(given):
+            raise ValidationException([{
+                "field": "components",
+                "message": "Give every paper a weight, or leave them all empty for equal weights.",
+            }])
+    for c in out:
+        c["weight"] = round(float(c["weight"]), 4)
     if aggregation == "WEIGHTED" and sum(c["weight"] for c in out) <= 0:
         raise ValidationException([{"field": "components", "message": "At least one component must count."}])
     return out
@@ -262,8 +280,9 @@ class AssessmentSeriesService:
             else:
                 specs = papers_for(pack, subj.code) if pack else []
                 if specs:
-                    components = [{"name": p.name, "kind": "PAPER", "possible": int(p.total_marks),
-                                   "weight": float(p.weight_percent)} for p in specs]
+                    # Several papers: equal weights until the school sets its own.
+                    components = [{"name": p.name, "kind": "PAPER", "possible": int(p.total_marks)}
+                                  for p in specs]
                     aggregation = "WEIGHTED"
                 else:
                     components = [{"name": "Paper 1", "kind": "PAPER", "possible": int(total),

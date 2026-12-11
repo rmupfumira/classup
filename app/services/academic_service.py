@@ -1070,20 +1070,42 @@ class AcademicService:
         pack = get_pack(dominant_code)
         if pack is None or pack.grading_system is None:
             return
+        names = [pack.grading_system.name]
+        if dominant_code == "ZW_ZIMSEC":
+            # Zimbabwe: primary classes grade in Units, Forms in letters.
+            # A class with no level follows the school type. If the
+            # school lacks that scale, use the other ZIMSEC one.
+            from app.models.grade_level import GradeLevel
+            from app.utils.curriculum_packs import ZIMSEC_O_LEVEL, ZIMSEC_PRIMARY_UNITS, is_primary_level
 
-        # Find the tenant's grading system that matches this pack's
-        # name. Pack-seeded grading systems carry the pack's name
-        # verbatim (see apply_curriculum_pack), so this is a reliable
-        # lookup. If the admin renamed it, inference quietly stops —
-        # same as the "no match" case.
-        gs = (await db.execute(
-            select(GradingSystem).where(
-                GradingSystem.tenant_id == tenant_id,
-                GradingSystem.name == pack.grading_system.name,
-                GradingSystem.deleted_at.is_(None),
-            )
-            .limit(1)
-        )).scalar_one_or_none()
+            level = await db.get(GradeLevel, klass.grade_level_id) if klass.grade_level_id else None
+            if level is not None or (klass.grade_level or "").strip():
+                primary = is_primary_level(level.code if level else None,
+                                           level.name if level else klass.grade_level)
+            else:
+                from app.models import Tenant
+
+                tenant = await db.get(Tenant, tenant_id)
+                et = str(getattr(tenant.education_type, "value", tenant.education_type) or "").upper()
+                primary = et in ("PRIMARY_SCHOOL", "DAYCARE")
+            names = ([ZIMSEC_PRIMARY_UNITS.name, ZIMSEC_O_LEVEL.name] if primary
+                     else [ZIMSEC_O_LEVEL.name, ZIMSEC_PRIMARY_UNITS.name])
+
+        # Find the tenant's grading system by name. Pack-seeded grading
+        # systems carry the pack's name verbatim (see
+        # apply_curriculum_pack), so this is a reliable lookup. If the
+        # admin renamed it, inference quietly stops.
+        gs = None
+        for name in names:
+            gs = (await db.execute(
+                select(GradingSystem).where(
+                    GradingSystem.tenant_id == tenant_id,
+                    GradingSystem.name == name,
+                    GradingSystem.deleted_at.is_(None),
+                ).limit(1)
+            )).scalar_one_or_none()
+            if gs is not None:
+                break
         if gs is None:
             return
 
@@ -1251,18 +1273,21 @@ class AcademicService:
         # renderer picks the right one per subject via
         # ``subjects.curriculum_pack_code``.
         from app.utils.curriculum_packs import (
-            _ZIMSEC_O_LEVEL_GRADING,
             _CAMBRIDGE_GRADING,
+            zimsec_scales_for,
         )
 
+        # Zimbabwe: primary schools grade in Units (1 best … 9), high
+        # schools in letters; a school with both gets both scales.
         grading_systems_to_seed: list = []
         if pack is not None:
-            if pack.grading_system is not None:
+            zimsec = zimsec_scales_for(pack.code, tenant.education_type)
+            if zimsec:
+                grading_systems_to_seed.extend(zimsec)
+                if pack.code == "ZW_COMBINED":
+                    grading_systems_to_seed.append(_CAMBRIDGE_GRADING)
+            elif pack.grading_system is not None:
                 grading_systems_to_seed.append(pack.grading_system)
-            elif pack.code == "ZW_COMBINED":
-                grading_systems_to_seed.extend(
-                    [_ZIMSEC_O_LEVEL_GRADING, _CAMBRIDGE_GRADING],
-                )
 
         grading_system_name: str | None = None
         if grading_systems_to_seed:

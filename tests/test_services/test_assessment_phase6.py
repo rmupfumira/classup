@@ -332,6 +332,8 @@ class TestApiAndPages:
         async with _client(school["parent_a"]) as c:
             page = await c.get(f"/report-cards/{ann['card_id']}")
             assert page.status_code == 200 and "Great term." in page.text
+            # Parents can open each subject to see its papers.
+            assert 'data-onclick="togglePapers(this)"' in page.text and "data-papers" in page.text
             pdf = await c.get(f"/report-cards/{ann['card_id']}/pdf")
             assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
             lst = await c.get(f"/reports?student_id={ranked['ann']}")

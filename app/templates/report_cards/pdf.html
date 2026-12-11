@@ -52,12 +52,12 @@
 </div>
 
 <table>
-  <thead><tr><th>Subject</th><th>Marks</th><th class="num">%</th><th>Grade</th>{% if c.layout.show_units %}<th class="num">Units</th>{% endif %}<th>Comment</th></tr></thead>
+  <thead><tr><th>Subject</th><th>Marks</th><th class="num">%</th><th>{{ 'Units' if c.layout.units_scale else 'Grade' }}</th>{% if c.layout.show_units %}<th class="num">Units</th>{% endif %}<th>Comment</th></tr></thead>
   <tbody>
   {% for s in c.subjects %}
     <tr>
       <td><b>{{ s.name }}</b></td>
-      <td class="papers">{% for p in s.components %}{% if p.status == 'ABSENT' %}Absent{% elif p.status == 'EXEMPT' %}Exempt{% else %}{{ fmt(p.obtained) }}{% endif %}/{{ fmt(p.possible) }}{% if not loop.last %} + {% endif %}{% endfor %}</td>
+      <td class="papers">{% for p in s.components %}{% set v %}{% if p.status == 'ABSENT' %}Absent{% elif p.status == 'EXEMPT' %}Exempt{% else %}{{ fmt(p.obtained) }}/{{ fmt(p.possible) }}{% endif %}{% endset %}{% if s.components|length > 1 %}<div>{{ p.name or 'Paper ' ~ loop.index }}: {{ v }}</div>{% else %}{{ v }}{% endif %}{% endfor %}</td>
       {% if s.state == 'DONE' %}
       <td class="num">{{ fmt(s.percentage) }}</td><td>{{ s.grade }}</td>{% if c.layout.show_units %}<td class="num">{{ fmt(s.units) }}</td>{% endif %}
       {% else %}
@@ -69,7 +69,7 @@
   </tbody>
   <tfoot><tr>
     <td>Total</td><td>{{ fmt(c.totals.obtained) }}{% if c.totals.possible %} / {{ fmt(c.totals.possible) }}{% endif %}</td>
-    <td class="num">{{ fmt(c.totals.percentage) }}</td><td></td>{% if c.layout.show_units %}<td class="num">{{ fmt(c.totals.units) }}</td>{% endif %}
+    <td class="num">{{ fmt(c.totals.percentage) }}</td><td>{{ fmt(c.totals.units) if c.layout.units_scale else '' }}</td>{% if c.layout.show_units %}<td class="num">{{ fmt(c.totals.units) }}</td>{% endif %}
     <td>{{ c.outcome or '' }}</td>
   </tr></tfoot>
 </table>

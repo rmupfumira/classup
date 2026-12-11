@@ -39,15 +39,16 @@
         <table class="w-full text-sm">
             <thead class="text-left text-xs uppercase text-navy-500 bg-navy-50"><tr>
                 <th scope="col" class="px-3 py-2">Subject</th><th scope="col" class="px-3 py-2">Marks</th>
-                <th scope="col" class="px-3 py-2 text-right">%</th><th scope="col" class="px-3 py-2">Grade</th>
+                <th scope="col" class="px-3 py-2 text-right">%</th><th scope="col" class="px-3 py-2">{{ 'Units' if c.layout.units_scale else 'Grade' }}</th>
                 {% if c.layout.show_units %}<th scope="col" class="px-3 py-2 text-right">Units</th>{% endif %}
                 <th scope="col" class="px-3 py-2">Comment</th>
             </tr></thead>
             <tbody class="divide-y divide-navy-50">
             {% for s in c.subjects %}
+            {% set many = s.components|length > 1 %}
             <tr>
-                <td class="px-3 py-2 font-semibold">{{ s.name }}</td>
-                <td class="px-3 py-2 text-xs text-navy-600 whitespace-nowrap">{% for p in s.components %}{% if p.status == 'ABSENT' %}Absent{% elif p.status == 'EXEMPT' %}Exempt{% else %}{{ fmt(p.obtained) if p.obtained is not none else '—' }}{% endif %}/{{ fmt(p.possible) }}{% if not loop.last %} + {% endif %}{% endfor %}</td>
+                <td class="px-3 py-2 font-semibold">{% if s.components %}<button type="button" class="text-left font-semibold underline decoration-dotted underline-offset-2 min-h-[44px]" aria-expanded="false" aria-controls="papers-{{ loop.index }}" data-onclick="togglePapers(this)">{{ s.name }}</button>{% else %}{{ s.name }}{% endif %}</td>
+                <td class="px-3 py-2 text-xs text-navy-600 whitespace-nowrap">{% if many %}{{ s.components|length }} papers{% else %}{% for p in s.components %}{% if p.status == 'ABSENT' %}Absent{% elif p.status == 'EXEMPT' %}Exempt{% else %}{{ fmt(p.obtained) if p.obtained is not none else '—' }}/{{ fmt(p.possible) }}{% endif %}{% endfor %}{% endif %}</td>
                 {% if s.state == 'DONE' %}
                 <td class="px-3 py-2 text-right tabular-nums">{{ fmt(s.percentage) }}</td><td class="px-3 py-2">{{ s.grade }}</td>
                 {% if c.layout.show_units %}<td class="px-3 py-2 text-right tabular-nums">{{ fmt(s.units) }}</td>{% endif %}
@@ -56,12 +57,33 @@
                 {% endif %}
                 <td class="px-3 py-2 text-xs">{{ s.comment or '' }}{% if s.comment_by %}<div class="text-navy-500">{{ s.comment_by }}</div>{% endif %}</td>
             </tr>
+            {% if s.components %}
+            <tr id="papers-{{ loop.index }}" class="hidden bg-navy-50/50" data-papers>
+                <td colspan="{{ 6 if c.layout.show_units else 5 }}" class="px-3 py-2">
+                    {% set show_w = many and s.components|selectattr('weight')|list %}
+                    <table class="text-xs w-full max-w-md" aria-label="{{ s.name }} papers">
+                        <thead class="text-navy-500"><tr><th scope="col" class="text-left py-1 pr-3">Paper</th><th scope="col" class="text-right py-1 pr-3">Mark</th><th scope="col" class="text-right py-1 pr-3">%</th>{% if show_w %}<th scope="col" class="text-right py-1">Counts for</th>{% endif %}</tr></thead>
+                        <tbody>
+                        {% for p in s.components %}
+                        {% set ppct = p.percentage if p.percentage is defined and p.percentage is not none else ((p.obtained * 100 / p.possible)|round(1) if p.status == 'ENTERED' and p.obtained is not none and p.possible else none) %}
+                        <tr>
+                            <td class="py-1 pr-3">{{ p.name or 'Paper ' ~ loop.index }}</td>
+                            <td class="py-1 pr-3 text-right tabular-nums">{% if p.status == 'ABSENT' %}Absent{% elif p.status == 'EXEMPT' %}Exempt{% elif p.obtained is not none %}{{ fmt(p.obtained) }}/{{ fmt(p.possible) }}{% else %}—{% endif %}</td>
+                            <td class="py-1 pr-3 text-right tabular-nums">{{ fmt(ppct) if ppct is not none else '' }}</td>
+                            {% if show_w %}<td class="py-1 text-right tabular-nums">{{ fmt(p.weight) ~ '%' if p.weight is not none else '' }}</td>{% endif %}
+                        </tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </td>
+            </tr>
+            {% endif %}
             {% endfor %}
             </tbody>
             <tfoot class="bg-navy-50 font-semibold"><tr>
                 <td class="px-3 py-2">Total</td>
                 <td class="px-3 py-2">{{ fmt(c.totals.obtained) }}{% if c.totals.possible %} / {{ fmt(c.totals.possible) }}{% endif %}</td>
-                <td class="px-3 py-2 text-right">{{ fmt(c.totals.percentage) }}</td><td></td>
+                <td class="px-3 py-2 text-right">{{ fmt(c.totals.percentage) }}</td><td class="px-3 py-2">{{ fmt(c.totals.units) if c.layout.units_scale else '' }}</td>
                 {% if c.layout.show_units %}<td class="px-3 py-2 text-right">{{ fmt(c.totals.units) }}</td>{% endif %}
                 <td class="px-3 py-2">{{ c.outcome or '' }}</td>
             </tr></tfoot>
@@ -104,4 +126,14 @@
     </section>
     {% endif %}
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script nonce="{{ csp_nonce() }}">
+function togglePapers(btn) {
+    const row = document.getElementById(btn.getAttribute('aria-controls'));
+    const open = row.classList.toggle('hidden') === false;
+    btn.setAttribute('aria-expanded', String(open));
+}
+</script>
 {% endblock %}

@@ -77,6 +77,22 @@ def round_half_up(value: Decimal | None, dp: int = 0) -> Decimal | None:
     return value.quantize(q, rounding=ROUND_HALF_UP)
 
 
+def effective_weight(component: "Component", method: str) -> Decimal:
+    """What a paper counts for within its subject: its possible marks when
+    the papers are added up (SUM), else its weight (default possible)."""
+    if method == SUM or dec(component.weight) is None:
+        return dec(component.possible) or Decimal(0)
+    return dec(component.weight)
+
+
+def weight_shares(components, method: str) -> list[Decimal | None]:
+    """Each paper's share of the subject in % (the same weights the subject
+    result uses) — for showing papers, never for computing a result."""
+    ws = [effective_weight(c, method) for c in components]
+    total = sum(ws, Decimal(0))
+    return [w * HUNDRED / total if total > 0 else None for w in ws]
+
+
 def percent(obtained: Decimal | None, possible: Decimal | None) -> Decimal | None:
     if obtained is None or possible is None or possible <= 0:
         return None
@@ -137,6 +153,17 @@ def grade_for(pct: Any, grades: Iterable[Any] | None) -> str:
     """Grade letter for a percentage; '' when there is none."""
     b = band_for(pct, grades)
     return b.grade if b else ""
+
+
+def is_units_scale(grades: Iterable[Any] | None) -> bool:
+    """A Units scale: whole-number grades where the top band has the lowest
+    number (Zimbabwe primary: 1 best … 9). South Africa's NSC levels are
+    numbers too, but 7 is best — that is not units."""
+    scale = bands(grades)
+    if not scale or not all(b.grade.strip().isdigit() for b in scale):
+        return False
+    top = max(scale, key=lambda b: b.max)
+    return int(top.grade) == min(int(b.grade) for b in scale)
 
 
 def units_for(pct: Any, grades: Iterable[Any] | None) -> Decimal | None:
@@ -230,7 +257,7 @@ def subject_result(
         possible = sum((dec(c.possible) for c, _ in live), Decimal(0))
         pct = percent(obtained, possible)
     else:
-        weights = [dec(c.weight) if dec(c.weight) is not None else dec(c.possible) for c, _ in live]
+        weights = [effective_weight(c, method) for c, _ in live]
         if any(w < 0 for w in weights) or sum(weights) <= 0:
             raise ValueError("Weights must be positive.")
         total_w = sum(weights, Decimal(0))

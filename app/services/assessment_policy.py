@@ -61,6 +61,10 @@ def defaults_for(settings: dict | None) -> dict:
     d = copy.deepcopy(DEFAULTS)
     if _country(settings or {}) == "ZW":
         d["ranking"]["class_positions"] = True
+        # Zimbabwe: high schools grade in letters, so no Units column;
+        # primary schools grade in Units (their grade column is the unit).
+        if str((settings or {}).get("education_type") or "").upper() == "HIGH_SCHOOL":
+            d["report"]["show_units"] = False
     return d
 
 

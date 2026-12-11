@@ -32,8 +32,10 @@ from app.utils.tenant_context import _tenant_id
 
 @pytest_asyncio.fixture
 async def tenant_with_pack(db: AsyncSession, test_tenant: Tenant):
-    """Load the ZIMSEC pack into the tenant so subjects are stamped
-    and the ZIMSEC O-Level grading system exists."""
+    """A Zimbabwean high school with the ZIMSEC pack: subjects are
+    stamped and the ZIMSEC O-Level (letters) grading system exists."""
+    test_tenant.education_type = "HIGH_SCHOOL"
+    await db.commit()
     tok = _tenant_id.set(test_tenant.id)
     try:
         await get_academic_service().apply_curriculum_pack(db, "ZW_ZIMSEC")
@@ -46,6 +48,8 @@ async def tenant_with_pack(db: AsyncSession, test_tenant: Tenant):
 async def tenant_with_two_packs(db: AsyncSession, test_tenant: Tenant):
     """Load ZIMSEC + Cambridge so a class can mix subjects from both
     and we can prove the inferrer uses the majority pack."""
+    test_tenant.education_type = "HIGH_SCHOOL"
+    await db.commit()
     tok = _tenant_id.set(test_tenant.id)
     try:
         svc = get_academic_service()
@@ -195,6 +199,73 @@ class TestInferOnAssign:
         gs = await db.get(GradingSystem, test_class.grading_system_id)
         # Pin held — still ZIMSEC, not Cambridge.
         assert gs.name == "ZIMSEC O-Level"
+
+
+async def _zimsec_class(db, tenant, *, level_code=None, level_name=None, name="Class"):
+    from app.models.grade_level import GradeLevel
+
+    level = None
+    if level_code:
+        level = GradeLevel(id=uuid.uuid4(), tenant_id=tenant.id, name=level_name, code=level_code,
+                           display_order=1, is_active=True)
+        db.add(level)
+        await db.flush()
+    klass = SchoolClass(id=uuid.uuid4(), tenant_id=tenant.id, name=name,
+                        grade_level_id=level.id if level else None,
+                        grade_level=level_name, is_active=True)
+    db.add(klass)
+    await db.commit()
+    return klass
+
+
+async def _assign_zimsec(db, tenant, klass):
+    subject_ids = [row[0] for row in (await db.execute(
+        select(Subject.id).where(Subject.tenant_id == tenant.id,
+                                 Subject.curriculum_pack_code == "ZW_ZIMSEC").limit(3))).all()]
+    tok = _tenant_id.set(tenant.id)
+    try:
+        await get_academic_service().bulk_assign_subjects_to_class(db, klass.id, subject_ids)
+    finally:
+        _tenant_id.reset(tok)
+    await db.refresh(klass)
+    return (await db.get(GradingSystem, klass.grading_system_id)).name
+
+
+async def _load_zimsec(db, tenant, education_type):
+    tenant.education_type = education_type
+    await db.commit()
+    tok = _tenant_id.set(tenant.id)
+    try:
+        await get_academic_service().apply_curriculum_pack(db, "ZW_ZIMSEC")
+    finally:
+        _tenant_id.reset(tok)
+
+
+class TestZimbabweUnitsVsLetters:
+    """Zimbabwe: primary grades in Units (1 best … 9), high school in letters."""
+
+    @pytest.mark.asyncio
+    async def test_primary_school_class_gets_units(self, db: AsyncSession, test_tenant: Tenant):
+        await _load_zimsec(db, test_tenant, "PRIMARY_SCHOOL")
+        klass = await _zimsec_class(db, test_tenant)  # no level: follows the school type
+        assert await _assign_zimsec(db, test_tenant, klass) == "ZIMSEC Primary Units"
+
+    @pytest.mark.asyncio
+    async def test_k12_school_picks_by_level(self, db: AsyncSession, test_tenant: Tenant):
+        await _load_zimsec(db, test_tenant, "K12")
+        grade3 = await _zimsec_class(db, test_tenant, level_code="GRADE_3", level_name="Grade 3", name="3 Blue")
+        form2 = await _zimsec_class(db, test_tenant, level_code="FORM_2", level_name="Form 2", name="2A")
+        assert await _assign_zimsec(db, test_tenant, grade3) == "ZIMSEC Primary Units"
+        assert await _assign_zimsec(db, test_tenant, form2) == "ZIMSEC O-Level"
+
+    @pytest.mark.asyncio
+    async def test_primary_class_falls_back_to_letters_when_school_has_no_units_scale(
+        self, db: AsyncSession, test_tenant: Tenant,
+    ):
+        """A high school set up before the Units scale: a Grade class still gets a scale."""
+        await _load_zimsec(db, test_tenant, "HIGH_SCHOOL")
+        klass = await _zimsec_class(db, test_tenant, level_code="GRADE_7", level_name="Grade 7")
+        assert await _assign_zimsec(db, test_tenant, klass) == "ZIMSEC O-Level"
 
 
 class TestResolve:

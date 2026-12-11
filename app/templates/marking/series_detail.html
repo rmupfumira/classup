@@ -24,7 +24,7 @@
         </div>
     </section>
 
-    <p class="text-sm text-navy-600">Papers per subject. "Add up" totals the marks (54/60 + 32/40 = 86%); "Weighted" counts each paper by its weight. Papers can change until the first mark is entered.</p>
+    <p class="text-sm text-navy-600">Papers per subject. Every paper has a weight: with more than one paper, each counts equally until you set your own weights (%). "Add up the marks" instead totals the marks (54/60 + 32/40 = 86%). Papers can change until the first mark is entered.</p>
 
     {% for grade, rows in by_grade.items() %}
     <section class="cu-card p-0 overflow-hidden" aria-labelledby="g-{{ loop.index }}">
@@ -34,7 +34,7 @@
             <li class="px-4 py-3" data-structure="{{ st.id }}">
                 <div class="flex flex-wrap items-center gap-2">
                     <span class="flex-1 min-w-0 text-sm font-semibold text-navy-900">{{ st.subject_name }}</span>
-                    <span class="text-xs text-navy-500" data-summary>{% for c in st.components %}{{ c.name }} /{{ c.possible }}{% if st.aggregation == 'WEIGHTED' %} ({{ c.weight|round(0)|int }}){% endif %}{% if not loop.last %} + {% endif %}{% endfor %}</span>
+                    <span class="text-xs text-navy-500" data-summary>{% set wsum = st.components|sum(attribute='weight') %}{% for c in st.components %}{{ c.name }} /{{ c.possible }}{% if st.aggregation == 'WEIGHTED' and st.components|length > 1 and wsum %} · {{ (c.weight * 100 / wsum)|round(0)|int }}%{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}{% if st.aggregation == 'SUM' and st.components|length > 1 %} (added up){% endif %}</span>
                     {% if st.locked %}<span class="cu-chip-neutral">Marked</span>{% else %}
                     <button type="button" class="cu-btn-soft !min-h-[44px]" data-onclick="toggleEdit('{{ st.id }}')">Edit papers</button>{% endif %}
                 </div>
@@ -51,7 +51,7 @@
                         <div class="flex flex-wrap gap-2" data-row>
                             <input name="cname" class="cu-input w-36" value="{{ c.name }}" maxlength="100" aria-label="Paper name">
                             <input name="possible" class="cu-input w-24" type="number" min="1" max="1000" value="{{ c.possible }}" aria-label="Out of">
-                            <input name="weight" class="cu-input w-24" type="number" min="0" step="any" value="{{ c.weight|round(2) }}" aria-label="Weight">
+                            {% set wsum = st.components|sum(attribute='weight') %}<label class="inline-flex items-center gap-1 text-xs text-navy-600">Weight <input name="weight" class="cu-input w-20" type="number" min="0" step="any" value="{{ (c.weight * 100 / wsum)|round(1) if wsum else '' }}" placeholder="Equal" aria-label="Weight (%)"> %</label>
                             <button type="button" class="cu-icon-btn" data-onclick="removeRow(this)" aria-label="Remove paper">✕</button>
                         </div>
                         {% endfor %}
@@ -86,16 +86,27 @@ async function setStatus(status) {
 function toggleEdit(id) {
     document.querySelector(`[data-structure="${id}"] [data-edit]`).classList.toggle('hidden');
 }
+// More than one paper: each counts equally until the school sets its own weights.
+function equalWeights(form) {
+    const rows = [...form.querySelectorAll('[data-row]')];
+    if (rows.length > 1 && form.aggregation.value === 'SUM') form.aggregation.value = 'WEIGHTED';
+    const share = Math.round(1000 / rows.length) / 10;
+    rows.forEach(r => { r.querySelector('[name="weight"]').value = rows.length > 1 ? share : 100; });
+}
 function addRow(btn) {
-    const rows = btn.closest('form').querySelector('[data-rows]');
+    const form = btn.closest('form');
+    const rows = form.querySelector('[data-rows]');
     const last = rows.querySelector('[data-row]:last-child');
     const row = last.cloneNode(true);
     row.querySelector('[name="cname"]').value = 'Paper ' + (rows.children.length + 1);
     rows.appendChild(row);
+    equalWeights(form);
 }
 function removeRow(btn) {
+    const form = btn.closest('form');
     const rows = btn.closest('[data-rows]');
     if (rows.children.length > 1) btn.closest('[data-row]').remove();
+    equalWeights(form);
 }
 async function saveStructure(event, id) {
     event.preventDefault();

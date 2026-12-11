@@ -108,7 +108,11 @@ def _render_fpdf(snap: dict, include_fees: bool, logo: bytes | None) -> bytes:
         line("Position in grade", f"{pos['grade']['position']} of {pos['grade']['population']}")
     pdf.ln(3)
 
-    cols = [("Subject", 0.24), ("Marks", 0.18), ("%", 0.08), ("Grade", 0.08), ("Units", 0.07), ("Comment", 0.35)]
+    lay = snap.get("layout") or {}
+    units_scale = bool(lay.get("units_scale"))       # grades 1-9: the grade column is the unit
+    show_units = bool(lay.get("show_units")) and not units_scale
+    cols = [("Subject", 0.24), ("Marks", 0.18), ("%", 0.08), ("Units" if units_scale else "Grade", 0.08)]
+    cols += [("Units", 0.07), ("Comment", 0.35)] if show_units else [("Comment", 0.42)]
     pdf.set_fill_color(*NAVY_50)
     pdf.set_font("Helvetica", "B", 8)
     for name, frac in cols:
@@ -116,12 +120,15 @@ def _render_fpdf(snap: dict, include_fees: bool, logo: bytes | None) -> bytes:
     pdf.ln(6)
     pdf.set_font("Helvetica", "", 8)
     for s in snap.get("subjects") or []:
-        marks = " + ".join(
-            ("Abs" if c.get("status") == "ABSENT" else "Ex" if c.get("status") == "EXEMPT" else _fmt(c.get("obtained")))
-            + f"/{_fmt(c.get('possible'))}" for c in s.get("components") or [])
+        comps = s.get("components") or []
+        marks = ", ".join(
+            (f"P{i + 1} " if len(comps) > 1 else "")
+            + ("Absent" if c.get("status") == "ABSENT" else "Exempt" if c.get("status") == "EXEMPT"
+               else f"{_fmt(c.get('obtained'))}/{_fmt(c.get('possible'))}")
+            for i, c in enumerate(comps))
         state = {"EXEMPT": "Exempt", "INCOMPLETE": "-", "NOT_ASSESSED": "Not assessed"}.get(s.get("state"))
-        vals = [s.get("name"), marks, state or _fmt(s.get("percentage")), "" if state else s.get("grade"),
-                "" if state else _fmt(s.get("units")), s.get("comment") or ""]
+        vals = [s.get("name"), marks, state or _fmt(s.get("percentage")), "" if state else s.get("grade")]
+        vals += (["" if state else _fmt(s.get("units"))] if show_units else []) + [s.get("comment") or ""]
         for (_, frac), v in zip(cols, vals):
             pdf.cell(w * frac, 5.5, fit(pdf, safe(v or ""), w * frac - 1))
         pdf.ln(5.5)
@@ -130,9 +137,10 @@ def _render_fpdf(snap: dict, include_fees: bool, logo: bytes | None) -> bytes:
     pdf.cell(w * 0.24, 6, "Total", fill=True)
     pdf.cell(w * 0.18, 6, f"{_fmt(t.get('obtained'))} / {_fmt(t.get('possible'))}", fill=True)
     pdf.cell(w * 0.08, 6, _fmt(t.get("percentage")), fill=True)
-    pdf.cell(w * 0.08, 6, "", fill=True)
-    pdf.cell(w * 0.07, 6, _fmt(t.get("units")), fill=True)
-    pdf.cell(w * 0.35, 6, safe(snap.get("outcome") or ""), fill=True)
+    pdf.cell(w * 0.08, 6, _fmt(t.get("units")) if units_scale else "", fill=True)
+    if show_units:
+        pdf.cell(w * 0.07, 6, _fmt(t.get("units")), fill=True)
+    pdf.cell(w * (0.35 if show_units else 0.42), 6, safe(snap.get("outcome") or ""), fill=True)
     pdf.ln(9)
 
     att = snap.get("attendance")

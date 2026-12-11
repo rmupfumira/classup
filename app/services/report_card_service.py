@@ -36,6 +36,7 @@ from app.models.student import Student
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.services import academics_audit, assessment_access, assessment_policy
+from app.services import assessment_maths as maths
 from app.services.assessment_results import ClassResults, class_results, subject_cell
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,21 @@ STATUS_WORDS = {
     "IN_PROGRESS": "In progress", "CLASS_SUBMITTED": "With the head", "RETURNED": "Returned",
     "APPROVED": "Approved", "PUBLISHED": "Published",
 }
+
+
+def _paper_rows(components, method: str = maths.WEIGHTED) -> list[dict]:
+    """Each paper for the card's drill-down: mark, its own %, and the share
+    of the subject it counts for — the weights `assessment_maths` uses."""
+    comps = list(components or [])
+    shares = maths.weight_shares(comps, method)
+    rows = []
+    for i, (c, share) in enumerate(zip(comps, shares)):
+        pct = maths.percent(maths.dec(c.obtained), maths.dec(c.possible)) if c.status == maths.ENTERED else None
+        rows.append({"name": c.name or f"Paper {i + 1}", "possible": _num(c.possible), "obtained": _num(c.obtained),
+                     "status": c.status,
+                     "percentage": _num(maths.round_half_up(pct, 1)) if pct is not None else None,
+                     "weight": _num(maths.round_half_up(share, 1)) if share is not None else None})
+    return rows
 
 
 class ReportCardService:
@@ -178,14 +194,17 @@ class ReportCardService:
                 cell["state"] = "NOT_ASSESSED"
             subjects.append({
                 "id": str(s.id), "name": s.name, **cell,
-                "components": [{"name": c.name or f"Paper {i + 1}", "possible": _num(c.possible),
-                                "obtained": _num(c.obtained), "status": c.status}
-                               for i, c in enumerate(r.components if r else [])],
+                "components": _paper_rows(r.components if r else [], s.method),
                 "comment": comment.body if comment else None,
                 "comment_by": names.get(comment.author_id) if comment else None,
             })
         t = lr.total if lr else None
         pos = self.positions_block(pol, positions, card.student_id)
+        # A Units scale (grades 1-9): the grade IS the unit, so the card
+        # labels that column "Units" and totals the units under it, with
+        # no second Units column.
+        units_scale = maths.is_units_scale(cr.bands)
+        layout = {**layout, "show_units": bool(layout.get("show_units")) and not units_scale}
         return {
             "school": {"name": tenant.name if tenant else "", "logo_path": tenant.logo_path if tenant else None},
             "series": {"id": str(series.id), "name": series.name, "academic_year": series.academic_year,
@@ -200,7 +219,7 @@ class ReportCardService:
             "totals": {
                 "obtained": _num(t.obtained) if t else None, "possible": _num(t.possible) if t else None,
                 "percentage": _num(t.percentage) if t else None,
-                "units": _num(t.units) if t and layout.get("show_units") else None,
+                "units": _num(t.units) if t and (layout.get("show_units") or units_scale) else None,
                 "subjects_counted": t.subjects_counted if t else 0,
                 "subjects_incomplete": t.subjects_incomplete if t else 0,
                 "total_mode": pol.get("total_mode"),
@@ -216,8 +235,9 @@ class ReportCardService:
             "approved": {"by": names.get(card.approved_by),
                          "at": card.approved_at.isoformat() if card.approved_at else None},
             "fees": fees,
-            "layout": {k: layout.get(k) for k in ("show_positions", "show_units", "show_attendance",
-                                                  "show_fees_owing", "show_next_term_fees")},
+            "layout": {**{k: layout.get(k) for k in ("show_positions", "show_units", "show_attendance",
+                                                     "show_fees_owing", "show_next_term_fees")},
+                       "units_scale": units_scale},
         }
 
     @staticmethod

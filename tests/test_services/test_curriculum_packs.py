@@ -157,14 +157,22 @@ class TestApplyCurriculumPack:
         )).scalars().all()
         assert rows == []
 
+    @pytest_asyncio.fixture
+    async def high_school_zw(self, db: AsyncSession, tenant_with_country):
+        """Zimbabwean high schools grade in letters (ZIMSEC O-Level)."""
+        tenant_with_country.education_type = "HIGH_SCHOOL"
+        await db.commit()
+        return tenant_with_country
+
     @pytest.mark.asyncio
     async def test_apply_seeds_default_grading_system(
-        self, db: AsyncSession, tenant_with_country,
+        self, db: AsyncSession, high_school_zw,
     ):
         """Pack's default grading system lands as the tenant's default
         when they had none yet. Returned summary names it."""
         from app.models.academic import GradingSystem
 
+        tenant_with_country = high_school_zw
         service = get_academic_service()
         result = await service.apply_curriculum_pack(db, "ZW_ZIMSEC")
 
@@ -191,13 +199,15 @@ class TestApplyCurriculumPack:
 
     @pytest.mark.asyncio
     async def test_apply_adds_pack_scale_without_overriding_default(
-        self, db: AsyncSession, tenant_with_country,
+        self, db: AsyncSession, high_school_zw,
     ):
         """2026-10-09 updated behaviour: the pack's grading system is
         ADDED to the tenant (so it's available for per-class inference)
         but is_default is NOT flipped when another scale is already
         the default. Admin's choice of default stands."""
         from app.models.academic import GradingSystem
+
+        tenant_with_country = high_school_zw
 
         existing = GradingSystem(
             tenant_id=tenant_with_country.id,
@@ -227,6 +237,38 @@ class TestApplyCurriculumPack:
         defaults = [r for r in rows if r.is_default]
         assert len(defaults) == 1
         assert defaults[0].name == "My Custom Scale"
+
+    @pytest.mark.asyncio
+    async def test_primary_school_gets_units_scale(
+        self, db: AsyncSession, tenant_with_country,
+    ):
+        """Zimbabwean primary schools grade in Units: 1 is best, 9 a fail."""
+        from app.models.academic import GradingSystem
+
+        assert str(getattr(tenant_with_country.education_type, "value",
+                           tenant_with_country.education_type)) == "PRIMARY_SCHOOL"
+        result = await get_academic_service().apply_curriculum_pack(db, "ZW_ZIMSEC")
+        assert result["grading_system_added"] == "ZIMSEC Primary Units"
+        rows = (await db.execute(select(GradingSystem).where(
+            GradingSystem.tenant_id == tenant_with_country.id))).scalars().all()
+        assert [r.name for r in rows] == ["ZIMSEC Primary Units"]
+        assert rows[0].is_default is True
+        assert [g["grade"] for g in rows[0].grades] == [str(i) for i in range(1, 10)]
+
+    @pytest.mark.asyncio
+    async def test_school_with_primary_and_forms_gets_both_letters_default(
+        self, db: AsyncSession, tenant_with_country,
+    ):
+        """K-12: both scales; letters stay the school default, classes pick by level."""
+        from app.models.academic import GradingSystem
+
+        tenant_with_country.education_type = "K12"
+        await db.commit()
+        result = await get_academic_service().apply_curriculum_pack(db, "ZW_ZIMSEC")
+        assert result["grading_system_added"] == "ZIMSEC O-Level + ZIMSEC Primary Units"
+        rows = (await db.execute(select(GradingSystem).where(
+            GradingSystem.tenant_id == tenant_with_country.id))).scalars().all()
+        assert {r.name: r.is_default for r in rows} == {"ZIMSEC O-Level": True, "ZIMSEC Primary Units": False}
 
     @pytest.mark.asyncio
     async def test_apply_can_switch_from_zimsec_to_cambridge(
