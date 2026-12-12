@@ -1,7 +1,7 @@
 # ClassUp v2 — Architecture Specification
 
 > Single source of truth for building ClassUp. Multi-tenant SaaS for schools/daycares.
-> Last Updated: 2026-11-30
+> Last Updated: 2026-12-12
 ## Testing Requirements
 - Every new feature must have unit tests before marking complete
 - Integration tests required for all API endpoints
@@ -687,6 +687,7 @@ Every URL we drop into a WhatsApp template button or email hyperlink must surviv
 
 Kept as a running log — most-recent first.
 
+- **Report cards: Zimbabwe Units vs letters, equal paper weights, paper drill-down** (2026-12-11, no migration) — ZIMSEC pack seeds Units for primary, O-Level letters for high school, both for K12 / combined (classes pick by level); ZW high schools hide the Units column by default; a Units scale heads the grade column "Units" with the aggregate on the total row (page, PDF, fpdf fallback). Every paper has a weight and several papers count equally until the school sets its own (`clean_components`); curriculum papers seed equal. Parents tap a subject on `/report-cards/{id}` to see each paper's mark, % and share (`assessment_maths.weight_shares` / `effective_weight`, the same weights `subject_result` uses). Cards published before this keep their frozen layout. See Core Modules → Academic. Deployment note: Railway is staging only; production moves to Azure (local `azure` branch, not merged yet).
 - **Assessment phase 7 — amendments, audit, readiness, MIS (migration `20261211_000701`)** — `report_card_service.amend` / `versions`, republication as version n+1 with positions-only re-versions of other cards, parents keep the published copy during an amendment, `academics_audit` (`academics.marks.update` after submission, `academics.report_cards.amend` / `publish`), head dashboard marks-missing / ready / amending counts, MIS merit lists over published term cards, series exams no longer copied into `daily_reports`. Tests `tests/test_services/test_assessment_phase7.py`.
 - **Assessment phase 6 — term report cards (migration `20261211_000601`)** — `report_cards` + `report_card_versions`, `report_card_service` (compose, class teacher board + remarks / extras, submit to head, head approve / return / comment / exceptions, publish with FINAL positions + frozen snapshot), attendance + fees sources, PDF (WeasyPrint + fpdf2 fallback), parent notices after commit (`report_card_published` job: email + PDF, WhatsApp, `report.finalized` webhook), pages `/class-reports`, `/report-approval`, `/report-cards/{id}`, parent "Term reports" list. Tests `tests/test_services/test_assessment_phase6.py`.
 - **Assessment phase 5 — positions + assessment policy (migration `20261211_000501`)** — pure ranking in `assessment_maths` (tie methods, bases, subject choice, incomplete / absent rules), `assessment_policy` (Settings → Assessment at `/assessment/settings`), `assessment_results` (shared calculation for positions and cards), `ranking_runs` + `ranking_service` (admins / heads, provisional and final, inputs hash), positions page; submissions are now accepted on submit unless the school turns on "class teacher accepts" (D5); optional comment-per-learner rule. Tests `tests/test_services/test_assessment_phase5.py`.
